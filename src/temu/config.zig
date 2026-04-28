@@ -1,0 +1,522 @@
+const std = @import("std");
+
+pub const max_drive_devices = 4;
+pub const max_fs_devices = 4;
+pub const max_eth_devices = 1;
+pub const max_console_devices = 8;
+pub const config_version = 1;
+
+pub const Drive = struct {
+    file: []const u8,
+    device: ?[]const u8 = null,
+
+    pub fn deinit(self: Drive, allocator: std.mem.Allocator) void {
+        allocator.free(self.file);
+        if (self.device) |device| allocator.free(device);
+    }
+};
+
+pub const Eth = struct {
+    driver: []const u8,
+    ifname: ?[]const u8 = null,
+
+    pub fn deinit(self: Eth, allocator: std.mem.Allocator) void {
+        allocator.free(self.driver);
+        if (self.ifname) |ifname| allocator.free(ifname);
+    }
+};
+
+pub const FileEntry = struct {
+    filename: ?[]const u8 = null,
+    data: ?[]u8 = null,
+
+    pub fn deinit(self: FileEntry, allocator: std.mem.Allocator) void {
+        if (self.filename) |filename| allocator.free(filename);
+        if (self.data) |data| allocator.free(data);
+    }
+};
+
+pub const Config = struct {
+    cfg_filename: []const u8,
+    machine: []const u8,
+    memory_size_mib: u64,
+    ram_size: u64,
+    bios: FileEntry = .{},
+    kernel: FileEntry = .{},
+    initrd: FileEntry = .{},
+    cmdline: ?[]const u8 = null,
+    drives: []Drive = &.{},
+    eths: []Eth = &.{},
+    rtc_local_time: bool = false,
+
+    pub fn parse(allocator: std.mem.Allocator, cfg_filename: []const u8, source: []const u8) !Config {
+        var parser = Parser{
+            .allocator = allocator,
+            .source = source,
+        };
+        return parser.parseConfig(cfg_filename);
+    }
+
+    pub fn deinit(self: Config, allocator: std.mem.Allocator) void {
+        allocator.free(self.cfg_filename);
+        allocator.free(self.machine);
+        self.bios.deinit(allocator);
+        self.kernel.deinit(allocator);
+        self.initrd.deinit(allocator);
+        if (self.cmdline) |cmdline| allocator.free(cmdline);
+        for (self.drives) |drive| drive.deinit(allocator);
+        allocator.free(self.drives);
+        for (self.eths) |eth| eth.deinit(allocator);
+        allocator.free(self.eths);
+    }
+
+    pub fn getBootCmdline(self: Config, allocator: std.mem.Allocator) ![]const u8 {
+        if (self.cmdline) |cmdline| {
+            return substituteCmdline(allocator, cmdline);
+        }
+        return allocator.dupe(u8, "");
+    }
+};
+
+pub fn resolvePath(allocator: std.mem.Allocator, base_filename: []const u8, filename: []const u8) ![]const u8 {
+    if (filename.len == 0) return allocator.dupe(u8, filename);
+    if (filename[0] == '/' or std.mem.indexOfScalar(u8, filename, ':') != null) {
+        return allocator.dupe(u8, filename);
+    }
+    if (std.fs.path.dirname(base_filename)) |dirname| {
+        return std.fs.path.join(allocator, &.{ dirname, filename });
+    }
+    return allocator.dupe(u8, filename);
+}
+
+fn substituteCmdline(allocator: std.mem.Allocator, cmdline: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < cmdline.len) {
+        if (cmdline[i] == '$' and i + 1 < cmdline.len and cmdline[i + 1] == '{') {
+            i += 2;
+            const start = i;
+            while (i < cmdline.len and cmdline[i] != '}') i += 1;
+            const name = cmdline[start..i];
+            if (i < cmdline.len and cmdline[i] == '}') i += 1;
+            if (std.mem.eql(u8, name, "TZ")) {
+                try out.appendSlice(allocator, "UTC");
+            }
+            continue;
+        }
+        try out.append(allocator, cmdline[i]);
+        i += 1;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+const Parser = struct {
+    allocator: std.mem.Allocator,
+    source: []const u8,
+    pos: usize = 0,
+
+    fn parseConfig(self: *Parser, cfg_filename: []const u8) !Config {
+        var version: ?u64 = null;
+        var machine: ?[]const u8 = null;
+        var memory_size_mib: ?u64 = null;
+        var bios: FileEntry = .{};
+        var kernel: FileEntry = .{};
+        var initrd: FileEntry = .{};
+        var cmdline: ?[]const u8 = null;
+        var drives: std.ArrayList(Drive) = .empty;
+        var eths: std.ArrayList(Eth) = .empty;
+        errdefer {
+            if (machine) |value| self.allocator.free(value);
+            bios.deinit(self.allocator);
+            kernel.deinit(self.allocator);
+            initrd.deinit(self.allocator);
+            if (cmdline) |value| self.allocator.free(value);
+            for (drives.items) |drive| drive.deinit(self.allocator);
+            drives.deinit(self.allocator);
+            for (eths.items) |eth| eth.deinit(self.allocator);
+            eths.deinit(self.allocator);
+        }
+
+        try self.expectByte('{');
+        while (true) {
+            self.skipSpacesAndComments();
+            if (self.consumeByte('}')) break;
+
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+
+            if (std.mem.eql(u8, key, "version")) {
+                version = try self.parseInteger();
+            } else if (std.mem.eql(u8, key, "machine")) {
+                if (machine) |old| self.allocator.free(old);
+                machine = try self.parseString();
+            } else if (std.mem.eql(u8, key, "memory_size")) {
+                memory_size_mib = try self.parseInteger();
+            } else if (std.mem.eql(u8, key, "bios")) {
+                if (bios.filename) |old| self.allocator.free(old);
+                bios.filename = try self.parseString();
+            } else if (std.mem.eql(u8, key, "kernel")) {
+                if (kernel.filename) |old| self.allocator.free(old);
+                kernel.filename = try self.parseString();
+            } else if (std.mem.eql(u8, key, "initrd")) {
+                if (initrd.filename) |old| self.allocator.free(old);
+                initrd.filename = try self.parseString();
+            } else if (std.mem.eql(u8, key, "cmdline")) {
+                if (cmdline) |old| self.allocator.free(old);
+                cmdline = try self.parseString();
+            } else if (isNumberedKey(key, "drive")) {
+                if (drives.items.len == max_drive_devices) return error.TooManyDrives;
+                try drives.append(self.allocator, try self.parseDrive());
+            } else if (isNumberedKey(key, "eth")) {
+                if (eths.items.len == max_eth_devices) return error.TooManyNetworkDevices;
+                try eths.append(self.allocator, try self.parseEth());
+            } else if (std.mem.eql(u8, key, "rtc_local_time")) {
+                _ = try self.parseBool();
+            } else {
+                try self.skipValue();
+            }
+
+            self.skipSpacesAndComments();
+            if (self.consumeByte(',')) continue;
+            if (self.peekByte() == '}') continue;
+            return error.ExpectedCommaOrObjectEnd;
+        }
+        self.skipSpacesAndComments();
+        if (!self.eof()) return error.TrailingCharacters;
+
+        if (version == null) return error.MissingVersion;
+        if (version.? != config_version) return error.UnsupportedConfigVersion;
+        if (machine == null) return error.MissingMachine;
+        if (memory_size_mib == null) return error.MissingMemorySize;
+
+        const cfg_filename_copy = try self.allocator.dupe(u8, cfg_filename);
+        errdefer self.allocator.free(cfg_filename_copy);
+
+        const owned_drives = try drives.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_drives) |drive| drive.deinit(self.allocator);
+            self.allocator.free(owned_drives);
+        }
+        const owned_eths = try eths.toOwnedSlice(self.allocator);
+        return .{
+            .cfg_filename = cfg_filename_copy,
+            .machine = machine.?,
+            .memory_size_mib = memory_size_mib.?,
+            .ram_size = try std.math.mul(u64, memory_size_mib.?, 1024 * 1024),
+            .bios = bios,
+            .kernel = kernel,
+            .initrd = initrd,
+            .cmdline = cmdline,
+            .drives = owned_drives,
+            .eths = owned_eths,
+        };
+    }
+
+    fn parseDrive(self: *Parser) !Drive {
+        var file: ?[]const u8 = null;
+        var device: ?[]const u8 = null;
+        errdefer {
+            if (file) |value| self.allocator.free(value);
+            if (device) |value| self.allocator.free(value);
+        }
+
+        try self.expectByte('{');
+        while (true) {
+            self.skipSpacesAndComments();
+            if (self.consumeByte('}')) break;
+
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "file")) {
+                if (file) |old| self.allocator.free(old);
+                file = try self.parseString();
+            } else if (std.mem.eql(u8, key, "device")) {
+                if (device) |old| self.allocator.free(old);
+                device = try self.parseString();
+            } else {
+                try self.skipValue();
+            }
+
+            self.skipSpacesAndComments();
+            if (self.consumeByte(',')) continue;
+            if (self.peekByte() == '}') continue;
+            return error.ExpectedCommaOrObjectEnd;
+        }
+
+        return .{
+            .file = file orelse return error.MissingDriveFile,
+            .device = device,
+        };
+    }
+
+    fn parseEth(self: *Parser) !Eth {
+        var driver: ?[]const u8 = null;
+        var ifname: ?[]const u8 = null;
+        errdefer {
+            if (driver) |value| self.allocator.free(value);
+            if (ifname) |value| self.allocator.free(value);
+        }
+
+        try self.expectByte('{');
+        while (true) {
+            self.skipSpacesAndComments();
+            if (self.consumeByte('}')) break;
+
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "driver")) {
+                if (driver) |old| self.allocator.free(old);
+                driver = try self.parseString();
+            } else if (std.mem.eql(u8, key, "ifname")) {
+                if (ifname) |old| self.allocator.free(old);
+                ifname = try self.parseString();
+            } else {
+                try self.skipValue();
+            }
+
+            self.skipSpacesAndComments();
+            if (self.consumeByte(',')) continue;
+            if (self.peekByte() == '}') continue;
+            return error.ExpectedCommaOrObjectEnd;
+        }
+
+        return .{
+            .driver = driver orelse return error.MissingNetworkDriver,
+            .ifname = ifname,
+        };
+    }
+
+    fn skipValue(self: *Parser) !void {
+        self.skipSpacesAndComments();
+        const c = self.peekByte();
+        switch (c) {
+            '"' => {
+                const value = try self.parseString();
+                self.allocator.free(value);
+            },
+            '{' => {
+                try self.expectByte('{');
+                while (true) {
+                    self.skipSpacesAndComments();
+                    if (self.consumeByte('}')) break;
+                    const key = try self.parsePropertyName();
+                    self.allocator.free(key);
+                    try self.expectByte(':');
+                    try self.skipValue();
+                    self.skipSpacesAndComments();
+                    if (self.consumeByte(',')) continue;
+                    if (self.peekByte() == '}') continue;
+                    return error.ExpectedCommaOrObjectEnd;
+                }
+            },
+            '[' => {
+                try self.expectByte('[');
+                while (true) {
+                    self.skipSpacesAndComments();
+                    if (self.consumeByte(']')) break;
+                    try self.skipValue();
+                    self.skipSpacesAndComments();
+                    if (self.consumeByte(',')) continue;
+                    if (self.peekByte() == ']') continue;
+                    return error.ExpectedCommaOrArrayEnd;
+                }
+            },
+            '0'...'9' => _ = try self.parseInteger(),
+            else => {
+                if (isIdentFirst(c)) {
+                    const ident = try self.parseIdent();
+                    defer self.allocator.free(ident);
+                    if (!(std.mem.eql(u8, ident, "true") or std.mem.eql(u8, ident, "false") or std.mem.eql(u8, ident, "null"))) {
+                        return error.UnknownIdentifier;
+                    }
+                    return;
+                }
+                return error.UnexpectedCharacter;
+            },
+        }
+    }
+
+    fn parseBool(self: *Parser) !bool {
+        const ident = try self.parseIdent();
+        defer self.allocator.free(ident);
+        if (std.mem.eql(u8, ident, "true")) return true;
+        if (std.mem.eql(u8, ident, "false")) return false;
+        return error.ExpectedBool;
+    }
+
+    fn parsePropertyName(self: *Parser) ![]const u8 {
+        self.skipSpacesAndComments();
+        return if (self.peekByte() == '"') self.parseString() else self.parseIdent();
+    }
+
+    fn parseString(self: *Parser) ![]const u8 {
+        try self.expectByte('"');
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+
+        while (true) {
+            if (self.eof()) return error.UnterminatedString;
+            const c = self.source[self.pos];
+            self.pos += 1;
+            if (c == '"') break;
+            if (c == '\n') return error.UnterminatedString;
+            if (c != '\\') {
+                try out.append(self.allocator, c);
+                continue;
+            }
+            if (self.eof()) return error.UnterminatedString;
+            const escaped = self.source[self.pos];
+            self.pos += 1;
+            switch (escaped) {
+                '\'', '"', '\\' => try out.append(self.allocator, escaped),
+                'n' => try out.append(self.allocator, '\n'),
+                'r' => try out.append(self.allocator, '\r'),
+                't' => try out.append(self.allocator, '\t'),
+                'x' => {
+                    if (self.pos + 2 > self.source.len) return error.InvalidHexEscape;
+                    const hi = try parseHexNibble(self.source[self.pos]);
+                    const lo = try parseHexNibble(self.source[self.pos + 1]);
+                    self.pos += 2;
+                    try out.append(self.allocator, (hi << 4) | lo);
+                },
+                else => return error.UnknownEscape,
+            }
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    fn parseIdent(self: *Parser) ![]const u8 {
+        self.skipSpacesAndComments();
+        if (!isIdentFirst(self.peekByte())) return error.ExpectedIdentifier;
+        const start = self.pos;
+        self.pos += 1;
+        while (!self.eof() and (isIdentFirst(self.source[self.pos]) or std.ascii.isDigit(self.source[self.pos]))) {
+            self.pos += 1;
+        }
+        return self.allocator.dupe(u8, self.source[start..self.pos]);
+    }
+
+    fn parseInteger(self: *Parser) !u64 {
+        self.skipSpacesAndComments();
+        const start = self.pos;
+        if (self.eof() or !std.ascii.isDigit(self.source[self.pos])) return error.ExpectedInteger;
+        self.pos += 1;
+        while (!self.eof() and (std.ascii.isAlphanumeric(self.source[self.pos]) or self.source[self.pos] == 'x' or self.source[self.pos] == 'X')) {
+            self.pos += 1;
+        }
+        return std.fmt.parseInt(u64, self.source[start..self.pos], 0);
+    }
+
+    fn expectByte(self: *Parser, expected: u8) !void {
+        self.skipSpacesAndComments();
+        if (self.eof() or self.source[self.pos] != expected) return error.UnexpectedCharacter;
+        self.pos += 1;
+    }
+
+    fn consumeByte(self: *Parser, byte: u8) bool {
+        self.skipSpacesAndComments();
+        if (!self.eof() and self.source[self.pos] == byte) {
+            self.pos += 1;
+            return true;
+        }
+        return false;
+    }
+
+    fn peekByte(self: *Parser) u8 {
+        self.skipSpacesAndComments();
+        if (self.eof()) return 0;
+        return self.source[self.pos];
+    }
+
+    fn eof(self: Parser) bool {
+        return self.pos >= self.source.len;
+    }
+
+    fn skipSpacesAndComments(self: *Parser) void {
+        while (!self.eof()) {
+            const c = self.source[self.pos];
+            if (std.ascii.isWhitespace(c)) {
+                self.pos += 1;
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '/') {
+                self.pos += 2;
+                while (!self.eof() and self.source[self.pos] != '\n') self.pos += 1;
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < self.source.len and self.source[self.pos + 1] == '*') {
+                self.pos += 2;
+                while (self.pos + 1 < self.source.len and !(self.source[self.pos] == '*' and self.source[self.pos + 1] == '/')) self.pos += 1;
+                if (self.pos + 1 < self.source.len) self.pos += 2;
+                continue;
+            }
+            break;
+        }
+    }
+};
+
+fn isIdentFirst(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
+}
+
+fn isNumberedKey(key: []const u8, prefix: []const u8) bool {
+    if (!std.mem.startsWith(u8, key, prefix)) return false;
+    if (key.len == prefix.len) return false;
+    for (key[prefix.len..]) |c| {
+        if (!std.ascii.isDigit(c)) return false;
+    }
+    return true;
+}
+
+fn parseHexNibble(c: u8) !u8 {
+    return switch (c) {
+        '0'...'9' => c - '0',
+        'a'...'f' => 10 + c - 'a',
+        'A'...'F' => 10 + c - 'A',
+        else => error.InvalidHexEscape,
+    };
+}
+
+test "parse generated microterm config shape" {
+    const source =
+        \\{
+        \\    version: 1,
+        \\    machine: "aarch64",
+        \\    memory_size: 320,
+        \\    kernel: "/pack/bzImage",
+        \\    cmdline: "console=hvc0 root=/dev/vda ro",
+        \\    drive0: { file: "/pack/rootfs.bin" },
+        \\    eth0: { driver: "wsproxy" },
+        \\}
+    ;
+    const allocator = std.testing.allocator;
+    var cfg = try Config.parse(allocator, "/pack/config", source);
+    defer cfg.deinit(allocator);
+
+    try std.testing.expectEqualStrings("aarch64", cfg.machine);
+    try std.testing.expectEqual(@as(u64, 320), cfg.memory_size_mib);
+    try std.testing.expectEqual(@as(u64, 320 * 1024 * 1024), cfg.ram_size);
+    try std.testing.expect(cfg.bios.filename == null);
+    try std.testing.expectEqualStrings("/pack/bzImage", cfg.kernel.filename.?);
+    try std.testing.expectEqual(@as(usize, 1), cfg.drives.len);
+    try std.testing.expectEqualStrings("/pack/rootfs.bin", cfg.drives[0].file);
+    try std.testing.expectEqual(@as(usize, 1), cfg.eths.len);
+    try std.testing.expectEqualStrings("wsproxy", cfg.eths[0].driver);
+}
+
+test resolvePath {
+    const allocator = std.testing.allocator;
+    const absolute = try resolvePath(allocator, "/tmp/config", "/pack/rootfs.bin");
+    defer allocator.free(absolute);
+    try std.testing.expectEqualStrings("/pack/rootfs.bin", absolute);
+
+    const relative = try resolvePath(allocator, "/tmp/vm/config", "rootfs.bin");
+    defer allocator.free(relative);
+    try std.testing.expectEqualStrings("/tmp/vm/rootfs.bin", relative);
+}

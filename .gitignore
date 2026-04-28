@@ -1,0 +1,15 @@
+# Build products
+/temu
+reference/temu
+libtemu.a
+build_filelist
+splitimg
+*.o
+*.d
+zig-out/
+.zig-cache/
+.tools/
+/var/
+
+.DS_Store
+.codex

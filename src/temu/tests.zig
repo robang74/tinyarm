@@ -1,0 +1,17 @@
+const std = @import("std");
+
+test {
+    _ = @import("config.zig");
+    _ = @import("boot.zig");
+    _ = @import("devices.zig");
+    _ = @import("fdt.zig");
+    _ = @import("memory.zig");
+    _ = @import("profile.zig");
+    _ = @import("aarch64_cpu.zig");
+    _ = @import("info.zig");
+    _ = @import("network.zig");
+    _ = @import("ninep.zig");
+    _ = @import("simd.zig");
+    _ = @import("virtio_queue.zig");
+    _ = @import("virtio_runtime.zig");
+}

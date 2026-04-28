@@ -1,0 +1,564 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const boot = @import("boot.zig");
+const cfgmod = @import("config.zig");
+const cpu_profile_options = @import("cpu_profile_options");
+const devmod = @import("devices.zig");
+const memory = @import("memory.zig");
+const netmod = @import("network.zig");
+const profile = @import("profile.zig");
+const aarch64_cpu = @import("aarch64_cpu.zig");
+const runtime_info = @import("info.zig");
+const virtio_runtime = @import("virtio_runtime.zig");
+
+const default_config_path = "/pack/config";
+
+const CliOptions = struct {
+    config_path: []const u8 = default_config_path,
+    inspect: bool = false,
+    no_stdin: bool = false,
+    console_input: []const u8 = &.{},
+    entrypoint: ?[]const u8 = null,
+    net: ?[]const u8 = null,
+    mac: ?[]const u8 = null,
+    external_bundle: ?[]const u8 = null,
+    mounts: []const []const u8 = &.{},
+    command_args: []const []const u8 = &.{},
+};
+
+const DriveRuntime = struct {
+    path: []const u8,
+    size: u64,
+
+    fn deinit(self: DriveRuntime, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const profile_enabled = containsUnemptyEnv(init, "TEMU_PROFILE");
+    const insn_profile_enabled = cpu_profile_options.enabled and containsUnemptyEnv(init, "TEMU_INSN_PROFILE");
+    var profile_counters: profile.Counters = .{};
+    var insn_profile: profile.InsnProfile = .{};
+    var counting_allocator = profile.CountingAllocator.init(init.gpa, &profile_counters);
+    const allocator = if (profile_enabled) counting_allocator.allocator() else init.gpa;
+    if (profile_enabled) profile_counters.start(io);
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+    const options = parseArgs(allocator, args) catch |err| {
+        if (err == error.HelpRequested) {
+            try usage(io, .stdout);
+            return;
+        }
+        try usage(io, .stderr);
+        return err;
+    };
+    defer allocator.free(options.command_args);
+    defer allocator.free(options.mounts);
+
+    var loaded = try loadVm(allocator, io, options.config_path);
+    defer loaded.deinit(allocator);
+
+    const network_config = try netmod.buildRuntimeConfig(allocator, loaded.config.eths, options.net, options.mac);
+    defer network_config.deinit(allocator);
+
+    var runtime_devices = loaded.devices;
+    runtime_devices.eth_count = @intCast(network_config.devices.len);
+
+    var effective_mac_buf: [17]u8 = undefined;
+    const effective_network_enabled = network_config.devices.len > 0;
+    const effective_mac = if (effective_network_enabled)
+        try netmod.formatMac(&effective_mac_buf, network_config.devices[0].mac)
+    else
+        null;
+
+    const info_text = try runtime_info.buildInfo(allocator, .{
+        .entrypoint = options.entrypoint,
+        .args = options.command_args,
+        .mounts = options.mounts,
+        .net = if (effective_network_enabled) options.net orelse "config" else null,
+        .mac = effective_mac,
+        .external_bundle = options.external_bundle,
+        .timestamp = std.Io.Timestamp.now(io, .real).toSeconds(),
+    });
+    defer allocator.free(info_text);
+
+    if (options.inspect) {
+        try printInspection(io, loaded, runtime_devices, options, info_text);
+        return;
+    }
+
+    const boot_cmdline = try loaded.config.getBootCmdline(allocator);
+    defer allocator.free(boot_cmdline);
+
+    const image = try boot.loadRawImages(
+        allocator,
+        loaded.config.ram_size,
+        loaded.config.bios.data orelse &.{},
+        loaded.config.kernel.data orelse &.{},
+        loaded.config.initrd.data orelse &.{},
+        boot_cmdline,
+        runtime_devices,
+    );
+    defer image.deinit(allocator);
+
+    const drive_sizes = try allocator.alloc(u64, loaded.drives.len);
+    defer allocator.free(drive_sizes);
+    for (loaded.drives, 0..) |drive, index| drive_sizes[index] = drive.size;
+
+    const block_specs = try allocator.alloc(virtio_runtime.BlockSpec, loaded.drives.len);
+    defer allocator.free(block_specs);
+    for (loaded.drives, 0..) |drive, index| {
+        block_specs[index] = .{
+            .path = drive.path,
+            .size = drive.size,
+        };
+    }
+
+    const net_device_specs = try allocator.alloc(devmod.NetDeviceSpec, network_config.devices.len);
+    defer allocator.free(net_device_specs);
+    for (network_config.devices, 0..) |network_device, index| {
+        net_device_specs[index] = .{ .mac = network_device.mac };
+    }
+
+    var device_bus = try devmod.DeviceBus.init(allocator, drive_sizes, net_device_specs);
+    defer device_bus.deinit(allocator);
+    const debug_options = virtio_runtime.DebugOptions{
+        .profile = if (profile_enabled) &profile_counters else null,
+        .console_input = options.console_input,
+        .host_stdin = !options.no_stdin,
+    };
+    const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0) network_config.devices[0] else null;
+    var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
+    defer runtime.deinit();
+
+    var mem = memory.MachineMemory{
+        .low_ram = image.low_ram,
+        .ram = image.ram,
+        .devices = &device_bus,
+        .profile = if (profile_enabled) &profile_counters else null,
+    };
+    var cpu = aarch64_cpu.Cpu.init(image.layout.kernel_addr, image.layout.fdt_addr);
+    if (insn_profile_enabled) cpu.insn_profile = &insn_profile;
+    cpu.updateTimer(io);
+
+    const runtime_hook_interval = 100_000;
+    const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
+    const bios_start_counter = cpu.insn_counter;
+    const bios_result = cpu.runForWithHooks(&mem, max_steps, .{
+        .context = &runtime,
+        .after_step = virtio_runtime.Runtime.stepHook,
+        .interval = runtime_hook_interval,
+    });
+
+    var stderr_buffer: [1024]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
+    if (runtime.acceptanceComplete() or device_bus.htif.power_down) {
+        if (profile_enabled) {
+            profile_counters.stop(io);
+            try profile.printReport(&stderr.interface, profile_counters, "ok", cpu.insn_counter - bios_start_counter);
+        }
+        if (insn_profile_enabled) try profile.printInsnReport(&stderr.interface, insn_profile);
+        try stderr.end();
+        return;
+    }
+
+    if (bios_result) |_| {
+        const console_q0: devmod.VirtioDevice.Queue = if (device_bus.virtio.len > 0) device_bus.virtio[0].queues[0] else .{};
+        const console_q0_avail = if (console_q0.avail_addr != 0)
+            mem.readInt(u16, console_q0.avail_addr + 2, .read) catch 0
+        else
+            0;
+        const console_q1: devmod.VirtioDevice.Queue = if (device_bus.virtio.len > 0) device_bus.virtio[0].queues[1] else .{};
+        const console_q1_avail = if (console_q1.avail_addr != 0)
+            mem.readInt(u16, console_q1.avail_addr + 2, .read) catch 0
+        else
+            0;
+        try stderr.interface.print(
+            \\tinyarm: kernel ran {d} AArch64 CPU steps; pc=0x{x}.
+            \\tinyarm: x0=0x{x} x1=0x{x} x29=0x{x} x30=0x{x} sp=0x{x} nzcv=0x{x}.
+            \\
+        , .{ cpu.insn_counter - bios_start_counter, cpu.pc, cpu.regs[0], cpu.regs[1], cpu.regs[29], cpu.regs[30], cpu.sp, cpu.nzcv });
+        try printExtendedCpuState(&stderr.interface, cpu);
+        try stderr.interface.print(
+            \\tinyarm: watched stores={d} last_pc=0x{x} vaddr=0x{x} paddr=0x{x} size={d} value=0x{x}.
+            \\tinyarm: htif tohost=0x{x} fromhost=0x{x}.
+            \\tinyarm: power_down={any} htif_power_down={any} init_handshake_started={any} init_handshake_done={any} init_handshake_bytes={d}.
+            \\
+        , .{ cpu.debug_watch_writes, cpu.debug_last_watch_pc, cpu.debug_last_watch_vaddr, cpu.debug_last_watch_addr, cpu.debug_last_watch_size, cpu.debug_last_watch_value, device_bus.htif.tohost, device_bus.htif.fromhost, cpu.power_down, device_bus.htif.power_down, runtime.initHandshakeStarted(), runtime.initHandshakeDone(), runtime.initHandshakeBytesSent() });
+        try stderr.interface.print(
+            \\tinyarm: daif=0x{x} icc_pmr=0x{x} cntp_ctl=0x{x} cntp_cval=0x{x} cntv_ctl=0x{x} cntv_cval=0x{x}.
+            \\tinyarm: gic dist_ctlr=0x{x} cpu_ctlr=0x{x} enabled0=0x{x} enabled1=0x{x} pending0=0x{x} pending1=0x{x} active0=0x{x} active1=0x{x}.
+            \\
+        , .{ cpu.daif, cpu.icc_pmr_el1, cpu.cntp_ctl_el0, cpu.cntp_cval_el0, cpu.cntv_ctl_el0, cpu.cntv_cval_el0, device_bus.gic.dist_ctlr, device_bus.gic.cpu_ctlr, device_bus.gic.enabled[0], device_bus.gic.enabled[1], device_bus.gic.pending[0], device_bus.gic.pending[1], device_bus.gic.active[0], device_bus.gic.active[1] });
+        try stderr.interface.print(
+            \\tinyarm: console0q0 ready={d} num={d} last_avail={d} avail={d} desc=0x{x} avail_addr=0x{x} used=0x{x}.
+            \\tinyarm: console0q1 ready={d} num={d} last_avail={d} avail={d} desc=0x{x} avail_addr=0x{x} used=0x{x}.
+            \\
+        , .{ console_q0.ready, console_q0.num, console_q0.last_avail_idx, console_q0_avail, console_q0.desc_addr, console_q0.avail_addr, console_q0.used_addr, console_q1.ready, console_q1.num, console_q1.last_avail_idx, console_q1_avail, console_q1.desc_addr, console_q1.avail_addr, console_q1.used_addr });
+        try printDebugCString(&stderr.interface, &cpu, &mem, "panic_buffer", cpu.regs[19] +% 0x29);
+        try printDebugCString(&stderr.interface, &cpu, &mem, "x22_string", cpu.regs[22]);
+        try printDebugWords(&stderr.interface, &cpu, &mem, "last_lower_x21", cpu.debug_last_lower_sync_regs[21], 5);
+        try printFrameTrace(&stderr.interface, &cpu, &mem);
+        try stderr.interface.print(
+            \\tinyarm: VM stopped before guest power-down or acceptance markers.
+            \\tinyarm: this binary loaded the AArch64 pack natively.
+            \\
+        , .{});
+        if (profile_enabled) {
+            profile_counters.stop(io);
+            try profile.printReport(&stderr.interface, profile_counters, "stopped", cpu.insn_counter - bios_start_counter);
+        }
+        if (insn_profile_enabled) try profile.printInsnReport(&stderr.interface, insn_profile);
+    } else |err| {
+        try stderr.interface.print(
+            \\tinyarm: kernel advanced {d} AArch64 CPU steps.
+            \\tinyarm: stopped at pc=0x{x} with {t}; current_insn=0x{x}.
+            \\tinyarm: x0=0x{x} x1=0x{x} x29=0x{x} x30=0x{x} sp=0x{x}.
+            \\
+        , .{ cpu.insn_counter - bios_start_counter, cpu.pc, err, cpu.debug_insn, cpu.regs[0], cpu.regs[1], cpu.regs[29], cpu.regs[30], cpu.sp });
+        try printExtendedCpuState(&stderr.interface, cpu);
+        try stderr.interface.print(
+            \\tinyarm: fault addr=0x{x} access={any} sysreg=0x{x}.
+            \\tinyarm: last pt level={d} desc_addr=0x{x} desc=0x{x}.
+            \\tinyarm: watched stores={d} last_pc=0x{x} vaddr=0x{x} paddr=0x{x} size={d} value=0x{x}.
+            \\tinyarm: htif tohost=0x{x} fromhost=0x{x}.
+            \\tinyarm: ARM64 MMU, exception return, timer, and interrupt completion are the next boot blockers.
+            \\
+        , .{ cpu.debug_fault_addr, cpu.debug_fault_access, cpu.debug_sysreg, cpu.debug_pt_level, cpu.debug_pt_addr, cpu.debug_pt_desc, cpu.debug_watch_writes, cpu.debug_last_watch_pc, cpu.debug_last_watch_vaddr, cpu.debug_last_watch_addr, cpu.debug_last_watch_size, cpu.debug_last_watch_value, device_bus.htif.tohost, device_bus.htif.fromhost });
+        try printDebugCString(&stderr.interface, &cpu, &mem, "panic_buffer", cpu.regs[19] +% 0x29);
+        try printDebugCString(&stderr.interface, &cpu, &mem, "x22_string", cpu.regs[22]);
+        try printDebugWords(&stderr.interface, &cpu, &mem, "last_lower_x21", cpu.debug_last_lower_sync_regs[21], 5);
+        try printFrameTrace(&stderr.interface, &cpu, &mem);
+        if (profile_enabled) {
+            profile_counters.stop(io);
+            try profile.printReport(&stderr.interface, profile_counters, "error", cpu.insn_counter - bios_start_counter);
+        }
+        if (insn_profile_enabled) try profile.printInsnReport(&stderr.interface, insn_profile);
+    }
+    try stderr.end();
+    std.process.exit(78);
+}
+
+const LoadedVm = struct {
+    config: cfgmod.Config,
+    devices: boot.RuntimeDevices,
+    drives: []DriveRuntime,
+
+    fn deinit(self: *LoadedVm, allocator: std.mem.Allocator) void {
+        for (self.drives) |drive| drive.deinit(allocator);
+        allocator.free(self.drives);
+        self.config.deinit(allocator);
+    }
+};
+
+fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !LoadedVm {
+    const source = try readEntireFile(allocator, io, config_path);
+    defer allocator.free(source);
+
+    var cfg = try cfgmod.Config.parse(allocator, config_path, source);
+    errdefer cfg.deinit(allocator);
+
+    if (!std.mem.eql(u8, cfg.machine, "aarch64")) {
+        return error.UnsupportedMachine;
+    }
+
+    try loadFileEntry(allocator, io, cfg.cfg_filename, &cfg.bios);
+    try loadFileEntry(allocator, io, cfg.cfg_filename, &cfg.kernel);
+    if (cfg.kernel.data == null) return error.MissingKernel;
+    try loadFileEntry(allocator, io, cfg.cfg_filename, &cfg.initrd);
+
+    var drives: std.ArrayList(DriveRuntime) = .empty;
+    errdefer {
+        for (drives.items) |drive| drive.deinit(allocator);
+        drives.deinit(allocator);
+    }
+    for (cfg.drives) |drive| {
+        const resolved = try cfgmod.resolvePath(allocator, cfg.cfg_filename, drive.file);
+        errdefer allocator.free(resolved);
+        const stat = try std.Io.Dir.cwd().statFile(io, hostPath(resolved), .{});
+        try drives.append(allocator, .{
+            .path = resolved,
+            .size = stat.size,
+        });
+    }
+
+    const devices = boot.RuntimeDevices.fromConfig(cfg);
+    return .{
+        .config = cfg,
+        .devices = devices,
+        .drives = try drives.toOwnedSlice(allocator),
+    };
+}
+
+fn loadFileEntry(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cfg_filename: []const u8,
+    entry: *cfgmod.FileEntry,
+) !void {
+    if (entry.filename == null) return;
+    const resolved = try cfgmod.resolvePath(allocator, cfg_filename, entry.filename.?);
+    defer allocator.free(resolved);
+    entry.data = try readEntireFile(allocator, io, resolved);
+}
+
+fn readEntireFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    const cwd = std.Io.Dir.cwd();
+    const stat = try cwd.statFile(io, hostPath(path), .{});
+    const size: usize = @intCast(stat.size);
+    var file = try cwd.openFile(io, hostPath(path), .{ .mode = .read_only, .allow_directory = false });
+    defer file.close(io);
+
+    const buffer = try allocator.alloc(u8, size);
+    errdefer allocator.free(buffer);
+    const read_count = try file.readPositionalAll(io, buffer, 0);
+    if (read_count != buffer.len) return error.EndOfStream;
+    return buffer;
+}
+
+fn containsUnemptyEnv(init: std.process.Init, comptime name: []const u8) bool {
+    if (builtin.os.tag == .wasi) return false;
+    return init.minimal.environ.containsUnemptyConstant(name);
+}
+
+fn printDebugCString(
+    writer: *std.Io.Writer,
+    cpu: *aarch64_cpu.Cpu,
+    mem: *memory.MachineMemory,
+    label: []const u8,
+    addr: u64,
+) !void {
+    var buffer: [512]u8 = undefined;
+    const len = cpu.debugReadCString(mem, addr, &buffer);
+    if (len == 0) return;
+    try writer.print("tinyarm: {s}@0x{x}=\"{s}\"\n", .{ label, addr, buffer[0..len] });
+}
+
+fn printDebugWords(
+    writer: *std.Io.Writer,
+    cpu: *aarch64_cpu.Cpu,
+    mem: *memory.MachineMemory,
+    label: []const u8,
+    addr: u64,
+    count: usize,
+) !void {
+    if (addr == 0) return;
+    try writer.print("tinyarm: {s}@0x{x}", .{ label, addr });
+    if (cpu.debugTranslateRead(mem, addr)) |paddr| {
+        try writer.print(" paddr=0x{x}", .{paddr});
+    }
+    for (0..count) |index| {
+        const value = cpu.debugReadU64(mem, addr +% (index * 8)) orelse break;
+        try writer.print(" +0x{x}=0x{x}", .{ index * 8, value });
+    }
+    try writer.print("\n", .{});
+}
+
+fn printExtendedCpuState(writer: *std.Io.Writer, cpu: aarch64_cpu.Cpu) !void {
+    try writer.print(
+        \\tinyarm: x2=0x{x} x3=0x{x} x4=0x{x} x5=0x{x} x6=0x{x} x7=0x{x}.
+        \\tinyarm: x19=0x{x} x20=0x{x} x21=0x{x} x22=0x{x} x23=0x{x} x24=0x{x} x25=0x{x} x26=0x{x} x27=0x{x} x28=0x{x}.
+        \\tinyarm: current_el={d} nzcv=0x{x} sctlr_el1=0x{x} tcr_el1=0x{x} ttbr0_el1=0x{x}.
+        \\tinyarm: elr_el1=0x{x} spsr_el1=0x{x} esr_el1=0x{x} far_el1=0x{x} par_el1=0x{x} vbar_el1=0x{x}.
+        \\tinyarm: last_lower_sync count={d} pc=0x{x} insn=0x{x} esr=0x{x} far=0x{x}.
+        \\
+    , .{ cpu.regs[2], cpu.regs[3], cpu.regs[4], cpu.regs[5], cpu.regs[6], cpu.regs[7], cpu.regs[19], cpu.regs[20], cpu.regs[21], cpu.regs[22], cpu.regs[23], cpu.regs[24], cpu.regs[25], cpu.regs[26], cpu.regs[27], cpu.regs[28], cpu.current_el, cpu.nzcv, cpu.sctlr_el1, cpu.tcr_el1, cpu.ttbr0_el1, cpu.elr_el1, cpu.spsr_el1, cpu.esr_el1, cpu.far_el1, cpu.par_el1, cpu.vbar_el1, cpu.debug_lower_sync_count, cpu.debug_last_lower_sync_pc, cpu.debug_last_lower_sync_insn, cpu.debug_last_lower_sync_esr, cpu.debug_last_lower_sync_far });
+    try writer.print(
+        \\tinyarm: last_lower_sync x0=0x{x} x1=0x{x} x2=0x{x} x19=0x{x} x21=0x{x} sp=0x{x}.
+        \\
+    , .{ cpu.debug_last_lower_sync_regs[0], cpu.debug_last_lower_sync_regs[1], cpu.debug_last_lower_sync_regs[2], cpu.debug_last_lower_sync_regs[19], cpu.debug_last_lower_sync_regs[21], cpu.debug_last_lower_sync_sp });
+}
+
+fn printFrameTrace(writer: *std.Io.Writer, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
+    var fp = cpu.regs[29];
+    try writer.print("tinyarm: frame_trace", .{});
+    var depth: u8 = 0;
+    while (depth < 16 and fp != 0) : (depth += 1) {
+        const next_fp = cpu.debugReadU64(mem, fp) orelse break;
+        const lr = cpu.debugReadU64(mem, fp + 8) orelse break;
+        try writer.print(" #{d}:fp=0x{x}:lr=0x{x}", .{ depth, fp, lr });
+        if (next_fp <= fp) break;
+        fp = next_fp;
+    }
+    try writer.print("\n", .{});
+}
+
+fn optionalEnvU64(init: std.process.Init, comptime name: []const u8) !?u64 {
+    if (builtin.os.tag == .wasi) return null;
+    if (builtin.os.tag == .windows) return null;
+    const value = init.minimal.environ.getPosix(name) orelse return null;
+    if (value.len == 0) return null;
+    return try std.fmt.parseUnsigned(u64, value, 0);
+}
+
+fn hostPath(path: []const u8) []const u8 {
+    if (builtin.os.tag != .wasi) return path;
+    if (path.len == 0) return path;
+    if (path[0] != '/') return path;
+    const relative = path[1..];
+    return if (relative.len == 0) "." else relative;
+}
+
+fn printInspection(
+    io: std.Io,
+    loaded: LoadedVm,
+    runtime_devices: boot.RuntimeDevices,
+    options: CliOptions,
+    info_text: []const u8,
+) !void {
+    const cfg = loaded.config;
+    const layout = try boot.Layout.compute(
+        cfg.ram_size,
+        if (cfg.bios.data) |bios| bios.len else 0,
+        if (cfg.kernel.data) |kernel| kernel.len else 0,
+        if (cfg.initrd.data) |initrd| initrd.len else 0,
+        runtime_devices,
+    );
+
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    try stdout.interface.print(
+        \\tinyarm_loader_ok
+        \\machine={s}
+        \\ram_size={d}
+        \\bios={s} bytes={d} addr=0x{x}
+        \\kernel={s} bytes={d} addr=0x{x}
+        \\initrd_bytes={d}
+        \\drive_count={d}
+        \\net_count={d}
+        \\virtio_count={d}
+        \\entrypoint={s}
+        \\no_stdin={any}
+        \\runtime_info_bytes={d}
+        \\
+    , .{
+        cfg.machine,
+        cfg.ram_size,
+        cfg.bios.filename orelse "",
+        if (cfg.bios.data) |bios| bios.len else 0,
+        layout.bios_addr,
+        cfg.kernel.filename orelse "",
+        if (cfg.kernel.data) |kernel| kernel.len else 0,
+        layout.kernel_addr,
+        if (cfg.initrd.data) |initrd| initrd.len else 0,
+        loaded.drives.len,
+        runtime_devices.eth_count,
+        layout.virtio_count,
+        options.entrypoint orelse "",
+        options.no_stdin,
+        info_text.len,
+    });
+    for (loaded.drives, 0..) |drive, index| {
+        try stdout.interface.print("drive{d}={s} bytes={d}\n", .{ index, drive.path, drive.size });
+    }
+    try stdout.interface.writeAll("runtime_info:\n");
+    try stdout.interface.writeAll(info_text);
+    try stdout.end();
+}
+
+fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptions {
+    var options: CliOptions = .{};
+    var command_args: std.ArrayList([]const u8) = .empty;
+    var mounts: std.ArrayList([]const u8) = .empty;
+    errdefer command_args.deinit(allocator);
+    errdefer mounts.deinit(allocator);
+
+    var i: usize = 1;
+    var positional_mode = false;
+    while (i < args.len) : (i += 1) {
+        const arg: []const u8 = args[i];
+        if (positional_mode) {
+            try command_args.append(allocator, arg);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) {
+            positional_mode = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-help")) {
+            return error.HelpRequested;
+        }
+        if (std.mem.eql(u8, arg, "--inspect") or std.mem.eql(u8, arg, "-inspect")) {
+            options.inspect = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-stdin") or std.mem.eql(u8, arg, "-no-stdin")) {
+            options.no_stdin = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--console-input") or std.mem.eql(u8, arg, "-console-input")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.console_input = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-config")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.config_path = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--entrypoint") or std.mem.eql(u8, arg, "-entrypoint")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.entrypoint = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--net") or std.mem.eql(u8, arg, "-net")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.net = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--mac") or std.mem.eql(u8, arg, "-mac")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.mac = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--external-bundle") or std.mem.eql(u8, arg, "-external-bundle")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.external_bundle = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--mount") or std.mem.eql(u8, arg, "-mount")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            try mounts.append(allocator, args[i]);
+            continue;
+        }
+        try command_args.append(allocator, arg);
+    }
+
+    options.command_args = try command_args.toOwnedSlice(allocator);
+    errdefer allocator.free(options.command_args);
+    options.mounts = try mounts.toOwnedSlice(allocator);
+    return options;
+}
+
+const UsageTarget = enum { stdout, stderr };
+
+fn usage(io: std.Io, target: UsageTarget) !void {
+    const text =
+        \\USAGE: tinyarm [options] [--] [COMMAND] [ARG...]
+        \\
+        \\Options:
+        \\  -entrypoint <command>      entrypoint command
+        \\  -no-stdin                  disable stdin
+        \\  -console-input <text>      scripted virtio-console stdin
+        \\  -config <path>             TinyARM config path (default: /pack/config)
+        \\  -inspect                   load pack and print Zig loader details
+        \\  -net <mode>                enable networking (wsproxy/layers-net[=<host:port>])
+        \\  -mac <mac address>         VM MAC address (default: 02:00:00:00:00:01)
+        \\  -external-bundle <address> external bundle mount passed to the guest
+        \\  -mount <path>              bind host path from wasi0 into the guest container
+        \\
+    ;
+    switch (target) {
+        .stdout => try std.Io.File.stdout().writeStreamingAll(io, text),
+        .stderr => try std.Io.File.stderr().writeStreamingAll(io, text),
+    }
+}

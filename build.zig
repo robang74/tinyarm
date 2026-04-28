@@ -1,0 +1,209 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const requested_optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimize installed TinyARM tools");
+    const release_optimize = b.standardOptimizeOption(.{
+        .preferred_optimize_mode = .ReleaseFast,
+    });
+    const optimize = requested_optimize orelse if (release_optimize == .Debug) .ReleaseFast else release_optimize;
+    const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimize Zig unit tests") orelse .Debug;
+    const bench_optimize = b.option(std.builtin.OptimizeMode, "bench-optimize", "Optimize Zig microbenchmarks") orelse .ReleaseFast;
+    const cpu_profile_enabled = b.option(bool, "cpu-profile", "Compile optional CPU instruction mix profiler") orelse false;
+    const cpu_profile_options = b.addOptions();
+    cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
+
+    const tools = .{
+        .{ "tinyarm", "src/temu/main.zig" },
+        .{ "splitimg-zig", "src/tools/splitimg.zig" },
+        .{ "build_filelist-zig", "src/tools/build_filelist.zig" },
+    };
+
+    const target_is_wasi = target.result.os.tag == .wasi;
+    inline for (tools) |tool| {
+        if (!target_is_wasi or std.mem.eql(u8, tool[0], "tinyarm")) {
+            const exe = b.addExecutable(.{
+                .name = tool[0],
+                .root_module = b.createModule(.{
+                    .root_source_file = b.path(tool[1]),
+                    .target = target,
+                    .optimize = optimize,
+                    .link_libc = false,
+                    .imports = &.{
+                        .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+                    },
+                }),
+            });
+            b.installArtifact(exe);
+        }
+    }
+
+    const wasi_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+    });
+    const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseSmall;
+    const wasi_tinyarm = b.addExecutable(.{
+        .name = "tinyarm",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/temu/main.zig"),
+            .target = wasi_target,
+            .optimize = wasi_optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+            },
+        }),
+    });
+    const install_wasi_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
+        .dest_dir = .{ .override = .{ .custom = "web" } },
+    });
+    const install_web_assets = b.addInstallDirectory(.{
+        .source_dir = b.path("web"),
+        .install_dir = .prefix,
+        .install_subdir = "web",
+    });
+    const wasm_step = b.step("wasm", "Build tinyarm for wasm32-wasi and install the web wrapper");
+    wasm_step.dependOn(&install_wasi_tinyarm.step);
+    wasm_step.dependOn(&install_web_assets.step);
+
+    const guest_target = b.resolveTargetQuery(.{
+        .cpu_arch = .aarch64,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
+    const guest_probe_optimize = b.option(std.builtin.OptimizeMode, "guest-probe-optimize", "Optimize guest probe binaries") orelse .ReleaseSmall;
+    const guest_probes = .{
+        .{ "temu-probe-smoke", "guest-probes/smoke.zig" },
+        .{ "temu-probe-9p", "guest-probes/ninep.zig" },
+        .{ "temu-probe-9p-errors", "guest-probes/ninep_errors.zig" },
+        .{ "temu-probe-9p-write", "guest-probes/ninep_write.zig" },
+        .{ "temu-probe-console", "guest-probes/console.zig" },
+        .{ "temu-probe-timer", "guest-probes/timer.zig" },
+        .{ "temu-probe-fd-arith", "guest-probes/fd_arith.zig" },
+    };
+    const guest_probes_step = b.step("guest-probes", "Build aarch64 Linux guest probe binaries");
+    inline for (guest_probes) |probe| {
+        const guest_probe = b.addExecutable(.{
+            .name = probe[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(probe[1]),
+                .target = guest_target,
+                .optimize = guest_probe_optimize,
+                .link_libc = false,
+            }),
+        });
+        const install_guest_probe = b.addInstallArtifact(guest_probe, .{
+            .dest_dir = .{ .override = .{ .custom = "guest-probes" } },
+        });
+        guest_probes_step.dependOn(&install_guest_probe.step);
+    }
+
+    const guest_benchmark_optimize = b.option(std.builtin.OptimizeMode, "guest-benchmark-optimize", "Optimize guest benchmark binaries") orelse .ReleaseFast;
+    const guest_benchmarks = .{
+        .{ "temu-net-bench", "guest-benchmarks/net_bench.zig" },
+    };
+    const guest_benchmarks_step = b.step("guest-benchmarks", "Build aarch64 Linux guest benchmark binaries");
+    inline for (guest_benchmarks) |benchmark| {
+        const guest_benchmark = b.addExecutable(.{
+            .name = benchmark[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(benchmark[1]),
+                .target = guest_target,
+                .optimize = guest_benchmark_optimize,
+                .link_libc = false,
+            }),
+        });
+        const install_guest_benchmark = b.addInstallArtifact(guest_benchmark, .{
+            .dest_dir = .{ .override = .{ .custom = "guest-benchmarks" } },
+        });
+        guest_benchmarks_step.dependOn(&install_guest_benchmark.step);
+    }
+
+    const fs_utils_tests = b.addTest(.{
+        .name = "fs_utils_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/fs_utils.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+            },
+        }),
+    });
+
+    const tinyarm_tests = b.addTest(.{
+        .name = "tinyarm_tests",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/temu/tests.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+            },
+        }),
+    });
+
+    const test_step = b.step("test", "Run Zig unit tests");
+    test_step.dependOn(&b.addRunArtifact(fs_utils_tests).step);
+    test_step.dependOn(&b.addRunArtifact(tinyarm_tests).step);
+
+    const simd_helper_bench = b.addExecutable(.{
+        .name = "simd-helper-bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tools/simd_helper_bench.zig"),
+            .target = target,
+            .optimize = bench_optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{
+                    .name = "temu-simd",
+                    .module = b.createModule(.{
+                        .root_source_file = b.path("src/temu/simd.zig"),
+                        .target = target,
+                        .optimize = bench_optimize,
+                        .link_libc = false,
+                    }),
+                },
+            },
+        }),
+    });
+    const simd_helper_bench_run = b.addRunArtifact(simd_helper_bench);
+    const simd_helper_bench_step = b.step("simd-bench", "Run host SIMD helper microbenchmark");
+    simd_helper_bench_step.dependOn(&simd_helper_bench_run.step);
+
+    const acceptance_aarch64 = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-tinyarm.sh" });
+    acceptance_aarch64.step.dependOn(b.getInstallStep());
+    const acceptance_aarch64_step = b.step("acceptance-aarch64", "Boot the AArch64 microterm pack with tinyarm");
+    acceptance_aarch64_step.dependOn(&acceptance_aarch64.step);
+
+    const acceptance_riscv64_baseline = b.addSystemCommand(&.{ "bash", "acceptance/microterm-riscv64-baseline.sh" });
+    const acceptance_riscv64_baseline_step = b.step("acceptance-riscv64-baseline", "Boot the RISC-V microterm pack with the TinyEMU Zig baseline");
+    acceptance_riscv64_baseline_step.dependOn(&acceptance_riscv64_baseline.step);
+
+    const acceptance_step = b.step("acceptance", "Run RISC-V baseline and TinyARM AArch64 boot gates");
+    acceptance_step.dependOn(&acceptance_riscv64_baseline.step);
+    acceptance_step.dependOn(&acceptance_aarch64.step);
+
+    const bench_tinyarm = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm.sh" });
+    bench_tinyarm.step.dependOn(b.getInstallStep());
+    const bench_tinyarm_step = b.step("microterm-bench-tinyarm", "Run the microterm Node benchmark with tinyarm");
+    bench_tinyarm_step.dependOn(&bench_tinyarm.step);
+
+    const bench_baseline = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-riscv64-baseline.sh" });
+    const bench_baseline_step = b.step("microterm-bench-riscv64-baseline", "Run the microterm Node benchmark with the TinyEMU Zig RISC-V baseline");
+    bench_baseline_step.dependOn(&bench_baseline.step);
+
+    const bench_compare = b.addSystemCommand(&.{ "bash", "bench/microterm-compare.sh" });
+    bench_compare.step.dependOn(b.getInstallStep());
+    const bench_compare_step = b.step("microterm-compare", "Run cold/hot baseline and TinyARM microterm benchmarks");
+    bench_compare_step.dependOn(&bench_compare.step);
+
+    const microterm_guest_probes = b.addSystemCommand(&.{ "bash", "guest-probes/microterm-probes-tinyarm.sh" });
+    microterm_guest_probes.step.dependOn(b.getInstallStep());
+    microterm_guest_probes.step.dependOn(guest_probes_step);
+    const microterm_guest_probes_step = b.step("microterm-guest-probes", "Boot AArch64 microterm and run mounted guest probe binaries");
+    microterm_guest_probes_step.dependOn(&microterm_guest_probes.step);
+}

@@ -1,0 +1,8 @@
+{
+    version: 1,
+    machine: "aarch64",
+    memory_size: ${MEMORY_SIZE},
+    kernel: "/pack/bzImage",
+    cmdline: "console=hvc0 root=/dev/vda ro quiet virtio_net.napi_tx=false loglevel=${LOGLEVEL} init=/sbin/tini -- /sbin/init",
+    drive0: { file: "/pack/rootfs.bin" },
+}

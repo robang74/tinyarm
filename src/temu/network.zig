@@ -1,0 +1,621 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const config = @import("config.zig");
+const simd = @import("simd.zig");
+
+pub const default_mac: [6]u8 = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+pub const BackendSpec = union(enum) {
+    none,
+    wsproxy: []const u8,
+};
+
+const default_wsproxy_endpoint = "127.0.0.1:8888";
+
+pub const DeviceSpec = struct {
+    backend: BackendSpec,
+    mac: [6]u8 = default_mac,
+};
+
+pub const RuntimeConfig = struct {
+    devices: []DeviceSpec,
+
+    pub fn deinit(self: RuntimeConfig, allocator: std.mem.Allocator) void {
+        allocator.free(self.devices);
+    }
+};
+
+pub fn buildRuntimeConfig(
+    allocator: std.mem.Allocator,
+    eths: []const config.Eth,
+    cli_net: ?[]const u8,
+    cli_mac: ?[]const u8,
+) !RuntimeConfig {
+    if (cli_mac != null and cli_net == null and eths.len == 0) return error.MacRequiresNetwork;
+
+    var devices: std.ArrayList(DeviceSpec) = .empty;
+    errdefer devices.deinit(allocator);
+
+    if (cli_net) |mode_text| {
+        const backend = try parseBackendSpec(mode_text);
+        if (backend != .none) {
+            try devices.append(allocator, .{ .backend = backend });
+        }
+    } else {
+        for (eths) |eth| {
+            if (devices.items.len == config.max_eth_devices) return error.TooManyNetworkDevices;
+            try devices.append(allocator, .{
+                .backend = try backendFromConfigDriver(eth),
+                .mac = default_mac,
+            });
+        }
+    }
+
+    if (cli_mac) |mac_text| {
+        if (devices.items.len == 0) return error.MacRequiresNetwork;
+        devices.items[0].mac = try parseMac(mac_text);
+    }
+
+    return .{ .devices = try devices.toOwnedSlice(allocator) };
+}
+
+fn backendFromConfigDriver(eth: config.Eth) !BackendSpec {
+    if (std.mem.eql(u8, eth.driver, "wsproxy") or std.mem.eql(u8, eth.driver, "layers-net")) {
+        return .{ .wsproxy = eth.ifname orelse default_wsproxy_endpoint };
+    }
+    return error.UnsupportedNetworkDriver;
+}
+
+pub fn parseBackendSpec(text: []const u8) !BackendSpec {
+    if (std.mem.eql(u8, text, "none") or std.mem.eql(u8, text, "off") or std.mem.eql(u8, text, "disabled")) {
+        return .none;
+    }
+    if (std.mem.eql(u8, text, "wsproxy") or std.mem.eql(u8, text, "layers-net")) {
+        return .{ .wsproxy = default_wsproxy_endpoint };
+    }
+    if (std.mem.startsWith(u8, text, "wsproxy=")) {
+        const endpoint = text["wsproxy=".len..];
+        if (endpoint.len == 0) return error.MissingSocketEndpoint;
+        return .{ .wsproxy = endpoint };
+    }
+    if (std.mem.startsWith(u8, text, "layers-net=")) {
+        const endpoint = text["layers-net=".len..];
+        if (endpoint.len == 0) return error.MissingSocketEndpoint;
+        return .{ .wsproxy = endpoint };
+    }
+    return error.UnsupportedNetworkMode;
+}
+
+pub fn parseMac(text: []const u8) ![6]u8 {
+    var mac: [6]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, text, ':');
+    var index: usize = 0;
+    while (parts.next()) |part| {
+        if (index >= mac.len or part.len != 2) return error.InvalidMacAddress;
+        mac[index] = std.fmt.parseInt(u8, part, 16) catch return error.InvalidMacAddress;
+        index += 1;
+    }
+    if (index != mac.len) return error.InvalidMacAddress;
+    return mac;
+}
+
+pub fn formatMac(buffer: *[17]u8, mac: [6]u8) ![]const u8 {
+    return std.fmt.bufPrint(
+        buffer,
+        "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}",
+        .{ mac[0], mac[1], mac[2], mac[3], mac[4], mac[5] },
+    );
+}
+
+pub const Backend = union(enum) {
+    none,
+    wsproxy: WsProxyBackend,
+
+    pub fn init(allocator: std.mem.Allocator, io: std.Io, spec: DeviceSpec) !Backend {
+        return switch (spec.backend) {
+            .none => .none,
+            .wsproxy => |endpoint| .{ .wsproxy = try WsProxyBackend.connect(allocator, io, endpoint, spec.mac) },
+        };
+    }
+
+    pub fn deinit(self: *Backend, allocator: std.mem.Allocator, io: std.Io) void {
+        switch (self.*) {
+            .none => {},
+            .wsproxy => |*wsproxy| wsproxy.deinit(allocator, io),
+        }
+        self.* = .none;
+    }
+
+    pub fn sendPacket(self: *Backend, allocator: std.mem.Allocator, packet: []const u8) !void {
+        switch (self.*) {
+            .none => {},
+            .wsproxy => |*wsproxy| try wsproxy.sendPacket(allocator, packet),
+        }
+    }
+
+    pub fn pollPacket(self: *Backend, allocator: std.mem.Allocator) !?[]u8 {
+        return switch (self.*) {
+            .none => null,
+            .wsproxy => |*wsproxy| try wsproxy.pollPacket(allocator),
+        };
+    }
+
+    pub fn flush(self: *Backend) !void {
+        switch (self.*) {
+            .none => {},
+            .wsproxy => |*wsproxy| try wsproxy.flushPendingWrites(),
+        }
+    }
+};
+
+pub const WsProxyBackend = struct {
+    stream: std.Io.net.Stream,
+    connected: bool = true,
+    ws_rx_raw: std.ArrayList(u8) = .empty,
+    qemu_rx: std.ArrayList(u8) = .empty,
+    ws_tx_pending: std.ArrayList(u8) = .empty,
+    mask_counter: u32 = 0x6d2b_79f5,
+
+    const max_packet_size = 64 * 1024;
+    const max_ws_frame_size = 1024 * 1024;
+    const max_tx_pending_size = 16 * 1024 * 1024;
+    const websocket_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    pub fn connect(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, mac: [6]u8) !WsProxyBackend {
+        if (builtin.os.tag == .wasi) return error.UnsupportedNetworkMode;
+        const host = endpointHost(endpoint);
+        var address = try parseSocketEndpoint(host);
+        var backend = WsProxyBackend{ .stream = try std.Io.net.IpAddress.connect(&address, io, .{
+            .mode = .stream,
+        }) };
+        errdefer backend.stream.close(io);
+
+        var mac_buf: [17]u8 = undefined;
+        const mac_text = try formatMac(&mac_buf, mac);
+        try backend.websocketHandshake(allocator, host, mac_text);
+        return backend;
+    }
+
+    fn deinit(self: *WsProxyBackend, allocator: std.mem.Allocator, io: std.Io) void {
+        self.ws_rx_raw.deinit(allocator);
+        self.qemu_rx.deinit(allocator);
+        self.ws_tx_pending.deinit(allocator);
+        if (self.connected) self.stream.close(io);
+        self.connected = false;
+    }
+
+    fn sendPacket(self: *WsProxyBackend, allocator: std.mem.Allocator, packet: []const u8) !void {
+        if (!self.connected) return;
+        if (packet.len > max_packet_size) return error.PacketTooLarge;
+
+        const payload_len = packet.len + 4;
+        const header_len: usize = if (payload_len < 126) 6 else if (payload_len <= 0xffff) 8 else 14;
+        const frame = try allocator.alloc(u8, header_len + payload_len);
+        defer allocator.free(frame);
+
+        var header_offset: usize = 0;
+        frame[header_offset] = 0x82;
+        header_offset += 1;
+        if (payload_len < 126) {
+            frame[header_offset] = 0x80 | @as(u8, @intCast(payload_len));
+            header_offset += 1;
+        } else if (payload_len <= 0xffff) {
+            frame[header_offset] = 0x80 | 126;
+            header_offset += 1;
+            std.mem.writeInt(u16, frame[header_offset..][0..2], @intCast(payload_len), .big);
+            header_offset += 2;
+        } else {
+            frame[header_offset] = 0x80 | 127;
+            header_offset += 1;
+            std.mem.writeInt(u64, frame[header_offset..][0..8], @intCast(payload_len), .big);
+            header_offset += 8;
+        }
+
+        const mask_key = self.nextMask();
+        @memcpy(frame[header_offset..][0..4], &mask_key);
+        header_offset += 4;
+
+        const payload = frame[header_offset..];
+        std.mem.writeInt(u32, payload[0..4], @intCast(packet.len), .big);
+        @memcpy(payload[4..], packet);
+        simd.xorMask4(payload, mask_key, 0);
+        try self.queueFrame(allocator, frame);
+    }
+
+    fn pollPacket(self: *WsProxyBackend, allocator: std.mem.Allocator) !?[]u8 {
+        if (!self.connected) return null;
+        try self.flushPendingWrites();
+        if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+
+        var tmp: [4096]u8 = undefined;
+        while (self.readable()) {
+            const n = try self.readSome(&tmp);
+            if (n == 0) break;
+            try self.ws_rx_raw.appendSlice(allocator, tmp[0..n]);
+            try self.drainWebSocketFrames(allocator);
+            if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+        }
+
+        return null;
+    }
+
+    fn takeQueuedPacket(self: *WsProxyBackend, allocator: std.mem.Allocator) !?[]u8 {
+        if (self.qemu_rx.items.len < 4) return null;
+        const packet_len = std.mem.readInt(u32, self.qemu_rx.items[0..4], .big);
+        if (packet_len > max_packet_size) return error.PacketTooLarge;
+        if (self.qemu_rx.items.len < 4 + packet_len) return null;
+        const packet = try allocator.dupe(u8, self.qemu_rx.items[4..][0..packet_len]);
+        self.discardQemuRx(4 + packet_len);
+        return packet;
+    }
+
+    fn websocketHandshake(self: *WsProxyBackend, allocator: std.mem.Allocator, host: []const u8, mac_text: []const u8) !void {
+        const nonce = [16]u8{ 0x74, 0x65, 0x6d, 0x75, 0x2d, 0x7a, 0x69, 0x67, 0x2d, 0x77, 0x73, 0x70, 0x72, 0x6f, 0x78, 0x79 };
+        var key_buf: [24]u8 = undefined;
+        const key = std.base64.standard.Encoder.encode(&key_buf, &nonce);
+        var accept_buf: [28]u8 = undefined;
+        const expected_accept = websocketAccept(&accept_buf, key);
+
+        const request = try std.fmt.allocPrint(
+            allocator,
+            "GET /join/{s} HTTP/1.1\r\nHost: {s}\r\nOrigin: http://{s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{ mac_text, host, host, key },
+        );
+        defer allocator.free(request);
+        try self.writeBlocking(request);
+
+        var response: std.ArrayList(u8) = .empty;
+        defer response.deinit(allocator);
+        var tmp: [1024]u8 = undefined;
+        while (std.mem.indexOf(u8, response.items, "\r\n\r\n") == null) {
+            if (response.items.len >= 8192) return error.WebSocketUpgradeFailed;
+            if (!try self.waitReadable(5000)) return error.NetworkBackendTimeout;
+            const n = try self.readBlockingSome(&tmp);
+            if (n == 0) return error.WebSocketUpgradeFailed;
+            try response.appendSlice(allocator, tmp[0..n]);
+        }
+        if (std.mem.indexOf(u8, response.items, " 101 ") == null or
+            std.mem.indexOf(u8, response.items, expected_accept) == null)
+        {
+            return error.WebSocketUpgradeFailed;
+        }
+    }
+
+    fn drainWebSocketFrames(self: *WsProxyBackend, allocator: std.mem.Allocator) !void {
+        var offset: usize = 0;
+        while (self.ws_rx_raw.items.len - offset >= 2) {
+            const data = self.ws_rx_raw.items[offset..];
+            const b0 = data[0];
+            const b1 = data[1];
+            const opcode = b0 & 0x0f;
+            const masked = (b1 & 0x80) != 0;
+            var payload_len: usize = b1 & 0x7f;
+            var header_len: usize = 2;
+            if (payload_len == 126) {
+                if (data.len < header_len + 2) break;
+                payload_len = std.mem.readInt(u16, data[header_len..][0..2], .big);
+                header_len += 2;
+            } else if (payload_len == 127) {
+                if (data.len < header_len + 8) break;
+                const wide_len = std.mem.readInt(u64, data[header_len..][0..8], .big);
+                if (wide_len > max_ws_frame_size) return error.PacketTooLarge;
+                payload_len = @intCast(wide_len);
+                header_len += 8;
+            }
+            if (payload_len > max_ws_frame_size) return error.PacketTooLarge;
+            const mask_offset = header_len;
+            if (masked) header_len += 4;
+            if (data.len < header_len + payload_len) break;
+
+            const payload = data[header_len..][0..payload_len];
+            switch (opcode) {
+                0x0, 0x1, 0x2 => {
+                    if (masked) {
+                        const mask = data[mask_offset..][0..4];
+                        const start = self.qemu_rx.items.len;
+                        try self.qemu_rx.appendSlice(allocator, payload);
+                        simd.xorMask4(self.qemu_rx.items[start..], mask.*, 0);
+                    } else {
+                        try self.qemu_rx.appendSlice(allocator, payload);
+                    }
+                },
+                0x8 => self.connected = false,
+                0x9 => try self.sendControlFrame(allocator, 0x0a, payload),
+                else => {},
+            }
+            offset += header_len + payload_len;
+        }
+
+        if (offset > 0) {
+            std.mem.copyForwards(u8, self.ws_rx_raw.items[0..], self.ws_rx_raw.items[offset..]);
+            try self.ws_rx_raw.resize(allocator, self.ws_rx_raw.items.len - offset);
+        }
+    }
+
+    fn sendControlFrame(self: *WsProxyBackend, allocator: std.mem.Allocator, opcode: u8, payload: []const u8) !void {
+        if (payload.len > 125) return;
+        const frame = try allocator.alloc(u8, 2 + 4 + payload.len);
+        defer allocator.free(frame);
+        frame[0] = 0x80 | opcode;
+        frame[1] = 0x80 | @as(u8, @intCast(payload.len));
+        const mask_key = self.nextMask();
+        @memcpy(frame[2..6], &mask_key);
+        @memcpy(frame[6..], payload);
+        simd.xorMask4(frame[6..], mask_key, 0);
+        try self.queueFrame(allocator, frame);
+    }
+
+    fn discardQemuRx(self: *WsProxyBackend, count: usize) void {
+        std.mem.copyForwards(u8, self.qemu_rx.items[0..], self.qemu_rx.items[count..]);
+        self.qemu_rx.shrinkRetainingCapacity(self.qemu_rx.items.len - count);
+    }
+
+    fn nextMask(self: *WsProxyBackend) [4]u8 {
+        self.mask_counter +%= 0x9e37_79b9;
+        var x = self.mask_counter;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        var out: [4]u8 = undefined;
+        std.mem.writeInt(u32, &out, x, .big);
+        return out;
+    }
+
+    fn queueFrame(self: *WsProxyBackend, allocator: std.mem.Allocator, frame: []const u8) !void {
+        try self.flushPendingWrites();
+        if (self.ws_tx_pending.items.len + frame.len > max_tx_pending_size) return error.WouldBlock;
+        try self.ws_tx_pending.appendSlice(allocator, frame);
+        try self.flushPendingWrites();
+    }
+
+    fn flushPendingWrites(self: *WsProxyBackend) !void {
+        if (builtin.os.tag == .wasi) {
+            return error.UnsupportedNetworkMode;
+        }
+        while (self.connected and self.ws_tx_pending.items.len > 0) {
+            const pending = self.ws_tx_pending.items;
+            const rc = std.os.linux.sendto(
+                self.stream.socket.handle,
+                pending.ptr,
+                pending.len,
+                std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL,
+                null,
+                0,
+            );
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return error.WouldBlock;
+                    self.discardTx(n);
+                },
+                .AGAIN => return,
+                .INTR => {},
+                .CONNRESET, .PIPE => {
+                    self.connected = false;
+                    return;
+                },
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+    }
+
+    fn discardTx(self: *WsProxyBackend, count: usize) void {
+        std.mem.copyForwards(u8, self.ws_tx_pending.items[0..], self.ws_tx_pending.items[count..]);
+        self.ws_tx_pending.shrinkRetainingCapacity(self.ws_tx_pending.items.len - count);
+    }
+
+    fn readable(self: WsProxyBackend) bool {
+        if (builtin.os.tag == .wasi) return false;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const count = std.posix.poll(&fds, 0) catch return false;
+        return count > 0 and (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0;
+    }
+
+    fn waitReadable(self: WsProxyBackend, timeout_ms: i32) !bool {
+        if (builtin.os.tag == .wasi) {
+            return error.UnsupportedNetworkMode;
+        }
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stream.socket.handle,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const count = try std.posix.poll(&fds, timeout_ms);
+        return count > 0 and (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0;
+    }
+
+    fn readSome(self: *WsProxyBackend, dest: []u8) !usize {
+        if (dest.len == 0) return 0;
+        if (builtin.os.tag == .wasi) {
+            return error.UnsupportedNetworkMode;
+        }
+        const rc = std.os.linux.recvfrom(
+            self.stream.socket.handle,
+            dest.ptr,
+            dest.len,
+            std.os.linux.MSG.DONTWAIT,
+            null,
+            null,
+        );
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) {
+                    self.connected = false;
+                    return 0;
+                }
+                return n;
+            },
+            .AGAIN => return 0,
+            .INTR => return 0,
+            .CONNRESET, .PIPE => {
+                self.connected = false;
+                return 0;
+            },
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+
+    fn readBlockingSome(self: *WsProxyBackend, dest: []u8) !usize {
+        if (dest.len == 0) return 0;
+        if (builtin.os.tag == .wasi) {
+            return error.UnsupportedNetworkMode;
+        }
+        const rc = std.os.linux.recvfrom(
+            self.stream.socket.handle,
+            dest.ptr,
+            dest.len,
+            0,
+            null,
+            null,
+        );
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                const n: usize = @intCast(rc);
+                if (n == 0) self.connected = false;
+                return n;
+            },
+            .INTR => return 0,
+            .CONNRESET, .PIPE => {
+                self.connected = false;
+                return 0;
+            },
+            else => |err| return std.posix.unexpectedErrno(err),
+        }
+    }
+
+    fn writeAll(self: *WsProxyBackend, bytes: []const u8) !void {
+        if (builtin.os.tag == .wasi) {
+            return error.UnsupportedNetworkMode;
+        }
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const chunk = bytes[offset..];
+            const rc = std.os.linux.sendto(
+                self.stream.socket.handle,
+                chunk.ptr,
+                chunk.len,
+                std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL,
+                null,
+                0,
+            );
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return error.WouldBlock;
+                    offset += n;
+                },
+                .AGAIN => return error.WouldBlock,
+                .INTR => {},
+                .CONNRESET, .PIPE => {
+                    self.connected = false;
+                    return;
+                },
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+    }
+
+    fn writeBlocking(self: *WsProxyBackend, bytes: []const u8) !void {
+        if (builtin.os.tag == .wasi) {
+            return error.UnsupportedNetworkMode;
+        }
+        var offset: usize = 0;
+        while (offset < bytes.len) {
+            const chunk = bytes[offset..];
+            const rc = std.os.linux.sendto(
+                self.stream.socket.handle,
+                chunk.ptr,
+                chunk.len,
+                std.os.linux.MSG.NOSIGNAL,
+                null,
+                0,
+            );
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {
+                    const n: usize = @intCast(rc);
+                    if (n == 0) return error.WouldBlock;
+                    offset += n;
+                },
+                .INTR => {},
+                .CONNRESET, .PIPE => {
+                    self.connected = false;
+                    return;
+                },
+                else => |err| return std.posix.unexpectedErrno(err),
+            }
+        }
+    }
+};
+
+pub fn parseSocketEndpoint(endpoint: []const u8) !std.Io.net.IpAddress {
+    if (std.mem.startsWith(u8, endpoint, "localhost:")) {
+        const port = try std.fmt.parseInt(u16, endpoint["localhost:".len..], 10);
+        return .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    }
+    if (std.mem.startsWith(u8, endpoint, "127.0.0.1:") or
+        std.mem.startsWith(u8, endpoint, "0.0.0.0:") or
+        (endpoint.len > 0 and endpoint[0] == '['))
+    {
+        return std.Io.net.IpAddress.parseLiteral(endpoint) catch return error.InvalidNetworkEndpoint;
+    }
+    return error.InvalidNetworkEndpoint;
+}
+
+fn endpointHost(endpoint: []const u8) []const u8 {
+    const without_scheme = if (std.mem.startsWith(u8, endpoint, "ws://"))
+        endpoint["ws://".len..]
+    else if (std.mem.startsWith(u8, endpoint, "http://"))
+        endpoint["http://".len..]
+    else
+        endpoint;
+    if (std.mem.indexOfScalar(u8, without_scheme, '/')) |slash| return without_scheme[0..slash];
+    return without_scheme;
+}
+
+fn websocketAccept(buffer: *[28]u8, key: []const u8) []const u8 {
+    var sha1 = std.crypto.hash.Sha1.init(.{});
+    sha1.update(key);
+    sha1.update(WsProxyBackend.websocket_guid);
+    var digest: [std.crypto.hash.Sha1.digest_length]u8 = undefined;
+    sha1.final(&digest);
+    return std.base64.standard.Encoder.encode(buffer, &digest);
+}
+
+test "parse network CLI modes" {
+    try std.testing.expectEqual(BackendSpec.none, try parseBackendSpec("none"));
+    const wsproxy = try parseBackendSpec("wsproxy=127.0.0.1:8888");
+    try std.testing.expect(wsproxy == .wsproxy);
+    try std.testing.expectEqualStrings("127.0.0.1:8888", wsproxy.wsproxy);
+    try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("user"));
+    try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("slirp"));
+    try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("c2w"));
+    try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("socket=127.0.0.1:1234"));
+}
+
+test "parse mac address" {
+    try std.testing.expectEqualSlices(u8, &default_mac, &(try parseMac("02:00:00:00:00:01")));
+    try std.testing.expectError(error.InvalidMacAddress, parseMac("02:00:00:00:01"));
+}
+
+test "format mac address" {
+    var buffer: [17]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "02:00:00:00:00:0a",
+        try formatMac(&buffer, .{ 0x02, 0, 0, 0, 0, 0x0a }),
+    );
+}
+
+test "network runtime config combines config and CLI" {
+    const allocator = std.testing.allocator;
+    const eths = [_]config.Eth{.{ .driver = "wsproxy", .ifname = "127.0.0.1:8888" }};
+    const runtime = try buildRuntimeConfig(allocator, &eths, "wsproxy=127.0.0.1:2222", "02:00:00:00:00:02");
+    defer runtime.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), runtime.devices.len);
+    try std.testing.expect(runtime.devices[0].backend == .wsproxy);
+    try std.testing.expectEqualSlices(u8, &.{ 0x02, 0, 0, 0, 0, 2 }, &runtime.devices[0].mac);
+}

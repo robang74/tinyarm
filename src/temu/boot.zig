@@ -1,0 +1,192 @@
+const std = @import("std");
+const config = @import("config.zig");
+const fdt = @import("fdt.zig");
+
+pub const low_ram_size: u64 = 0x0001_0000;
+pub const ram_base_addr: u64 = 0x4000_0000;
+pub const kernel_text_offset: u64 = 0x0008_0000;
+pub const kernel_load_addr: u64 = ram_base_addr + kernel_text_offset;
+pub const initrd_align: u64 = 0x0020_0000;
+pub const fdt_align: u64 = 0x0000_1000;
+pub const fdt_reserve_size: u64 = 0x0002_0000;
+
+pub const default_htif_base_addr: u64 = 0x0f00_0000;
+pub const clint_base_addr: u64 = 0x0f10_0000;
+pub const clint_size: u64 = 0x0001_0000;
+pub const plic_base_addr: u64 = 0x0f20_0000;
+pub const plic_size: u64 = 0x0001_0000;
+pub const virtio_base_addr: u64 = 0x0a00_0000;
+pub const virtio_size: u64 = 0x1000;
+pub const virtio_irq: u32 = 16;
+pub const gic_dist_base_addr: u64 = 0x0800_0000;
+pub const gic_cpu_base_addr: u64 = 0x0801_0000;
+pub const arch_timer_freq: u32 = 62_500_000;
+pub const devram_page_size: u64 = 4096;
+
+pub const RuntimeDevices = struct {
+    console_count: u8 = config.max_console_devices,
+    drive_count: u8 = 0,
+    fs_count: u8 = 3,
+    eth_count: u8 = 0,
+
+    pub fn fromConfig(cfg: config.Config) RuntimeDevices {
+        return .{
+            .drive_count = @intCast(@min(cfg.drives.len, config.max_drive_devices)),
+            .eth_count = @intCast(@min(cfg.eths.len, config.max_eth_devices)),
+        };
+    }
+
+    pub fn virtioCount(self: RuntimeDevices) u8 {
+        return self.console_count + self.eth_count + self.drive_count + self.fs_count;
+    }
+};
+
+pub const Layout = struct {
+    ram_size: u64,
+    bios_offset: u64 = 0,
+    bios_addr: u64 = 0,
+    bios_size: u64 = 0,
+    kernel_offset: u64,
+    kernel_addr: u64,
+    kernel_size: u64,
+    initrd_offset: u64,
+    initrd_addr: u64,
+    initrd_size: u64,
+    fdt_addr: u64,
+    virtio_count: u8,
+
+    pub fn compute(ram_size: u64, bios_size: u64, kernel_size: u64, initrd_size: u64, devices: RuntimeDevices) !Layout {
+        _ = bios_size;
+        if (ram_size < 64 * 1024 * 1024) return error.RamTooSmall;
+        if (kernel_size == 0) return error.MissingKernel;
+
+        const kernel_offset = kernel_text_offset;
+        if (kernel_offset + kernel_size > ram_size) return error.KernelTooLarge;
+
+        var next_offset = alignForward(kernel_offset + kernel_size, initrd_align);
+        var initrd_offset: u64 = 0;
+        if (initrd_size > 0) {
+            initrd_offset = next_offset;
+            if (initrd_offset + initrd_size > ram_size) return error.InitrdTooLarge;
+            next_offset = alignForward(initrd_offset + initrd_size, fdt_align);
+        }
+
+        const minimum_fdt_offset = alignForward(next_offset, fdt_align);
+        const preferred_fdt_offset = if (ram_size > 128 * 1024 * 1024)
+            alignForward(128 * 1024 * 1024, fdt_align)
+        else
+            alignForward(ram_size - fdt_reserve_size, fdt_align);
+        const fdt_offset = @max(minimum_fdt_offset, @min(preferred_fdt_offset, ram_size - fdt_reserve_size));
+        if (fdt_offset + fdt_reserve_size > ram_size) return error.FdtTooLarge;
+
+        return .{
+            .ram_size = ram_size,
+            .kernel_offset = kernel_offset,
+            .kernel_addr = ram_base_addr + kernel_offset,
+            .kernel_size = kernel_size,
+            .initrd_offset = initrd_offset,
+            .initrd_addr = if (initrd_size > 0) ram_base_addr + initrd_offset else 0,
+            .initrd_size = initrd_size,
+            .fdt_addr = ram_base_addr + fdt_offset,
+            .virtio_count = devices.virtioCount(),
+        };
+    }
+};
+
+pub const LoadedImage = struct {
+    ram: []u8,
+    low_ram: []u8,
+    layout: Layout,
+
+    pub fn deinit(self: LoadedImage, allocator: std.mem.Allocator) void {
+        allocator.free(self.ram);
+        allocator.free(self.low_ram);
+    }
+};
+
+pub fn loadRawImages(
+    allocator: std.mem.Allocator,
+    ram_size: u64,
+    bios: []const u8,
+    kernel: []const u8,
+    initrd: []const u8,
+    cmdline: []const u8,
+    devices: RuntimeDevices,
+) !LoadedImage {
+    const layout = try Layout.compute(ram_size, bios.len, kernel.len, initrd.len, devices);
+    const ram_len: usize = @intCast(layout.ram_size);
+    var ram = try allocator.alloc(u8, ram_len);
+    errdefer allocator.free(ram);
+    @memset(ram, 0);
+
+    const low_len: usize = @intCast(low_ram_size);
+    const low_ram = try allocator.alloc(u8, low_len);
+    errdefer allocator.free(low_ram);
+    @memset(low_ram, 0);
+
+    const kernel_start: usize = @intCast(layout.kernel_offset);
+    @memcpy(ram[kernel_start .. kernel_start + kernel.len], kernel);
+
+    if (initrd.len > 0) {
+        const initrd_start: usize = @intCast(layout.initrd_offset);
+        @memcpy(ram[initrd_start .. initrd_start + initrd.len], initrd);
+    }
+
+    const fdt_bytes = try fdt.build(allocator, .{
+        .ram_size = layout.ram_size,
+        .kernel_addr = layout.kernel_addr,
+        .kernel_size = layout.kernel_size,
+        .cmdline = cmdline,
+        .initrd_addr = layout.initrd_addr,
+        .initrd_size = layout.initrd_size,
+        .virtio_count = layout.virtio_count,
+    });
+    defer allocator.free(fdt_bytes);
+
+    const fdt_start: usize = @intCast(layout.fdt_addr - ram_base_addr);
+    if (fdt_start + fdt_bytes.len > ram.len) return error.FdtTooLarge;
+    @memcpy(ram[fdt_start .. fdt_start + fdt_bytes.len], fdt_bytes);
+
+    return .{
+        .ram = ram,
+        .low_ram = low_ram,
+        .layout = layout,
+    };
+}
+
+fn alignForward(value: u64, alignment: u64) u64 {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+test "layout follows arm64 Image boot placement" {
+    const layout = try Layout.compute(
+        320 * 1024 * 1024,
+        0,
+        12 * 1024 * 1024,
+        0,
+        .{ .drive_count = 1 },
+    );
+    try std.testing.expectEqual(@as(u64, kernel_load_addr), layout.kernel_addr);
+    try std.testing.expect(layout.fdt_addr >= ram_base_addr + 128 * 1024 * 1024);
+    try std.testing.expectEqual(@as(u8, 12), layout.virtio_count);
+}
+
+test "loaded arm64 image writes FDT into RAM" {
+    const allocator = std.testing.allocator;
+    const kernel = [_]u8{ 0x1f, 0x20, 0x03, 0xd5 };
+    const image = try loadRawImages(
+        allocator,
+        64 * 1024 * 1024,
+        &.{},
+        &kernel,
+        &.{},
+        "console=hvc0",
+        .{ .drive_count = 1 },
+    );
+    defer image.deinit(allocator);
+
+    const kernel_start: usize = @intCast(kernel_text_offset);
+    try std.testing.expectEqualSlices(u8, &kernel, image.ram[kernel_start .. kernel_start + kernel.len]);
+    const fdt_start: usize = @intCast(image.layout.fdt_addr - ram_base_addr);
+    try std.testing.expectEqual(@as(u32, 0xd00dfeed), std.mem.readInt(u32, image.ram[fdt_start..][0..4], .big));
+}

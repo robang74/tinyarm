@@ -1,0 +1,183 @@
+/* global WASI, ConsoleStdout, Directory, File, Fd, PreopenDirectory, wasi */
+
+importScripts('./browser_wasi_shim/index.js');
+
+const textEncoder = new TextEncoder();
+
+let started = false;
+let stdinFd = null;
+
+class StdinFd extends Fd {
+  constructor(sharedBuffer, initialText) {
+    super();
+    this.initial = initialText ? textEncoder.encode(initialText) : new Uint8Array();
+    this.initialOffset = 0;
+    this.ctrl = sharedBuffer ? new Int32Array(sharedBuffer, 0, 2) : null;
+    this.data = sharedBuffer ? new Uint8Array(sharedBuffer, 8) : null;
+  }
+
+  push(text) {
+    if (!text || this.ctrl) return;
+    this.pushBytes(textEncoder.encode(text));
+  }
+
+  pushBytes(next) {
+    if (!next || next.length === 0 || this.ctrl) return;
+    const merged = new Uint8Array(this.initial.length - this.initialOffset + next.length);
+    merged.set(this.initial.slice(this.initialOffset));
+    merged.set(next, this.initial.length - this.initialOffset);
+    this.initial = merged;
+    this.initialOffset = 0;
+  }
+
+  fd_fdstat_get() {
+    const fdstat = new wasi.Fdstat(wasi.FILETYPE_CHARACTER_DEVICE, 0);
+    fdstat.fs_rights_base = BigInt(wasi.RIGHTS_FD_READ);
+    fdstat.fs_rights_inheriting = 0n;
+    return {ret: wasi.ERRNO_SUCCESS, fdstat};
+  }
+
+  fd_filestat_get() {
+    return {
+      ret: wasi.ERRNO_SUCCESS,
+      filestat: new wasi.Filestat(0n, wasi.FILETYPE_CHARACTER_DEVICE, 0n),
+    };
+  }
+
+  fd_read(size) {
+    if (this.initialOffset < this.initial.length) {
+      const end = Math.min(this.initial.length, this.initialOffset + size);
+      const data = this.initial.slice(this.initialOffset, end);
+      this.initialOffset = end;
+      return {ret: wasi.ERRNO_SUCCESS, data};
+    }
+
+    if (!this.ctrl || !this.data) {
+      return {ret: wasi.ERRNO_SUCCESS, data: new Uint8Array()};
+    }
+
+    const capacity = this.data.length;
+    let read = Atomics.load(this.ctrl, 0);
+    const write = Atomics.load(this.ctrl, 1);
+    const available = write >= read ? write - read : capacity - read + write;
+    if (available === 0) {
+      return {ret: wasi.ERRNO_SUCCESS, data: new Uint8Array()};
+    }
+
+    const count = Math.min(size, available);
+    const data = new Uint8Array(count);
+    for (let i = 0; i < count; i += 1) {
+      data[i] = this.data[read];
+      read = (read + 1) % capacity;
+    }
+    Atomics.store(this.ctrl, 0, read);
+    return {ret: wasi.ERRNO_SUCCESS, data};
+  }
+}
+
+self.onmessage = event => {
+  const message = event.data || {};
+  if (message.type === 'stdin') {
+    if (stdinFd) stdinFd.push(message.text || '');
+    return;
+  }
+  if (message.type === 'stdin-bytes') {
+    if (stdinFd) stdinFd.pushBytes(new Uint8Array(message.buffer || new ArrayBuffer(0)));
+    return;
+  }
+  if (message.type !== 'boot') return;
+  if (started) {
+    postStatus('error', 'worker already started');
+    return;
+  }
+  started = true;
+  boot(message).catch(error => {
+    postStatus('error', error && error.stack ? error.stack : String(error));
+  });
+};
+
+async function boot(message) {
+  postStatus('loading', 'loading wasm');
+  const wasmResponse = await fetch(message.wasmUrl || 'tinyarm.wasm', {cache: 'no-store'});
+  if (!wasmResponse.ok) {
+    throw new Error(`failed to fetch wasm: ${wasmResponse.status}`);
+  }
+  const wasm = await wasmResponse.arrayBuffer();
+
+  postStatus('mounting', 'mounting pack');
+  const root = buildRoot(message.packFiles || []);
+  stdinFd = new StdinFd(message.stdinBuffer || null, message.initialStdin || '');
+
+  const stdout = new ConsoleStdout(bytes => postBytes('stdout', bytes));
+  const stderr = new ConsoleStdout(bytes => postBytes('stderr', bytes));
+  const fds = [];
+  fds[0] = stdinFd;
+  fds[1] = stdout;
+  fds[2] = stderr;
+  fds[3] = new PreopenDirectory('/', root.contents);
+
+  const args = [message.programName || 'tinyarm', ...(message.args || [])];
+  const env = message.env || [];
+  const instance = new WASI(args, env, fds, {debug: false});
+
+  postStatus('instantiating', 'instantiating wasm');
+  const result = await WebAssembly.instantiate(wasm, {
+    wasi_snapshot_preview1: instance.wasiImport,
+  });
+
+  postStatus('running', `running ${args.join(' ')}`);
+  const code = instance.start(result.instance);
+  postStatus('exit', `exited with status ${code}`, code);
+}
+
+function buildRoot(packFiles) {
+  const root = new Directory(new Map());
+  ensureDirectory(root, 'pack');
+  ensureDirectory(root, 'workspace');
+
+  for (const entry of packFiles) {
+    const path = normalizePackPath(entry.path || '');
+    if (!path) continue;
+    addFile(root, path, entry.buffer);
+  }
+  return root;
+}
+
+function normalizePackPath(path) {
+  let clean = path.replaceAll('\\', '/').replace(/^\/+/, '');
+  if (!clean || clean.endsWith('/')) return '';
+  if (!clean.startsWith('pack/')) clean = `pack/${clean}`;
+  return clean;
+}
+
+function ensureDirectory(root, path) {
+  const parts = path.split('/').filter(Boolean);
+  let dir = root;
+  for (const part of parts) {
+    let child = dir.contents.get(part);
+    if (!(child instanceof Directory)) {
+      child = new Directory(new Map());
+      child.parent = dir;
+      dir.contents.set(part, child);
+    }
+    dir = child;
+  }
+  return dir;
+}
+
+function addFile(root, path, buffer) {
+  const parts = path.split('/').filter(Boolean);
+  const name = parts.pop();
+  if (!name) return;
+  const dir = ensureDirectory(root, parts.join('/'));
+  dir.contents.set(name, new File(buffer, {readonly: true}));
+}
+
+function postBytes(type, bytes) {
+  const copy = new Uint8Array(bytes);
+  postMessage({type, buffer: copy.buffer}, [copy.buffer]);
+}
+
+function postStatus(status, detail, code) {
+  postMessage({type: 'status', status, detail, code});
+}

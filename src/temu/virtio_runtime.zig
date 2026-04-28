@@ -1,0 +1,869 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const boot = @import("boot.zig");
+const devices = @import("devices.zig");
+const memory = @import("memory.zig");
+const network = @import("network.zig");
+const ninep = @import("ninep.zig");
+const profile = @import("profile.zig");
+const aarch64_cpu = @import("aarch64_cpu.zig");
+const simd = @import("simd.zig");
+const virtq = @import("virtio_queue.zig");
+
+const sector_size = 512;
+const virtio_blk_t_in = 0;
+const virtio_blk_t_out = 1;
+const virtio_blk_t_flush = 4;
+const virtio_blk_s_ok = 0;
+const virtio_blk_s_ioerr = 1;
+const virtio_blk_s_unsupp = 2;
+const virtio_net_header_size = 12;
+
+pub const BlockSpec = struct {
+    path: []const u8,
+    size: u64,
+};
+
+pub const DebugOptions = struct {
+    profile: ?*profile.Counters = null,
+    console_input: []const u8 = &.{},
+    host_stdin: bool = true,
+};
+
+const BlockBackend = struct {
+    file: std.Io.File,
+    size: u64,
+
+    fn readSectors(self: *BlockBackend, io: std.Io, sector: u64, dest: []u8) !bool {
+        if (dest.len == 0) return true;
+        const offset = std.math.mul(u64, sector, sector_size) catch return false;
+        if (offset > self.size or dest.len > self.size - offset) return false;
+        return try self.file.readPositionalAll(io, dest, offset) == dest.len;
+    }
+
+    fn writeSectors(self: *BlockBackend, io: std.Io, sector: u64, src: []const u8) !bool {
+        if (src.len == 0) return true;
+        const offset = std.math.mul(u64, sector, sector_size) catch return false;
+        if (offset > self.size or src.len > self.size - offset) return false;
+        try self.file.writePositionalAll(io, src, offset);
+        return true;
+    }
+};
+
+const ConsoleState = struct {
+    init_start: bool = false,
+    init_done: bool = false,
+    init_str_pos: u8 = 0,
+    init_done_pos: u8 = 0,
+    pending_equals: [10]u8 = [_]u8{'='} ** 10,
+    scripted_input: []const u8 = &.{},
+    scripted_pos: usize = 0,
+    host_stdin: bool = true,
+    host_stdin_eof: bool = false,
+};
+
+pub const Runtime = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    blocks: []BlockBackend,
+    net: ?network.Backend = null,
+    ninep_backends: [3]ninep.Backend,
+    console: ConsoleState = .{},
+    block_scratch: std.ArrayList(u8) = .empty,
+    mux_scratch: std.ArrayList(u8) = .empty,
+    guest_output: std.ArrayList(u8) = .empty,
+    profile: ?*profile.Counters = null,
+    debug_hook_counter: u64 = 0,
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        specs: []const BlockSpec,
+        network_spec: ?network.DeviceSpec,
+        info_text: []const u8,
+        debug: DebugOptions,
+    ) !Runtime {
+        const blocks = try allocator.alloc(BlockBackend, specs.len);
+        var initialized: usize = 0;
+        errdefer {
+            for (blocks[0..initialized]) |*block| block.file.close(io);
+            allocator.free(blocks);
+        }
+
+        for (specs, 0..) |spec, index| {
+            blocks[index] = .{
+                .file = try std.Io.Dir.cwd().openFile(io, hostPath(spec.path), .{
+                    .mode = .read_only,
+                    .allow_directory = false,
+                }),
+                .size = spec.size,
+            };
+            initialized += 1;
+        }
+
+        var net_backend: ?network.Backend = null;
+        errdefer if (net_backend) |*backend| backend.deinit(allocator, io);
+        if (network_spec) |spec| {
+            net_backend = try network.Backend.init(allocator, io, spec);
+        }
+
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .blocks = blocks,
+            .net = net_backend,
+            .ninep_backends = defaultNinePBackends(io, info_text),
+            .console = .{
+                .scripted_input = debug.console_input,
+                .host_stdin = debug.host_stdin,
+            },
+            .profile = debug.profile,
+        };
+    }
+
+    pub fn deinit(self: *Runtime) void {
+        for (self.blocks) |*block| block.file.close(self.io);
+        self.allocator.free(self.blocks);
+        if (self.net) |*net_backend| net_backend.deinit(self.allocator, self.io);
+        for (&self.ninep_backends) |*backend| backend.deinit(self.allocator);
+        self.block_scratch.deinit(self.allocator);
+        self.mux_scratch.deinit(self.allocator);
+        self.guest_output.deinit(self.allocator);
+    }
+
+    pub fn stepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (self.profile) |counters| counters.runtime_hooks +|= 1;
+        self.debug_hook_counter +%= 1;
+        cpu.updateTimer(self.io);
+        try self.drainHtifConsole(mem);
+        try self.drainNotifications(mem);
+        try self.pollReadyQueues(mem);
+        try self.pollNetwork(mem);
+        try self.serviceConsoleInput(mem);
+        if (self.acceptanceComplete()) {
+            cpu.power_down = true;
+            return;
+        }
+    }
+
+    fn drainHtifConsole(self: *Runtime, mem: *memory.MachineMemory) !void {
+        const bus = mem.devices orelse return;
+        const bytes = bus.htif.pendingConsole();
+        if (bytes.len == 0) return;
+        if (self.profile) |counters| counters.htif_console_bytes +|= @intCast(bytes.len);
+        try self.writeConsoleFrame(0, bytes);
+        bus.htif.clearConsole();
+    }
+
+    pub fn drainNotifications(self: *Runtime, mem: *memory.MachineMemory) !void {
+        const bus = mem.devices orelse return;
+        var guard: usize = 0;
+        while (bus.takePendingNotify()) |notify| {
+            try self.serviceNotify(mem, bus, notify);
+            guard += 1;
+            if (guard > 64) return error.VirtioNotifyLoop;
+        }
+    }
+
+    fn pollReadyQueues(self: *Runtime, mem: *memory.MachineMemory) !void {
+        const bus = mem.devices orelse return;
+        for (bus.virtio, 0..) |*dev, virtio_index| {
+            _ = dev;
+            var queue_index: u32 = 0;
+            while (queue_index < devices.VirtioDevice.max_queue) : (queue_index += 1) {
+                const queue = &bus.virtio[virtio_index].queues[@intCast(queue_index)];
+                if (queue.ready == 0 or queue.manual_recv) continue;
+                if (!try virtq.hasAvailable(mem, queue)) continue;
+                try self.serviceNotify(mem, bus, .{
+                    .virtio_index = virtio_index,
+                    .queue_index = queue_index,
+                });
+            }
+        }
+    }
+
+    fn serviceNotify(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        notify: devices.VirtioNotify,
+    ) !void {
+        if (notify.virtio_index >= bus.virtio.len) return;
+        const dev = &bus.virtio[notify.virtio_index];
+        if (notify.queue_index >= devices.VirtioDevice.max_queue) return;
+        const queue = &dev.queues[@intCast(notify.queue_index)];
+        if (queue.manual_recv) return;
+        if (self.profile) |counters| counters.virtio_notifies +|= 1;
+
+        while (try virtq.nextAvailable(mem, queue)) |desc_index| {
+            const stats = virtq.chainStats(mem, queue, desc_index) catch {
+                queue.last_avail_idx +%= 1;
+                return;
+            };
+            switch (dev.kind) {
+                .block => try self.serviceBlock(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
+                .net => if (!try self.serviceNetworkTx(mem, bus, dev, queue, desc_index, stats)) break,
+                .console => try self.serviceConsoleOutput(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
+                .@"9p" => {
+                    if (self.profile) |counters| counters.virtio_9p_reqs +|= 1;
+                    const backend_index = ninePIndexFor(bus, notify.virtio_index) orelse return;
+                    if (backend_index >= self.ninep_backends.len) return;
+                    try ninep.service(
+                        self.allocator,
+                        self.io,
+                        &self.ninep_backends[backend_index],
+                        mem,
+                        bus,
+                        dev,
+                        queue,
+                        desc_index,
+                        stats,
+                    );
+                },
+            }
+        }
+    }
+
+    fn serviceNetworkTx(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        dev: *devices.VirtioDevice,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        stats: virtq.ChainStats,
+    ) !bool {
+        if (self.profile) |counters| counters.virtio_net_tx_reqs +|= 1;
+        if (stats.read_size <= virtio_net_header_size) {
+            try virtq.consume(mem, queue, desc_index, 0);
+            bus.raiseVirtioUsedBufferInterrupt(dev);
+            return true;
+        }
+
+        const packet_len: usize = @intCast(stats.read_size - virtio_net_header_size);
+        if (self.profile) |counters| counters.virtio_net_tx_bytes +|= @intCast(packet_len);
+        const packet = try self.allocator.alloc(u8, packet_len);
+        defer self.allocator.free(packet);
+        try virtq.copyFromChain(mem, queue, desc_index, virtio_net_header_size, packet);
+        if (self.net) |*net_backend| {
+            net_backend.sendPacket(self.allocator, packet) catch |err| switch (err) {
+                error.WouldBlock => return false,
+                else => return err,
+            };
+        }
+        try virtq.consume(mem, queue, desc_index, 0);
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+        return true;
+    }
+
+    fn pollNetwork(self: *Runtime, mem: *memory.MachineMemory) !void {
+        const bus = mem.devices orelse return;
+        const net_backend = if (self.net) |*backend| backend else return;
+        net_backend.flush() catch {};
+        const virtio_index = netDeviceIndex(bus) orelse return;
+        const dev = &bus.virtio[virtio_index];
+        const queue = &dev.queues[0];
+
+        var guard: usize = 0;
+        while (guard < 16) {
+            if ((try virtq.nextAvailable(mem, queue)) == null) break;
+            const packet = (try net_backend.pollPacket(self.allocator)) orelse break;
+            defer self.allocator.free(packet);
+            try self.writeNetworkRx(mem, bus, dev, queue, packet);
+            guard += 1;
+        }
+    }
+
+    fn writeNetworkRx(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        dev: *devices.VirtioDevice,
+        queue: *devices.VirtioDevice.Queue,
+        packet: []const u8,
+    ) !void {
+        const desc_index = (try virtq.nextAvailable(mem, queue)) orelse return;
+        const stats = try virtq.chainStats(mem, queue, desc_index);
+        const frame_len = virtio_net_header_size + packet.len;
+        if (frame_len > stats.write_size) return;
+        if (self.profile) |counters| {
+            counters.virtio_net_rx_reqs +|= 1;
+            counters.virtio_net_rx_bytes +|= @intCast(packet.len);
+        }
+
+        const frame = try self.allocator.alloc(u8, frame_len);
+        defer self.allocator.free(frame);
+        @memset(frame[0..virtio_net_header_size], 0);
+        @memcpy(frame[virtio_net_header_size..], packet);
+        try virtq.copyToChain(mem, queue, desc_index, 0, frame);
+        try virtq.consume(mem, queue, desc_index, @intCast(frame_len));
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+    }
+
+    fn serviceBlock(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        virtio_index: usize,
+        dev: *devices.VirtioDevice,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        stats: virtq.ChainStats,
+    ) !void {
+        const block_index = blockIndexFor(bus, virtio_index) orelse return;
+        if (block_index >= self.blocks.len) return;
+        if (self.profile) |counters| counters.virtio_block_reqs +|= 1;
+        if (stats.read_size < 16 or stats.write_size == 0) {
+            try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ioerr, 1);
+            bus.raiseVirtioUsedBufferInterrupt(dev);
+            return;
+        }
+
+        var header: [16]u8 = undefined;
+        try virtq.copyFromChain(mem, queue, desc_index, 0, &header);
+        const req_type = std.mem.readInt(u32, header[0..4], .little);
+        const sector = std.mem.readInt(u64, header[8..16], .little);
+
+        switch (req_type) {
+            virtio_blk_t_in => {
+                const write_size: usize = @intCast(stats.write_size);
+                const data_len = ((write_size - 1) / sector_size) * sector_size;
+                if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
+                _ = try self.copyBlockReadToChain(
+                    mem,
+                    queue,
+                    desc_index,
+                    &self.blocks[block_index],
+                    sector,
+                    data_len,
+                    write_size,
+                );
+                try virtq.consume(mem, queue, desc_index, @intCast(write_size));
+            },
+            virtio_blk_t_out => {
+                const data_len: usize = @intCast(stats.read_size - 16);
+                if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
+                try self.block_scratch.resize(self.allocator, data_len);
+                const data = self.block_scratch.items[0..data_len];
+                try virtq.copyFromChain(mem, queue, desc_index, 16, data);
+                const ok = try self.blocks[block_index].writeSectors(self.io, sector, data);
+                try completeBlockStatus(mem, queue, desc_index, if (ok) virtio_blk_s_ok else virtio_blk_s_ioerr, 1);
+            },
+            virtio_blk_t_flush => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ok, 1),
+            else => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_unsupp, 1),
+        }
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+    }
+
+    fn copyBlockReadToChain(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        block: *BlockBackend,
+        sector: u64,
+        data_len: usize,
+        write_size: usize,
+    ) !bool {
+        const file_offset = std.math.mul(u64, sector, sector_size) catch return self.zeroBlockReadResponse(mem, queue, desc_index, write_size);
+        var ok = file_offset <= block.size and data_len <= block.size - file_offset;
+        const status_offset = write_size - 1;
+        var write_offset: usize = 0;
+        var index = desc_index;
+        var seen: u16 = 0;
+
+        while (write_offset < write_size) {
+            const desc = try virtq.readDescriptor(mem, queue, index);
+            seen += 1;
+            if (desc.isWrite()) {
+                var desc_offset: u64 = 0;
+                while (desc_offset < desc.len and write_offset < write_size) {
+                    if (write_offset < data_len) {
+                        const take = @min(data_len - write_offset, @as(usize, @intCast(desc.len - desc_offset)));
+                        const dest = try mem.slice(desc.addr + desc_offset, take, .write);
+                        if (ok) {
+                            const read_count = try block.file.readPositionalAll(self.io, dest, file_offset + write_offset);
+                            if (read_count != take) {
+                                @memset(dest[read_count..], 0);
+                                ok = false;
+                            }
+                        } else {
+                            @memset(dest, 0);
+                        }
+                        write_offset += take;
+                        desc_offset += @intCast(take);
+                    } else if (write_offset < status_offset) {
+                        const take = @min(status_offset - write_offset, @as(usize, @intCast(desc.len - desc_offset)));
+                        const dest = try mem.slice(desc.addr + desc_offset, take, .write);
+                        @memset(dest, 0);
+                        write_offset += take;
+                        desc_offset += @intCast(take);
+                    } else {
+                        const status = try mem.slice(desc.addr + desc_offset, 1, .write);
+                        status[0] = if (ok) virtio_blk_s_ok else virtio_blk_s_ioerr;
+                        write_offset += 1;
+                        desc_offset += 1;
+                    }
+                }
+            }
+            if (write_offset >= write_size) return ok;
+            if (!desc.hasNext()) return error.ChainTooShort;
+            if (seen >= queue.num) return error.DescriptorLoop;
+            index = desc.next;
+        }
+        return ok;
+    }
+
+    fn zeroBlockReadResponse(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        write_size: usize,
+    ) !bool {
+        try self.block_scratch.resize(self.allocator, write_size);
+        const response = self.block_scratch.items[0..write_size];
+        @memset(response, 0);
+        response[write_size - 1] = virtio_blk_s_ioerr;
+        try virtq.copyToChain(mem, queue, desc_index, 0, response);
+        return false;
+    }
+
+    fn serviceConsoleOutput(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        virtio_index: usize,
+        dev: *devices.VirtioDevice,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        stats: virtq.ChainStats,
+    ) !void {
+        if (stats.read_size == 0) {
+            try virtq.consume(mem, queue, desc_index, 0);
+            bus.raiseVirtioUsedBufferInterrupt(dev);
+            return;
+        }
+        if (self.profile) |counters| {
+            counters.virtio_console_tx_reqs +|= 1;
+            counters.virtio_console_bytes +|= @intCast(stats.read_size);
+        }
+        const data = try self.allocator.alloc(u8, stats.read_size);
+        defer self.allocator.free(data);
+        try virtq.copyFromChain(mem, queue, desc_index, 0, data);
+        try self.writeConsoleFrame(consoleChannelFor(bus, virtio_index), data);
+        try virtq.consume(mem, queue, desc_index, 0);
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+    }
+
+    fn serviceConsoleInput(self: *Runtime, mem: *memory.MachineMemory) !void {
+        if (!self.console.init_start) return;
+        const bus = mem.devices orelse return;
+        if (bus.virtio.len == 0 or bus.virtio[0].kind != .console) return;
+        const dev = &bus.virtio[0];
+        const queue = &dev.queues[0];
+        const desc_index = (try virtq.nextAvailable(mem, queue)) orelse return;
+        const stats = try virtq.chainStats(mem, queue, desc_index);
+        if (stats.write_size == 0) return;
+
+        var input_buffer: [512]u8 = undefined;
+        const input = input_buffer[0..@min(input_buffer.len, @as(usize, @intCast(stats.write_size)))];
+        const count = try self.readConsoleInput(input);
+        if (count == 0) return;
+        if (self.profile) |counters| {
+            counters.virtio_console_rx_reqs +|= 1;
+            counters.virtio_console_bytes +|= @intCast(count);
+        }
+        try virtq.copyToChain(mem, queue, desc_index, 0, input[0..count]);
+        try virtq.consume(mem, queue, desc_index, @intCast(count));
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+        self.consumeConsoleInput(count);
+    }
+
+    fn readConsoleInput(self: *Runtime, dest: []u8) !usize {
+        if (!self.console.init_done) {
+            const init_done = "=\n";
+            const remaining = init_done[self.console.init_done_pos..];
+            if (remaining.len == 0) return 0;
+            const count = @min(remaining.len, dest.len);
+            @memcpy(dest[0..count], remaining[0..count]);
+            return count;
+        }
+
+        const scripted_remaining = self.console.scripted_input[self.console.scripted_pos..];
+        if (scripted_remaining.len > 0) {
+            const count = @min(scripted_remaining.len, dest.len);
+            @memcpy(dest[0..count], scripted_remaining[0..count]);
+            return count;
+        }
+
+        return self.readHostStdin(dest);
+    }
+
+    fn consumeConsoleInput(self: *Runtime, count: usize) void {
+        if (!self.console.init_done) {
+            self.console.init_done_pos += @intCast(count);
+            if (self.console.init_done_pos >= "=\n".len) self.console.init_done = true;
+            return;
+        }
+
+        if (self.console.scripted_pos < self.console.scripted_input.len) {
+            self.console.scripted_pos += count;
+        }
+    }
+
+    fn readHostStdin(self: *Runtime, dest: []u8) !usize {
+        if (!self.console.host_stdin or self.console.host_stdin_eof or dest.len == 0) return 0;
+
+        if (builtin.os.tag == .wasi) {
+            const count = std.Io.File.stdin().readStreaming(self.io, &.{dest}) catch |err| switch (err) {
+                error.EndOfStream => return 0,
+                else => return 0,
+            };
+            for (dest[0..count]) |*byte| {
+                if (byte.* == '\r') byte.* = '\n';
+            }
+            return count;
+        }
+
+        var fds = [_]std.posix.pollfd{.{
+            .fd = std.posix.STDIN_FILENO,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = std.posix.poll(&fds, 0) catch return 0;
+        if (ready == 0) return 0;
+
+        const events = fds[0].revents;
+        if ((events & std.posix.POLL.NVAL) != 0) {
+            self.console.host_stdin_eof = true;
+            return 0;
+        }
+        if ((events & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) == 0) return 0;
+
+        const count = std.posix.read(std.posix.STDIN_FILENO, dest) catch |err| switch (err) {
+            error.WouldBlock => return 0,
+            else => {
+                self.console.host_stdin_eof = true;
+                return 0;
+            },
+        };
+        if (count == 0) {
+            self.console.host_stdin_eof = true;
+            return 0;
+        }
+
+        for (dest[0..count]) |*byte| {
+            if (byte.* == '\r') byte.* = '\n';
+        }
+        return count;
+    }
+
+    fn writeConsoleFrame(self: *Runtime, channel: usize, data: []const u8) !void {
+        const payload = if (channel == 0 and !self.console.init_start)
+            try self.filterInitMarker(data)
+        else
+            data;
+        defer if (payload.ptr != data.ptr) self.allocator.free(payload);
+        try self.appendGuestOutput(payload);
+
+        self.mux_scratch.clearRetainingCapacity();
+        try self.mux_scratch.appendSlice(self.allocator, "\x1eMTMUX1|D|");
+        var channel_buf: [20]u8 = undefined;
+        const channel_text = try std.fmt.bufPrint(&channel_buf, "{d}", .{channel});
+        try self.mux_scratch.appendSlice(self.allocator, channel_text);
+        try self.mux_scratch.append(self.allocator, '|');
+        const hex_start = self.mux_scratch.items.len;
+        try self.mux_scratch.resize(self.allocator, hex_start + payload.len * 2 + 1);
+        simd.hexEncodeLower(self.mux_scratch.items[hex_start..][0 .. payload.len * 2], payload);
+        self.mux_scratch.items[self.mux_scratch.items.len - 1] = '\n';
+        try std.Io.File.stdout().writeStreamingAll(self.io, self.mux_scratch.items);
+    }
+
+    fn filterInitMarker(self: *Runtime, data: []const u8) ![]const u8 {
+        if (self.console.init_str_pos == 0 and simd.findByte(data, '=') == null) return data;
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+        for (data) |byte| {
+            if (!self.console.init_start and byte == '=') {
+                if (self.console.init_str_pos < self.console.pending_equals.len) {
+                    self.console.init_str_pos += 1;
+                    if (self.console.init_str_pos == self.console.pending_equals.len) {
+                        self.console.init_start = true;
+                        self.console.init_str_pos = 0;
+                    }
+                    continue;
+                }
+            }
+            if (!self.console.init_start and self.console.init_str_pos > 0) {
+                try out.appendSlice(self.allocator, self.console.pending_equals[0..self.console.init_str_pos]);
+                self.console.init_str_pos = 0;
+            }
+            try out.append(self.allocator, byte);
+        }
+        return try out.toOwnedSlice(self.allocator);
+    }
+
+    fn appendGuestOutput(self: *Runtime, data: []const u8) !void {
+        if (data.len == 0) return;
+        if (self.profile) |counters| counters.guest_output_bytes +|= @intCast(data.len);
+        const max_log = 64 * 1024;
+        if (self.guest_output.items.len + data.len > max_log) {
+            const drop = @min(data.len, self.guest_output.items.len);
+            std.mem.copyForwards(u8, self.guest_output.items[0 .. self.guest_output.items.len - drop], self.guest_output.items[drop..]);
+            try self.guest_output.resize(self.allocator, self.guest_output.items.len - drop);
+        }
+        try self.guest_output.appendSlice(self.allocator, data);
+    }
+
+    pub fn acceptanceComplete(self: Runtime) bool {
+        const output = self.guest_output.items;
+        return std.mem.indexOf(u8, output, "TINYARM_AARCH64_BOOT_OK") != null and
+            std.mem.indexOf(u8, output, "\naarch64\n") != null and
+            containsAlpineVersion(output);
+    }
+
+    pub fn initHandshakeStarted(self: Runtime) bool {
+        return self.console.init_start;
+    }
+
+    pub fn initHandshakeDone(self: Runtime) bool {
+        return self.console.init_done;
+    }
+
+    pub fn initHandshakeBytesSent(self: Runtime) u8 {
+        return self.console.init_done_pos;
+    }
+};
+
+fn hostPath(path: []const u8) []const u8 {
+    if (builtin.os.tag != .wasi) return path;
+    if (path.len == 0) return path;
+    if (path[0] != '/') return path;
+    const relative = path[1..];
+    return if (relative.len == 0) "." else relative;
+}
+
+fn completeBlockStatus(
+    mem: *memory.MachineMemory,
+    queue: *devices.VirtioDevice.Queue,
+    desc_index: u16,
+    status: u8,
+    used_len: u32,
+) !void {
+    var status_buf = [_]u8{status};
+    try virtq.copyToChain(mem, queue, desc_index, 0, &status_buf);
+    try virtq.consume(mem, queue, desc_index, used_len);
+}
+
+fn blockIndexFor(bus: *devices.DeviceBus, virtio_index: usize) ?usize {
+    if (virtio_index >= bus.virtio.len or bus.virtio[virtio_index].kind != .block) return null;
+    var index: usize = 0;
+    for (bus.virtio[0..virtio_index]) |dev| {
+        if (dev.kind == .block) index += 1;
+    }
+    return index;
+}
+
+fn netDeviceIndex(bus: *devices.DeviceBus) ?usize {
+    for (bus.virtio, 0..) |dev, index| {
+        if (dev.kind == .net) return index;
+    }
+    return null;
+}
+
+fn consoleChannelFor(bus: *devices.DeviceBus, virtio_index: usize) usize {
+    var channel: usize = 0;
+    const end = @min(virtio_index, bus.virtio.len);
+    for (bus.virtio[0..end]) |dev| {
+        if (dev.kind == .console) channel += 1;
+    }
+    return channel;
+}
+
+fn ninePIndexFor(bus: *devices.DeviceBus, virtio_index: usize) ?usize {
+    if (virtio_index >= bus.virtio.len or bus.virtio[virtio_index].kind != .@"9p") return null;
+    var index: usize = 0;
+    for (bus.virtio[0..virtio_index]) |dev| {
+        if (dev.kind == .@"9p") index += 1;
+    }
+    return index;
+}
+
+fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
+    _ = io;
+    return .{
+        ninep.Backend.init("/", null, &.{}),
+        ninep.Backend.init("pack", "pack/info", info_text),
+        ninep.Backend.init("workspace", null, &.{}),
+    };
+}
+
+fn containsAlpineVersion(output: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (line.len < 5 or !std.mem.startsWith(u8, line, "3.")) continue;
+        var dots: usize = 0;
+        var valid = true;
+        for (line) |c| {
+            if (c == '.') {
+                dots += 1;
+            } else if (c < '0' or c > '9') {
+                valid = false;
+                break;
+            }
+        }
+        if (valid and dots >= 2) return true;
+    }
+    return false;
+}
+
+fn writeDesc(mem: *memory.MachineMemory, queue: devices.VirtioDevice.Queue, index: u16, desc: virtq.Descriptor) !void {
+    const base = queue.desc_addr + @as(u64, index) * 16;
+    try mem.writeInt(u64, base + 0, desc.addr);
+    try mem.writeInt(u32, base + 8, desc.len);
+    try mem.writeInt(u16, base + 12, desc.flags);
+    try mem.writeInt(u16, base + 14, desc.next);
+}
+
+test "virtio runtime services block read requests" {
+    const allocator = std.testing.allocator;
+    const base = boot.ram_base_addr;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var disk = [_]u8{0} ** sector_size;
+    for (&disk, 0..) |*byte, index| byte.* = @truncate(index);
+    var file = try tmp.dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, &disk);
+
+    var block_storage = try allocator.alloc(BlockBackend, 1);
+    block_storage[0] = .{ .file = file, .size = disk.len };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = block_storage,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    var bus = try devices.DeviceBus.init(allocator, &.{disk.len}, &.{});
+    defer bus.deinit(allocator);
+    var low = [_]u8{0} ** 16;
+    var ram = [_]u8{0} ** 4096;
+    var mem = memory.MachineMemory{
+        .low_ram = &low,
+        .ram = &ram,
+        .devices = &bus,
+    };
+    const dev = &bus.virtio[8];
+    dev.queues[0] = .{
+        .ready = 1,
+        .num = 4,
+        .desc_addr = base,
+        .avail_addr = base + 0x100,
+        .used_addr = base + 0x200,
+    };
+    const queue = dev.queues[0];
+    try writeDesc(&mem, queue, 0, .{ .addr = base + 0x300, .len = 16, .flags = virtq.desc_f_next, .next = 1 });
+    try writeDesc(&mem, queue, 1, .{ .addr = base + 0x320, .len = sector_size, .flags = virtq.desc_f_next | virtq.desc_f_write, .next = 2 });
+    try writeDesc(&mem, queue, 2, .{ .addr = base + 0x520, .len = 1, .flags = virtq.desc_f_write, .next = 0 });
+    try mem.writeInt(u32, base + 0x300, virtio_blk_t_in);
+    try mem.writeInt(u64, base + 0x308, 0);
+    try mem.writeInt(u16, queue.avail_addr + 2, 1);
+    try mem.writeInt(u16, queue.avail_addr + 4, 0);
+    bus.pushPendingNotify(.{ .virtio_index = 8, .queue_index = 0 });
+
+    try runtime.drainNotifications(&mem);
+
+    try std.testing.expectEqualSlices(u8, &disk, try mem.slice(base + 0x320, sector_size, .read));
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try mem.readInt(u8, base + 0x520, .read));
+    try std.testing.expectEqual(@as(u16, 1), dev.queues[0].last_avail_idx);
+    try std.testing.expectEqual(@as(u16, 1), try mem.readInt(u16, queue.used_addr + 2, .read));
+    try std.testing.expect(dev.int_status != 0);
+}
+
+test "virtio runtime services block write requests" {
+    const allocator = std.testing.allocator;
+    const base = boot.ram_base_addr;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var disk = [_]u8{0} ** sector_size;
+    var file = try tmp.dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
+    try file.writeStreamingAll(std.testing.io, &disk);
+
+    var block_storage = try allocator.alloc(BlockBackend, 1);
+    block_storage[0] = .{ .file = file, .size = disk.len };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = block_storage,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    var bus = try devices.DeviceBus.init(allocator, &.{disk.len}, &.{});
+    defer bus.deinit(allocator);
+    var low = [_]u8{0} ** 16;
+    var ram = [_]u8{0} ** 4096;
+    var mem = memory.MachineMemory{
+        .low_ram = &low,
+        .ram = &ram,
+        .devices = &bus,
+    };
+    const dev = &bus.virtio[8];
+    dev.queues[0] = .{
+        .ready = 1,
+        .num = 4,
+        .desc_addr = base,
+        .avail_addr = base + 0x100,
+        .used_addr = base + 0x200,
+    };
+    const queue = dev.queues[0];
+    try writeDesc(&mem, queue, 0, .{ .addr = base + 0x300, .len = 16, .flags = virtq.desc_f_next, .next = 1 });
+    try writeDesc(&mem, queue, 1, .{ .addr = base + 0x320, .len = sector_size, .flags = virtq.desc_f_next, .next = 2 });
+    try writeDesc(&mem, queue, 2, .{ .addr = base + 0x520, .len = 1, .flags = virtq.desc_f_write, .next = 0 });
+    try mem.writeInt(u32, base + 0x300, virtio_blk_t_out);
+    try mem.writeInt(u64, base + 0x308, 0);
+    var pattern = [_]u8{0} ** sector_size;
+    for (&pattern, 0..) |*byte, index| byte.* = @truncate(255 - (index & 0xff));
+    @memcpy(try mem.slice(base + 0x320, sector_size, .write), &pattern);
+    try mem.writeInt(u16, queue.avail_addr + 2, 1);
+    try mem.writeInt(u16, queue.avail_addr + 4, 0);
+    bus.pushPendingNotify(.{ .virtio_index = 8, .queue_index = 0 });
+
+    try runtime.drainNotifications(&mem);
+
+    var written = [_]u8{0} ** sector_size;
+    try std.testing.expectEqual(sector_size, try file.readPositionalAll(std.testing.io, &written, 0));
+    try std.testing.expectEqualSlices(u8, &pattern, &written);
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try mem.readInt(u8, base + 0x520, .read));
+    try std.testing.expectEqual(@as(u16, 1), dev.queues[0].last_avail_idx);
+    try std.testing.expect(dev.int_status != 0);
+}
+
+test "console init marker filter spans writes" {
+    const allocator = std.testing.allocator;
+    const blocks = try allocator.alloc(BlockBackend, 0);
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = blocks,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    const first = "====";
+    const first_payload = try runtime.filterInitMarker(first);
+    defer if (first_payload.ptr != first.ptr) allocator.free(first_payload);
+    try std.testing.expectEqualSlices(u8, "", first_payload);
+    try std.testing.expect(!runtime.initHandshakeStarted());
+
+    const second = "======hello";
+    const second_payload = try runtime.filterInitMarker(second);
+    defer if (second_payload.ptr != second.ptr) allocator.free(second_payload);
+    try std.testing.expectEqualSlices(u8, "hello", second_payload);
+    try std.testing.expect(runtime.initHandshakeStarted());
+}
