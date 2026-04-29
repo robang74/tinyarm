@@ -5,12 +5,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TINYARM_DIR=${TINYARM_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}
 TIMEOUT=${TIMEOUT:-300s}
 
-GUEST_CMD='set -eu
-cd /home/user
-printf "%s\n" "MICROTERM_BENCH_COLD"
-node ./test/benchmark.js
-printf "%s\n" "MICROTERM_BENCH_HOT"
-node ./test/benchmark.js'
+GUEST_CMD='set -eu; cd /home/user; for phase in COLD HOT; do echo MICROTERM_BENCH_$phase; node test/benchmark.js; done'
 
 output_file=${TMPDIR:-/tmp}/tinyarm-aarch64-bench.$$.output
 rm -f "$output_file"

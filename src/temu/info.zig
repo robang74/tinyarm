@@ -19,12 +19,24 @@ pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
         try writeEscapedLine(allocator, &out, "e: ", entrypoint, .escape_newline);
     }
     if (options.args.len > 0) {
-        try out.appendSlice(allocator, "c: ");
-        for (options.args, 0..) |arg, index| {
-            if (index != 0) try out.append(allocator, ' ');
-            try writeArg(allocator, &out, arg);
+        const shell_script = options.entrypoint != null and
+            std.mem.eql(u8, options.entrypoint.?, "/bin/sh") and
+            options.args.len == 2 and
+            std.mem.eql(u8, options.args[0], "-c");
+        if (shell_script) {
+            try writeEscapedLine(allocator, &out, "a: ", options.args[0], .escape_newline);
+            try writeEscapedLine(allocator, &out, "s: ", options.args[1], .shell_single_line);
+        } else {
+            for (options.args) |arg| {
+                try writeEscapedLine(allocator, &out, "a: ", arg, .escape_newline);
+            }
+            try out.appendSlice(allocator, "c: ");
+            for (options.args, 0..) |arg, index| {
+                if (index != 0) try out.append(allocator, ' ');
+                try writeArg(allocator, &out, arg);
+            }
+            try out.append(allocator, '\n');
         }
-        try out.append(allocator, '\n');
     }
     for (options.env) |env| {
         try writeEscapedLine(allocator, &out, "env: ", env, .escape_newline);
@@ -49,6 +61,8 @@ pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
 const EscapeMode = enum {
     none,
     escape_newline,
+    escape_backslash_newline,
+    shell_single_line,
 };
 
 fn writeEscapedLine(
@@ -60,10 +74,23 @@ fn writeEscapedLine(
 ) !void {
     try out.appendSlice(allocator, prefix);
     for (value) |c| {
-        if (mode == .escape_newline and c == '\n') {
-            try out.appendSlice(allocator, "\\\n");
-        } else {
-            try out.append(allocator, c);
+        switch (mode) {
+            .escape_newline => if (c == '\n') {
+                try out.appendSlice(allocator, "\\\n");
+            } else {
+                try out.append(allocator, c);
+            },
+            .escape_backslash_newline => switch (c) {
+                '\\' => try out.appendSlice(allocator, "\\\\"),
+                '\n' => try out.appendSlice(allocator, "\\n"),
+                else => try out.append(allocator, c),
+            },
+            .shell_single_line => if (c == '\n') {
+                try out.appendSlice(allocator, "; ");
+            } else {
+                try out.append(allocator, c);
+            },
+            .none => try out.append(allocator, c),
         }
     }
     try out.append(allocator, '\n');
@@ -78,6 +105,16 @@ fn writeArg(allocator: std.mem.Allocator, out: *std.ArrayList(u8), arg: []const 
     }
 }
 
+fn writeHexLine(allocator: std.mem.Allocator, out: *std.ArrayList(u8), prefix: []const u8, value: []const u8) !void {
+    try out.appendSlice(allocator, prefix);
+    const hex = "0123456789abcdef";
+    for (value) |byte| {
+        try out.append(allocator, hex[byte >> 4]);
+        try out.append(allocator, hex[byte & 0x0f]);
+    }
+    try out.append(allocator, '\n');
+}
+
 test "runtime info matches patched TinyARM conventions" {
     const allocator = std.testing.allocator;
     const args = [_][]const u8{ "-c", "echo ok" };
@@ -90,7 +127,27 @@ test "runtime info matches patched TinyARM conventions" {
 
     try std.testing.expectEqualStrings(
         \\e: /bin/sh
-        \\c: -c echo\ ok
+        \\a: -c
+        \\s: echo ok
+        \\t: 123
+        \\
+    , info);
+}
+
+test "runtime info writes multiline shell script as escaped line" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{ "-c", "set -eu\nprintf \"%s\\n\" ok\n" };
+    const info = try buildInfo(allocator, .{
+        .entrypoint = "/bin/sh",
+        .args = &args,
+        .timestamp = 123,
+    });
+    defer allocator.free(info);
+
+    try std.testing.expectEqualStrings(
+        \\e: /bin/sh
+        \\a: -c
+        \\s: set -eu; printf "%s\n" ok; 
         \\t: 123
         \\
     , info);

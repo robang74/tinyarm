@@ -57,6 +57,23 @@ AArch64 through TinyARM:
 make acceptance-aarch64
 ```
 
+The npm/curl userland regression gate needs `wsproxy run` listening on
+`localhost:8888` unless `TINYARM_NET` is overridden. It is also part of the
+aggregate `make acceptance` target:
+
+```sh
+make acceptance-aarch64-userland-tools
+```
+
+The Bun host-binary regression gate downloads Bun's installer metadata on the
+host, fetches the AArch64 musl release artifact, mounts the extracted binary as
+guest `/workspace/bun`, copies it to `/usr/bin/bun` with `sudo`, and runs it.
+It is also part of the aggregate `make acceptance` target:
+
+```sh
+make acceptance-aarch64-bun-host-binary
+```
+
 Cold/hot Node benchmark comparison:
 
 ```sh

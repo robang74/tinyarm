@@ -13,6 +13,8 @@ TARGET_ARCH="${3:-${TARGET_ARCH:-aarch64}}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ASSETS_DIR="${ASSETS_DIR:-${SCRIPT_DIR}/assets}"
 INIT_CACHEBUST="${INIT_CACHEBUST:-$(date +%s)}"
+NO_VMTOUCH="${NO_VMTOUCH:-true}"
+NO_BINFMT="${NO_BINFMT:-true}"
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
@@ -30,5 +32,7 @@ export DOCKER_AUTH_CONFIG='{}'
         --target-arch "${TARGET_ARCH}" \
         --build-arg "INIT_CACHEBUST=${INIT_CACHEBUST}" \
         --build-arg "ROOTFS_CACHEBUST=${INIT_CACHEBUST}" \
+        --build-arg "NO_VMTOUCH=${NO_VMTOUCH}" \
+        --build-arg "NO_BINFMT=${NO_BINFMT}" \
         "${IMAGE}" "${OUTPUT_DIR}"
 )

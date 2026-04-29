@@ -18,6 +18,7 @@ const CliOptions = struct {
     inspect: bool = false,
     no_stdin: bool = false,
     console_input: []const u8 = &.{},
+    console_channel: usize = 0,
     entrypoint: ?[]const u8 = null,
     net: ?[]const u8 = null,
     mac: ?[]const u8 = null,
@@ -39,6 +40,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const profile_enabled = containsUnemptyEnv(init, "TEMU_PROFILE");
     const insn_profile_enabled = cpu_profile_options.enabled and containsUnemptyEnv(init, "TEMU_INSN_PROFILE");
+    const trace_execve_enabled = containsUnemptyEnv(init, "TINYARM_TRACE_EXECVE");
+    const trace_syscalls_enabled = containsUnemptyEnv(init, "TINYARM_TRACE_SYSCALLS");
+    const trace_user_enabled = containsUnemptyEnv(init, "TINYARM_TRACE_USER");
+    const dump_exit_enabled = containsUnemptyEnv(init, "TINYARM_DUMP_EXIT");
     var profile_counters: profile.Counters = .{};
     var insn_profile: profile.InsnProfile = .{};
     var counting_allocator = profile.CountingAllocator.init(init.gpa, &profile_counters);
@@ -128,6 +133,7 @@ pub fn main(init: std.process.Init) !void {
         .profile = if (profile_enabled) &profile_counters else null,
         .console_input = options.console_input,
         .host_stdin = !options.no_stdin,
+        .console_channel = options.console_channel,
     };
     const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0) network_config.devices[0] else null;
     var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
@@ -141,6 +147,9 @@ pub fn main(init: std.process.Init) !void {
     };
     var cpu = aarch64_cpu.Cpu.init(image.layout.kernel_addr, image.layout.fdt_addr);
     if (insn_profile_enabled) cpu.insn_profile = &insn_profile;
+    cpu.debug_trace_execve = trace_execve_enabled;
+    cpu.debug_trace_syscalls = trace_syscalls_enabled;
+    cpu.debug_user_trace_enabled = trace_user_enabled;
     cpu.updateTimer(io);
 
     const runtime_hook_interval = 100_000;
@@ -154,7 +163,14 @@ pub fn main(init: std.process.Init) !void {
 
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
-    if (runtime.acceptanceComplete() or device_bus.htif.power_down) {
+    if (runtime.acceptanceComplete() or cpu.power_down or device_bus.htif.power_down) {
+        if (dump_exit_enabled) {
+            try stderr.interface.print(
+                \\tinyarm: exit dump steps={d} pc=0x{x} power_down={any} htif_power_down={any}.
+                \\
+            , .{ cpu.insn_counter - bios_start_counter, cpu.pc, cpu.power_down, device_bus.htif.power_down });
+            try printExtendedCpuState(&stderr.interface, cpu);
+        }
         if (profile_enabled) {
             profile_counters.stop(io);
             try profile.printReport(&stderr.interface, profile_counters, "ok", cpu.insn_counter - bios_start_counter);
@@ -366,9 +382,77 @@ fn printExtendedCpuState(writer: *std.Io.Writer, cpu: aarch64_cpu.Cpu) !void {
         \\
     , .{ cpu.regs[2], cpu.regs[3], cpu.regs[4], cpu.regs[5], cpu.regs[6], cpu.regs[7], cpu.regs[19], cpu.regs[20], cpu.regs[21], cpu.regs[22], cpu.regs[23], cpu.regs[24], cpu.regs[25], cpu.regs[26], cpu.regs[27], cpu.regs[28], cpu.current_el, cpu.nzcv, cpu.sctlr_el1, cpu.tcr_el1, cpu.ttbr0_el1, cpu.elr_el1, cpu.spsr_el1, cpu.esr_el1, cpu.far_el1, cpu.par_el1, cpu.vbar_el1, cpu.debug_lower_sync_count, cpu.debug_last_lower_sync_pc, cpu.debug_last_lower_sync_insn, cpu.debug_last_lower_sync_esr, cpu.debug_last_lower_sync_far });
     try writer.print(
-        \\tinyarm: last_lower_sync x0=0x{x} x1=0x{x} x2=0x{x} x19=0x{x} x21=0x{x} sp=0x{x}.
+        \\tinyarm: fault addr=0x{x} access={any} last_pt level={d} desc_addr=0x{x} desc=0x{x}.
         \\
-    , .{ cpu.debug_last_lower_sync_regs[0], cpu.debug_last_lower_sync_regs[1], cpu.debug_last_lower_sync_regs[2], cpu.debug_last_lower_sync_regs[19], cpu.debug_last_lower_sync_regs[21], cpu.debug_last_lower_sync_sp });
+    , .{ cpu.debug_fault_addr, cpu.debug_fault_access, cpu.debug_pt_level, cpu.debug_pt_addr, cpu.debug_pt_desc });
+    try writer.print(
+        \\tinyarm: last_unknown pc=0x{x} insn=0x{x} x0=0x{x} x1=0x{x} x2=0x{x} sp=0x{x}.
+        \\tinyarm: last_branch pc=0x{x} insn=0x{x} target=0x{x}.
+        \\tinyarm: last_user_branch pc=0x{x} insn=0x{x} target=0x{x}.
+        \\
+    , .{ cpu.debug_last_unknown_pc, cpu.debug_last_unknown_insn, cpu.debug_last_unknown_regs[0], cpu.debug_last_unknown_regs[1], cpu.debug_last_unknown_regs[2], cpu.debug_last_unknown_sp, cpu.debug_last_branch_pc, cpu.debug_last_branch_insn, cpu.debug_last_branch_target, cpu.debug_last_user_branch_pc, cpu.debug_last_user_branch_insn, cpu.debug_last_user_branch_target });
+    try writer.print(
+        \\tinyarm: last_lower_sync fault_access={any} pt_level={d} pt_addr=0x{x} pt_desc=0x{x}.
+        \\tinyarm: last_lower_sync branch pc=0x{x} insn=0x{x} target=0x{x}; user_branch pc=0x{x} insn=0x{x} target=0x{x}.
+        \\tinyarm: last_lower_sync x0=0x{x} x1=0x{x} x2=0x{x} x3=0x{x} x4=0x{x} x5=0x{x} x6=0x{x} x7=0x{x} x8=0x{x} x19=0x{x} x21=0x{x} x30=0x{x} sp=0x{x}.
+        \\
+    , .{ cpu.debug_last_lower_sync_fault_access, cpu.debug_last_lower_sync_pt_level, cpu.debug_last_lower_sync_pt_addr, cpu.debug_last_lower_sync_pt_desc, cpu.debug_last_lower_sync_branch_pc, cpu.debug_last_lower_sync_branch_insn, cpu.debug_last_lower_sync_branch_target, cpu.debug_last_lower_sync_user_branch_pc, cpu.debug_last_lower_sync_user_branch_insn, cpu.debug_last_lower_sync_user_branch_target, cpu.debug_last_lower_sync_regs[0], cpu.debug_last_lower_sync_regs[1], cpu.debug_last_lower_sync_regs[2], cpu.debug_last_lower_sync_regs[3], cpu.debug_last_lower_sync_regs[4], cpu.debug_last_lower_sync_regs[5], cpu.debug_last_lower_sync_regs[6], cpu.debug_last_lower_sync_regs[7], cpu.debug_last_lower_sync_regs[8], cpu.debug_last_lower_sync_regs[19], cpu.debug_last_lower_sync_regs[21], cpu.debug_last_lower_sync_regs[30], cpu.debug_last_lower_sync_sp });
+    try printLowerTrace(writer, cpu);
+    try printUserTrace(writer, cpu);
+}
+
+fn printLowerTrace(writer: *std.Io.Writer, cpu: aarch64_cpu.Cpu) !void {
+    const count: usize = cpu.debug_lower_trace_count;
+    if (count == 0) return;
+    const start = if (count == aarch64_cpu.debug_lower_trace_len)
+        cpu.debug_lower_trace_index
+    else
+        0;
+    try writer.print("tinyarm: last_lower_trace", .{});
+    for (0..count) |offset| {
+        const slot = (start + offset) % aarch64_cpu.debug_lower_trace_len;
+        try writer.print(" #{d}:pc=0x{x}:insn=0x{x}:esr=0x{x}:far=0x{x}:branch=0x{x}->0x{x}:x0=0x{x}:x1=0x{x}:x2=0x{x}:x19=0x{x}", .{
+            offset,
+            cpu.debug_lower_trace_pc[slot],
+            cpu.debug_lower_trace_insn[slot],
+            cpu.debug_lower_trace_esr[slot],
+            cpu.debug_lower_trace_far[slot],
+            cpu.debug_lower_trace_branch_pc[slot],
+            cpu.debug_lower_trace_branch_target[slot],
+            cpu.debug_lower_trace_x0[slot],
+            cpu.debug_lower_trace_x1[slot],
+            cpu.debug_lower_trace_x2[slot],
+            cpu.debug_lower_trace_x19[slot],
+        });
+    }
+    try writer.print("\n", .{});
+}
+
+fn printUserTrace(writer: *std.Io.Writer, cpu: aarch64_cpu.Cpu) !void {
+    const count: usize = cpu.debug_user_trace_count;
+    if (count == 0) return;
+    const start = if (count == aarch64_cpu.debug_user_trace_len)
+        cpu.debug_user_trace_index
+    else
+        0;
+    try writer.print("tinyarm: last_el0_trace", .{});
+    for (0..count) |offset| {
+        const slot = (start + offset) % aarch64_cpu.debug_user_trace_len;
+        try writer.print(" #{d}:pc=0x{x}:insn=0x{x}:sp=0x{x}:lr=0x{x}:x8=0x{x}:x0=0x{x}:x1=0x{x}:x2=0x{x}:x16=0x{x}:x17=0x{x}", .{
+            offset,
+            cpu.debug_user_trace_pc[slot],
+            cpu.debug_user_trace_insn[slot],
+            cpu.debug_user_trace_sp[slot],
+            cpu.debug_user_trace_lr[slot],
+            cpu.debug_user_trace_x8[slot],
+            cpu.debug_user_trace_x0[slot],
+            cpu.debug_user_trace_x1[slot],
+            cpu.debug_user_trace_x2[slot],
+            cpu.debug_user_trace_x16[slot],
+            cpu.debug_user_trace_x17[slot],
+        });
+    }
+    try writer.print("\n", .{});
 }
 
 fn printFrameTrace(writer: *std.Io.Writer, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
@@ -494,6 +578,12 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.console_input = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--console-channel") or std.mem.eql(u8, arg, "-console-channel")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.console_channel = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidConsoleChannel;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-config")) {
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
@@ -549,6 +639,7 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -entrypoint <command>      entrypoint command
         \\  -no-stdin                  disable stdin
         \\  -console-input <text>      scripted virtio-console stdin
+        \\  -console-channel <n>       virtio-console channel for host stdin (default: 0)
         \\  -config <path>             TinyARM config path (default: /pack/config)
         \\  -inspect                   load pack and print Zig loader details
         \\  -net <mode>                enable networking (wsproxy/layers-net[=<host:port>])

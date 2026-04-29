@@ -1,4 +1,5 @@
 const std = @import("std");
+const oma_build = @import("oma");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
@@ -12,6 +13,11 @@ pub fn build(b: *std.Build) void {
     const cpu_profile_enabled = b.option(bool, "cpu-profile", "Compile optional CPU instruction mix profiler") orelse false;
     const cpu_profile_options = b.addOptions();
     cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
+    const oma_dep = b.dependency("oma", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const target_supports_oma_simd = supportsOmaSimdTarget(target.result.cpu.arch);
 
     const tools = .{
         .{ "tinyarm", "src/temu/main.zig" },
@@ -22,18 +28,32 @@ pub fn build(b: *std.Build) void {
     const target_is_wasi = target.result.os.tag == .wasi;
     inline for (tools) |tool| {
         if (!target_is_wasi or std.mem.eql(u8, tool[0], "tinyarm")) {
+            const tool_uses_oma_simd = target_supports_oma_simd and std.mem.eql(u8, tool[0], "tinyarm");
+            const root_module = if (tool_uses_oma_simd) b.createModule(.{
+                .root_source_file = b.path(tool[1]),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = false,
+                .imports = &.{
+                    .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+                    .{ .name = "oma", .module = oma_dep.module("oma") },
+                },
+            }) else b.createModule(.{
+                .root_source_file = b.path(tool[1]),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = false,
+                .imports = &.{
+                    .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+                },
+            });
             const exe = b.addExecutable(.{
                 .name = tool[0],
-                .root_module = b.createModule(.{
-                    .root_source_file = b.path(tool[1]),
-                    .target = target,
-                    .optimize = optimize,
-                    .link_libc = false,
-                    .imports = &.{
-                        .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
-                    },
-                }),
+                .root_module = root_module,
             });
+            if (tool_uses_oma_simd) {
+                addAarch64SimdBypassKernels(b, oma_dep, exe);
+            }
             b.installArtifact(exe);
         }
     }
@@ -133,18 +153,31 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const tinyarm_tests_module = if (target_supports_oma_simd) b.createModule(.{
+        .root_source_file = b.path("src/temu/tests.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+            .{ .name = "oma", .module = oma_dep.module("oma") },
+        },
+    }) else b.createModule(.{
+        .root_source_file = b.path("src/temu/tests.zig"),
+        .target = target,
+        .optimize = test_optimize,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+        },
+    });
     const tinyarm_tests = b.addTest(.{
         .name = "tinyarm_tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/temu/tests.zig"),
-            .target = target,
-            .optimize = test_optimize,
-            .link_libc = false,
-            .imports = &.{
-                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
-            },
-        }),
+        .root_module = tinyarm_tests_module,
     });
+    if (target_supports_oma_simd) {
+        addAarch64SimdBypassKernels(b, oma_dep, tinyarm_tests);
+    }
 
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&b.addRunArtifact(fs_utils_tests).step);
@@ -179,6 +212,16 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_step = b.step("acceptance-aarch64", "Boot the AArch64 microterm pack with tinyarm");
     acceptance_aarch64_step.dependOn(&acceptance_aarch64.step);
 
+    const acceptance_aarch64_userland_tools = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-userland-tools.sh" });
+    acceptance_aarch64_userland_tools.step.dependOn(b.getInstallStep());
+    const acceptance_aarch64_userland_tools_step = b.step("acceptance-aarch64-userland-tools", "Run npm and curl userland gates with tinyarm");
+    acceptance_aarch64_userland_tools_step.dependOn(&acceptance_aarch64_userland_tools.step);
+
+    const acceptance_aarch64_bun_host_binary = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-bun-host-binary.sh" });
+    acceptance_aarch64_bun_host_binary.step.dependOn(b.getInstallStep());
+    const acceptance_aarch64_bun_host_binary_step = b.step("acceptance-aarch64-bun-host-binary", "Run a host-mounted AArch64 Bun binary with tinyarm");
+    acceptance_aarch64_bun_host_binary_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
+
     const acceptance_riscv64_baseline = b.addSystemCommand(&.{ "bash", "acceptance/microterm-riscv64-baseline.sh" });
     const acceptance_riscv64_baseline_step = b.step("acceptance-riscv64-baseline", "Boot the RISC-V microterm pack with the TinyEMU Zig baseline");
     acceptance_riscv64_baseline_step.dependOn(&acceptance_riscv64_baseline.step);
@@ -186,6 +229,8 @@ pub fn build(b: *std.Build) void {
     const acceptance_step = b.step("acceptance", "Run RISC-V baseline and TinyARM AArch64 boot gates");
     acceptance_step.dependOn(&acceptance_riscv64_baseline.step);
     acceptance_step.dependOn(&acceptance_aarch64.step);
+    acceptance_step.dependOn(&acceptance_aarch64_userland_tools.step);
+    acceptance_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
 
     const bench_tinyarm = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm.sh" });
     bench_tinyarm.step.dependOn(b.getInstallStep());
@@ -206,4 +251,26 @@ pub fn build(b: *std.Build) void {
     microterm_guest_probes.step.dependOn(guest_probes_step);
     const microterm_guest_probes_step = b.step("microterm-guest-probes", "Boot AArch64 microterm and run mounted guest probe binaries");
     microterm_guest_probes_step.dependOn(&microterm_guest_probes.step);
+}
+
+fn supportsOmaSimdTarget(arch: std.Target.Cpu.Arch) bool {
+    return switch (arch) {
+        .x86_64, .aarch64 => true,
+        else => false,
+    };
+}
+
+fn addAarch64SimdBypassKernels(
+    b: *std.Build,
+    oma_dep: *std.Build.Dependency,
+    compile: *std.Build.Step.Compile,
+) void {
+    const arch = compile.root_module.resolved_target.?.query.cpu_arch orelse @import("builtin").cpu.arch;
+    oma_build.addMultiVersion(oma_dep, compile, .{
+        .source = b.path("src/temu/aarch64_simd_bypass_kernels.zig"),
+        .levels = switch (arch) {
+            .aarch64 => &.{.aarch64},
+            else => null,
+        },
+    });
 }

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -9,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,7 +40,8 @@ func main() {
 func doInit() error {
 	os.Setenv("PATH", "/bin:/sbin:/usr/bin:/usr/sbin:/usr/local/bin")
 	os.Setenv("HOME", "/root")
-	os.Setenv("TERM", "vt100")
+	os.Setenv("TERM", "xterm-256color")
+	os.Setenv("COLORTERM", "truecolor")
 	qemuMode := os.Getenv("QEMU_MODE") == "1"
 
 	cfgD, err := os.ReadFile(initConfigPath)
@@ -51,8 +53,10 @@ func doInit() error {
 		return fmt.Errorf("cannot parse boot config: %w", err)
 	}
 	if !qemuMode {
-		if err := runStty("-echo"); err != nil {
-			return fmt.Errorf("failed to disable tty echo: %w", err)
+		if stdinInfo, statErr := os.Stdin.Stat(); statErr == nil && (stdinInfo.Mode()&os.ModeCharDevice) != 0 {
+			scmd := exec.Command("stty", "-echo")
+			scmd.Stdin = os.Stdin
+			_ = scmd.Run()
 		}
 	}
 	if cfg.Debug || cfg.DebugInit {
@@ -62,6 +66,7 @@ func doInit() error {
 	}
 	var imageConfig imagespec.Image
 	var externalBundle bool
+	workspaceTagMounted := false
 	if cfg.Container.ExternalBundle {
 		externalBundle = true
 	} else {
@@ -94,6 +99,9 @@ func doInit() error {
 				continue
 			}
 			return fmt.Errorf("failed mounting %q: %w", tag, err)
+		}
+		if tag == workspaceFSTag {
+			workspaceTagMounted = true
 		}
 	}
 
@@ -140,6 +148,9 @@ func doInit() error {
 	info := parseInfo(infoD)
 	if qemuMode {
 		info = applyQEMUTerminalDefaults(info)
+	}
+	if workspaceTagMounted {
+		dropWasi0WorkspaceMount(&info)
 	}
 
 	if err := bringUpLoopback(info.withNet); err != nil {
@@ -225,6 +236,19 @@ func doInit() error {
 	if err := mountAll(cfg.PostMounts); err != nil {
 		return err
 	}
+	if workspaceTagMounted {
+		const workspaceDst = "/run/rootfs/workspace"
+		if err := os.MkdirAll(workspaceDst, 0777); err != nil {
+			log.Printf("failed creating %q: %v\n", workspaceDst, err)
+		} else {
+			info.mounts = append(info.mounts, runtimespec.Mount{
+				Type:        "bind",
+				Source:      filepath.Join("/mnt", workspaceFSTag),
+				Destination: "/workspace",
+				Options:     []string{"bind"},
+			})
+		}
+	}
 
 	s = patchSpec(s, info, imageConfig)
 	log.Printf("Running: %+v\n", s.Process.Args)
@@ -271,12 +295,22 @@ func doInit() error {
 		// TODO: signal?
 		if err := c.Run(); err != nil {
 			lastErr = fmt.Errorf("failed to run %v: %w", cmd, err)
+			log.Printf("%v\n", lastErr)
+			if isRuncCommand(cmd) {
+				log.Printf("falling back to direct chroot execution\n")
+				if directErr := runDirectSpec(s); directErr != nil {
+					log.Printf("direct chroot execution failed: %v\n", directErr)
+				} else {
+					lastErr = nil
+				}
+			}
 			break
 		}
+		log.Printf("finished: %+v\n", cmd)
 	}
 
-	if err := exec.Command("poweroff", "-f").Run(); err != nil {
-		return fmt.Errorf("failed running poweroff")
+	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
+		return fmt.Errorf("failed running poweroff: %w", err)
 	}
 	return lastErr
 }
@@ -287,6 +321,65 @@ func runStty(args ...string) error {
 	cmd.Stdout = log.Writer()
 	cmd.Stderr = log.Writer()
 	return cmd.Run()
+}
+
+func isRuncCommand(cmd []string) bool {
+	return len(cmd) > 0 && filepath.Base(cmd[0]) == "runc"
+}
+
+func runDirectSpec(s runtimespec.Spec) error {
+	if s.Root == nil || s.Root.Path == "" {
+		return fmt.Errorf("spec root path is empty")
+	}
+	if s.Process == nil || len(s.Process.Args) == 0 {
+		return fmt.Errorf("spec process args are empty")
+	}
+	if err := prepareDirectChrootMounts(s.Root.Path, s.Mounts); err != nil {
+		return err
+	}
+	c := exec.Command(s.Process.Args[0], s.Process.Args[1:]...)
+	c.Stdin = os.Stdin
+	c.Stdout = os.Stdout
+	c.Stderr = os.Stderr
+	c.Env = s.Process.Env
+	c.Dir = s.Process.Cwd
+	if c.Dir == "" {
+		c.Dir = "/"
+	}
+	c.SysProcAttr = &syscall.SysProcAttr{Chroot: s.Root.Path}
+	return c.Run()
+}
+
+func prepareDirectChrootMounts(root string, mounts []runtimespec.Mount) error {
+	for _, mount := range []struct {
+		src string
+		dst string
+	}{
+		{src: "/dev", dst: "dev"},
+		{src: "/proc", dst: "proc"},
+		{src: "/sys", dst: "sys"},
+	} {
+		dst := filepath.Join(root, mount.dst)
+		if err := os.MkdirAll(dst, 0755); err != nil {
+			return fmt.Errorf("failed creating direct chroot mount %q: %w", dst, err)
+		}
+		if err := syscall.Mount(mount.src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil && err != syscall.EBUSY {
+			return fmt.Errorf("failed bind mounting %q to %q: %w", mount.src, dst, err)
+		}
+	}
+	for _, mount := range mounts {
+		if mount.Type != "bind" || mount.Source == "" || mount.Destination == "" {
+			continue
+		}
+		dst := filepath.Join(root, strings.TrimPrefix(mount.Destination, "/"))
+		if err := os.MkdirAll(dst, 0755); err != nil {
+			return fmt.Errorf("failed creating direct chroot spec mount %q: %w", dst, err)
+		}
+		if err := syscall.Mount(mount.Source, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil && err != syscall.EBUSY {
+			return fmt.Errorf("failed bind mounting spec source %q to %q: %w", mount.Source, dst, err)
+		}
+	}
+	return nil
 }
 
 func waitForResumeSignal() error {
@@ -441,69 +534,167 @@ type runtimeFlags struct {
 	bundle  string
 }
 
-var (
-	delimLines = regexp.MustCompile(`[^\\]\n`)
-	delimArgs  = regexp.MustCompile(`[^\\] `)
-)
-
 func parseInfo(infoD []byte) (info runtimeFlags) {
-	var options []string
-	lmchs := delimLines.FindAllIndex(infoD, -1)
-	prev := 0
-	for _, m := range lmchs {
-		s := m[0] + 1
-		options = append(options, strings.ReplaceAll(string(infoD[prev:s]), "\\\n", "\n"))
-		prev = m[1]
-	}
-	options = append(options, strings.ReplaceAll(string(infoD[prev:]), "\\\n", "\n"))
-	for _, l := range options {
-		elms := strings.SplitN(l, ":", 2)
-		if len(elms) != 2 {
+	start := 0
+	for i, b := range infoD {
+		if b != '\n' || (i > 0 && infoD[i-1] == '\\') {
 			continue
 		}
-		inst := elms[0]
-		o := strings.TrimLeft(elms[1], " ")
-		switch inst {
-		case "m":
-			if o == "" {
-				continue
-			}
-			info.mounts = append(info.mounts, runtimespec.Mount{
-				Type:        "bind",
-				Source:      filepath.Join("/mnt", rootFSTag, o),
-				Destination: filepath.Join("/", o),
-				Options:     []string{"bind"},
-			})
-		case "c":
-			info.args = nil
-			mchs := delimArgs.FindAllIndex([]byte(o), -1)
-			prev := 0
-			for _, m := range mchs {
-				s := m[0] + 1
-				info.args = append(info.args, strings.ReplaceAll(o[prev:s], "\\ ", " "))
-				prev = m[1]
-			}
-			info.args = append(info.args, strings.ReplaceAll(o[prev:], "\\ ", " "))
-		case "e":
-			info.entrypoint = []string{o}
-		case "env":
-			info.env = append(info.env, o)
-		case "n":
-			info.withNet = true
-			info.mac = o
-		case "t":
-			if o != "" {
-				if err := exec.Command("date", "+%s", "-s", "@"+o).Run(); err != nil {
-					log.Printf("failed setting date: %v", err)
-				}
-			}
-		case "b":
-			info.bundle = o
-		default:
-			log.Printf("unsupported info prefix: %q", inst)
-		}
+		parseInfoLine(&info, string(bytes.ReplaceAll(infoD[start:i], []byte("\\\n"), []byte("\n"))))
+		start = i + 1
+	}
+	if start < len(infoD) {
+		parseInfoLine(&info, string(bytes.ReplaceAll(infoD[start:], []byte("\\\n"), []byte("\n"))))
 	}
 	return
+}
+
+func parseInfoLine(info *runtimeFlags, l string) {
+	elms := strings.SplitN(l, ":", 2)
+	if len(elms) != 2 {
+		return
+	}
+	inst := elms[0]
+	o := strings.TrimLeft(elms[1], " ")
+	switch inst {
+	case "m":
+		if o == "" {
+			return
+		}
+		info.mounts = append(info.mounts, runtimespec.Mount{
+			Type:        "bind",
+			Source:      filepath.Join("/mnt", rootFSTag, o),
+			Destination: filepath.Join("/", o),
+			Options:     []string{"bind"},
+		})
+	case "c":
+		if len(info.args) == 0 {
+			info.args = splitInfoArgs(o)
+		}
+	case "a":
+		info.args = append(info.args, o)
+	case "s":
+		info.entrypoint = []string{"/bin/sh"}
+		info.args = []string{"-c", o}
+	case "x":
+		script, err := hex.DecodeString(o)
+		if err != nil {
+			log.Printf("invalid shell script info record: %v", err)
+			return
+		}
+		info.entrypoint = []string{"/bin/sh"}
+		info.args = []string{"-c", string(script)}
+	case "e":
+		info.entrypoint = []string{o}
+	case "env":
+		info.env = append(info.env, o)
+	case "n":
+		info.withNet = true
+		info.mac = o
+	case "t":
+		if o != "" {
+			if err := exec.Command("date", "+%s", "-s", "@"+o).Run(); err != nil {
+				log.Printf("failed setting date: %v", err)
+			}
+		}
+	case "b":
+		info.bundle = o
+	default:
+		log.Printf("unsupported info prefix: %q", inst)
+	}
+}
+
+func splitInfoLines(infoD []byte) []string {
+	var lines []string
+	start := 0
+	for i, b := range infoD {
+		if b != '\n' || (i > 0 && infoD[i-1] == '\\') {
+			continue
+		}
+		lines = append(lines, strings.ReplaceAll(string(infoD[start:i]), "\\\n", "\n"))
+		start = i + 1
+	}
+	if start < len(infoD) {
+		lines = append(lines, strings.ReplaceAll(string(infoD[start:]), "\\\n", "\n"))
+	}
+	return lines
+}
+
+func splitInfoArgs(line string) []string {
+	var args []string
+	var b strings.Builder
+	escaped := false
+	for _, r := range line {
+		if escaped {
+			switch r {
+			case ' ', '\n':
+				b.WriteRune(r)
+			default:
+				b.WriteRune('\\')
+				b.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		switch r {
+		case '\\':
+			escaped = true
+		case ' ':
+			args = append(args, b.String())
+			b.Reset()
+		default:
+			b.WriteRune(r)
+		}
+	}
+	if escaped {
+		b.WriteRune('\\')
+	}
+	args = append(args, b.String())
+	return args
+}
+
+func unescapeInfoString(line string) string {
+	var b strings.Builder
+	escaped := false
+	for _, r := range line {
+		if escaped {
+			switch r {
+			case 'n':
+				b.WriteByte('\n')
+			case '\\':
+				b.WriteByte('\\')
+			default:
+				b.WriteByte('\\')
+				b.WriteRune(r)
+			}
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		b.WriteRune(r)
+	}
+	if escaped {
+		b.WriteByte('\\')
+	}
+	return b.String()
+}
+
+func dropWasi0WorkspaceMount(info *runtimeFlags) {
+	if info == nil || len(info.mounts) == 0 {
+		return
+	}
+	filtered := make([]runtimespec.Mount, 0, len(info.mounts))
+	for _, m := range info.mounts {
+		if m.Destination == "/workspace" {
+			log.Printf("dropping mount %q -> %q in favor of %q", m.Source, m.Destination, workspaceFSTag)
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	info.mounts = filtered
 }
 
 func patchSpec(s runtimespec.Spec, info runtimeFlags, imageConfig imagespec.Image) runtimespec.Spec {
@@ -523,7 +714,14 @@ func patchSpec(s runtimespec.Spec, info runtimeFlags, imageConfig imagespec.Imag
 	if len(args) == 0 {
 		args = imageConfig.Config.Cmd
 	}
-	s.Process.Args = append(entrypoint, args...)
+	processArgs := make([]string, len(entrypoint)+len(args))
+	for i, value := range entrypoint {
+		processArgs[i] = value
+	}
+	for i, value := range args {
+		processArgs[len(entrypoint)+i] = value
+	}
+	s.Process.Args = processArgs
 	return s
 }
 

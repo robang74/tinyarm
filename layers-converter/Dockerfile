@@ -185,7 +185,7 @@ RUN apt-get update -y && apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64
 RUN git clone https://github.com/opencontainers/runc.git /go/src/github.com/opencontainers/runc && \
     cd /go/src/github.com/opencontainers/runc && \
     git checkout "${RUNC_VERSION}" && \
-    make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
+    make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc GO_BUILDMODE_STATIC= LDFLAGS_STATIC='-linkmode external -extldflags -static' EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
     mkdir -p /out/ && mv runc /out/runc
 
 FROM gcc-aarch64-linux-gnu-base AS vmtouch-aarch64-dev

@@ -7,6 +7,13 @@ IMAGE_DIR=${IMAGE_DIR:-"$TINYARM_DIR/zig-out/layers/aarch64"}
 PACK_DIR=${PACK_DIR:-"$IMAGE_DIR/pack"}
 TINYARM=${TINYARM:-"$TINYARM_DIR/zig-out/bin/tinyarm"}
 TIMEOUT=${TIMEOUT:-120s}
+WSPROXY_ENDPOINT=${WSPROXY_ENDPOINT:-localhost:8888}
+TINYARM_NET=${TINYARM_NET:-${TEMU_NET:-}}
+VM_MAC=${VM_MAC:-02:00:00:00:00:02}
+
+network_enabled() {
+  [ -n "$TINYARM_NET" ] && [ "$TINYARM_NET" != "none" ] && [ "$TINYARM_NET" != "off" ] && [ "$TINYARM_NET" != "disabled" ]
+}
 
 if [ "$#" -gt 0 ]; then
   GUEST_CMD=$*
@@ -46,15 +53,21 @@ BWRAP_ARGS=(
   --ro-bind /home /home
   --dir /pack
   --bind "$PACK_DIR" /pack
+  --dir /tinyarm
+  --dir /tinyarm/pack
+  --bind "$PACK_DIR" /tinyarm/pack
 )
 
 TINYARM_ARGS=(-no-stdin)
 if [ -n "${WORKSPACE_DIR:-}" ]; then
-  BWRAP_ARGS+=(--dir /workspace --bind "$WORKSPACE_DIR" /workspace)
+  BWRAP_ARGS+=(--dir /tinyarm/workspace --bind "$WORKSPACE_DIR" /tinyarm/workspace)
   TINYARM_ARGS+=(-mount workspace)
 fi
 if [ -n "${CONSOLE_INPUT:-}" ]; then
   TINYARM_ARGS+=(-console-input "$CONSOLE_INPUT")
+fi
+if network_enabled; then
+  TINYARM_ARGS+=(-net "$TINYARM_NET" -mac "$VM_MAC")
 fi
 TINYARM_ARGS+=(-entrypoint /bin/sh -- -c "$GUEST_CMD")
 
@@ -67,7 +80,7 @@ set +e
 {
   timeout "$TIMEOUT" bwrap \
     "${BWRAP_ARGS[@]}" \
-    --chdir "$IMAGE_DIR" \
+    --chdir /tinyarm \
     "$TINYARM" \
     "${TINYARM_ARGS[@]}" \
     </dev/null \

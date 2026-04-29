@@ -28,6 +28,7 @@ pub const DebugOptions = struct {
     profile: ?*profile.Counters = null,
     console_input: []const u8 = &.{},
     host_stdin: bool = true,
+    console_channel: usize = 0,
 };
 
 const BlockBackend = struct {
@@ -60,6 +61,7 @@ const ConsoleState = struct {
     scripted_pos: usize = 0,
     host_stdin: bool = true,
     host_stdin_eof: bool = false,
+    input_channel: usize = 0,
 };
 
 pub const Runtime = struct {
@@ -116,6 +118,7 @@ pub const Runtime = struct {
             .console = .{
                 .scripted_input = debug.console_input,
                 .host_stdin = debug.host_stdin,
+                .input_channel = debug.console_channel,
             },
             .profile = debug.profile,
         };
@@ -460,8 +463,9 @@ pub const Runtime = struct {
     fn serviceConsoleInput(self: *Runtime, mem: *memory.MachineMemory) !void {
         if (!self.console.init_start) return;
         const bus = mem.devices orelse return;
-        if (bus.virtio.len == 0 or bus.virtio[0].kind != .console) return;
-        const dev = &bus.virtio[0];
+        const channel = if (self.console.init_done) self.console.input_channel else 0;
+        const virtio_index = consoleVirtioIndexForChannel(bus, channel) orelse return;
+        const dev = &bus.virtio[virtio_index];
         const queue = &dev.queues[0];
         const desc_index = (try virtq.nextAvailable(mem, queue)) orelse return;
         const stats = try virtq.chainStats(mem, queue, desc_index);
@@ -521,9 +525,6 @@ pub const Runtime = struct {
                 error.EndOfStream => return 0,
                 else => return 0,
             };
-            for (dest[0..count]) |*byte| {
-                if (byte.* == '\r') byte.* = '\n';
-            }
             return count;
         }
 
@@ -554,9 +555,6 @@ pub const Runtime = struct {
             return 0;
         }
 
-        for (dest[0..count]) |*byte| {
-            if (byte.* == '\r') byte.* = '\n';
-        }
         return count;
     }
 
@@ -620,7 +618,7 @@ pub const Runtime = struct {
     pub fn acceptanceComplete(self: Runtime) bool {
         const output = self.guest_output.items;
         return std.mem.indexOf(u8, output, "TINYARM_AARCH64_BOOT_OK") != null and
-            std.mem.indexOf(u8, output, "\naarch64\n") != null and
+            containsLine(output, "aarch64") and
             containsAlpineVersion(output);
     }
 
@@ -682,6 +680,16 @@ fn consoleChannelFor(bus: *devices.DeviceBus, virtio_index: usize) usize {
     return channel;
 }
 
+fn consoleVirtioIndexForChannel(bus: *devices.DeviceBus, wanted_channel: usize) ?usize {
+    var channel: usize = 0;
+    for (bus.virtio, 0..) |dev, index| {
+        if (dev.kind != .console) continue;
+        if (channel == wanted_channel) return index;
+        channel += 1;
+    }
+    return null;
+}
+
 fn ninePIndexFor(bus: *devices.DeviceBus, virtio_index: usize) ?usize {
     if (virtio_index >= bus.virtio.len or bus.virtio[virtio_index].kind != .@"9p") return null;
     var index: usize = 0;
@@ -703,10 +711,11 @@ fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
 fn containsAlpineVersion(output: []const u8) bool {
     var lines = std.mem.splitScalar(u8, output, '\n');
     while (lines.next()) |line| {
-        if (line.len < 5 or !std.mem.startsWith(u8, line, "3.")) continue;
+        const trimmed = std.mem.trimEnd(u8, line, "\r");
+        if (trimmed.len < 5 or !std.mem.startsWith(u8, trimmed, "3.")) continue;
         var dots: usize = 0;
         var valid = true;
-        for (line) |c| {
+        for (trimmed) |c| {
             if (c == '.') {
                 dots += 1;
             } else if (c < '0' or c > '9') {
@@ -715,6 +724,14 @@ fn containsAlpineVersion(output: []const u8) bool {
             }
         }
         if (valid and dots >= 2) return true;
+    }
+    return false;
+}
+
+fn containsLine(output: []const u8, needle: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, output, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, std.mem.trimEnd(u8, line, "\r"), needle)) return true;
     }
     return false;
 }
@@ -866,4 +883,20 @@ test "console init marker filter spans writes" {
     defer if (second_payload.ptr != second.ptr) allocator.free(second_payload);
     try std.testing.expectEqualSlices(u8, "hello", second_payload);
     try std.testing.expect(runtime.initHandshakeStarted());
+}
+
+test "acceptance markers tolerate CRLF console output" {
+    const allocator = std.testing.allocator;
+    const blocks = try allocator.alloc(BlockBackend, 0);
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = blocks,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    try runtime.appendGuestOutput("TINYARM_AARCH64_BOOT_OK\r\naarch64\r\n3.23.4\r\n");
+
+    try std.testing.expect(runtime.acceptanceComplete());
 }

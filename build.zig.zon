@@ -2,6 +2,11 @@
     .name = .tinyarm,
     .version = "0.1.0",
     .minimum_zig_version = "0.16.0",
+    .dependencies = .{
+        .oma = .{
+            .path = "../oma",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",

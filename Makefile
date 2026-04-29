@@ -8,7 +8,7 @@ LAYERS_OUTPUT_DIR ?= $(CURDIR)/zig-out/layers
 MICROTERM_RISCV64_IMAGE ?= docker.direct/riscv64/alpine/microterm
 MICROTERM_AARCH64_IMAGE ?= docker.direct/aarch64/alpine/microterm
 
-.PHONY: all build tinyarm tools microterm-pack-riscv64 microterm-pack-aarch64 wasm wasm-serve test simd-bench guest-probes guest-benchmarks microterm-guest-probes acceptance acceptance-aarch64 acceptance-riscv64-baseline microterm-bench-tinyarm microterm-bench-riscv64-baseline microterm-compare fmt install clean
+.PHONY: all build tinyarm tools microterm-pack-riscv64 microterm-pack-aarch64 wasm wasm-serve test simd-bench guest-probes guest-benchmarks microterm-guest-probes acceptance acceptance-aarch64 acceptance-aarch64-userland-tools acceptance-aarch64-bun-host-binary acceptance-riscv64-baseline microterm-bench-tinyarm microterm-bench-riscv64-baseline microterm-compare fmt install clean
 
 all: build
 
@@ -49,6 +49,12 @@ acceptance:
 
 acceptance-aarch64:
 	$(ZIG) build acceptance-aarch64 -freference-trace
+
+acceptance-aarch64-userland-tools:
+	$(ZIG) build acceptance-aarch64-userland-tools -freference-trace
+
+acceptance-aarch64-bun-host-binary:
+	$(ZIG) build acceptance-aarch64-bun-host-binary -freference-trace
 
 acceptance-riscv64-baseline:
 	BASELINE_TINYEMU_DIR="$(BASELINE_TINYEMU_DIR)" $(ZIG) build acceptance-riscv64-baseline -freference-trace
