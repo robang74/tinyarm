@@ -132,7 +132,7 @@ fn runUdp(io: std.Io, args: []const []const u8) !void {
     var out_buf: [1024]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
     try out.interface.print(
-        "TEMU_NET_BENCH label={s} target={s} port={d} payload={d} duration_ns={d} drain_ms={d} sent_pkts={d} recv_pkts={d} sent_bytes={d} recv_bytes={d} tx_mbps_x100={d} rx_mbps_x100={d} tx_pps_x100={d} rx_pps_x100={d} send_eagain={d} recv_eagain={d}\n",
+        "TINYARM_NET_BENCH label={s} target={s} port={d} payload={d} duration_ns={d} drain_ms={d} sent_pkts={d} recv_pkts={d} sent_bytes={d} recv_bytes={d} tx_mbps_x100={d} rx_mbps_x100={d} tx_pps_x100={d} rx_pps_x100={d} send_eagain={d} recv_eagain={d}\n",
         .{
             label,
             target_text,
@@ -204,7 +204,7 @@ fn runTcpUpload(io: std.Io, args: []const []const u8) !void {
     var out_buf: [768]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
     try out.interface.print(
-        "TEMU_NET_TCP_BENCH label={s} kind=upload target={s} port={d} chunk={d} duration_ns={d} bytes={d} mbps_x100={d} calls={d} send_eagain={d}\n",
+        "TINYARM_NET_TCP_BENCH label={s} kind=upload target={s} port={d} chunk={d} duration_ns={d} bytes={d} mbps_x100={d} calls={d} send_eagain={d}\n",
         .{ label, target_text, port, chunk_len, duration_ns, sent_bytes, mbps_x100, send_calls, send_eagain },
     );
     try out.flush();
@@ -256,7 +256,7 @@ fn runTcpDownload(io: std.Io, args: []const []const u8) !void {
     var out_buf: [768]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buf);
     try out.interface.print(
-        "TEMU_NET_TCP_BENCH label={s} kind=download target={s} port={d} expected_bytes={d} duration_ns={d} bytes={d} mbps_x100={d} calls={d} recv_eagain={d}\n",
+        "TINYARM_NET_TCP_BENCH label={s} kind=download target={s} port={d} expected_bytes={d} duration_ns={d} bytes={d} mbps_x100={d} calls={d} recv_eagain={d}\n",
         .{ label, target_text, port, expected_bytes, duration_ns, recv_bytes, mbps_x100, recv_calls, recv_eagain },
     );
     try out.flush();

@@ -222,12 +222,7 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_bun_host_binary_step = b.step("acceptance-aarch64-bun-host-binary", "Run a host-mounted AArch64 Bun binary with tinyarm");
     acceptance_aarch64_bun_host_binary_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
 
-    const acceptance_riscv64_baseline = b.addSystemCommand(&.{ "bash", "acceptance/microterm-riscv64-baseline.sh" });
-    const acceptance_riscv64_baseline_step = b.step("acceptance-riscv64-baseline", "Boot the RISC-V microterm pack with the TinyEMU Zig baseline");
-    acceptance_riscv64_baseline_step.dependOn(&acceptance_riscv64_baseline.step);
-
-    const acceptance_step = b.step("acceptance", "Run RISC-V baseline and TinyARM AArch64 boot gates");
-    acceptance_step.dependOn(&acceptance_riscv64_baseline.step);
+    const acceptance_step = b.step("acceptance", "Run TinyARM AArch64 boot gates");
     acceptance_step.dependOn(&acceptance_aarch64.step);
     acceptance_step.dependOn(&acceptance_aarch64_userland_tools.step);
     acceptance_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
@@ -236,15 +231,6 @@ pub fn build(b: *std.Build) void {
     bench_tinyarm.step.dependOn(b.getInstallStep());
     const bench_tinyarm_step = b.step("microterm-bench-tinyarm", "Run the microterm Node benchmark with tinyarm");
     bench_tinyarm_step.dependOn(&bench_tinyarm.step);
-
-    const bench_baseline = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-riscv64-baseline.sh" });
-    const bench_baseline_step = b.step("microterm-bench-riscv64-baseline", "Run the microterm Node benchmark with the TinyEMU Zig RISC-V baseline");
-    bench_baseline_step.dependOn(&bench_baseline.step);
-
-    const bench_compare = b.addSystemCommand(&.{ "bash", "bench/microterm-compare.sh" });
-    bench_compare.step.dependOn(b.getInstallStep());
-    const bench_compare_step = b.step("microterm-compare", "Run cold/hot baseline and TinyARM microterm benchmarks");
-    bench_compare_step.dependOn(&bench_compare.step);
 
     const microterm_guest_probes = b.addSystemCommand(&.{ "bash", "guest-probes/microterm-probes-tinyarm.sh" });
     microterm_guest_probes.step.dependOn(b.getInstallStep());

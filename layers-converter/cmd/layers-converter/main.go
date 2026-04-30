@@ -35,7 +35,7 @@ type targetInfo struct {
 func main() {
 	app := cli.NewApp()
 	app.Name = "layers-converter"
-	app.Usage = "container image to TinyEMU/TinyARM pack converter"
+	app.Usage = "container image to TinyARM pack converter"
 	app.UsageText = fmt.Sprintf("%s [options] image-name [output-dir]", app.Name)
 	app.ArgsUsage = "image-name [output-dir]"
 	app.Flags = []cli.Flag{
@@ -54,7 +54,7 @@ func main() {
 		},
 		cli.StringFlag{
 			Name:  "target-arch",
-			Usage: "Target architecture (riscv64 or aarch64).",
+			Usage: "Target architecture (aarch64 or arm64).",
 			Value: defaultTargetArch,
 		},
 		cli.StringSliceFlag{
@@ -251,12 +251,12 @@ func prepareSourceImg(builderPath, imgName, tmpdir string, target targetInfo) er
 
 func parseTarget(input string) (targetInfo, error) {
 	switch input {
-	case "", "riscv64":
-		return newTarget("riscv64", "riscv64"), nil
 	case "aarch64", "arm64":
 		return newTarget("aarch64", "arm64"), nil
+	case "":
+		return newTarget(defaultTargetArch, "arm64"), nil
 	default:
-		return targetInfo{}, fmt.Errorf("unsupported target architecture %q (expected riscv64 or aarch64)", input)
+		return targetInfo{}, fmt.Errorf("unsupported target architecture %q (expected aarch64 or arm64)", input)
 	}
 }
 

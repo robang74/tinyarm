@@ -1,13 +1,8 @@
 # TinyARM
 
-TinyARM is a lightweight AArch64 emulator in Zig, seeded from the shared
-TinyEMU Zig loader, virtio, 9p, networking, image-converter, and benchmark
-plumbing.
-
-The ARM CPU is intentionally separate from the RISC-V CPU in
-`/home/xlab/dev/layers/tinyemu-zig`. The baseline RISC-V emulator is used only
-by acceptance and benchmark scripts so boot and Node benchmark timings can be
-compared against the new AArch64 path.
+TinyARM is a lightweight AArch64 emulator in Zig with virtio, 9p, networking,
+image-converter, benchmark, and browser demo tooling for the current AArch64
+path.
 
 ## Build
 
@@ -23,19 +18,15 @@ This writes:
 
 ## Image Packs
 
-The Docker image converter is copied from TinyEMU Zig and supports both packs:
+Build the AArch64 microterm image pack:
 
 ```sh
-make microterm-pack-riscv64
 make microterm-pack-aarch64
 ```
 
-Defaults:
+The default source image is `docker.direct/aarch64/alpine/microterm`.
 
-- RISC-V baseline image: `docker.direct/riscv64/alpine/microterm`
-- AArch64 TinyARM image: `docker.direct/aarch64/alpine/microterm`
-
-The AArch64 pack now includes a TinyARM config at `pack/config`:
+The pack includes a TinyARM config at `pack/config`:
 
 ```text
 machine: "aarch64"
@@ -43,13 +34,36 @@ kernel: "/pack/bzImage"
 drive0: { file: "/pack/rootfs.bin" }
 ```
 
-## Acceptance Gates
+## WASI Web Demo
 
-RISC-V baseline through the existing TinyEMU Zig emulator:
+Build a deployable browser bundle:
 
 ```sh
-make acceptance-riscv64-baseline
+make web
 ```
+
+This rebuilds:
+
+- `zig-out/layers/aarch64/pack` from `docker.direct/aarch64/alpine/microterm`
+- `zig-out/web/tinyarm.wasm` from this repo
+
+It also copies the pack into `zig-out/web/pack` with a static manifest, so
+`zig-out/web` can be served as a standalone demo directory. Start the localhost
+server with COOP/COEP headers for live terminal input:
+
+```sh
+make web-serve
+```
+
+Then open `http://127.0.0.1:8000/`. `make wasm-serve` is an alias for the full
+web demo serve path. Use `HOST=0.0.0.0 PORT=8080 make web-serve` to bind a
+different address, or override `MICROTERM_AARCH64_IMAGE` for an alternate
+image. `DOCKER_BUILDX_NETWORK` defaults to `host` and can be overridden if your
+Docker setup needs a different Buildx network mode.
+
+This demo intentionally does not enable wsproxy or guest networking.
+
+## Acceptance Gates
 
 AArch64 through TinyARM:
 
@@ -74,25 +88,18 @@ It is also part of the aggregate `make acceptance` target:
 make acceptance-aarch64-bun-host-binary
 ```
 
-Cold/hot Node benchmark comparison:
+Node benchmark:
 
 ```sh
-make microterm-compare
-```
-
-Override the baseline emulator location with:
-
-```sh
-BASELINE_TINYEMU_DIR=/path/to/tinyemu-zig make acceptance-riscv64-baseline
+make microterm-bench-tinyarm
 ```
 
 ## Current CPU Status
 
-`src/temu/aarch64_cpu.zig` has the same run/hook API shape as the TinyEMU Zig
-CPU and implements the initial A64 decoder for integer immediates/register ops,
-branches, bitfield/extract aliases, conditional select/compare, indexed and
-exclusive load/store forms, selected EL1 system registers, ERET, permissive
-stage-1 4 KiB translation, and PSCI HVC calls.
+`src/temu/aarch64_cpu.zig` implements the initial A64 decoder for integer
+immediates/register ops, branches, bitfield/extract aliases, conditional
+select/compare, indexed and exclusive load/store forms, selected EL1 system
+registers, ERET, permissive stage-1 4 KiB translation, and PSCI HVC calls.
 
 The full Linux boot path is not complete yet. The next blockers are fuller
 exception delivery, architectural timer behavior, GIC-compatible interrupts,

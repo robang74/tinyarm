@@ -4,7 +4,7 @@ import functools
 import http.server
 import json
 import mimetypes
-import os
+import urllib.parse
 from pathlib import Path
 
 
@@ -27,19 +27,31 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return self.handle_request()
 
     def handle_request(self):
-        if self.path == "/pack/manifest.json":
-            return self.send_manifest(self.pack_dir)
-        if self.path.startswith("/pack/"):
-            return self.send_external_file(self.pack_dir, "/pack/")
+        pack_rel = self.pack_route()
+        if pack_rel is not None:
+            if pack_rel == "manifest.json":
+                return self.send_manifest()
+            return self.send_external_file(pack_rel)
+        if self.command == "HEAD":
+            return super().do_HEAD()
         return super().do_GET()
 
-    def send_manifest(self, root: Path | None):
+    def pack_route(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/pack/manifest.json":
+            return "manifest.json"
+        if path.startswith("/pack/"):
+            return path.removeprefix("/pack/")
+        return None
+
+    def send_manifest(self):
+        root = self.pack_dir
         if root is None:
             self.send_error(404, "directory not configured")
             return
         files = []
         for path in sorted(root.rglob("*")):
-            if path.is_file():
+            if path.is_file() and path.name != "manifest.json":
                 files.append(path.relative_to(root).as_posix())
         body = json.dumps({"files": files}, separators=(",", ":")).encode("utf-8")
         self.send_response(200)
@@ -49,11 +61,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def send_external_file(self, root: Path | None, prefix: str):
+    def send_external_file(self, rel: str):
+        root = self.pack_dir
         if root is None:
             self.send_error(404, "directory not configured")
             return
-        rel = self.path.removeprefix(prefix).split("?", 1)[0]
+        rel = urllib.parse.unquote(rel.split("?", 1)[0])
         rel_path = Path(*[part for part in rel.split("/") if part and part != "."])
         full_path = (root / rel_path).resolve()
         try:
@@ -87,10 +100,9 @@ def main():
     args = parser.parse_args()
 
     handler = functools.partial(Handler, directory=str(ROOT))
-    if args.pack:
-        Handler.pack_dir = args.pack.resolve()
-        if not Handler.pack_dir.is_dir():
-            raise SystemExit(f"pack directory not found: {Handler.pack_dir}")
+    Handler.pack_dir = args.pack.resolve() if args.pack else None
+    if Handler.pack_dir and not Handler.pack_dir.is_dir():
+        raise SystemExit(f"pack directory not found: {Handler.pack_dir}")
 
     httpd = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     print(f"http://{args.host}:{args.port}/")

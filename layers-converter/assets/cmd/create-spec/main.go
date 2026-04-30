@@ -289,7 +289,7 @@ func createSpec(r io.Reader, rootfs string, debug bool, debugInit bool, imageCon
 	}
 	var binfmtArch string
 	if !noBinfmt {
-		if arch := config.Architecture; arch != "riscv64" && arch != "amd64" && arch != "arm64" {
+		if arch := config.Architecture; arch != "amd64" && arch != "arm64" {
 			binfmtArch = arch
 		}
 	}

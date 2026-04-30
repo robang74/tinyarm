@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>TinyARM WASI</title>
+    <title>TinyARM Web Demo</title>
     <link rel="stylesheet" href="vendor/xterm/xterm.css" />
     <style>
       :root {
@@ -80,60 +80,6 @@
         justify-content: flex-end;
         gap: 10px;
         flex-wrap: wrap;
-      }
-
-      .engine-toggle {
-        height: 34px;
-        display: inline-grid;
-        grid-template-columns: repeat(2, minmax(58px, 1fr));
-        border: 1px solid var(--line);
-        border-radius: 6px;
-        background: var(--panel-2);
-        overflow: hidden;
-      }
-
-      .engine-toggle label {
-        position: relative;
-        display: grid;
-        place-items: stretch;
-        color: var(--muted);
-        font-size: 12px;
-        cursor: pointer;
-      }
-
-      .engine-toggle input {
-        position: absolute;
-        opacity: 0;
-        pointer-events: none;
-      }
-
-      .engine-toggle span {
-        min-width: 0;
-        height: 100%;
-        display: grid;
-        place-items: center;
-        border-left: 1px solid var(--line);
-        padding: 0 10px;
-        white-space: nowrap;
-      }
-
-      .engine-toggle label:first-child span {
-        border-left: 0;
-      }
-
-      .engine-toggle input:checked + span {
-        background: #263425;
-        color: var(--text);
-      }
-
-      .engine-toggle input:focus-visible + span {
-        outline: 2px solid var(--accent);
-        outline-offset: -2px;
-      }
-
-      .engine-toggle input:disabled + span {
-        cursor: not-allowed;
-        opacity: 0.55;
       }
 
       .controls {
@@ -304,7 +250,7 @@
     <main>
       <header>
         <div>
-          <h1>TinyARM WASI</h1>
+          <h1>TinyARM Web Demo</h1>
           <div class="build" id="isolation">checking localhost runtime</div>
         </div>
         <div class="header-actions">
@@ -352,12 +298,11 @@
       const stdoutDecoder = new TextDecoder();
       const stderrDecoder = new TextDecoder();
 
-      const engines = {
-        zig: {
-          label: 'TinyARM',
-          programName: 'tinyarm',
-          wasmUrl: 'tinyarm.wasm',
-        },
+      const engine = {
+        label: 'AArch64 / TinyARM',
+        programName: 'tinyarm',
+        wasmUrl: 'tinyarm.wasm',
+        packBaseUrl: 'pack',
       };
 
       const els = {
@@ -365,7 +310,6 @@
         boot: document.getElementById('boot'),
         configPath: document.getElementById('configPath'),
         directoryInput: document.getElementById('directoryInput'),
-        engineInputs: Array.from(document.querySelectorAll('input[name="engine"]')),
         hostedPack: document.getElementById('hostedPack'),
         isolation: document.getElementById('isolation'),
         log: document.getElementById('log'),
@@ -376,7 +320,6 @@
       };
 
       const state = {
-        engine: 'zig',
         packSource: null,
         worker: null,
         stdinBuffer: null,
@@ -394,38 +337,27 @@
       els.hostedPack.addEventListener('click', useHostedPack);
       els.pickPack.addEventListener('click', pickPack);
       els.directoryInput.addEventListener('change', useInputFiles);
-      for (const input of els.engineInputs) {
-        input.addEventListener('change', chooseEngine);
-      }
       els.boot.addEventListener('click', boot);
       els.stop.addEventListener('click', stop);
 
-      function chooseEngine(event) {
-        if (state.worker) return;
-        const engine = event.target.value;
-        if (!engines[engine]) return;
-        state.engine = engine;
-        if (state.packSource) {
-          setStatus(`Pack ready for ${engines[engine].label}.`);
-        }
-      }
-
-      function currentEngine() {
-        return engines[state.engine] || engines.zig;
-      }
-
       async function useHostedPack() {
+        state.packSource = null;
+        els.boot.disabled = true;
         try {
-          setStatus('Reading hosted pack manifest...');
-          const response = await fetch('pack/manifest.json', {cache: 'no-store'});
+          setStatus(`Reading hosted ${engine.label} pack manifest...`);
+          const response = await fetch(`${engine.packBaseUrl}/manifest.json`, {cache: 'no-store'});
           if (!response.ok) throw new Error(`manifest returned ${response.status}`);
           const manifest = await response.json();
           if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
             throw new Error('manifest has no files');
           }
-          state.packSource = {type: 'hosted', files: manifest.files};
+          state.packSource = {
+            type: 'hosted',
+            baseUrl: engine.packBaseUrl,
+            files: manifest.files,
+          };
           els.boot.disabled = false;
-          setStatus(`Hosted pack ready: ${manifest.files.length} files.`);
+          setStatus(`Hosted ${engine.label} pack ready: ${manifest.files.length} files.`);
         } catch (error) {
           setStatus(`Hosted pack unavailable: ${error.message}`, 'bad');
         }
@@ -437,7 +369,7 @@
             const handle = await window.showDirectoryPicker({mode: 'read'});
             state.packSource = {type: 'handle', handle};
             els.boot.disabled = false;
-            setStatus(`Pack selected: ${handle.name}.`);
+            setStatus(`${engine.label} pack selected: ${handle.name}.`);
             return;
           } catch (error) {
             if (error && error.name === 'AbortError') return;
@@ -452,24 +384,22 @@
         if (files.length === 0) return;
         state.packSource = {type: 'files', files};
         els.boot.disabled = false;
-        setStatus(`Pack selected: ${files.length} files.`);
+        setStatus(`${engine.label} pack selected: ${files.length} files.`);
       }
 
       async function boot() {
         if (!state.packSource || state.worker) return;
-        const engine = currentEngine();
         clearOutput();
         setStatus(`Preparing pack for ${engine.label}...`);
         els.boot.disabled = true;
         els.stop.disabled = false;
-        setEngineControlsDisabled(true);
 
         try {
           const packFiles = await readPackFiles(state.packSource);
           const args = buildArgs();
           const stdinBuffer = makeStdinBuffer();
           const transfer = packFiles.map(file => file.buffer);
-          state.worker = new Worker('temu-worker.js');
+          state.worker = new Worker('tinyarm-worker.js');
           state.worker.onmessage = handleWorkerMessage;
           state.worker.onerror = error => {
             appendLog(`${error.message}\n`, 'bad');
@@ -505,13 +435,6 @@
         state.muxBuffer = '';
         els.stop.disabled = true;
         els.boot.disabled = !state.packSource;
-        setEngineControlsDisabled(false);
-      }
-
-      function setEngineControlsDisabled(disabled) {
-        for (const input of els.engineInputs) {
-          input.disabled = disabled;
-        }
       }
 
       async function readPackFiles(source) {
@@ -520,7 +443,7 @@
           for (let i = 0; i < source.files.length; i += 1) {
             const path = source.files[i];
             setStatus(`Fetching pack file ${i + 1}/${source.files.length}: ${path}`);
-            const response = await fetch(`pack/${path}`, {cache: 'no-store'});
+            const response = await fetch(`${source.baseUrl}/${path}`, {cache: 'no-store'});
             if (!response.ok) throw new Error(`failed to fetch ${path}: ${response.status}`);
             out.push({path, buffer: await response.arrayBuffer()});
           }

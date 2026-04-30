@@ -15,6 +15,11 @@ ASSETS_DIR="${ASSETS_DIR:-${SCRIPT_DIR}/assets}"
 INIT_CACHEBUST="${INIT_CACHEBUST:-$(date +%s)}"
 NO_VMTOUCH="${NO_VMTOUCH:-true}"
 NO_BINFMT="${NO_BINFMT:-true}"
+DOCKER_BUILDX_NETWORK="${DOCKER_BUILDX_NETWORK:-}"
+CONVERTER_EXTRA_FLAGS=()
+if [ -n "${DOCKER_BUILDX_NETWORK}" ]; then
+    CONVERTER_EXTRA_FLAGS+=(--extra-flag "--network=${DOCKER_BUILDX_NETWORK}")
+fi
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
@@ -34,5 +39,6 @@ export DOCKER_AUTH_CONFIG='{}'
         --build-arg "ROOTFS_CACHEBUST=${INIT_CACHEBUST}" \
         --build-arg "NO_VMTOUCH=${NO_VMTOUCH}" \
         --build-arg "NO_BINFMT=${NO_BINFMT}" \
+        "${CONVERTER_EXTRA_FLAGS[@]}" \
         "${IMAGE}" "${OUTPUT_DIR}"
 )

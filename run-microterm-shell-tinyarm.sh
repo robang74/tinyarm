@@ -16,12 +16,11 @@ Environment:
   TINYARM         tinyarm binary path
   WORKSPACE_DIR   host workspace directory
   TINYARM_NET     network mode (default: wsproxy=$WSPROXY_ENDPOINT; set to none to disable)
-  TEMU_NET        alias for TINYARM_NET when TINYARM_NET is unset
   VM_MAC          guest MAC address (default: 02:00:00:00:00:02)
   WSPROXY_ENDPOINT
                   wsproxy host:port (default: localhost:8888)
   TIMEOUT         optional timeout(1) duration, e.g. 5m
-  GUEST_CMD       optional debug override; runs /bin/sh -c "$GUEST_CMD" instead of image init
+  GUEST_CMD       optional command override; runs /bin/sh -c "$GUEST_CMD" instead of image init
 EOF
 }
 
@@ -31,7 +30,7 @@ IMAGE_DIR=${IMAGE_DIR:-"$TINYARM_DIR/zig-out/layers/aarch64"}
 PACK_DIR=${PACK_DIR:-"$IMAGE_DIR/pack"}
 TINYARM=${TINYARM:-"$TINYARM_DIR/zig-out/bin/tinyarm"}
 WSPROXY_ENDPOINT=${WSPROXY_ENDPOINT:-localhost:8888}
-TINYARM_NET=${TINYARM_NET:-${TEMU_NET:-"wsproxy=$WSPROXY_ENDPOINT"}}
+TINYARM_NET=${TINYARM_NET:-"wsproxy=$WSPROXY_ENDPOINT"}
 VM_MAC=${VM_MAC:-02:00:00:00:00:02}
 if [ -z "${INPUT_CHANNEL+x}" ]; then
   if [ -n "${GUEST_CMD:-}" ]; then

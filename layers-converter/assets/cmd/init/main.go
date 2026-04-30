@@ -25,7 +25,7 @@ const (
 	// initConfigPath is path to the config file used by this init process.
 	initConfigPath = "/oci/initconfig.json"
 
-	// TinyEMU/TinyARM expose host filesystems to the guest using these 9p tags.
+	// TinyARM exposes host filesystems to the guest using these 9p tags.
 	rootFSTag      = "wasi0"
 	packFSTag      = "wasi1"
 	workspaceFSTag = "wasi2"
