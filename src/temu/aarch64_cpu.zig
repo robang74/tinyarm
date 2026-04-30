@@ -26,7 +26,7 @@ const min_page_mask: u64 = min_page_size - 1;
 const page_shift: u6 = 12;
 const tlb_size = 256;
 const tlb_invalid_tag = std.math.maxInt(u64);
-const page_cache_size = 256;
+const page_cache_size = 1024;
 const esr_ec_unknown: u64 = 0x00;
 const esr_ec_fp_asimd: u64 = 0x07;
 const esr_ec_svc64: u64 = 0x15;
@@ -116,8 +116,8 @@ const TlbEntry = struct {
 const PageCacheEntry = struct {
     tag: u64 = tlb_invalid_tag,
     paddr_base: u64 = 0,
-    page_ptr: ?[*]u8 = null,
-    el: u2 = 0,
+    page_ptr: [*]u8 = undefined,
+    epoch: u64 = 0,
 };
 
 pub const Cpu = struct {
@@ -228,8 +228,8 @@ pub const Cpu = struct {
     tlb_execute: [tlb_size]TlbEntry = [_]TlbEntry{.{}} ** tlb_size,
     code_cache_vtag: u64 = tlb_invalid_tag,
     code_cache_paddr_base: u64 = 0,
-    code_cache_page_ptr: ?[*]u8 = null,
-    code_cache_el: u2 = 0,
+    code_cache_page_ptr: [*]u8 = undefined,
+    cache_epoch: u64 = 1,
     code_cache: [page_cache_size]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_cache_size,
     read_cache: [page_cache_size]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_cache_size,
     write_cache: [page_cache_size]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_cache_size,
@@ -410,10 +410,13 @@ pub const Cpu = struct {
 
     inline fn execute(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         if (insn == 0xd503_201f or insn == 0xd503_203f or insn == 0xd503_209f) return;
-        if ((insn & 0x0a00_0000) == 0x0800_0000) {
-            if (try self.tryExecuteScalarLoadStore(mem, insn, pc_before)) return;
+        const major: u4 = @intCast((insn >> 25) & 0xf);
+        switch (major) {
+            0x4, 0xc => if (try self.tryExecuteScalarLoadStore(mem, insn, pc_before)) return,
+            0x5, 0x8, 0x9, 0xd => if (try self.tryExecuteScalarDataProcessing(insn, pc_before)) return,
+            0xa, 0xb => if (try self.tryExecuteBranchSystem(mem, insn, pc_before)) return,
+            else => {},
         }
-        if (try self.tryExecuteScalarDataProcessing(insn, pc_before)) return;
         if (self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
             self.wfi_wait = true;
@@ -452,10 +455,10 @@ pub const Cpu = struct {
             self.pc = self.elr_el1;
             self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
             self.daif = self.spsr_el1 & 0x3c0;
-            self.current_el = switch (self.spsr_el1 & 0xf) {
+            self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
                 0 => 0,
                 else => 1,
-            };
+            });
             if (self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
                 self.debug_trace_pending_execve -= 1;
                 if (self.debugUserEntryLooksPlausible(mem)) {
@@ -1171,100 +1174,282 @@ pub const Cpu = struct {
         return error.UnsupportedInstruction;
     }
 
-    inline fn tryExecuteScalarDataProcessing(self: *Cpu, insn: u32, pc_before: u64) !bool {
-        if ((insn & 0x1f00_0000) == 0x1000_0000) {
-            const rd: u5 = @intCast(insn & 0x1f);
-            const immlo = (insn >> 29) & 0x3;
-            const immhi = (insn >> 5) & 0x7_ffff;
-            const imm = (immhi << 2) | immlo;
-            if ((insn & 0x8000_0000) != 0) {
-                self.writeReg(rd, 64, (pc_before & ~@as(u64, 0xfff)) +% (signExtend(imm, 21) << 12));
-            } else {
-                self.writeReg(rd, 64, pc_before +% signExtend(imm, 21));
+    inline fn tryExecuteBranchSystem(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !bool {
+        const top: u8 = @intCast(insn >> 24);
+        switch (top) {
+            0xd6 => {
+                if ((insn & 0xffff_fc1f) == 0xd65f_0000) {
+                    self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+                    return true;
+                }
+                if ((insn & 0xffff_fc1f) == 0xd61f_0000) {
+                    self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+                    return true;
+                }
+                if ((insn & 0xffff_fc1f) == 0xd63f_0000) {
+                    const target = self.readReg(@intCast((insn >> 5) & 0x1f), 64);
+                    self.writeReg(30, 64, self.pc);
+                    self.branchTo(pc_before, insn, target);
+                    return true;
+                }
+                if (insn == 0xd69f_03e0) {
+                    self.pc = self.elr_el1;
+                    self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
+                    self.daif = self.spsr_el1 & 0x3c0;
+                    self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
+                        0 => 0,
+                        else => 1,
+                    });
+                    if (self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
+                        self.debug_trace_pending_execve -= 1;
+                        if (self.debugUserEntryLooksPlausible(mem)) {
+                            self.debug_trace_pending_execve = 0;
+                            self.debugTraceUserEntry(mem);
+                        }
+                    }
+                    if (self.current_el == 0 and self.debug_trace_pending_syscall) {
+                        self.debugTraceSyscallReturn();
+                    }
+                    return true;
+                }
+                return false;
+            },
+            0xd5 => {
+                if (insn == 0xd503_205f or insn == 0xd503_207f) {
+                    self.wfi_wait = true;
+                    return true;
+                }
+                if ((insn & 0xffff_f0ff) == 0xd503_305f) {
+                    self.clearExclusive();
+                    return true;
+                }
+                if (isBarrier(insn)) return true;
+                if ((insn & 0xfff0_0000) == 0xd530_0000) {
+                    const rt: u5 = @intCast(insn & 0x1f);
+                    const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
+                    self.debug_sysreg = sysreg;
+                    self.writeReg(rt, 64, self.readSysReg(sysreg));
+                    return true;
+                }
+                if ((insn & 0xfff0_0000) == 0xd510_0000) {
+                    const rt: u5 = @intCast(insn & 0x1f);
+                    const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
+                    self.debug_sysreg = sysreg;
+                    self.writeSysReg(sysreg, self.readReg(rt, 64));
+                    return true;
+                }
+                if ((insn & 0xff00_0000) == 0xd500_0000) {
+                    try self.execSystemInstruction(mem, insn);
+                    return true;
+                }
+                return false;
+            },
+            0xd4 => {
+                if ((insn & 0xffe0_001f) == 0xd400_0002 or (insn & 0xffe0_001f) == 0xd400_0003) {
+                    try self.handlePsciCall();
+                    return true;
+                }
+                if ((insn & 0xffe0_001f) == 0xd400_0001) return error.SupervisorCall;
+                if ((insn & 0xffe0_001f) == 0xd420_0000) return error.Breakpoint;
+                return false;
+            },
+            else => {},
+        }
+        if ((insn & 0x7c00_0000) == 0x1400_0000) {
+            const imm = signExtend(@as(u64, insn & 0x03ff_ffff) << 2, 28);
+            if ((insn & 0x8000_0000) != 0) self.writeReg(30, 64, self.pc);
+            self.branchTo(pc_before, insn, pc_before +% imm);
+            return true;
+        }
+        if ((insn & 0xff00_0010) == 0x5400_0000) {
+            const imm = signExtend(@as(u64, (insn >> 5) & 0x7_ffff) << 2, 21);
+            const cond: u4 = @intCast(insn & 0xf);
+            if (self.conditionHolds(cond)) self.branchTo(pc_before, insn, pc_before +% imm);
+            return true;
+        }
+        if ((insn & 0x7e00_0000) == 0x3400_0000) {
+            const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
+            const rt: u5 = @intCast(insn & 0x1f);
+            const imm = signExtend(@as(u64, (insn >> 5) & 0x7_ffff) << 2, 21);
+            const is_nonzero = (insn & 0x0100_0000) != 0;
+            const value = self.readReg(rt, width);
+            if ((value != 0) == is_nonzero) self.branchTo(pc_before, insn, pc_before +% imm);
+            return true;
+        }
+        if ((insn & 0x7e00_0000) == 0x3600_0000) {
+            const rt: u5 = @intCast(insn & 0x1f);
+            const bit_index: u6 = @intCast(((insn >> 19) & 0x1f) | ((insn >> 26) & 0x20));
+            const imm = signExtend(@as(u64, (insn >> 5) & 0x3fff) << 2, 16);
+            const is_nonzero = (insn & 0x0100_0000) != 0;
+            const bit_set = ((self.readReg(rt, 64) >> bit_index) & 1) != 0;
+            if (bit_set == is_nonzero) self.branchTo(pc_before, insn, pc_before +% imm);
+            return true;
+        }
+        if ((insn & 0xffff_fc1f) == 0xd65f_0000) {
+            self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+            return true;
+        }
+        if ((insn & 0xffff_fc1f) == 0xd61f_0000) {
+            self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+            return true;
+        }
+        if ((insn & 0xffff_fc1f) == 0xd63f_0000) {
+            const target = self.readReg(@intCast((insn >> 5) & 0x1f), 64);
+            self.writeReg(30, 64, self.pc);
+            self.branchTo(pc_before, insn, target);
+            return true;
+        }
+        if (insn == 0xd69f_03e0) {
+            self.pc = self.elr_el1;
+            self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
+            self.daif = self.spsr_el1 & 0x3c0;
+            self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
+                0 => 0,
+                else => 1,
+            });
+            if (self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
+                self.debug_trace_pending_execve -= 1;
+                if (self.debugUserEntryLooksPlausible(mem)) {
+                    self.debug_trace_pending_execve = 0;
+                    self.debugTraceUserEntry(mem);
+                }
+            }
+            if (self.current_el == 0 and self.debug_trace_pending_syscall) {
+                self.debugTraceSyscallReturn();
             }
             return true;
         }
-        if ((insn & 0x1f80_0000) == 0x1280_0000) {
-            try self.execMoveWide(insn);
+        if (insn == 0xd503_205f or insn == 0xd503_207f) {
+            self.wfi_wait = true;
             return true;
         }
-        if ((insn & 0x1f00_0000) == 0x1100_0000) {
-            try self.execAddSubImmediate(insn);
+        if ((insn & 0xffff_f0ff) == 0xd503_305f) {
+            self.clearExclusive();
             return true;
         }
-        if ((insn & 0x1f80_0000) == 0x1200_0000) {
-            try self.execLogicalImmediate(insn);
+        if (isBarrier(insn)) return true;
+        if ((insn & 0xffe0_001f) == 0xd400_0002 or (insn & 0xffe0_001f) == 0xd400_0003) {
+            try self.handlePsciCall();
             return true;
         }
-        if ((insn & 0x1f80_0000) == 0x1300_0000) {
-            try self.execBitfieldImmediate(insn);
+        if ((insn & 0xffe0_001f) == 0xd400_0001) return error.SupervisorCall;
+        if ((insn & 0xffe0_001f) == 0xd420_0000) return error.Breakpoint;
+        if ((insn & 0xfff0_0000) == 0xd530_0000) {
+            const rt: u5 = @intCast(insn & 0x1f);
+            const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
+            self.debug_sysreg = sysreg;
+            self.writeReg(rt, 64, self.readSysReg(sysreg));
             return true;
         }
-        if ((insn & 0x1fa0_0000) == 0x1380_0000) {
-            try self.execExtractRegister(insn);
+        if ((insn & 0xfff0_0000) == 0xd510_0000) {
+            const rt: u5 = @intCast(insn & 0x1f);
+            const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
+            self.debug_sysreg = sysreg;
+            self.writeSysReg(sysreg, self.readReg(rt, 64));
             return true;
         }
-        if ((insn & 0x1f00_0000) == 0x0a00_0000) {
-            try self.execLogicalShiftedRegister(insn);
-            return true;
-        }
-        if ((insn & 0x1f20_0000) == 0x0b20_0000) {
-            try self.execAddSubExtendedRegister(insn);
-            return true;
-        }
-        if ((insn & 0x1f00_0000) == 0x0b00_0000) {
-            try self.execAddSubShiftedRegister(insn);
-            return true;
-        }
-        if ((insn & 0x1e00_0000) == 0x1a00_0000) {
-            try self.execDataProcessingRegister(insn);
+        if ((insn & 0xff00_0000) == 0xd500_0000) {
+            try self.execSystemInstruction(mem, insn);
             return true;
         }
         return false;
     }
 
+    inline fn tryExecuteScalarDataProcessing(self: *Cpu, insn: u32, pc_before: u64) !bool {
+        const group: u5 = @intCast((insn >> 24) & 0x1f);
+        switch (group) {
+            0x10 => {
+                const rd: u5 = @intCast(insn & 0x1f);
+                const immlo = (insn >> 29) & 0x3;
+                const immhi = (insn >> 5) & 0x7_ffff;
+                const imm = (immhi << 2) | immlo;
+                if ((insn & 0x8000_0000) != 0) {
+                    self.writeReg(rd, 64, (pc_before & ~@as(u64, 0xfff)) +% (signExtend(imm, 21) << 12));
+                } else {
+                    self.writeReg(rd, 64, pc_before +% signExtend(imm, 21));
+                }
+                return true;
+            },
+            0x11 => {
+                try self.execAddSubImmediate(insn);
+                return true;
+            },
+            0x12 => {
+                if ((insn & 0x0080_0000) != 0) {
+                    try self.execMoveWide(insn);
+                } else {
+                    try self.execLogicalImmediate(insn);
+                }
+                return true;
+            },
+            0x13 => {
+                if ((insn & 0x0080_0000) != 0) {
+                    try self.execExtractRegister(insn);
+                } else {
+                    try self.execBitfieldImmediate(insn);
+                }
+                return true;
+            },
+            0x0a => {
+                try self.execLogicalShiftedRegister(insn);
+                return true;
+            },
+            0x0b => {
+                if ((insn & 0x0020_0000) != 0) {
+                    try self.execAddSubExtendedRegister(insn);
+                } else {
+                    try self.execAddSubShiftedRegister(insn);
+                }
+                return true;
+            },
+            0x1a, 0x1b => {
+                try self.execDataProcessingRegister(insn);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
     inline fn tryExecuteScalarLoadStore(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !bool {
-        if ((insn & 0x3f00_0000) == 0x0800_0000) {
-            try self.execLoadStoreExclusive(mem, insn);
-            return true;
+        if ((insn & 0x0400_0000) != 0) return false;
+        const group: u6 = @intCast((insn >> 24) & 0x3f);
+        switch (group) {
+            0x39 => {
+                try self.execLoadStoreUnsigned(mem, insn);
+                return true;
+            },
+            0x38 => {
+                if ((insn & 0x0020_0000) == 0) {
+                    try self.execLoadStoreIndexed(mem, insn);
+                    return true;
+                }
+                switch ((insn >> 10) & 0x3) {
+                    0 => {
+                        try self.execAtomicMemory(mem, insn);
+                        return true;
+                    },
+                    2 => {
+                        try self.execLoadStoreRegisterOffset(mem, insn);
+                        return true;
+                    },
+                    else => return false,
+                }
+            },
+            0x28, 0x29 => {
+                try self.execLoadStorePair(mem, insn);
+                return true;
+            },
+            0x18, 0x19 => {
+                if ((insn & 0x3b00_0000) != 0x1800_0000) return false;
+                try self.execLoadLiteral(mem, insn, pc_before);
+                return true;
+            },
+            0x08 => {
+                try self.execLoadStoreExclusive(mem, insn);
+                return true;
+            },
+            else => return false,
         }
-        if ((insn & 0x3b20_0c00) == 0x3820_0000) {
-            try self.execAtomicMemory(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3b00_0000) == 0x1800_0000 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadLiteral(mem, insn, pc_before);
-            return true;
-        }
-        if ((insn & 0x3b00_0000) == 0x3900_0000 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStoreUnsigned(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3b20_0c00) == 0x3800_0000 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStoreIndexed(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3b20_0c00) == 0x3800_0400 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStoreIndexed(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3b20_0c00) == 0x3800_0c00 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStoreIndexed(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3b20_0c00) == 0x3800_0800 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStoreIndexed(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3b20_0c00) == 0x3820_0800 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStoreRegisterOffset(mem, insn);
-            return true;
-        }
-        if ((insn & 0x3a00_0000) == 0x2800_0000 and (insn & 0x0400_0000) == 0) {
-            try self.execLoadStorePair(mem, insn);
-            return true;
-        }
-        return false;
     }
 
     inline fn tryExecuteLoadStore(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !bool {
@@ -1405,7 +1590,7 @@ pub const Cpu = struct {
         self.spsr_el1 = self.currentPstate();
         self.daif |= 0x3c0;
         self.pc = self.vbar_el1 + vector_offset;
-        self.current_el = 1;
+        self.setCurrentEl(1);
         return true;
     }
 
@@ -1426,7 +1611,7 @@ pub const Cpu = struct {
         return true;
     }
 
-    fn execSystemInstruction(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+    inline fn execSystemInstruction(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const op0 = (insn >> 19) & 0x3;
         const op1 = (insn >> 16) & 0x7;
         const crn = (insn >> 12) & 0xf;
@@ -1479,10 +1664,41 @@ pub const Cpu = struct {
     fn dataCacheZeroByVa(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) !void {
         const block_size: u64 = 64;
         const base = vaddr & ~(block_size - 1);
+        if (try self.zeroCacheBlockFast(mem, base)) return;
+
         var offset: u64 = 0;
         while (offset < block_size) : (offset += @sizeOf(u64)) {
             try self.store(mem, u64, base + offset, 0);
         }
+    }
+
+    inline fn zeroCacheBlockFast(self: *Cpu, mem: *memory.MachineMemory, base: u64) !bool {
+        const block_size: usize = 64;
+        if (accessCrossesMinPage(base, block_size)) return false;
+
+        const paddr = self.translateAddress(mem, base, .write) catch |err| {
+            self.debug_fault_addr = base;
+            self.debug_fault_access = .write;
+            return err;
+        };
+        const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
+        self.writeCacheEntry(base).* = .{
+            .tag = base & ~min_page_mask,
+            .paddr_base = paddr & ~min_page_mask,
+            .page_ptr = page_ptr,
+            .epoch = self.cache_epoch,
+        };
+        if (mem.profile != null) {
+            var count_offset: u64 = 0;
+            while (count_offset < block_size) : (count_offset += @sizeOf(u64)) {
+                mem.countPhysicalAccess(paddr + count_offset, .write);
+            }
+        }
+        const offset: usize = @intCast(paddr & min_page_mask);
+        @memset(page_ptr[offset..][0..block_size], 0);
+        self.recordWatchedStore(u64, base, paddr, 0);
+        self.recordWatchedStore(u64, base +% (block_size - @sizeOf(u64)), paddr +% (block_size - @sizeOf(u64)), 0);
+        return true;
     }
 
     fn tryTakeSyncException(self: *Cpu, mem: *memory.MachineMemory, pc_before: u64, err: anyerror) bool {
@@ -1578,7 +1794,7 @@ pub const Cpu = struct {
         self.spsr_el1 = self.currentPstate();
         self.daif |= 0x3c0;
         self.pc = self.vbar_el1 + vector_offset;
-        self.current_el = 1;
+        self.setCurrentEl(1);
         return true;
     }
 
@@ -1686,6 +1902,12 @@ pub const Cpu = struct {
         return @as(u64, self.nzcv) | (self.daif & 0x3c0) | mode;
     }
 
+    inline fn setCurrentEl(self: *Cpu, new_el: u2) void {
+        if (self.current_el == new_el) return;
+        self.current_el = new_el;
+        self.bumpPageCacheEpoch();
+    }
+
     fn fpSimdAccessTrapped(self: Cpu, insn: u32) bool {
         if (self.current_el != 0 or !isFpSimdInstruction(insn)) return false;
         return ((self.cpacr_el1 >> 20) & 0x3) != 0x3;
@@ -1712,7 +1934,7 @@ pub const Cpu = struct {
         self.writeReg(rd, width, result);
     }
 
-    fn execAddSubImmediate(self: *Cpu, insn: u32) !void {
+    inline fn execAddSubImmediate(self: *Cpu, insn: u32) !void {
         const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
         const is_sub = (insn & 0x4000_0000) != 0;
         const set_flags = (insn & 0x2000_0000) != 0;
@@ -1730,7 +1952,7 @@ pub const Cpu = struct {
         }
     }
 
-    fn execAddSubExtendedRegister(self: *Cpu, insn: u32) !void {
+    inline fn execAddSubExtendedRegister(self: *Cpu, insn: u32) !void {
         const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
         const is_sub = (insn & 0x4000_0000) != 0;
         const set_flags = (insn & 0x2000_0000) != 0;
@@ -1751,7 +1973,7 @@ pub const Cpu = struct {
         }
     }
 
-    fn execAddSubShiftedRegister(self: *Cpu, insn: u32) !void {
+    inline fn execAddSubShiftedRegister(self: *Cpu, insn: u32) !void {
         const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
         const is_sub = (insn & 0x4000_0000) != 0;
         const set_flags = (insn & 0x2000_0000) != 0;
@@ -1771,7 +1993,7 @@ pub const Cpu = struct {
         self.writeReg(rd, width, result);
     }
 
-    fn execLogicalImmediate(self: *Cpu, insn: u32) !void {
+    inline fn execLogicalImmediate(self: *Cpu, insn: u32) !void {
         const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
         const opc = (insn >> 29) & 0x3;
         const n = (insn >> 22) & 1;
@@ -1852,7 +2074,7 @@ pub const Cpu = struct {
         self.writeReg(rd, width, low | high);
     }
 
-    fn execLogicalShiftedRegister(self: *Cpu, insn: u32) !void {
+    inline fn execLogicalShiftedRegister(self: *Cpu, insn: u32) !void {
         const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
         const opc = (insn >> 29) & 0x3;
         const shift_type: u2 = @intCast((insn >> 22) & 0x3);
@@ -2129,7 +2351,7 @@ pub const Cpu = struct {
         self.writeReg(rt, if (opc == 0) 32 else 64, value);
     }
 
-    fn execLoadStoreUnsigned(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+    inline fn execLoadStoreUnsigned(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const size: u3 = @intCast((insn >> 30) & 0x3);
         const opc = (insn >> 22) & 0x3;
         const imm12 = (insn >> 10) & 0xfff;
@@ -2139,7 +2361,7 @@ pub const Cpu = struct {
         try self.loadStore(mem, addr, rt, size, opc);
     }
 
-    fn execLoadStoreIndexed(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+    inline fn execLoadStoreIndexed(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const size: u3 = @intCast((insn >> 30) & 0x3);
         const opc = (insn >> 22) & 0x3;
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -2153,7 +2375,7 @@ pub const Cpu = struct {
         if (writeback) self.writeRegOrSp(rn, 64, base +% offset);
     }
 
-    fn execLoadStoreRegisterOffset(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+    inline fn execLoadStoreRegisterOffset(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const size: u3 = @intCast((insn >> 30) & 0x3);
         const opc = (insn >> 22) & 0x3;
         const rm: u5 = @intCast((insn >> 16) & 0x1f);
@@ -2166,7 +2388,7 @@ pub const Cpu = struct {
         try self.loadStore(mem, addr, rt, size, opc);
     }
 
-    fn execLoadStorePair(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+    inline fn execLoadStorePair(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         if ((insn & 0x0400_0000) != 0) return self.execVectorLoadStorePair(mem, insn);
         const opc = (insn >> 30) & 0x3;
         if (opc != 0 and opc != 1 and opc != 2) return error.UnsupportedInstruction;
@@ -2227,7 +2449,7 @@ pub const Cpu = struct {
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% imm);
     }
 
-    fn loadStore(self: *Cpu, mem: *memory.MachineMemory, addr: u64, rt: u5, size: u3, opc: u32) !void {
+    inline fn loadStore(self: *Cpu, mem: *memory.MachineMemory, addr: u64, rt: u5, size: u3, opc: u32) !void {
         if (opc == 0) {
             const value = self.readReg(rt, if (size == 3) 64 else 32);
             switch (size) {
@@ -4454,27 +4676,27 @@ pub const Cpu = struct {
     inline fn fetchCodeWord(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u32 {
         const vtag = addr & ~min_page_mask;
         const page_offset = addr & min_page_mask;
-        if (self.code_cache_vtag == vtag and self.code_cache_el == self.current_el) {
-            if (self.code_cache_page_ptr) |page_ptr| {
-                if (mem.profile != null) mem.countPhysicalAccess(self.code_cache_paddr_base + page_offset, .execute);
-                const offset: usize = @intCast(page_offset);
-                return std.mem.readInt(u32, page_ptr[offset..][0..@sizeOf(u32)], .little);
+        if (self.code_cache_vtag == vtag) {
+            @branchHint(.likely);
+            if (mem.profile != null) {
+                @branchHint(.unlikely);
+                mem.countPhysicalAccess(self.code_cache_paddr_base + page_offset, .execute);
             }
-            self.code_cache_vtag = tlb_invalid_tag;
+            const offset: usize = @intCast(page_offset);
+            return std.mem.readInt(u32, self.code_cache_page_ptr[offset..][0..@sizeOf(u32)], .little);
         }
 
         const entry = self.codeCacheEntry(addr);
-        if (entry.tag == vtag and entry.el == self.current_el) {
-            if (entry.page_ptr) |page_ptr| {
-                self.code_cache_vtag = vtag;
-                self.code_cache_paddr_base = entry.paddr_base;
-                self.code_cache_page_ptr = page_ptr;
-                self.code_cache_el = entry.el;
-                if (mem.profile != null) mem.countPhysicalAccess(entry.paddr_base + page_offset, .execute);
-                const offset: usize = @intCast(page_offset);
-                return std.mem.readInt(u32, page_ptr[offset..][0..@sizeOf(u32)], .little);
+        if (entry.tag == vtag and entry.epoch == self.cache_epoch) {
+            self.code_cache_vtag = vtag;
+            self.code_cache_paddr_base = entry.paddr_base;
+            self.code_cache_page_ptr = entry.page_ptr;
+            if (mem.profile != null) {
+                @branchHint(.unlikely);
+                mem.countPhysicalAccess(entry.paddr_base + page_offset, .execute);
             }
-            entry.tag = tlb_invalid_tag;
+            const offset: usize = @intCast(page_offset);
+            return std.mem.readInt(u32, entry.page_ptr[offset..][0..@sizeOf(u32)], .little);
         }
 
         const paddr = self.translateAddress(mem, addr, .execute) catch |err| {
@@ -4487,13 +4709,15 @@ pub const Cpu = struct {
                 .tag = vtag,
                 .paddr_base = paddr & ~min_page_mask,
                 .page_ptr = page_ptr,
-                .el = self.current_el,
+                .epoch = self.cache_epoch,
             };
             self.code_cache_vtag = vtag;
             self.code_cache_paddr_base = entry.paddr_base;
             self.code_cache_page_ptr = page_ptr;
-            self.code_cache_el = self.current_el;
-            if (mem.profile != null) mem.countPhysicalAccess(paddr, .execute);
+            if (mem.profile != null) {
+                @branchHint(.unlikely);
+                mem.countPhysicalAccess(paddr, .execute);
+            }
             const offset: usize = @intCast(page_offset);
             return std.mem.readInt(u32, page_ptr[offset..][0..@sizeOf(u32)], .little);
         }
@@ -4511,6 +4735,7 @@ pub const Cpu = struct {
 
     inline fn load(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, access: memory.Access) !u64 {
         if (accessCrossesMinPage(addr, @sizeOf(T))) {
+            @branchHint(.unlikely);
             return self.loadCrossPage(mem, T, addr, access);
         }
         if (access == .read) {
@@ -4527,9 +4752,12 @@ pub const Cpu = struct {
                     .tag = addr & ~min_page_mask,
                     .paddr_base = paddr & ~min_page_mask,
                     .page_ptr = page_ptr,
-                    .el = self.current_el,
+                    .epoch = self.cache_epoch,
                 };
-                if (mem.profile != null) mem.countPhysicalAccess(paddr, .read);
+                if (mem.profile != null) {
+                    @branchHint(.unlikely);
+                    mem.countPhysicalAccess(paddr, .read);
+                }
                 const offset: usize = @intCast(paddr & min_page_mask);
                 return std.mem.readInt(T, page_ptr[offset..][0..@sizeOf(T)], .little);
             }
@@ -4563,6 +4791,7 @@ pub const Cpu = struct {
 
     inline fn store(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) !void {
         if (accessCrossesMinPage(addr, @sizeOf(T))) {
+            @branchHint(.unlikely);
             return self.storeCrossPage(mem, T, addr, value);
         }
         if (self.writeCachedInt(mem, T, addr, @truncate(value))) {
@@ -4579,9 +4808,12 @@ pub const Cpu = struct {
                 .tag = addr & ~min_page_mask,
                 .paddr_base = paddr & ~min_page_mask,
                 .page_ptr = page_ptr,
-                .el = self.current_el,
+                .epoch = self.cache_epoch,
             };
-            if (mem.profile != null) mem.countPhysicalAccess(paddr, .write);
+            if (mem.profile != null) {
+                @branchHint(.unlikely);
+                mem.countPhysicalAccess(paddr, .write);
+            }
             const offset: usize = @intCast(paddr & min_page_mask);
             std.mem.writeInt(T, page_ptr[offset..][0..@sizeOf(T)], @truncate(value), .little);
             self.recordWatchedStore(T, addr, paddr, value);
@@ -4624,19 +4856,18 @@ pub const Cpu = struct {
 
         const vtag = addr & ~min_page_mask;
         const entry = self.readCacheEntry(addr);
-        if (entry.tag == vtag and entry.el == self.current_el) {
-            if (entry.page_ptr) |page_ptr| {
-                const paddr = entry.paddr_base + (addr & min_page_mask);
-                if (mem.profile != null) {
-                    mem.countPhysicalAccess(paddr, .read);
-                    mem.countPhysicalAccess(paddr + stride, .read);
-                }
-                const offset: usize = @intCast(addr & min_page_mask);
-                return .{
-                    std.mem.readInt(T, page_ptr[offset..][0..stride], .little),
-                    std.mem.readInt(T, page_ptr[offset + stride ..][0..stride], .little),
-                };
+        if (entry.tag == vtag and entry.epoch == self.cache_epoch) {
+            const paddr = entry.paddr_base + (addr & min_page_mask);
+            if (mem.profile != null) {
+                @branchHint(.unlikely);
+                mem.countPhysicalAccess(paddr, .read);
+                mem.countPhysicalAccess(paddr + stride, .read);
             }
+            const offset: usize = @intCast(addr & min_page_mask);
+            return .{
+                std.mem.readInt(T, entry.page_ptr[offset..][0..stride], .little),
+                std.mem.readInt(T, entry.page_ptr[offset + stride ..][0..stride], .little),
+            };
         }
 
         const paddr = self.translateAddress(mem, addr, .read) catch |err| {
@@ -4649,9 +4880,10 @@ pub const Cpu = struct {
             .tag = vtag,
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
-            .el = self.current_el,
+            .epoch = self.cache_epoch,
         };
         if (mem.profile != null) {
+            @branchHint(.unlikely);
             mem.countPhysicalAccess(paddr, .read);
             mem.countPhysicalAccess(paddr + stride, .read);
         }
@@ -4668,20 +4900,19 @@ pub const Cpu = struct {
 
         const vtag = addr & ~min_page_mask;
         const entry = self.writeCacheEntry(addr);
-        if (entry.tag == vtag and entry.el == self.current_el) {
-            if (entry.page_ptr) |page_ptr| {
-                const paddr = entry.paddr_base + (addr & min_page_mask);
-                if (mem.profile != null) {
-                    mem.countPhysicalAccess(paddr, .write);
-                    mem.countPhysicalAccess(paddr + stride, .write);
-                }
-                const offset: usize = @intCast(addr & min_page_mask);
-                std.mem.writeInt(T, page_ptr[offset..][0..stride], @truncate(a), .little);
-                std.mem.writeInt(T, page_ptr[offset + stride ..][0..stride], @truncate(b), .little);
-                self.recordWatchedStore(T, addr, paddr, a);
-                self.recordWatchedStore(T, addr +% stride, paddr + stride, b);
-                return true;
+        if (entry.tag == vtag and entry.epoch == self.cache_epoch) {
+            const paddr = entry.paddr_base + (addr & min_page_mask);
+            if (mem.profile != null) {
+                @branchHint(.unlikely);
+                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr + stride, .write);
             }
+            const offset: usize = @intCast(addr & min_page_mask);
+            std.mem.writeInt(T, entry.page_ptr[offset..][0..stride], @truncate(a), .little);
+            std.mem.writeInt(T, entry.page_ptr[offset + stride ..][0..stride], @truncate(b), .little);
+            self.recordWatchedStore(T, addr, paddr, a);
+            self.recordWatchedStore(T, addr +% stride, paddr + stride, b);
+            return true;
         }
 
         const paddr = self.translateAddress(mem, addr, .write) catch |err| {
@@ -4694,9 +4925,10 @@ pub const Cpu = struct {
             .tag = vtag,
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
-            .el = self.current_el,
+            .epoch = self.cache_epoch,
         };
         if (mem.profile != null) {
+            @branchHint(.unlikely);
             mem.countPhysicalAccess(paddr, .write);
             mem.countPhysicalAccess(paddr + stride, .write);
         }
@@ -4711,23 +4943,33 @@ pub const Cpu = struct {
     inline fn readCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) ?u64 {
         const vtag = addr & ~min_page_mask;
         const entry = self.readCacheEntry(addr);
-        if (entry.tag != vtag or entry.el != self.current_el) return null;
-        const page_ptr = entry.page_ptr orelse return null;
+        if (entry.tag != vtag or entry.epoch != self.cache_epoch) {
+            @branchHint(.unlikely);
+            return null;
+        }
         const paddr = entry.paddr_base + (addr & min_page_mask);
-        if (mem.profile != null) mem.countPhysicalAccess(paddr, .read);
+        if (mem.profile != null) {
+            @branchHint(.unlikely);
+            mem.countPhysicalAccess(paddr, .read);
+        }
         const offset: usize = @intCast(addr & min_page_mask);
-        return std.mem.readInt(T, page_ptr[offset..][0..@sizeOf(T)], .little);
+        return std.mem.readInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], .little);
     }
 
     inline fn writeCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: T) bool {
         const vtag = addr & ~min_page_mask;
         const entry = self.writeCacheEntry(addr);
-        if (entry.tag != vtag or entry.el != self.current_el) return false;
-        const page_ptr = entry.page_ptr orelse return false;
+        if (entry.tag != vtag or entry.epoch != self.cache_epoch) {
+            @branchHint(.unlikely);
+            return false;
+        }
         const paddr = entry.paddr_base + (addr & min_page_mask);
-        if (mem.profile != null) mem.countPhysicalAccess(paddr, .write);
+        if (mem.profile != null) {
+            @branchHint(.unlikely);
+            mem.countPhysicalAccess(paddr, .write);
+        }
         const offset: usize = @intCast(addr & min_page_mask);
-        std.mem.writeInt(T, page_ptr[offset..][0..@sizeOf(T)], value, .little);
+        std.mem.writeInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], value, .little);
         return true;
     }
 
@@ -4742,6 +4984,7 @@ pub const Cpu = struct {
     }
 
     fn recordWatchedStore(self: *Cpu, comptime T: type, vaddr: u64, paddr: u64, value: u64) void {
+        if (!self.debug_trace_execve and !self.debug_trace_syscalls and !self.debug_user_trace_enabled) return;
         const watch_page_tables = paddr >= 0x406a_0000 and paddr < 0x4071_0000;
         const watch_user_exit_list = vaddr >= 0x49f3c8 and vaddr < 0x49f420;
         const watch_user_exit_page = paddr >= 0x4086_5000 and paddr < 0x4086_6000;
@@ -4839,28 +5082,17 @@ pub const Cpu = struct {
         for (&self.tlb_read) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_write) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_execute) |*entry| entry.tag = tlb_invalid_tag;
+        self.bumpPageCacheEpoch();
+    }
+
+    inline fn bumpPageCacheEpoch(self: *Cpu) void {
+        self.cache_epoch +%= 1;
+        if (self.cache_epoch == 0) self.cache_epoch = 1;
         self.invalidateCodeCache();
-        self.invalidateDataCaches();
     }
 
     fn invalidateCodeCache(self: *Cpu) void {
         self.code_cache_vtag = tlb_invalid_tag;
-        self.code_cache_page_ptr = null;
-        for (&self.code_cache) |*entry| {
-            entry.tag = tlb_invalid_tag;
-            entry.page_ptr = null;
-        }
-    }
-
-    fn invalidateDataCaches(self: *Cpu) void {
-        for (&self.read_cache) |*entry| {
-            entry.tag = tlb_invalid_tag;
-            entry.page_ptr = null;
-        }
-        for (&self.write_cache) |*entry| {
-            entry.tag = tlb_invalid_tag;
-            entry.page_ptr = null;
-        }
     }
 
     fn translationParams(self: Cpu, vaddr: u64, access: memory.Access) ?TranslationParams {
