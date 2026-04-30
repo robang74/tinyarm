@@ -60,6 +60,8 @@ pub fn build(b: *std.Build) void {
 
     const wasi_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
+        .cpu_model = .baseline,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
         .os_tag = .wasi,
     });
     const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseSmall;
@@ -78,6 +80,9 @@ pub fn build(b: *std.Build) void {
     const install_wasi_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },
     });
+    const install_wasmtime_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
+        .dest_dir = .{ .override = .{ .custom = "wasmtime" } },
+    });
     const install_web_assets = b.addInstallDirectory(.{
         .source_dir = b.path("web"),
         .install_dir = .prefix,
@@ -85,7 +90,10 @@ pub fn build(b: *std.Build) void {
     });
     const wasm_step = b.step("wasm", "Build tinyarm for wasm32-wasi and install the web wrapper");
     wasm_step.dependOn(&install_wasi_tinyarm.step);
+    wasm_step.dependOn(&install_wasmtime_tinyarm.step);
     wasm_step.dependOn(&install_web_assets.step);
+    const wasmtime_wasi_step = b.step("wasmtime-wasi", "Build tinyarm wasm32-wasi for Wasmtime");
+    wasmtime_wasi_step.dependOn(&install_wasmtime_tinyarm.step);
 
     const guest_target = b.resolveTargetQuery(.{
         .cpu_arch = .aarch64,
@@ -212,6 +220,11 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_step = b.step("acceptance-aarch64", "Boot the AArch64 microterm pack with tinyarm");
     acceptance_aarch64_step.dependOn(&acceptance_aarch64.step);
 
+    const acceptance_aarch64_wasmtime = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-tinyarm-wasmtime.sh" });
+    acceptance_aarch64_wasmtime.step.dependOn(wasmtime_wasi_step);
+    const acceptance_aarch64_wasmtime_step = b.step("acceptance-aarch64-wasmtime", "Boot the AArch64 microterm pack with tinyarm under Wasmtime");
+    acceptance_aarch64_wasmtime_step.dependOn(&acceptance_aarch64_wasmtime.step);
+
     const acceptance_aarch64_userland_tools = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-userland-tools.sh" });
     acceptance_aarch64_userland_tools.step.dependOn(b.getInstallStep());
     const acceptance_aarch64_userland_tools_step = b.step("acceptance-aarch64-userland-tools", "Run npm and curl userland gates with tinyarm");
@@ -231,6 +244,11 @@ pub fn build(b: *std.Build) void {
     bench_tinyarm.step.dependOn(b.getInstallStep());
     const bench_tinyarm_step = b.step("microterm-bench-tinyarm", "Run the microterm Node benchmark with tinyarm");
     bench_tinyarm_step.dependOn(&bench_tinyarm.step);
+
+    const bench_tinyarm_wasmtime = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm-wasmtime.sh" });
+    bench_tinyarm_wasmtime.step.dependOn(wasmtime_wasi_step);
+    const bench_tinyarm_wasmtime_step = b.step("microterm-bench-tinyarm-wasmtime", "Run the microterm Node benchmark with tinyarm under Wasmtime");
+    bench_tinyarm_wasmtime_step.dependOn(&bench_tinyarm_wasmtime.step);
 
     const microterm_guest_probes = b.addSystemCommand(&.{ "bash", "guest-probes/microterm-probes-tinyarm.sh" });
     microterm_guest_probes.step.dependOn(b.getInstallStep());

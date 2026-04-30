@@ -9,7 +9,7 @@ PACK_AARCH64_DIR ?= $(LAYERS_OUTPUT_DIR)/aarch64/pack
 MICROTERM_AARCH64_IMAGE ?= docker.direct/aarch64/alpine/microterm
 DOCKER_BUILDX_NETWORK ?= host
 
-.PHONY: all build tinyarm tools microterm-pack-aarch64 wasm web web-serve wasm-serve test simd-bench guest-probes guest-benchmarks microterm-guest-probes acceptance acceptance-aarch64 acceptance-aarch64-userland-tools acceptance-aarch64-bun-host-binary microterm-bench-tinyarm fmt install clean
+.PHONY: all build tinyarm tools microterm-pack-aarch64 wasm wasmtime-wasi web web-serve wasm-serve test simd-bench guest-probes guest-benchmarks microterm-guest-probes acceptance acceptance-aarch64 acceptance-aarch64-wasmtime acceptance-aarch64-userland-tools acceptance-aarch64-bun-host-binary microterm-bench-tinyarm microterm-bench-tinyarm-wasmtime fmt install clean
 
 all: build
 
@@ -20,6 +20,9 @@ build:
 
 wasm:
 	$(ZIG) build wasm $(ZIG_BUILD_FLAGS)
+
+wasmtime-wasi:
+	$(ZIG) build wasmtime-wasi $(ZIG_BUILD_FLAGS)
 
 web:
 	ZIG="$(ZIG)" \
@@ -59,6 +62,9 @@ acceptance:
 acceptance-aarch64:
 	$(ZIG) build acceptance-aarch64 -freference-trace
 
+acceptance-aarch64-wasmtime:
+	$(ZIG) build acceptance-aarch64-wasmtime -freference-trace
+
 acceptance-aarch64-userland-tools:
 	$(ZIG) build acceptance-aarch64-userland-tools -freference-trace
 
@@ -67,6 +73,9 @@ acceptance-aarch64-bun-host-binary:
 
 microterm-bench-tinyarm:
 	$(ZIG) build microterm-bench-tinyarm -freference-trace
+
+microterm-bench-tinyarm-wasmtime:
+	$(ZIG) build microterm-bench-tinyarm-wasmtime -freference-trace
 
 fmt:
 	$(ZIG) fmt --check build.zig src/temu/*.zig src/tools/*.zig guest-probes/*.zig guest-benchmarks/*.zig

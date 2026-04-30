@@ -63,12 +63,28 @@ Docker setup needs a different Buildx network mode.
 
 This demo intentionally does not enable wsproxy or guest networking.
 
+Build only the Wasmtime-oriented WASI artifact:
+
+```sh
+make wasmtime-wasi
+```
+
+This writes `zig-out/wasmtime/tinyarm.wasm`. The WASI build targets
+`wasm32-wasi` with WebAssembly `simd128` enabled. The Wasmtime gates require a
+`wasmtime` CLI on `PATH`, or `WASMTIME=/path/to/wasmtime`.
+
 ## Acceptance Gates
 
 AArch64 through TinyARM:
 
 ```sh
 make acceptance-aarch64
+```
+
+AArch64 through the TinyARM WASI artifact under Wasmtime:
+
+```sh
+make acceptance-aarch64-wasmtime
 ```
 
 The npm/curl userland regression gate needs `wsproxy run` listening on
@@ -92,6 +108,12 @@ Node benchmark:
 
 ```sh
 make microterm-bench-tinyarm
+```
+
+Node benchmark through Wasmtime:
+
+```sh
+make microterm-bench-tinyarm-wasmtime
 ```
 
 ## Current CPU Status
