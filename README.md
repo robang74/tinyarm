@@ -70,8 +70,9 @@ make wasmtime-wasi
 ```
 
 This writes `zig-out/wasmtime/tinyarm.wasm`. The WASI build targets
-`wasm32-wasi` with WebAssembly `simd128` enabled. The Wasmtime gates require a
-`wasmtime` CLI on `PATH`, or `WASMTIME=/path/to/wasmtime`.
+`wasm32-wasi` with WebAssembly `simd128` and `ReleaseFast` enabled by default.
+The Wasmtime gates require a `wasmtime` CLI on `PATH`, or
+`WASMTIME=/path/to/wasmtime`.
 
 ## Acceptance Gates
 

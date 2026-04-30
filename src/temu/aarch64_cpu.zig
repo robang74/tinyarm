@@ -3204,6 +3204,25 @@ pub const Cpu = struct {
         const vector_bytes: u8 = if (q) 16 else 8;
         const elements: u8 = vector_bytes / (@as(u8, 1) << size);
         const base = self.readRegOrSp(rn, 64);
+        if (counts.selem == 1) {
+            var index: u8 = 0;
+            while (index < counts.rpt) : (index += 1) {
+                const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(index))) & 0x1f);
+                try self.vectorLoadStoreSized(
+                    mem,
+                    reg,
+                    base +% (@as(u64, index) * vector_bytes),
+                    vector_bytes,
+                    is_load,
+                );
+                if (is_load and !q) self.vregs[reg] &= std.math.maxInt(u64);
+            }
+            if (post_index) {
+                const writeback = if (rm == 31) @as(u64, counts.rpt) * vector_bytes else self.readReg(rm, 64);
+                self.writeRegOrSp(rn, 64, base +% writeback);
+            }
+            return;
+        }
         var addr = base;
         var r: u8 = 0;
         while (r < counts.rpt) : (r += 1) {
@@ -4528,14 +4547,102 @@ pub const Cpu = struct {
     }
 
     fn loadVector128(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u128 {
+        if (!accessCrossesMinPage(addr, 16)) {
+            const vtag = addr & ~min_page_mask;
+            const entry = self.readCacheEntry(addr);
+            if (entry.tag == vtag and entry.epoch == self.cache_epoch) {
+                const paddr = entry.paddr_base + (addr & min_page_mask);
+                if (mem.profile != null) {
+                    @branchHint(.unlikely);
+                    mem.countPhysicalAccess(paddr, .read);
+                    mem.countPhysicalAccess(paddr + 8, .read);
+                }
+                const offset: usize = @intCast(addr & min_page_mask);
+                return readVector128(entry.page_ptr[offset..][0..16]);
+            }
+
+            const paddr = self.translateAddress(mem, addr, .read) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = .read;
+                return err;
+            };
+            if (mem.physicalPagePtr(paddr)) |page_ptr| {
+                self.readCacheEntry(addr).* = .{
+                    .tag = vtag,
+                    .paddr_base = paddr & ~min_page_mask,
+                    .page_ptr = page_ptr,
+                    .epoch = self.cache_epoch,
+                };
+                if (mem.profile != null) {
+                    @branchHint(.unlikely);
+                    mem.countPhysicalAccess(paddr, .read);
+                    mem.countPhysicalAccess(paddr + 8, .read);
+                }
+                const offset: usize = @intCast(paddr & min_page_mask);
+                return readVector128(page_ptr[offset..][0..16]);
+            }
+        }
         const lo = try self.load(mem, u64, addr, .read);
         const hi = try self.load(mem, u64, addr +% 8, .read);
         return @as(u128, lo) | (@as(u128, hi) << 64);
     }
 
     fn storeVector128(self: *Cpu, mem: *memory.MachineMemory, addr: u64, value: u128) !void {
+        if (!accessCrossesMinPage(addr, 16)) {
+            const vtag = addr & ~min_page_mask;
+            const entry = self.writeCacheEntry(addr);
+            if (entry.tag == vtag and entry.epoch == self.cache_epoch) {
+                const paddr = entry.paddr_base + (addr & min_page_mask);
+                if (mem.profile != null) {
+                    @branchHint(.unlikely);
+                    mem.countPhysicalAccess(paddr, .write);
+                    mem.countPhysicalAccess(paddr + 8, .write);
+                }
+                const offset: usize = @intCast(addr & min_page_mask);
+                writeVector128(entry.page_ptr[offset..][0..16], value);
+                self.recordWatchedStore(u64, addr, paddr, @truncate(value));
+                self.recordWatchedStore(u64, addr +% 8, paddr +% 8, @truncate(value >> 64));
+                return;
+            }
+
+            const paddr = self.translateAddress(mem, addr, .write) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = .write;
+                return err;
+            };
+            if (mem.physicalPagePtr(paddr)) |page_ptr| {
+                self.writeCacheEntry(addr).* = .{
+                    .tag = vtag,
+                    .paddr_base = paddr & ~min_page_mask,
+                    .page_ptr = page_ptr,
+                    .epoch = self.cache_epoch,
+                };
+                if (mem.profile != null) {
+                    @branchHint(.unlikely);
+                    mem.countPhysicalAccess(paddr, .write);
+                    mem.countPhysicalAccess(paddr + 8, .write);
+                }
+                const offset: usize = @intCast(paddr & min_page_mask);
+                writeVector128(page_ptr[offset..][0..16], value);
+                self.recordWatchedStore(u64, addr, paddr, @truncate(value));
+                self.recordWatchedStore(u64, addr +% 8, paddr +% 8, @truncate(value >> 64));
+                return;
+            }
+        }
         try self.store(mem, u64, addr, @truncate(value));
         try self.store(mem, u64, addr +% 8, @truncate(value >> 64));
+    }
+
+    inline fn readVector128(bytes: *const [16]u8) u128 {
+        const V = @Vector(16, u8);
+        const vector: V = bytes.*;
+        return @bitCast(vector);
+    }
+
+    inline fn writeVector128(bytes: *[16]u8, value: u128) void {
+        const V = @Vector(16, u8);
+        const vector: V = @bitCast(value);
+        bytes.* = vector;
     }
 
     fn handlePsciCall(self: *Cpu) !void {

@@ -1,3 +1,4 @@
+const std = @import("std");
 const builtin = @import("builtin");
 
 const use_oma = switch (builtin.target.cpu.arch) {
@@ -5,12 +6,17 @@ const use_oma = switch (builtin.target.cpu.arch) {
     else => false,
 };
 const oma = if (use_oma) @import("oma") else struct {};
+const use_wasm_simd = switch (builtin.target.cpu.arch) {
+    .wasm32, .wasm64 => std.Target.wasm.featureSetHas(builtin.target.cpu.features, .simd128),
+    else => false,
+};
+const wasm_kernels = if (use_wasm_simd) @import("aarch64_simd_bypass_kernels.zig") else struct {};
 
 // ARMv8 AdvSIMD coverage map for this fast path:
 // - bypassed: register logical ops, bit selects, integer add/sub/mul,
 //   integer compares, zero compares, ABS/NEG, MLA/MLS.
-// - fallback: loads/stores, table lookup, permutations, reductions,
-//   widening/narrowing/saturating ops, FP/crypto, and wasm hosts.
+// - fallback: table lookup, permutations, reductions,
+//   widening/narrowing/saturating ops, and FP/crypto.
 // The fallback is the existing per-lane interpreter in aarch64_cpu.zig.
 
 pub const BinaryOp = enum(u32) {
@@ -62,6 +68,12 @@ var cached_dispatch: ?Dispatch = null;
 
 pub inline fn binary(op: BinaryOp, elem_bits: u7, lhs: u128, rhs: u128, q: bool) ?u128 {
     if (!validElementBits(elem_bits)) return null;
+    if (comptime use_wasm_simd) {
+        var out: u128 = 0;
+        const active = activeMask(q);
+        wasm_kernels.a64_simd_binary(&out, @intFromEnum(op), elem_bits, &lhs, &rhs, &active);
+        return out;
+    }
     const dispatch = resolveDispatch() orelse return null;
     const active = activeMask(q);
     var out: u128 = 0;
@@ -71,6 +83,12 @@ pub inline fn binary(op: BinaryOp, elem_bits: u7, lhs: u128, rhs: u128, q: bool)
 
 pub inline fn unary(op: UnaryOp, elem_bits: u7, value: u128, q: bool) ?u128 {
     if (!validElementBits(elem_bits)) return null;
+    if (comptime use_wasm_simd) {
+        var out: u128 = 0;
+        const active = activeMask(q);
+        wasm_kernels.a64_simd_unary(&out, @intFromEnum(op), elem_bits, &value, &active);
+        return out;
+    }
     const dispatch = resolveDispatch() orelse return null;
     const active = activeMask(q);
     var out: u128 = 0;
@@ -80,6 +98,12 @@ pub inline fn unary(op: UnaryOp, elem_bits: u7, value: u128, q: bool) ?u128 {
 
 pub inline fn ternary(op: TernaryOp, elem_bits: u7, a: u128, b: u128, c: u128, q: bool) ?u128 {
     if (!validElementBits(elem_bits)) return null;
+    if (comptime use_wasm_simd) {
+        var out: u128 = 0;
+        const active = activeMask(q);
+        wasm_kernels.a64_simd_ternary(&out, @intFromEnum(op), elem_bits, &a, &b, &c, &active);
+        return out;
+    }
     const dispatch = resolveDispatch() orelse return null;
     const active = activeMask(q);
     var out: u128 = 0;

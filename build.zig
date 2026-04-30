@@ -64,7 +64,7 @@ pub fn build(b: *std.Build) void {
         .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
         .os_tag = .wasi,
     });
-    const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseSmall;
+    const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseFast;
     const wasi_tinyarm = b.addExecutable(.{
         .name = "tinyarm",
         .root_module = b.createModule(.{
