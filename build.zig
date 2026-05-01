@@ -99,6 +99,7 @@ pub fn build(b: *std.Build) void {
         .name = "tinyarm",
         .root_module = wasi_tinyarm_module,
     });
+    wasi_tinyarm.rdynamic = true;
     const install_wasi_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },
     });

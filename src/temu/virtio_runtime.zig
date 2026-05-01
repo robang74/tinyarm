@@ -170,6 +170,22 @@ pub const Runtime = struct {
         self.guest_output.deinit(self.allocator);
     }
 
+    pub fn setIo(self: *Runtime, io: std.Io) void {
+        self.io = io;
+    }
+
+    pub fn setInfoText(self: *Runtime, info_text: []const u8) void {
+        self.ninep_backends[1].info_text = info_text;
+    }
+
+    pub fn configureConsole(self: *Runtime, debug: DebugOptions) void {
+        self.console.scripted_input = debug.console_input;
+        self.console.scripted_pos = 0;
+        self.console.host_stdin = debug.host_stdin;
+        self.console.host_stdin_eof = false;
+        self.console.input_channel = debug.console_channel;
+    }
+
     pub fn stepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (cpu_profile_options.runtime_profile_enabled) {
@@ -180,6 +196,27 @@ pub const Runtime = struct {
         try self.drainNotifications(mem);
         try self.pollReadyQueues(mem);
         try self.pollNetwork(mem);
+        try self.serviceConsoleInput(mem);
+        if (self.acceptanceComplete()) {
+            cpu.power_down = true;
+            return;
+        }
+    }
+
+    pub fn prebootStepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.runtime_hooks +|= 1;
+        }
+        cpu.updateTimer(self.io);
+        try self.drainHtifConsole(mem);
+        try self.drainNotifications(mem);
+        try self.pollReadyQueues(mem);
+        try self.pollNetwork(mem);
+        if (self.initHandshakeStarted() and !self.initHandshakeDone()) {
+            cpu.power_down = true;
+            return;
+        }
         try self.serviceConsoleInput(mem);
         if (self.acceptanceComplete()) {
             cpu.power_down = true;

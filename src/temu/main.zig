@@ -37,7 +37,184 @@ const DriveRuntime = struct {
     }
 };
 
+var snapshot_state: ?*SnapshotState = null;
+var snapshot_threaded: std.Io.Threaded = undefined;
+
+const SnapshotState = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    loaded: LoadedVm,
+    runtime_devices: boot.RuntimeDevices,
+    boot_cmdline: []const u8,
+    image: boot.LoadedImage,
+    drive_sizes: []u64,
+    block_specs: []virtio_runtime.BlockSpec,
+    net_device_specs: []devmod.NetDeviceSpec,
+    device_bus: devmod.DeviceBus,
+    runtime: virtio_runtime.Runtime,
+    mem: memory.MachineMemory,
+    cpu: aarch64_cpu.Cpu,
+    info_text: []const u8,
+    bios_start_counter: u64,
+
+    fn create(allocator: std.mem.Allocator, io: std.Io) !*SnapshotState {
+        const state = try allocator.create(SnapshotState);
+        errdefer allocator.destroy(state);
+        state.* = undefined;
+        state.allocator = allocator;
+        state.io = io;
+        state.info_text = &.{};
+
+        state.loaded = try loadVm(allocator, io, default_config_path);
+
+        const network_config = try netmod.buildRuntimeConfig(allocator, state.loaded.config.eths, null, null);
+        defer network_config.deinit(allocator);
+
+        state.runtime_devices = state.loaded.devices;
+        state.runtime_devices.eth_count = @intCast(network_config.devices.len);
+
+        state.boot_cmdline = try state.loaded.config.getBootCmdline(allocator);
+        state.image = try boot.loadRawImages(
+            allocator,
+            state.loaded.config.ram_size,
+            state.loaded.config.bios.data orelse &.{},
+            state.loaded.config.kernel.data orelse &.{},
+            state.loaded.config.initrd.data orelse &.{},
+            state.boot_cmdline,
+            state.runtime_devices,
+        );
+
+        state.drive_sizes = try allocator.alloc(u64, state.loaded.drives.len);
+        for (state.loaded.drives, 0..) |drive, index| state.drive_sizes[index] = drive.size;
+
+        state.block_specs = try allocator.alloc(virtio_runtime.BlockSpec, state.loaded.drives.len);
+        for (state.loaded.drives, 0..) |drive, index| {
+            state.block_specs[index] = .{
+                .path = drive.path,
+                .size = drive.size,
+            };
+        }
+
+        state.net_device_specs = try allocator.alloc(devmod.NetDeviceSpec, network_config.devices.len);
+        for (network_config.devices, 0..) |network_device, index| {
+            state.net_device_specs[index] = .{ .mac = network_device.mac };
+        }
+
+        state.device_bus = try devmod.DeviceBus.init(allocator, state.drive_sizes, state.net_device_specs);
+        state.info_text = try runtime_info.buildInfo(allocator, .{
+            .timestamp = 0,
+        });
+        state.runtime = try virtio_runtime.Runtime.init(allocator, io, state.block_specs, null, state.info_text, .{
+            .host_stdin = false,
+        });
+        state.mem = .{
+            .low_ram = state.image.low_ram,
+            .ram = state.image.ram,
+            .devices = &state.device_bus,
+        };
+        state.cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, state.image.layout.kernel_addr, state.image.layout.fdt_addr);
+        state.cpu.updateTimer(io);
+        state.bios_start_counter = state.cpu.insn_counter;
+        return state;
+    }
+
+    fn preboot(self: *SnapshotState) !void {
+        const result = self.cpu.runForWithHooks(&self.mem, std.math.maxInt(u64), .{
+            .context = &self.runtime,
+            .after_step = virtio_runtime.Runtime.prebootStepHook,
+            .interval = runtime_hook_interval,
+        });
+        if (!self.runtime.initHandshakeStarted()) {
+            if (result) |_| return error.WizerPrebootHandshakeNotReached else |err| return err;
+        }
+        self.cpu.power_down = false;
+    }
+
+    fn resumeFromSnapshot(self: *SnapshotState, init: std.process.Init) !void {
+        const io = init.io;
+        const allocator = init.gpa;
+        const args = try init.minimal.args.toSlice(init.arena.allocator());
+
+        const options = parseArgs(allocator, args) catch |err| {
+            if (err == error.HelpRequested) {
+                try usage(io, .stdout);
+                return;
+            }
+            try usage(io, .stderr);
+            return err;
+        };
+        defer allocator.free(options.command_args);
+        defer allocator.free(options.mounts);
+
+        if (!std.mem.eql(u8, options.config_path, default_config_path)) return error.SnapshotConfigPathUnsupported;
+        if (options.net != null or options.mac != null) return error.SnapshotNetworkUnsupported;
+
+        const info_text = try runtime_info.buildInfo(allocator, .{
+            .entrypoint = options.entrypoint,
+            .args = options.command_args,
+            .mounts = options.mounts,
+            .external_bundle = options.external_bundle,
+            .timestamp = std.Io.Timestamp.now(io, .real).toSeconds(),
+        });
+        defer allocator.free(info_text);
+
+        if (options.inspect) {
+            try printInspection(io, self.loaded, self.runtime_devices, options, info_text);
+            return;
+        }
+
+        self.io = io;
+        self.runtime.setIo(io);
+        self.runtime.setInfoText(info_text);
+        self.runtime.configureConsole(.{
+            .console_input = options.console_input,
+            .host_stdin = !options.no_stdin,
+            .console_channel = options.console_channel,
+        });
+        self.cpu.updateTimer(io);
+
+        const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
+        const result = self.cpu.runForWithHooks(&self.mem, max_steps, .{
+            .context = &self.runtime,
+            .after_step = virtio_runtime.Runtime.stepHook,
+            .interval = runtime_hook_interval,
+        });
+        if (self.runtime.acceptanceComplete() or self.cpu.power_down or self.device_bus.htif.power_down) return;
+        if (result) |_| return error.VmStoppedBeforePowerDown else |err| return err;
+    }
+};
+
+const runtime_hook_interval = 100_000;
+
 pub fn main(init: std.process.Init) !void {
+    if (snapshot_state) |state| {
+        try state.resumeFromSnapshot(init);
+        return;
+    }
+    try runCold(init);
+}
+
+fn wizerInitialize() callconv(.c) void {
+    snapshotInitialize() catch |err| std.debug.panic("wizer.initialize failed: {t}", .{err});
+}
+
+comptime {
+    if (builtin.os.tag == .wasi) {
+        @export(&wizerInitialize, .{ .name = "wizer.initialize" });
+    }
+}
+
+fn snapshotInitialize() !void {
+    if (snapshot_state != null) return;
+    const allocator = std.heap.wasm_allocator;
+    snapshot_threaded = std.Io.Threaded.init(allocator, .{});
+    const io = snapshot_threaded.io();
+    const state = try SnapshotState.create(allocator, io);
+    try state.preboot();
+    snapshot_state = state;
+}
+
+fn runCold(init: std.process.Init) !void {
     const io = init.io;
     const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TEMU_PROFILE");
     const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TEMU_INSN_PROFILE");
@@ -154,7 +331,6 @@ pub fn main(init: std.process.Init) !void {
     cpu.debug_user_trace_enabled = trace_user_enabled;
     cpu.updateTimer(io);
 
-    const runtime_hook_interval = 100_000;
     const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
     const bios_start_counter = cpu.insn_counter;
     const bios_result = cpu.runForWithHooks(&mem, max_steps, .{
