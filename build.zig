@@ -29,6 +29,7 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "page_fast_slots_enabled", page_fast_slots_enabled);
     cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
     cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
+    const embedded_pack_module = createEmbeddedPackModule(b);
     const oma_dep = b.dependency("oma", .{
         .target = target,
         .optimize = optimize,
@@ -63,6 +64,9 @@ pub fn build(b: *std.Build) void {
                     .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
                 },
             });
+            if (std.mem.eql(u8, tool[0], "tinyarm")) {
+                root_module.addImport("embedded_pack", embedded_pack_module);
+            }
             const exe = b.addExecutable(.{
                 .name = tool[0],
                 .root_module = root_module,
@@ -81,17 +85,19 @@ pub fn build(b: *std.Build) void {
         .os_tag = .wasi,
     });
     const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseFast;
+    const wasi_tinyarm_module = b.createModule(.{
+        .root_source_file = b.path("src/temu/main.zig"),
+        .target = wasi_target,
+        .optimize = wasi_optimize,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+        },
+    });
+    wasi_tinyarm_module.addImport("embedded_pack", embedded_pack_module);
     const wasi_tinyarm = b.addExecutable(.{
         .name = "tinyarm",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/temu/main.zig"),
-            .target = wasi_target,
-            .optimize = wasi_optimize,
-            .link_libc = false,
-            .imports = &.{
-                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
-            },
-        }),
+        .root_module = wasi_tinyarm_module,
     });
     const install_wasi_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },
@@ -202,6 +208,7 @@ pub fn build(b: *std.Build) void {
     if (target_supports_oma_simd) {
         addAarch64SimdBypassKernels(b, oma_dep, tinyarm_tests);
     }
+    tinyarm_tests.root_module.addImport("embedded_pack", embedded_pack_module);
 
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&b.addRunArtifact(fs_utils_tests).step);
@@ -283,6 +290,40 @@ fn supportsOmaSimdTarget(arch: std.Target.Cpu.Arch) bool {
         .x86_64, .aarch64 => true,
         else => false,
     };
+}
+
+fn createEmbeddedPackModule(b: *std.Build) *std.Build.Module {
+    const pack_path = b.option([]const u8, "embedded-pack", "Embed a TinyARM pack directory into the tinyarm executable") orelse {
+        return b.createModule(.{
+            .root_source_file = b.path("src/temu/embedded_pack_none.zig"),
+        });
+    };
+
+    const wf = b.addWriteFiles();
+    _ = wf.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ pack_path, "config" }) }, "pack/config");
+    _ = wf.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ pack_path, "bzImage" }) }, "pack/bzImage");
+    _ = wf.addCopyFile(.{ .cwd_relative = b.pathJoin(&.{ pack_path, "rootfs.bin" }) }, "pack/rootfs.bin");
+    const root_source = wf.add("embedded_pack.zig",
+        \\const std = @import("std");
+        \\
+        \\const config = @embedFile("pack/config");
+        \\const bz_image = @embedFile("pack/bzImage");
+        \\const rootfs = @embedFile("pack/rootfs.bin");
+        \\
+        \\pub fn file(path: []const u8) ?[]const u8 {
+        \\    var p = path;
+        \\    while (std.mem.startsWith(u8, p, "/")) p = p[1..];
+        \\    while (std.mem.startsWith(u8, p, "./")) p = p[2..];
+        \\    if (std.mem.eql(u8, p, "pack/config")) return config;
+        \\    if (std.mem.eql(u8, p, "pack/bzImage")) return bz_image;
+        \\    if (std.mem.eql(u8, p, "pack/rootfs.bin")) return rootfs;
+        \\    return null;
+        \\}
+        \\
+    );
+    return b.createModule(.{
+        .root_source_file = root_source,
+    });
 }
 
 fn addAarch64SimdBypassKernels(

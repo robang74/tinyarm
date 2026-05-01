@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const cpu_profile_options = @import("cpu_profile_options");
 const devices = @import("devices.zig");
+const embedded_pack = @import("embedded_pack");
 const memory = @import("memory.zig");
 const network = @import("network.zig");
 const ninep = @import("ninep.zig");
@@ -33,22 +34,47 @@ pub const DebugOptions = struct {
 };
 
 const BlockBackend = struct {
-    file: std.Io.File,
+    file: ?std.Io.File = null,
+    data: ?[]const u8 = null,
     size: u64,
+
+    fn close(self: *BlockBackend, io: std.Io) void {
+        if (self.file) |file| file.close(io);
+        self.file = null;
+    }
 
     fn readSectors(self: *BlockBackend, io: std.Io, sector: u64, dest: []u8) !bool {
         if (dest.len == 0) return true;
         const offset = std.math.mul(u64, sector, sector_size) catch return false;
         if (offset > self.size or dest.len > self.size - offset) return false;
-        return try self.file.readPositionalAll(io, dest, offset) == dest.len;
+        if (self.data) |data| {
+            const start: usize = @intCast(offset);
+            @memcpy(dest, data[start..][0..dest.len]);
+            return true;
+        }
+        return try self.file.?.readPositionalAll(io, dest, offset) == dest.len;
     }
 
     fn writeSectors(self: *BlockBackend, io: std.Io, sector: u64, src: []const u8) !bool {
         if (src.len == 0) return true;
         const offset = std.math.mul(u64, sector, sector_size) catch return false;
         if (offset > self.size or src.len > self.size - offset) return false;
-        try self.file.writePositionalAll(io, src, offset);
+        if (self.data != null) return false;
+        try self.file.?.writePositionalAll(io, src, offset);
         return true;
+    }
+
+    fn readAt(self: *BlockBackend, io: std.Io, dest: []u8, offset: u64) !usize {
+        if (self.data) |data| {
+            const data_len_u64: u64 = @intCast(data.len);
+            const start_u64 = @min(offset, data_len_u64);
+            const start: usize = @intCast(start_u64);
+            const available = data[start..];
+            const count = @min(dest.len, available.len);
+            @memcpy(dest[0..count], available[0..count]);
+            return count;
+        }
+        return try self.file.?.readPositionalAll(io, dest, offset);
     }
 };
 
@@ -91,18 +117,25 @@ pub const Runtime = struct {
         const blocks = try allocator.alloc(BlockBackend, specs.len);
         var initialized: usize = 0;
         errdefer {
-            for (blocks[0..initialized]) |*block| block.file.close(io);
+            for (blocks[0..initialized]) |*block| block.close(io);
             allocator.free(blocks);
         }
 
         for (specs, 0..) |spec, index| {
-            blocks[index] = .{
-                .file = try std.Io.Dir.cwd().openFile(io, hostPath(spec.path), .{
-                    .mode = .read_only,
-                    .allow_directory = false,
-                }),
-                .size = spec.size,
-            };
+            if (embedded_pack.file(spec.path)) |data| {
+                blocks[index] = .{
+                    .data = data,
+                    .size = @intCast(data.len),
+                };
+            } else {
+                blocks[index] = .{
+                    .file = try std.Io.Dir.cwd().openFile(io, hostPath(spec.path), .{
+                        .mode = .read_only,
+                        .allow_directory = false,
+                    }),
+                    .size = spec.size,
+                };
+            }
             initialized += 1;
         }
 
@@ -128,7 +161,7 @@ pub const Runtime = struct {
     }
 
     pub fn deinit(self: *Runtime) void {
-        for (self.blocks) |*block| block.file.close(self.io);
+        for (self.blocks) |*block| block.close(self.io);
         self.allocator.free(self.blocks);
         if (self.net) |*net_backend| net_backend.deinit(self.allocator, self.io);
         for (&self.ninep_backends) |*backend| backend.deinit(self.allocator);
@@ -408,7 +441,7 @@ pub const Runtime = struct {
                         const take = @min(data_len - write_offset, @as(usize, @intCast(desc.len - desc_offset)));
                         const dest = try mem.slice(desc.addr + desc_offset, take, .write);
                         if (ok) {
-                            const read_count = try block.file.readPositionalAll(self.io, dest, file_offset + write_offset);
+                            const read_count = try block.readAt(self.io, dest, file_offset + write_offset);
                             if (read_count != take) {
                                 @memset(dest[read_count..], 0);
                                 ok = false;

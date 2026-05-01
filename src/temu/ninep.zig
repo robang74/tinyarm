@@ -110,7 +110,12 @@ pub const Backend = struct {
         return if (self.info_path) |info_path| std.mem.eql(u8, path, info_path) else false;
     }
 
+    fn isInfoRoot(self: Backend, path: []const u8) bool {
+        return self.info_path != null and std.mem.eql(u8, path, self.root_path);
+    }
+
     fn rootQid(self: Backend, io: std.Io) Qid {
+        if (self.isInfoRoot(self.root_path)) return .{ .type = p9_qtdir, .path = 2 };
         const stat = statHost(io, self.root_path) catch return .{ .type = p9_qtdir, .path = 0 };
         return qidFromStat(stat);
     }
@@ -527,6 +532,18 @@ fn p9Errno(err: anyerror) u32 {
 }
 
 fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
+    if (backend.isInfoRoot(path)) {
+        return .{
+            .qid = .{ .type = p9_qtdir, .path = 2 },
+            .mode = p9_s_ifdir | 0o777,
+            .uid = uid,
+            .gid = uid,
+            .nlink = 1,
+            .size = 0,
+            .blocks = 0,
+        };
+    }
+
     if (backend.isInfoPath(path)) {
         const size = backend.info_text.len;
         return .{
@@ -539,7 +556,20 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
         };
     }
 
-    const stat = statHost(io, path) catch return P9Error.NoEnt;
+    const stat = statHost(io, path) catch {
+        if (std.mem.eql(u8, path, backend.root_path)) {
+            return .{
+                .qid = .{ .type = p9_qtdir, .path = 2 },
+                .mode = p9_s_ifdir | 0o777,
+                .uid = uid,
+                .gid = uid,
+                .nlink = 1,
+                .size = 0,
+                .blocks = 0,
+            };
+        }
+        return P9Error.NoEnt;
+    };
     return p9StatFromHost(stat, uid);
 }
 
@@ -756,11 +786,27 @@ fn readDirectory(
     count: u32,
     out: *std.ArrayList(u8),
 ) !void {
+    if (backend.isInfoRoot(path)) {
+        if (backend.info_path) |info_path| {
+            if (offset == 0) {
+                const before = out.items.len;
+                try appendDirEntry(allocator, out, .{ .type = 0, .path = 1 }, 1, dt_reg, std.fs.path.basename(info_path));
+                if (out.items.len - before > count or out.items.len > before + count) {
+                    try out.resize(allocator, before);
+                }
+            }
+        }
+        return;
+    }
+
     var dir = std.Io.Dir.cwd().openDir(io, hostPath(path), .{
         .access_sub_paths = false,
         .iterate = true,
         .follow_symlinks = false,
-    }) catch return P9Error.NotDir;
+    }) catch {
+        if (std.mem.eql(u8, path, backend.root_path)) return;
+        return P9Error.NotDir;
+    };
     defer dir.close(io);
 
     var iter = dir.iterate();

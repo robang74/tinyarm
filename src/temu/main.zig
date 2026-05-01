@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const cfgmod = @import("config.zig");
+const embedded_pack = @import("embedded_pack");
 const cpu_profile_options = @import("cpu_profile_options");
 const devmod = @import("devices.zig");
 const memory = @import("memory.zig");
@@ -294,10 +295,15 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !Lo
     for (cfg.drives) |drive| {
         const resolved = try cfgmod.resolvePath(allocator, cfg.cfg_filename, drive.file);
         errdefer allocator.free(resolved);
-        const stat = try std.Io.Dir.cwd().statFile(io, hostPath(resolved), .{});
+        const size: u64 = if (embedded_pack.file(resolved)) |data|
+            @as(u64, @intCast(data.len))
+        else blk: {
+            const stat = try std.Io.Dir.cwd().statFile(io, hostPath(resolved), .{});
+            break :blk stat.size;
+        };
         try drives.append(allocator, .{
             .path = resolved,
-            .size = stat.size,
+            .size = size,
         });
     }
 
@@ -322,6 +328,9 @@ fn loadFileEntry(
 }
 
 fn readEntireFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
+    if (embedded_pack.file(path)) |bytes| {
+        return allocator.dupe(u8, bytes);
+    }
     const cwd = std.Io.Dir.cwd();
     const stat = try cwd.statFile(io, hostPath(path), .{});
     const size: usize = @intCast(stat.size);
