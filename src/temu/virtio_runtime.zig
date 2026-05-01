@@ -617,6 +617,7 @@ pub const Runtime = struct {
         if (!self.console.host_stdin or self.console.host_stdin_eof or dest.len == 0) return 0;
 
         if (builtin.os.tag == .wasi) {
+            if (!wasiStdinReady()) return 0;
             const count = std.Io.File.stdin().readStreaming(self.io, &.{dest}) catch |err| switch (err) {
                 error.EndOfStream => return 0,
                 else => return 0,
@@ -652,6 +653,41 @@ pub const Runtime = struct {
         }
 
         return count;
+    }
+
+    fn wasiStdinReady() bool {
+        const wasi = std.os.wasi;
+        var subscriptions = [_]wasi.subscription_t{
+            .{
+                .userdata = 1,
+                .u = .{
+                    .tag = .FD_READ,
+                    .u = .{ .fd_read = .{ .fd = 0 } },
+                },
+            },
+            .{
+                .userdata = 2,
+                .u = .{
+                    .tag = .CLOCK,
+                    .u = .{ .clock = .{
+                        .id = .MONOTONIC,
+                        .timeout = 0,
+                        .precision = 0,
+                        .flags = 0,
+                    } },
+                },
+            },
+        };
+        var events: [subscriptions.len]wasi.event_t = undefined;
+        var event_count: usize = 0;
+        if (wasi.poll_oneoff(&subscriptions[0], &events[0], subscriptions.len, &event_count) != .SUCCESS) return false;
+
+        for (events[0..event_count]) |event| {
+            if (event.userdata != 1 or event.type != .FD_READ) continue;
+            if (event.@"error" == .SUCCESS) return true;
+            if (event.fd_readwrite.flags & wasi.EVENT_FD_READWRITE_HANGUP != 0) return true;
+        }
+        return false;
     }
 
     fn writeConsoleFrame(self: *Runtime, channel: usize, data: []const u8) !void {
