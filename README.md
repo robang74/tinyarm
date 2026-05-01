@@ -25,6 +25,8 @@ make microterm-pack-aarch64
 ```
 
 The default source image is `docker.direct/aarch64/alpine/microterm`.
+The default kernel is Linux `v7.0.3`, built from the stable kernel tree with
+`layers-converter/assets/config/tinyarm/linux_arm64_config`.
 
 The pack includes a TinyARM config at `pack/config`:
 
@@ -119,13 +121,13 @@ make microterm-bench-tinyarm-wasmtime
 
 ## Current CPU Status
 
-`src/temu/aarch64_cpu.zig` implements the initial A64 decoder for integer
-immediates/register ops, branches, bitfield/extract aliases, conditional
-select/compare, indexed and exclusive load/store forms, selected EL1 system
-registers, ERET, permissive stage-1 4 KiB translation, and PSCI HVC calls.
+`src/temu/aarch64_cpu.zig` implements the A64 decoder coverage needed by the
+current microterm Linux path, including integer immediates/register ops,
+branches, bitfield/extract aliases, conditional select/compare, indexed and
+exclusive load/store forms, selected EL1 system registers, ERET, permissive
+stage-1 4 KiB translation, and PSCI HVC calls.
 
-The full Linux boot path is not complete yet. The next blockers are fuller
-exception delivery, architectural timer behavior, GIC-compatible interrupts,
-and broader ARMv8 instruction coverage such as FP/SIMD and LSE atomics. The
-local QEMU source tree is only a CPU implementation reference, not an
-acceptance target.
+The current AArch64 pack boots Linux `7.0.3` through the TinyARM acceptance
+gate. Broader ARMv8 instruction coverage, GIC behavior, and device support are
+still intentionally scoped to the current microterm workload rather than a
+general-purpose virt machine.
