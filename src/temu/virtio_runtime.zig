@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
+const cpu_profile_options = @import("cpu_profile_options");
 const devices = @import("devices.zig");
 const memory = @import("memory.zig");
 const network = @import("network.zig");
@@ -74,8 +75,10 @@ pub const Runtime = struct {
     block_scratch: std.ArrayList(u8) = .empty,
     mux_scratch: std.ArrayList(u8) = .empty,
     guest_output: std.ArrayList(u8) = .empty,
+    acceptance_seen_boot: bool = false,
+    acceptance_seen_arch: bool = false,
+    acceptance_seen_alpine: bool = false,
     profile: ?*profile.Counters = null,
-    debug_hook_counter: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -136,8 +139,9 @@ pub const Runtime = struct {
 
     pub fn stepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
         const self: *Runtime = @ptrCast(@alignCast(context));
-        if (self.profile) |counters| counters.runtime_hooks +|= 1;
-        self.debug_hook_counter +%= 1;
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.runtime_hooks +|= 1;
+        }
         cpu.updateTimer(self.io);
         try self.drainHtifConsole(mem);
         try self.drainNotifications(mem);
@@ -154,7 +158,9 @@ pub const Runtime = struct {
         const bus = mem.devices orelse return;
         const bytes = bus.htif.pendingConsole();
         if (bytes.len == 0) return;
-        if (self.profile) |counters| counters.htif_console_bytes +|= @intCast(bytes.len);
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.htif_console_bytes +|= @intCast(bytes.len);
+        }
         try self.writeConsoleFrame(0, bytes);
         bus.htif.clearConsole();
     }
@@ -197,7 +203,9 @@ pub const Runtime = struct {
         if (notify.queue_index >= devices.VirtioDevice.max_queue) return;
         const queue = &dev.queues[@intCast(notify.queue_index)];
         if (queue.manual_recv) return;
-        if (self.profile) |counters| counters.virtio_notifies +|= 1;
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.virtio_notifies +|= 1;
+        }
 
         while (try virtq.nextAvailable(mem, queue)) |desc_index| {
             const stats = virtq.chainStats(mem, queue, desc_index) catch {
@@ -209,7 +217,9 @@ pub const Runtime = struct {
                 .net => if (!try self.serviceNetworkTx(mem, bus, dev, queue, desc_index, stats)) break,
                 .console => try self.serviceConsoleOutput(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
                 .@"9p" => {
-                    if (self.profile) |counters| counters.virtio_9p_reqs +|= 1;
+                    if (cpu_profile_options.runtime_profile_enabled) {
+                        if (self.profile) |counters| counters.virtio_9p_reqs +|= 1;
+                    }
                     const backend_index = ninePIndexFor(bus, notify.virtio_index) orelse return;
                     if (backend_index >= self.ninep_backends.len) return;
                     try ninep.service(
@@ -237,7 +247,9 @@ pub const Runtime = struct {
         desc_index: u16,
         stats: virtq.ChainStats,
     ) !bool {
-        if (self.profile) |counters| counters.virtio_net_tx_reqs +|= 1;
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.virtio_net_tx_reqs +|= 1;
+        }
         if (stats.read_size <= virtio_net_header_size) {
             try virtq.consume(mem, queue, desc_index, 0);
             bus.raiseVirtioUsedBufferInterrupt(dev);
@@ -245,7 +257,9 @@ pub const Runtime = struct {
         }
 
         const packet_len: usize = @intCast(stats.read_size - virtio_net_header_size);
-        if (self.profile) |counters| counters.virtio_net_tx_bytes +|= @intCast(packet_len);
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.virtio_net_tx_bytes +|= @intCast(packet_len);
+        }
         const packet = try self.allocator.alloc(u8, packet_len);
         defer self.allocator.free(packet);
         try virtq.copyFromChain(mem, queue, desc_index, virtio_net_header_size, packet);
@@ -290,9 +304,11 @@ pub const Runtime = struct {
         const stats = try virtq.chainStats(mem, queue, desc_index);
         const frame_len = virtio_net_header_size + packet.len;
         if (frame_len > stats.write_size) return;
-        if (self.profile) |counters| {
-            counters.virtio_net_rx_reqs +|= 1;
-            counters.virtio_net_rx_bytes +|= @intCast(packet.len);
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| {
+                counters.virtio_net_rx_reqs +|= 1;
+                counters.virtio_net_rx_bytes +|= @intCast(packet.len);
+            }
         }
 
         const frame = try self.allocator.alloc(u8, frame_len);
@@ -316,7 +332,9 @@ pub const Runtime = struct {
     ) !void {
         const block_index = blockIndexFor(bus, virtio_index) orelse return;
         if (block_index >= self.blocks.len) return;
-        if (self.profile) |counters| counters.virtio_block_reqs +|= 1;
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.virtio_block_reqs +|= 1;
+        }
         if (stats.read_size < 16 or stats.write_size == 0) {
             try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ioerr, 1);
             bus.raiseVirtioUsedBufferInterrupt(dev);
@@ -332,7 +350,9 @@ pub const Runtime = struct {
             virtio_blk_t_in => {
                 const write_size: usize = @intCast(stats.write_size);
                 const data_len = ((write_size - 1) / sector_size) * sector_size;
-                if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
+                if (cpu_profile_options.runtime_profile_enabled) {
+                    if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
+                }
                 _ = try self.copyBlockReadToChain(
                     mem,
                     queue,
@@ -346,7 +366,9 @@ pub const Runtime = struct {
             },
             virtio_blk_t_out => {
                 const data_len: usize = @intCast(stats.read_size - 16);
-                if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
+                if (cpu_profile_options.runtime_profile_enabled) {
+                    if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
+                }
                 try self.block_scratch.resize(self.allocator, data_len);
                 const data = self.block_scratch.items[0..data_len];
                 try virtq.copyFromChain(mem, queue, desc_index, 16, data);
@@ -448,9 +470,11 @@ pub const Runtime = struct {
             bus.raiseVirtioUsedBufferInterrupt(dev);
             return;
         }
-        if (self.profile) |counters| {
-            counters.virtio_console_tx_reqs +|= 1;
-            counters.virtio_console_bytes +|= @intCast(stats.read_size);
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| {
+                counters.virtio_console_tx_reqs +|= 1;
+                counters.virtio_console_bytes +|= @intCast(stats.read_size);
+            }
         }
         const data = try self.allocator.alloc(u8, stats.read_size);
         defer self.allocator.free(data);
@@ -475,9 +499,11 @@ pub const Runtime = struct {
         const input = input_buffer[0..@min(input_buffer.len, @as(usize, @intCast(stats.write_size)))];
         const count = try self.readConsoleInput(input);
         if (count == 0) return;
-        if (self.profile) |counters| {
-            counters.virtio_console_rx_reqs +|= 1;
-            counters.virtio_console_bytes +|= @intCast(count);
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| {
+                counters.virtio_console_rx_reqs +|= 1;
+                counters.virtio_console_bytes +|= @intCast(count);
+            }
         }
         try virtq.copyToChain(mem, queue, desc_index, 0, input[0..count]);
         try virtq.consume(mem, queue, desc_index, @intCast(count));
@@ -605,7 +631,9 @@ pub const Runtime = struct {
 
     fn appendGuestOutput(self: *Runtime, data: []const u8) !void {
         if (data.len == 0) return;
-        if (self.profile) |counters| counters.guest_output_bytes +|= @intCast(data.len);
+        if (cpu_profile_options.runtime_profile_enabled) {
+            if (self.profile) |counters| counters.guest_output_bytes +|= @intCast(data.len);
+        }
         const max_log = 64 * 1024;
         if (self.guest_output.items.len + data.len > max_log) {
             const drop = @min(data.len, self.guest_output.items.len);
@@ -613,13 +641,25 @@ pub const Runtime = struct {
             try self.guest_output.resize(self.allocator, self.guest_output.items.len - drop);
         }
         try self.guest_output.appendSlice(self.allocator, data);
+        self.updateAcceptanceMarkers();
     }
 
     pub fn acceptanceComplete(self: Runtime) bool {
+        return self.acceptance_seen_boot and self.acceptance_seen_arch and self.acceptance_seen_alpine;
+    }
+
+    fn updateAcceptanceMarkers(self: *Runtime) void {
+        if (self.acceptanceComplete()) return;
         const output = self.guest_output.items;
-        return std.mem.indexOf(u8, output, "TINYARM_AARCH64_BOOT_OK") != null and
-            containsLine(output, "aarch64") and
-            containsAlpineVersion(output);
+        if (!self.acceptance_seen_boot and std.mem.indexOf(u8, output, "TINYARM_AARCH64_BOOT_OK") != null) {
+            self.acceptance_seen_boot = true;
+        }
+        if (!self.acceptance_seen_arch and containsLine(output, "aarch64")) {
+            self.acceptance_seen_arch = true;
+        }
+        if (!self.acceptance_seen_alpine and containsAlpineVersion(output)) {
+            self.acceptance_seen_alpine = true;
+        }
     }
 
     pub fn initHandshakeStarted(self: Runtime) bool {

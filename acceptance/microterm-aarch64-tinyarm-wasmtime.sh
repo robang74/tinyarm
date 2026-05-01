@@ -52,8 +52,41 @@ fi
 
 WASMTIME_ARGS=(--dir "$IMAGE_DIR::.")
 TINYARM_ARGS=(-no-stdin)
+workspace_stage=
+status_file=
+output_file=
+cleanup() {
+  rm -f "$status_file" "$output_file"
+  if [ -n "$workspace_stage" ]; then
+    rm -rf "$workspace_stage"
+  fi
+}
+trap cleanup EXIT HUP INT TERM
+if [ -n "${WASMTIME_PROFILE:-}" ]; then
+  WASMTIME_ARGS+=(--profile "$WASMTIME_PROFILE")
+fi
+if [ -n "${WASMTIME_OPTIMIZE:-}" ]; then
+  WASMTIME_ARGS+=(--optimize "$WASMTIME_OPTIMIZE")
+fi
+if [ -n "${WASMTIME_CODEGEN:-}" ]; then
+  WASMTIME_ARGS+=(--codegen "$WASMTIME_CODEGEN")
+fi
+if [ -n "${WASMTIME_DEBUG:-}" ]; then
+  WASMTIME_ARGS+=(--debug "$WASMTIME_DEBUG")
+fi
+for env_name in TEMU_PROFILE TEMU_INSN_PROFILE TINYARM_MAX_STEPS TINYARM_TRACE_EXECVE TINYARM_TRACE_SYSCALLS TINYARM_TRACE_USER TINYARM_DUMP_EXIT TINYARM_SYMBOL_MAP; do
+  if [ -n "${!env_name:-}" ]; then
+    WASMTIME_ARGS+=(--env "$env_name=${!env_name}")
+  fi
+done
 if [ -n "${WORKSPACE_DIR:-}" ]; then
-  WASMTIME_ARGS+=(--dir "$WORKSPACE_DIR::workspace")
+  workspace_stage="$IMAGE_DIR/workspace"
+  if [ -e "$workspace_stage" ]; then
+    echo "error: staged Wasmtime workspace already exists: $workspace_stage" >&2
+    exit 1
+  fi
+  mkdir -p "$workspace_stage"
+  cp -a "$WORKSPACE_DIR/." "$workspace_stage/"
   TINYARM_ARGS+=(-mount workspace)
 fi
 if [ -n "${CONSOLE_INPUT:-}" ]; then
@@ -64,7 +97,6 @@ TINYARM_ARGS+=(-entrypoint /bin/sh -- -c "$GUEST_CMD")
 status_file=${TMPDIR:-/tmp}/tinyarm-aarch64-wasmtime.$$.status
 output_file=${TMPDIR:-/tmp}/tinyarm-aarch64-wasmtime.$$.output
 rm -f "$status_file" "$output_file"
-trap 'rm -f "$status_file" "$output_file"' EXIT HUP INT TERM
 
 set +e
 {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const boot = @import("boot.zig");
+const cpu_profile_options = @import("cpu_profile_options");
 const devices = @import("devices.zig");
 const profile = @import("profile.zig");
 
@@ -151,6 +152,7 @@ pub const MachineMemory = struct {
     const MemoryRange = enum { low, ram };
 
     inline fn countMemory(self: *MachineMemory, range: MemoryRange, access: Access) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         const counters = self.profile orelse return;
         switch (range) {
             .low => switch (access) {
@@ -167,6 +169,7 @@ pub const MachineMemory = struct {
     }
 
     pub inline fn countPhysicalAccess(self: *MachineMemory, addr: u64, access: Access) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         if (self.profile == null) return;
         if (addr < self.low_ram.len) {
             self.countMemory(.low, access);
@@ -176,6 +179,7 @@ pub const MachineMemory = struct {
     }
 
     inline fn countMmio(self: *MachineMemory, access: Access, count: u64) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         const counters = self.profile orelse return;
         switch (access) {
             .read, .execute => counters.mmio_reads +|= count,
@@ -184,18 +188,22 @@ pub const MachineMemory = struct {
     }
 
     pub inline fn countMmuTranslation(self: *MachineMemory) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         if (self.profile) |counters| counters.mmu_translations +|= 1;
     }
 
     pub inline fn countMmuPageWalkStep(self: *MachineMemory) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         if (self.profile) |counters| counters.mmu_page_walk_steps +|= 1;
     }
 
     pub inline fn countMmuAdUpdate(self: *MachineMemory) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         if (self.profile) |counters| counters.mmu_ad_updates +|= 1;
     }
 
     pub inline fn countTlb(self: *MachineMemory, access: Access, hit: bool) void {
+        if (!cpu_profile_options.runtime_profile_enabled) return;
         const counters = self.profile orelse return;
         switch (access) {
             .read => if (hit) {

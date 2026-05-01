@@ -38,12 +38,12 @@ const DriveRuntime = struct {
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
-    const profile_enabled = containsUnemptyEnv(init, "TEMU_PROFILE");
-    const insn_profile_enabled = cpu_profile_options.enabled and containsUnemptyEnv(init, "TEMU_INSN_PROFILE");
-    const trace_execve_enabled = containsUnemptyEnv(init, "TINYARM_TRACE_EXECVE");
-    const trace_syscalls_enabled = containsUnemptyEnv(init, "TINYARM_TRACE_SYSCALLS");
-    const trace_user_enabled = containsUnemptyEnv(init, "TINYARM_TRACE_USER");
-    const dump_exit_enabled = containsUnemptyEnv(init, "TINYARM_DUMP_EXIT");
+    const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TEMU_PROFILE");
+    const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TEMU_INSN_PROFILE");
+    const trace_execve_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_EXECVE");
+    const trace_syscalls_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_SYSCALLS");
+    const trace_user_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_USER");
+    const dump_exit_enabled = try containsUnemptyEnv(init, "TINYARM_DUMP_EXIT");
     var profile_counters: profile.Counters = .{};
     var insn_profile: profile.InsnProfile = .{};
     var counting_allocator = profile.CountingAllocator.init(init.gpa, &profile_counters);
@@ -145,7 +145,8 @@ pub fn main(init: std.process.Init) !void {
         .devices = &device_bus,
         .profile = if (profile_enabled) &profile_counters else null,
     };
-    var cpu = aarch64_cpu.Cpu.init(image.layout.kernel_addr, image.layout.fdt_addr);
+    var cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, image.layout.kernel_addr, image.layout.fdt_addr);
+    defer cpu.deinit();
     if (insn_profile_enabled) cpu.insn_profile = &insn_profile;
     cpu.debug_trace_execve = trace_execve_enabled;
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
@@ -175,7 +176,7 @@ pub fn main(init: std.process.Init) !void {
             profile_counters.stop(io);
             try profile.printReport(&stderr.interface, profile_counters, "ok", cpu.insn_counter - bios_start_counter);
         }
-        if (insn_profile_enabled) try profile.printInsnReport(&stderr.interface, insn_profile);
+        if (insn_profile_enabled) try printInsnProfileReports(allocator, io, init, &stderr.interface, insn_profile);
         try stderr.end();
         return;
     }
@@ -226,7 +227,7 @@ pub fn main(init: std.process.Init) !void {
             profile_counters.stop(io);
             try profile.printReport(&stderr.interface, profile_counters, "stopped", cpu.insn_counter - bios_start_counter);
         }
-        if (insn_profile_enabled) try profile.printInsnReport(&stderr.interface, insn_profile);
+        if (insn_profile_enabled) try printInsnProfileReports(allocator, io, init, &stderr.interface, insn_profile);
     } else |err| {
         try stderr.interface.print(
             \\tinyarm: kernel advanced {d} AArch64 CPU steps.
@@ -251,7 +252,7 @@ pub fn main(init: std.process.Init) !void {
             profile_counters.stop(io);
             try profile.printReport(&stderr.interface, profile_counters, "error", cpu.insn_counter - bios_start_counter);
         }
-        if (insn_profile_enabled) try profile.printInsnReport(&stderr.interface, insn_profile);
+        if (insn_profile_enabled) try printInsnProfileReports(allocator, io, init, &stderr.interface, insn_profile);
     }
     try stderr.end();
     std.process.exit(78);
@@ -334,8 +335,10 @@ fn readEntireFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![
     return buffer;
 }
 
-fn containsUnemptyEnv(init: std.process.Init, comptime name: []const u8) bool {
-    if (builtin.os.tag == .wasi) return false;
+fn containsUnemptyEnv(init: std.process.Init, comptime name: []const u8) !bool {
+    if (builtin.os.tag == .wasi and !builtin.link_libc) {
+        return try init.minimal.environ.containsUnempty(init.gpa, name);
+    }
     return init.minimal.environ.containsUnemptyConstant(name);
 }
 
@@ -469,12 +472,51 @@ fn printFrameTrace(writer: *std.Io.Writer, cpu: *aarch64_cpu.Cpu, mem: *memory.M
     try writer.print("\n", .{});
 }
 
+fn printInsnProfileReports(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    init: std.process.Init,
+    writer: *std.Io.Writer,
+    insn_profile: profile.InsnProfile,
+) !void {
+    try profile.printInsnReport(writer, insn_profile);
+    const symbol_map_path = try optionalEnvAlloc(allocator, init, "TINYARM_SYMBOL_MAP") orelse return;
+    defer allocator.free(symbol_map_path);
+    const bytes = readEntireFile(allocator, io, symbol_map_path) catch |err| {
+        try writer.print("tinyarm decoded-profile: symbol_map path={s} error={s}\n", .{ symbol_map_path, @errorName(err) });
+        return;
+    };
+    var symbol_map = profile.SymbolMap.parse(allocator, bytes) catch |err| {
+        allocator.free(bytes);
+        try writer.print("tinyarm decoded-profile: symbol_map path={s} error={s}\n", .{ symbol_map_path, @errorName(err) });
+        return;
+    };
+    defer symbol_map.deinit(allocator);
+    try profile.printSymbolizedReport(writer, insn_profile, symbol_map);
+}
+
 fn optionalEnvU64(init: std.process.Init, comptime name: []const u8) !?u64 {
-    if (builtin.os.tag == .wasi) return null;
+    const value = try optionalEnvAlloc(init.gpa, init, name) orelse return null;
+    defer init.gpa.free(value);
+    return try std.fmt.parseUnsigned(u64, value, 0);
+}
+
+fn optionalEnvAlloc(allocator: std.mem.Allocator, init: std.process.Init, comptime name: []const u8) !?[]u8 {
     if (builtin.os.tag == .windows) return null;
+    if (builtin.os.tag == .wasi and !builtin.link_libc) {
+        const value = init.minimal.environ.getAlloc(allocator, name) catch |err| switch (err) {
+            error.EnvironmentVariableMissing => return null,
+            else => return err,
+        };
+        if (value.len == 0) {
+            allocator.free(value);
+            return null;
+        }
+        return value;
+    }
     const value = init.minimal.environ.getPosix(name) orelse return null;
     if (value.len == 0) return null;
-    return try std.fmt.parseUnsigned(u64, value, 0);
+    return try allocator.dupe(u8, value);
 }
 
 fn hostPath(path: []const u8) []const u8 {

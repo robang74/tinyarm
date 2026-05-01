@@ -54,6 +54,7 @@ COPY --link --from=assets /config/tinyarm/linux_arm64_config ./.config
 RUN make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) all && \
     mkdir /out && \
     mv /work-buildlinux/linux/arch/arm64/boot/Image /out/bzImage && \
+    cp /work-buildlinux/linux/System.map /out/System.map && \
     make clean
 
 FROM golang:1.24-bullseye AS init-aarch64-dev
@@ -127,5 +128,6 @@ RUN cat /tinyarm-aarch64.config.template | LOGLEVEL=$LINUX_LOGLEVEL MEMORY_SIZE=
 
 FROM scratch AS vm-aarch64-dev
 COPY --link --from=linux-aarch64-dev /out/bzImage /pack/bzImage
+COPY --link --from=linux-aarch64-dev /out/System.map /pack/System.map
 COPY --link --from=rootfs-aarch64-dev /out/rootfs.bin /pack/rootfs.bin
 COPY --link --from=tinyarm-config-dev /out/tinyarm.config /pack/config

@@ -145,6 +145,21 @@ pub const InsnProfile = struct {
     store_aligned: [4]u64 = [_]u64{0} ** 4,
     store_unaligned: [4]u64 = [_]u64{0} ** 4,
     pc: [pc_profile_slots]PcEntry = [_]PcEntry{.{}} ** pc_profile_slots,
+    decoded_kind: [decoded_profile_kind_slots]u64 = [_]u64{0} ** decoded_profile_kind_slots,
+    decoded_kind_el0: [decoded_profile_kind_slots]u64 = [_]u64{0} ** decoded_profile_kind_slots,
+    decoded_kind_el1: [decoded_profile_kind_slots]u64 = [_]u64{0} ** decoded_profile_kind_slots,
+    decoded_transition: [decoded_profile_kind_slots][decoded_profile_kind_slots]u64 = [_][decoded_profile_kind_slots]u64{[_]u64{0} ** decoded_profile_kind_slots} ** decoded_profile_kind_slots,
+    decoded_block_len: [decoded_block_len_slots]u64 = [_]u64{0} ** decoded_block_len_slots,
+    decoded_block_hits: u64 = 0,
+    decoded_block_misses: u64 = 0,
+    decoded_block_collisions: u64 = 0,
+    decoded_block_evictions: u64 = 0,
+    decoded_steps: u64 = 0,
+    decoded_el0_steps: u64 = 0,
+    decoded_el1_steps: u64 = 0,
+    decoded_trace: [decoded_trace_slots]TraceEntry = [_]TraceEntry{.{}} ** decoded_trace_slots,
+    decoded_trace_el0: [decoded_trace_slots]TraceEntry = [_]TraceEntry{.{}} ** decoded_trace_slots,
+    decoded_trace_el0_unfused: [decoded_trace_slots]TraceEntry = [_]TraceEntry{.{}} ** decoded_trace_slots,
 
     pub fn recordCompressed(self: *InsnProfile, pc: u64, insn: u16) void {
         const quadrant: usize = insn & 3;
@@ -159,6 +174,89 @@ pub const InsnProfile = struct {
         self.opcode[opcode] +|= 1;
         self.opcode_funct3[opcode][funct3] +|= 1;
         self.recordPc(pc, insn, false);
+    }
+
+    pub fn recordDecoded(self: *InsnProfile, pc: u64, insn: u32, kind: u8, current_el: u2) void {
+        if (comptime decoded_profile_kind_slots == 0) return;
+        self.decoded_kind[kind] +|= 1;
+        self.decoded_steps +|= 1;
+        if (current_el == 0) {
+            self.decoded_kind_el0[kind] +|= 1;
+            self.decoded_el0_steps +|= 1;
+        } else {
+            self.decoded_kind_el1[kind] +|= 1;
+            self.decoded_el1_steps +|= 1;
+        }
+        self.recordPc(pc, insn, false);
+    }
+
+    pub fn recordDecodedTransition(self: *InsnProfile, previous: u8, next: u8) void {
+        if (comptime decoded_profile_kind_slots == 0) return;
+        self.decoded_transition[previous][next] +|= 1;
+    }
+
+    pub fn recordDecodedBlock(self: *InsnProfile, len: u8, hit: bool, collision: bool, eviction: bool) void {
+        if (comptime decoded_block_len_slots == 0) return;
+        if (hit) {
+            self.decoded_block_hits +|= 1;
+        } else {
+            self.decoded_block_misses +|= 1;
+            if (collision) self.decoded_block_collisions +|= 1;
+            if (eviction) self.decoded_block_evictions +|= 1;
+        }
+        self.decoded_block_len[@min(len, decoded_block_len_slots - 1)] +|= 1;
+    }
+
+    pub fn recordDecodedTrace(
+        self: *InsnProfile,
+        pc: u64,
+        len: u8,
+        kinds: [decoded_trace_profile_insns]u8,
+        insns: [decoded_trace_profile_insns]u32,
+        current_el: u2,
+        fused: bool,
+    ) void {
+        if (comptime decoded_trace_slots == 0) return;
+        recordDecodedTraceInto(&self.decoded_trace, pc, len, kinds, insns);
+        if (current_el == 0) {
+            recordDecodedTraceInto(&self.decoded_trace_el0, pc, len, kinds, insns);
+            if (!fused) recordDecodedTraceInto(&self.decoded_trace_el0_unfused, pc, len, kinds, insns);
+        }
+    }
+
+    fn recordDecodedTraceInto(trace: *[decoded_trace_slots]TraceEntry, pc: u64, len: u8, kinds: [decoded_trace_profile_insns]u8, insns: [decoded_trace_profile_insns]u32) void {
+        const key = decodedTraceKey(pc, len, kinds, insns);
+        const mask = decoded_trace_slots - 1;
+        const index: usize = @intCast(key & mask);
+        var replace_index = index;
+        var replace_count: u64 = std.math.maxInt(u64);
+        for (0..decoded_trace_probe_count) |probe| {
+            const candidate_index = (index + probe) & mask;
+            const entry = &trace[candidate_index];
+            if (entry.count == 0 or
+                (entry.pc == pc and entry.len == len and std.mem.eql(u8, entry.kinds[0..], kinds[0..]) and std.mem.eql(u32, entry.insns[0..], insns[0..])))
+            {
+                entry.* = .{
+                    .pc = pc,
+                    .len = len,
+                    .kinds = kinds,
+                    .insns = insns,
+                    .count = entry.count +| 1,
+                };
+                return;
+            }
+            if (entry.count < replace_count) {
+                replace_count = entry.count;
+                replace_index = candidate_index;
+            }
+        }
+        trace[replace_index] = .{
+            .pc = pc,
+            .len = len,
+            .kinds = kinds,
+            .insns = insns,
+            .count = 1,
+        };
     }
 
     pub inline fn recordLoad(self: *InsnProfile, comptime T: type, addr: u64) void {
@@ -281,6 +379,12 @@ pub fn printReport(writer: *std.Io.Writer, counters: Counters, status: []const u
 }
 
 pub fn printInsnReport(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    try printDecodedSummary(writer, insns);
+    try printTopDecodedKinds(writer, insns);
+    try printTopDecodedKindsForEl(writer, insns, 0);
+    try printTopDecodedKindsForEl(writer, insns, 1);
+    try printTopDecodedTransitions(writer, insns);
+    try printTopDecodedTraces(writer, insns);
     try printTopCompressed(writer, insns);
     try printTopOpcode(writer, insns);
     try printTopOpcodeFunct3(writer, insns);
@@ -294,6 +398,80 @@ const Entry = struct {
     count: u64,
 };
 
+const TransitionEntry = struct {
+    from: u8 = 0,
+    to: u8 = 0,
+    count: u64 = 0,
+};
+
+const SymbolEntry = struct {
+    addr: u64,
+    kind: u8,
+    name: []const u8,
+};
+
+const ResolvedSymbol = struct {
+    addr: u64,
+    offset: u64,
+    name: []const u8,
+};
+
+pub const SymbolMap = struct {
+    bytes: []u8,
+    entries: []SymbolEntry,
+
+    pub fn parse(allocator: std.mem.Allocator, bytes: []u8) !SymbolMap {
+        var entries: std.ArrayList(SymbolEntry) = .empty;
+        errdefer entries.deinit(allocator);
+
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0) continue;
+
+            var fields = std.mem.tokenizeAny(u8, line, " \t");
+            const addr_text = fields.next() orelse continue;
+            const kind_text = fields.next() orelse continue;
+            const name = fields.next() orelse continue;
+            const addr = std.fmt.parseUnsigned(u64, addr_text, 16) catch continue;
+            const kind = if (kind_text.len > 0) kind_text[0] else continue;
+            try entries.append(allocator, .{ .addr = addr, .kind = kind, .name = name });
+        }
+
+        const owned = try entries.toOwnedSlice(allocator);
+        std.mem.sort(SymbolEntry, owned, {}, symbolLessThan);
+        return .{ .bytes = bytes, .entries = owned };
+    }
+
+    pub fn deinit(self: *SymbolMap, allocator: std.mem.Allocator) void {
+        allocator.free(self.entries);
+        allocator.free(self.bytes);
+        self.* = .{ .bytes = &.{}, .entries = &.{} };
+    }
+
+    pub fn resolve(self: SymbolMap, addr: u64) ?ResolvedSymbol {
+        if (self.entries.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = self.entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.entries[mid].addr <= addr) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const entry = self.entries[lo - 1];
+        if (!isTextSymbolKind(entry.kind)) return null;
+        return .{
+            .addr = entry.addr,
+            .offset = addr - entry.addr,
+            .name = entry.name,
+        };
+    }
+};
+
 const PcEntry = struct {
     pc: u64 = 0,
     insn: u32 = 0,
@@ -301,12 +479,41 @@ const PcEntry = struct {
     compressed: bool = false,
 };
 
+const TraceEntry = struct {
+    pc: u64 = 0,
+    count: u64 = 0,
+    len: u8 = 0,
+    kinds: [decoded_trace_profile_insns]u8 = [_]u8{0} ** decoded_trace_profile_insns,
+    insns: [decoded_trace_profile_insns]u32 = [_]u32{0} ** decoded_trace_profile_insns,
+};
+
 const pc_profile_slots: usize = if (cpu_profile_options.enabled) 32768 else 0;
 const pc_profile_probe_count: usize = 4;
 const pc_profile_top_count: usize = 32;
+const decoded_profile_kind_slots: usize = if (cpu_profile_options.enabled) 256 else 0;
+const decoded_block_len_slots: usize = if (cpu_profile_options.enabled) 17 else 0;
+pub const decoded_trace_profile_insns: usize = 16;
+const decoded_trace_slots: usize = if (cpu_profile_options.enabled) 1024 else 0;
+const decoded_trace_probe_count: usize = 4;
 
 fn greater(_: void, lhs: Entry, rhs: Entry) bool {
     return lhs.count > rhs.count;
+}
+
+fn transitionGreater(_: void, lhs: TransitionEntry, rhs: TransitionEntry) bool {
+    return lhs.count > rhs.count;
+}
+
+fn symbolLessThan(_: void, lhs: SymbolEntry, rhs: SymbolEntry) bool {
+    if (lhs.addr != rhs.addr) return lhs.addr < rhs.addr;
+    return !isTextSymbolKind(lhs.kind) and isTextSymbolKind(rhs.kind);
+}
+
+fn isTextSymbolKind(kind: u8) bool {
+    return switch (kind) {
+        'T', 't', 'W', 'w' => true,
+        else => false,
+    };
 }
 
 fn memWidthIndex(size: usize) usize {
@@ -316,6 +523,303 @@ fn memWidthIndex(size: usize) usize {
         4 => 2,
         8 => 3,
         else => @panic("unsupported profiled memory access width"),
+    };
+}
+
+fn decodedTraceKey(pc: u64, len: u8, kinds: [decoded_trace_profile_insns]u8, insns: [decoded_trace_profile_insns]u32) u64 {
+    var key = pc ^ (@as(u64, len) *% 0x9e37_79b9_7f4a_7c15);
+    for (0..decoded_trace_profile_insns) |index| {
+        key = (key ^ (@as(u64, kinds[index]) << @intCast((index & 7) * 8))) *% 0xbf58_476d_1ce4_e5b9;
+        key = (key ^ insns[index]) *% 0x94d0_49bb_1331_11eb;
+    }
+    return key ^ (key >> 33);
+}
+
+fn printDecodedSummary(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime decoded_profile_kind_slots == 0) return;
+    try writer.print("tinyarm decoded-profile: steps={d} el0_steps={d} el1_steps={d} block_hits={d} block_misses={d} block_collisions={d} block_evictions={d} block_len", .{
+        insns.decoded_steps,
+        insns.decoded_el0_steps,
+        insns.decoded_el1_steps,
+        insns.decoded_block_hits,
+        insns.decoded_block_misses,
+        insns.decoded_block_collisions,
+        insns.decoded_block_evictions,
+    });
+    for (insns.decoded_block_len, 0..) |count, len| {
+        if (count == 0) continue;
+        try writer.print(" l{d}={d}", .{ len, count });
+    }
+    try writer.print("\n", .{});
+}
+
+fn printTopDecodedKinds(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime decoded_profile_kind_slots == 0) return;
+    try printTopDecodedKindArray(writer, "tinyarm decoded-profile: kind_top", insns.decoded_kind);
+}
+
+fn printTopDecodedKindsForEl(writer: *std.Io.Writer, insns: InsnProfile, el: u2) !void {
+    if (comptime decoded_profile_kind_slots == 0) return;
+    if (el == 0) {
+        try printTopDecodedKindArray(writer, "tinyarm decoded-profile: el0_kind_top", insns.decoded_kind_el0);
+    } else {
+        try printTopDecodedKindArray(writer, "tinyarm decoded-profile: el1_kind_top", insns.decoded_kind_el1);
+    }
+}
+
+fn printTopDecodedKindArray(writer: *std.Io.Writer, label: []const u8, counts: [decoded_profile_kind_slots]u64) !void {
+    var entries: [decoded_profile_kind_slots]Entry = undefined;
+    var len: usize = 0;
+    for (counts, 0..) |count, kind| {
+        if (count == 0) continue;
+        entries[len] = .{ .key = @intCast(kind), .count = count };
+        len += 1;
+    }
+    std.mem.sort(Entry, entries[0..len], {}, greater);
+    try writer.print("{s}", .{label});
+    for (entries[0..@min(len, 24)]) |entry| {
+        try writer.print(" {s}={d}", .{ decodedKindName(@intCast(entry.key)), entry.count });
+    }
+    try writer.print("\n", .{});
+}
+
+fn printTopDecodedTransitions(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime decoded_profile_kind_slots == 0) return;
+    var top = [_]TransitionEntry{.{}} ** 24;
+    for (insns.decoded_transition, 0..) |row, from| {
+        for (row, 0..) |count, to| {
+            if (count == 0) continue;
+            if (count <= top[top.len - 1].count) continue;
+            var insert_at = top.len - 1;
+            while (insert_at > 0 and count > top[insert_at - 1].count) : (insert_at -= 1) {
+                top[insert_at] = top[insert_at - 1];
+            }
+            top[insert_at] = .{ .from = @intCast(from), .to = @intCast(to), .count = count };
+        }
+    }
+    try writer.print("tinyarm decoded-profile: transition_top", .{});
+    for (top) |entry| {
+        if (entry.count == 0) break;
+        try writer.print(" {s}>{s}={d}", .{
+            decodedKindName(entry.from),
+            decodedKindName(entry.to),
+            entry.count,
+        });
+    }
+    try writer.print("\n", .{});
+}
+
+fn printTopDecodedTraces(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime decoded_trace_slots == 0) return;
+    try printTopDecodedTraceArray(writer, "tinyarm decoded-profile: trace_top", &insns.decoded_trace);
+    try printTopDecodedTraceArray(writer, "tinyarm decoded-profile: trace_el0_top", &insns.decoded_trace_el0);
+    try printTopDecodedTraceArray(writer, "tinyarm decoded-profile: trace_el0_unfused_top", &insns.decoded_trace_el0_unfused);
+}
+
+fn printTopDecodedTraceArray(writer: *std.Io.Writer, label: []const u8, traces: *const [decoded_trace_slots]TraceEntry) !void {
+    var top = [_]TraceEntry{.{}} ** 16;
+    for (traces) |entry| {
+        if (entry.count == 0) continue;
+        if (entry.count <= top[top.len - 1].count) continue;
+        var insert_at = top.len - 1;
+        while (insert_at > 0 and entry.count > top[insert_at - 1].count) : (insert_at -= 1) {
+            top[insert_at] = top[insert_at - 1];
+        }
+        top[insert_at] = entry;
+    }
+    for (top) |entry| {
+        if (entry.count == 0) break;
+        const printed_len = @min(@as(usize, entry.len), decoded_trace_profile_insns);
+        try writer.print("{s} pc=0x{x} count={d} len={d} kinds=", .{ label, entry.pc, entry.count, entry.len });
+        for (entry.kinds[0..printed_len], 0..) |kind, index| {
+            if (index != 0) try writer.print(",", .{});
+            try writer.print("{s}", .{decodedKindName(kind)});
+        }
+        try writer.print(" insns=", .{});
+        for (entry.insns[0..printed_len], 0..) |insn, index| {
+            if (index != 0) try writer.print(",", .{});
+            try writer.print("0x{x}", .{insn});
+        }
+        try writer.print("\n", .{});
+    }
+}
+
+pub fn printSymbolizedReport(writer: *std.Io.Writer, insns: InsnProfile, symbols: SymbolMap) !void {
+    try printSymbolizedDecodedTraces(writer, insns, symbols);
+    try printSymbolizedTopPc(writer, insns, symbols);
+}
+
+fn printSymbolizedDecodedTraces(writer: *std.Io.Writer, insns: InsnProfile, symbols: SymbolMap) !void {
+    if (comptime decoded_trace_slots == 0) return;
+    var top = [_]TraceEntry{.{}} ** 16;
+    for (insns.decoded_trace) |entry| {
+        if (entry.count == 0) continue;
+        if (entry.count <= top[top.len - 1].count) continue;
+        var insert_at = top.len - 1;
+        while (insert_at > 0 and entry.count > top[insert_at - 1].count) : (insert_at -= 1) {
+            top[insert_at] = top[insert_at - 1];
+        }
+        top[insert_at] = entry;
+    }
+    for (top) |entry| {
+        if (entry.count == 0) break;
+        if (symbols.resolve(entry.pc)) |resolved| {
+            try writer.print(
+                "tinyarm decoded-profile: trace_symbol pc=0x{x} symbol={s}+0x{x} count={d} len={d}\n",
+                .{ entry.pc, resolved.name, resolved.offset, entry.count, entry.len },
+            );
+        } else {
+            try writer.print(
+                "tinyarm decoded-profile: trace_symbol pc=0x{x} symbol=<unresolved> count={d} len={d}\n",
+                .{ entry.pc, entry.count, entry.len },
+            );
+        }
+    }
+}
+
+fn printSymbolizedTopPc(writer: *std.Io.Writer, insns: InsnProfile, symbols: SymbolMap) !void {
+    if (comptime pc_profile_slots == 0) return;
+    var top = [_]PcEntry{.{}} ** pc_profile_top_count;
+    for (insns.pc) |entry| {
+        if (entry.count == 0) continue;
+        if (entry.count <= top[pc_profile_top_count - 1].count) continue;
+
+        var insert_at: usize = pc_profile_top_count - 1;
+        while (insert_at > 0 and entry.count > top[insert_at - 1].count) : (insert_at -= 1) {
+            top[insert_at] = top[insert_at - 1];
+        }
+        top[insert_at] = entry;
+    }
+
+    for (top) |entry| {
+        if (entry.count == 0) break;
+        if (symbols.resolve(entry.pc)) |resolved| {
+            try writer.print(
+                "tinyarm insn-profile: pc_symbol pc=0x{x} symbol={s}+0x{x} insn=0x{x} count={d}\n",
+                .{ entry.pc, resolved.name, resolved.offset, entry.insn, entry.count },
+            );
+        } else {
+            try writer.print(
+                "tinyarm insn-profile: pc_symbol pc=0x{x} symbol=<unresolved> insn=0x{x} count={d}\n",
+                .{ entry.pc, entry.insn, entry.count },
+            );
+        }
+    }
+}
+
+fn decodedKindName(kind: u8) []const u8 {
+    return switch (kind) {
+        0 => "generic",
+        1 => "nop",
+        2 => "adr",
+        3 => "add_sub_imm",
+        4 => "move_wide",
+        5 => "logical_imm",
+        6 => "bitfield_imm",
+        7 => "extract_reg",
+        8 => "logical_shifted",
+        9 => "add_sub_extended",
+        10 => "add_sub_shifted",
+        11 => "data_processing_reg",
+        12 => "load_store_unsigned",
+        13 => "str_u8_unsigned",
+        14 => "str_u16_unsigned",
+        15 => "str_u32_unsigned",
+        16 => "str_u64_unsigned",
+        17 => "ldr_u8_unsigned",
+        18 => "ldr_u16_unsigned",
+        19 => "ldr_u32_unsigned",
+        20 => "ldr_u64_unsigned",
+        21 => "load_store_indexed",
+        22 => "load_store_register_offset",
+        23 => "str_u8_register_offset",
+        24 => "str_u16_register_offset",
+        25 => "str_u32_register_offset",
+        26 => "str_u64_register_offset",
+        27 => "ldr_u8_register_offset",
+        28 => "ldr_u16_register_offset",
+        29 => "ldr_u32_register_offset",
+        30 => "ldr_u64_register_offset",
+        31 => "load_store_pair",
+        32 => "stp_u32",
+        33 => "stp_u64",
+        34 => "ldp_u32",
+        35 => "ldp_u64",
+        36 => "load_literal",
+        37 => "load_store_exclusive",
+        38 => "atomic_memory",
+        39 => "branch_unconditional",
+        40 => "branch_conditional",
+        41 => "branch_compare",
+        42 => "branch_test",
+        43 => "branch_register",
+        44 => "branch_link_register",
+        45 => "branch_return",
+        46 => "wfi",
+        47 => "clear_exclusive",
+        48 => "barrier",
+        49 => "psci_call",
+        50 => "supervisor_call",
+        51 => "breakpoint",
+        52 => "sysreg_read",
+        53 => "sysreg_read_sp_el0",
+        54 => "sysreg_read_tpidr_el1",
+        55 => "sysreg_write",
+        56 => "system_instruction",
+        57 => "vector_multiple_structure",
+        58 => "vector_single_structure",
+        59 => "vector_ld1_1",
+        60 => "vector_ld1_2",
+        61 => "vector_ld4r",
+        62 => "vector_ld1r",
+        63 => "vector_ld4r_post",
+        64 => "vector_ld1_1_post",
+        65 => "vector_ld1_2_post",
+        66 => "vector_load_store_unsigned",
+        67 => "vector_load_store_unscaled",
+        68 => "vector_load_store_register_offset",
+        69 => "vector_load_store_pair",
+        70 => "vector_and",
+        71 => "vector_bic",
+        72 => "vector_orr",
+        73 => "vector_orn",
+        74 => "vector_eor",
+        75 => "vector_bit",
+        76 => "vector_bsl",
+        77 => "vector_bif",
+        78 => "add_imm64",
+        79 => "sub_imm64",
+        80 => "and_imm64",
+        81 => "orr_imm64",
+        82 => "eor_imm64",
+        83 => "ands_imm64",
+        84 => "branch_conditional_eq",
+        85 => "branch_conditional_ne",
+        86 => "branch_conditional_hs",
+        87 => "branch_conditional_lo",
+        88 => "branch_conditional_hi",
+        89 => "branch_conditional_ls",
+        90 => "mov_reg32",
+        91 => "mov_reg64",
+        92 => "cmp_shifted32",
+        93 => "cmp_shifted64",
+        94 => "branch_compare_zero32",
+        95 => "branch_compare_nonzero32",
+        96 => "branch_compare_zero64",
+        97 => "branch_compare_nonzero64",
+        98 => "lsl_imm64",
+        99 => "lsr_imm64",
+        100 => "asr_imm64",
+        101 => "sxtb32",
+        102 => "ldr_u64_indexed",
+        103 => "str_u64_indexed",
+        104 => "ldr_u8_indexed",
+        105 => "ldrsw_indexed",
+        106 => "add_reg64",
+        107 => "sub_reg64",
+        108 => "adds_reg64",
+        109 => "add_lsl_reg32",
+        else => "unknown",
     };
 }
 
@@ -609,4 +1113,31 @@ test "counting allocator tracks live and peak bytes" {
     allocator.free(bytes);
     try std.testing.expectEqual(@as(u64, 1), counters.free_calls);
     try std.testing.expectEqual(@as(u64, 0), counters.live_bytes);
+}
+
+test "symbol map resolves text symbols only" {
+    const map_text =
+        "0000000000001000 t text_func\n" ++
+        "0000000000001010 d data_label\n" ++
+        "0000000000002000 D data_alias\n" ++
+        "0000000000002000 T exact_text_alias\n" ++
+        "0000000000003000 W weak_text\n";
+
+    const bytes = try std.testing.allocator.dupe(u8, map_text);
+    var symbols = try SymbolMap.parse(std.testing.allocator, bytes);
+    defer symbols.deinit(std.testing.allocator);
+
+    const text = symbols.resolve(0x1008).?;
+    try std.testing.expectEqualStrings("text_func", text.name);
+    try std.testing.expectEqual(@as(u64, 8), text.offset);
+
+    try std.testing.expect(symbols.resolve(0x1014) == null);
+
+    const exact = symbols.resolve(0x2000).?;
+    try std.testing.expectEqualStrings("exact_text_alias", exact.name);
+    try std.testing.expectEqual(@as(u64, 0), exact.offset);
+
+    const weak = symbols.resolve(0x3004).?;
+    try std.testing.expectEqualStrings("weak_text", weak.name);
+    try std.testing.expectEqual(@as(u64, 4), weak.offset);
 }

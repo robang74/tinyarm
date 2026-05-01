@@ -11,8 +11,24 @@ pub fn build(b: *std.Build) void {
     const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimize Zig unit tests") orelse .Debug;
     const bench_optimize = b.option(std.builtin.OptimizeMode, "bench-optimize", "Optimize Zig microbenchmarks") orelse .ReleaseFast;
     const cpu_profile_enabled = b.option(bool, "cpu-profile", "Compile optional CPU instruction mix profiler") orelse false;
+    const decode_cache_enabled = b.option(bool, "decode-cache", "Compile the AArch64 decoded basic-block cache") orelse true;
+    const trace_fusion_enabled = b.option(bool, "trace-fusion", "Compile AArch64 decoded trace/superinstruction fusions") orelse true;
+    const helper_trace_fusion_enabled = b.option(bool, "helper-trace-fusion", "Compile helper-style AArch64 decoded trace fusions") orelse false;
+    const kernel_trace_fusion_enabled = b.option(bool, "kernel-trace-fusion", "Compile experimental exact kernel helper trace fusions") orelse false;
+    const kernel_helper_fastpath_enabled = b.option(bool, "kernel-helper-fastpath", "Compile semantic fast path for the hot kernel preemption helper") orelse true;
+    const page_fast_slots_enabled = b.option(bool, "page-fast-slots", "Compile experimental last-page read/write fast slots") orelse false;
+    const runtime_profile_enabled = b.option(bool, "runtime-profile", "Compile optional runtime memory/device profiling counters") orelse false;
+    const runtime_debug_trace_enabled = b.option(bool, "runtime-debug-trace", "Compile optional TinyARM runtime trace/debug hooks") orelse false;
     const cpu_profile_options = b.addOptions();
     cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
+    cpu_profile_options.addOption(bool, "decode_cache_enabled", decode_cache_enabled);
+    cpu_profile_options.addOption(bool, "trace_fusion_enabled", trace_fusion_enabled);
+    cpu_profile_options.addOption(bool, "helper_trace_fusion_enabled", helper_trace_fusion_enabled);
+    cpu_profile_options.addOption(bool, "kernel_trace_fusion_enabled", kernel_trace_fusion_enabled);
+    cpu_profile_options.addOption(bool, "kernel_helper_fastpath_enabled", kernel_helper_fastpath_enabled);
+    cpu_profile_options.addOption(bool, "page_fast_slots_enabled", page_fast_slots_enabled);
+    cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
+    cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
     const oma_dep = b.dependency("oma", .{
         .target = target,
         .optimize = optimize,
@@ -249,6 +265,11 @@ pub fn build(b: *std.Build) void {
     bench_tinyarm_wasmtime.step.dependOn(wasmtime_wasi_step);
     const bench_tinyarm_wasmtime_step = b.step("microterm-bench-tinyarm-wasmtime", "Run the microterm Node benchmark with tinyarm under Wasmtime");
     bench_tinyarm_wasmtime_step.dependOn(&bench_tinyarm_wasmtime.step);
+
+    const bench_tinyarm_wasmtime_bun = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm-wasmtime-bun.sh" });
+    bench_tinyarm_wasmtime_bun.step.dependOn(wasmtime_wasi_step);
+    const bench_tinyarm_wasmtime_bun_step = b.step("microterm-bench-tinyarm-wasmtime-bun", "Run the microterm Bun benchmark with tinyarm under Wasmtime");
+    bench_tinyarm_wasmtime_bun_step.dependOn(&bench_tinyarm_wasmtime_bun.step);
 
     const microterm_guest_probes = b.addSystemCommand(&.{ "bash", "guest-probes/microterm-probes-tinyarm.sh" });
     microterm_guest_probes.step.dependOn(b.getInstallStep());
