@@ -1,5 +1,5 @@
 const std = @import("std");
-const simd = @import("temu-simd");
+const simd = @import("tinyarm-simd");
 
 const min_total_bytes: usize = 96 * 1024 * 1024;
 const max_iterations: usize = 1_000_000;

@@ -81,7 +81,7 @@ microterm-bench-tinyarm-wasmtime-bun:
 	$(ZIG) build microterm-bench-tinyarm-wasmtime-bun -freference-trace
 
 fmt:
-	$(ZIG) fmt --check build.zig src/temu/*.zig src/tools/*.zig guest-probes/*.zig guest-benchmarks/*.zig
+	$(ZIG) fmt --check build.zig src/tinyarm/*.zig src/tools/*.zig guest-probes/*.zig guest-benchmarks/*.zig
 
 install:
 	$(ZIG) build install --prefix "$(PREFIX)" $(ZIG_BUILD_FLAGS)

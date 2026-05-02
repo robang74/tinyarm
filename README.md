@@ -121,7 +121,7 @@ make microterm-bench-tinyarm-wasmtime
 
 ## Current CPU Status
 
-`src/temu/aarch64_cpu.zig` implements the A64 decoder coverage needed by the
+`src/tinyarm/aarch64_cpu.zig` implements the A64 decoder coverage needed by the
 current microterm Linux path, including integer immediates/register ops,
 branches, bitfield/extract aliases, conditional select/compare, indexed and
 exclusive load/store forms, selected EL1 system registers, ERET, permissive

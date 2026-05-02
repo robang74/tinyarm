@@ -1,7 +1,7 @@
 # Build products
-/temu
-reference/temu
-libtemu.a
+/tinyarm
+reference/tinyarm
+libtinyarm.a
 build_filelist
 splitimg
 *.o

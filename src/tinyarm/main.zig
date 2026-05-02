@@ -216,8 +216,8 @@ fn snapshotInitialize() !void {
 
 fn runCold(init: std.process.Init) !void {
     const io = init.io;
-    const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TEMU_PROFILE");
-    const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TEMU_INSN_PROFILE");
+    const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TINYARM_PROFILE");
+    const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TINYARM_INSN_PROFILE");
     const trace_execve_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_EXECVE");
     const trace_syscalls_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_SYSCALLS");
     const trace_user_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_USER");

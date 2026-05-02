@@ -9,7 +9,7 @@ TIMEOUT=${TIMEOUT:-300s}
 GUEST_CMD='set -eu
 cd /workspace
 ran=0
-for probe in temu-probe-*; do
+for probe in tinyarm-probe-*; do
   if [ ! -x "$probe" ]; then
     continue
   fi

@@ -45,7 +45,7 @@ fn runUdp(io: std.Io, args: []const []const u8) !void {
 
     if (args.len > 7 or duration_ms == 0 or drain_ms == 0 or window == 0) return usage(io);
     if (payload_len == 0 or payload_len > max_payload_len) {
-        try std.Io.File.stdout().writeStreamingAll(io, "temu-net-bench: invalid payload length\n");
+        try std.Io.File.stdout().writeStreamingAll(io, "tinyarm-net-bench: invalid payload length\n");
         return BenchError.InvalidPayloadLength;
     }
 
@@ -392,7 +392,7 @@ fn ipv4Addr(ip: [4]u8) u32 {
 fn usage(io: std.Io) BenchError {
     std.Io.File.stdout().writeStreamingAll(
         io,
-        "usage: temu-net-bench [udp] [target-ip] [port] [payload-bytes] [duration-ms] [label] [window] [drain-ms]\n       temu-net-bench tcp-upload [target-ip] [port] [chunk-bytes] [duration-ms] [label]\n       temu-net-bench tcp-download [target-ip] [port] [bytes] [label]\n",
+        "usage: tinyarm-net-bench [udp] [target-ip] [port] [payload-bytes] [duration-ms] [label] [window] [drain-ms]\n       tinyarm-net-bench tcp-upload [target-ip] [port] [chunk-bytes] [duration-ms] [label]\n       tinyarm-net-bench tcp-download [target-ip] [port] [bytes] [label]\n",
     ) catch {};
     return BenchError.InvalidArguments;
 }

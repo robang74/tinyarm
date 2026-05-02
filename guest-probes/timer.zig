@@ -17,13 +17,13 @@ pub fn main(init: std.process.Init) !void {
     try expectNanosleep(io);
     try expectTimerFdPoll(io);
 
-    try std.Io.File.stdout().writeStreamingAll(io, "TEMU_PROBE_TIMER_OK\n");
+    try std.Io.File.stdout().writeStreamingAll(io, "TINYARM_PROBE_TIMER_OK\n");
 }
 
 fn expectMonotonicClock(io: std.Io) !void {
     const before = try monotonicNs(io);
     const after = try monotonicNs(io);
-    if (after < before) return fail(io, "temu-probe-timer: monotonic clock moved backwards\n", ProbeError.TimerDidNotAdvance);
+    if (after < before) return fail(io, "tinyarm-probe-timer: monotonic clock moved backwards\n", ProbeError.TimerDidNotAdvance);
 }
 
 fn expectNanosleep(io: std.Io) !void {
@@ -33,17 +33,17 @@ fn expectNanosleep(io: std.Io) !void {
     const rc = linux.nanosleep(&req, &rem);
     switch (linux.errno(rc)) {
         .SUCCESS => {},
-        else => return fail(io, "temu-probe-timer: nanosleep failed\n", ProbeError.TimerFailed),
+        else => return fail(io, "tinyarm-probe-timer: nanosleep failed\n", ProbeError.TimerFailed),
     }
     const after = try monotonicNs(io);
-    if (after <= before) return fail(io, "temu-probe-timer: nanosleep did not advance clock\n", ProbeError.TimerDidNotAdvance);
+    if (after <= before) return fail(io, "tinyarm-probe-timer: nanosleep did not advance clock\n", ProbeError.TimerDidNotAdvance);
 }
 
 fn expectTimerFdPoll(io: std.Io) !void {
     const fd_rc = linux.timerfd_create(.MONOTONIC, .{ .CLOEXEC = true });
     switch (linux.errno(fd_rc)) {
         .SUCCESS => {},
-        else => return fail(io, "temu-probe-timer: timerfd_create failed\n", ProbeError.TimerFailed),
+        else => return fail(io, "tinyarm-probe-timer: timerfd_create failed\n", ProbeError.TimerFailed),
     }
     const fd: i32 = @intCast(fd_rc);
     defer _ = linux.close(fd);
@@ -55,7 +55,7 @@ fn expectTimerFdPoll(io: std.Io) !void {
     const set_rc = linux.timerfd_settime(fd, .{}, &spec, null);
     switch (linux.errno(set_rc)) {
         .SUCCESS => {},
-        else => return fail(io, "temu-probe-timer: timerfd_settime failed\n", ProbeError.TimerFailed),
+        else => return fail(io, "tinyarm-probe-timer: timerfd_settime failed\n", ProbeError.TimerFailed),
     }
 
     var fds = [_]linux.pollfd{.{
@@ -66,24 +66,24 @@ fn expectTimerFdPoll(io: std.Io) !void {
     const poll_rc = linux.poll(fds[0..].ptr, fds.len, 1000);
     switch (linux.errno(poll_rc)) {
         .SUCCESS => {},
-        else => return fail(io, "temu-probe-timer: poll failed\n", ProbeError.TimerFailed),
+        else => return fail(io, "tinyarm-probe-timer: poll failed\n", ProbeError.TimerFailed),
     }
     if (poll_rc == 0 or (fds[0].revents & linux.POLL.IN) == 0) {
-        return fail(io, "temu-probe-timer: timerfd poll timed out\n", ProbeError.TimerTimeout);
+        return fail(io, "tinyarm-probe-timer: timerfd poll timed out\n", ProbeError.TimerTimeout);
     }
 
     var expirations_buf: [8]u8 = undefined;
     const read_rc = linux.read(fd, &expirations_buf, expirations_buf.len);
     switch (linux.errno(read_rc)) {
         .SUCCESS => {},
-        else => return fail(io, "temu-probe-timer: timerfd read failed\n", ProbeError.TimerReadFailed),
+        else => return fail(io, "tinyarm-probe-timer: timerfd read failed\n", ProbeError.TimerReadFailed),
     }
     if (read_rc != expirations_buf.len) {
-        return fail(io, "temu-probe-timer: short timerfd read\n", ProbeError.TimerReadFailed);
+        return fail(io, "tinyarm-probe-timer: short timerfd read\n", ProbeError.TimerReadFailed);
     }
     const expirations = std.mem.readInt(u64, &expirations_buf, .little);
     if (expirations == 0) {
-        return fail(io, "temu-probe-timer: timerfd reported zero expirations\n", ProbeError.TimerFailed);
+        return fail(io, "tinyarm-probe-timer: timerfd reported zero expirations\n", ProbeError.TimerFailed);
     }
 }
 

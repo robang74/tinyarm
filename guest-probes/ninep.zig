@@ -10,10 +10,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
 
-    const smoke_stat = try cwd.statFile(io, "temu-probe-smoke", .{});
-    if (smoke_stat.size < 4) return fail(io, "temu-probe-9p: empty smoke probe\n", ProbeError.EmptyProbe);
+    const smoke_stat = try cwd.statFile(io, "tinyarm-probe-smoke", .{});
+    if (smoke_stat.size < 4) return fail(io, "tinyarm-probe-9p: empty smoke probe\n", ProbeError.EmptyProbe);
 
-    var smoke = try cwd.openFile(io, "temu-probe-smoke", .{
+    var smoke = try cwd.openFile(io, "tinyarm-probe-smoke", .{
         .mode = .read_only,
         .allow_directory = false,
     });
@@ -23,7 +23,7 @@ pub fn main(init: std.process.Init) !void {
     if (try smoke.readPositionalAll(io, &magic, 0) != magic.len or
         !std.mem.eql(u8, &magic, "\x7fELF"))
     {
-        return fail(io, "temu-probe-9p: bad smoke probe ELF magic\n", ProbeError.BadElfMagic);
+        return fail(io, "tinyarm-probe-9p: bad smoke probe ELF magic\n", ProbeError.BadElfMagic);
     }
 
     var dir = try cwd.openDir(io, ".", .{
@@ -36,14 +36,14 @@ pub fn main(init: std.process.Init) !void {
     var found_self = false;
     var iter = dir.iterate();
     while (try iter.next(io)) |entry| {
-        if (std.mem.eql(u8, entry.name, "temu-probe-smoke")) found_smoke = true;
-        if (std.mem.eql(u8, entry.name, "temu-probe-9p")) found_self = true;
+        if (std.mem.eql(u8, entry.name, "tinyarm-probe-smoke")) found_smoke = true;
+        if (std.mem.eql(u8, entry.name, "tinyarm-probe-9p")) found_self = true;
     }
     if (!found_smoke or !found_self) {
-        return fail(io, "temu-probe-9p: missing expected directory entry\n", ProbeError.MissingDirectoryEntry);
+        return fail(io, "tinyarm-probe-9p: missing expected directory entry\n", ProbeError.MissingDirectoryEntry);
     }
 
-    try std.Io.File.stdout().writeStreamingAll(io, "TEMU_PROBE_9P_OK\n");
+    try std.Io.File.stdout().writeStreamingAll(io, "TINYARM_PROBE_9P_OK\n");
 }
 
 fn fail(io: std.Io, message: []const u8, err: ProbeError) ProbeError!void {

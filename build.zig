@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
     const target_supports_oma_simd = supportsOmaSimdTarget(target.result.cpu.arch);
 
     const tools = .{
-        .{ "tinyarm", "src/temu/main.zig" },
+        .{ "tinyarm", "src/tinyarm/main.zig" },
         .{ "splitimg-zig", "src/tools/splitimg.zig" },
         .{ "build_filelist-zig", "src/tools/build_filelist.zig" },
     };
@@ -86,7 +86,7 @@ pub fn build(b: *std.Build) void {
     });
     const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseFast;
     const wasi_tinyarm_module = b.createModule(.{
-        .root_source_file = b.path("src/temu/main.zig"),
+        .root_source_file = b.path("src/tinyarm/main.zig"),
         .target = wasi_target,
         .optimize = wasi_optimize,
         .link_libc = false,
@@ -125,13 +125,13 @@ pub fn build(b: *std.Build) void {
     });
     const guest_probe_optimize = b.option(std.builtin.OptimizeMode, "guest-probe-optimize", "Optimize guest probe binaries") orelse .ReleaseSmall;
     const guest_probes = .{
-        .{ "temu-probe-smoke", "guest-probes/smoke.zig" },
-        .{ "temu-probe-9p", "guest-probes/ninep.zig" },
-        .{ "temu-probe-9p-errors", "guest-probes/ninep_errors.zig" },
-        .{ "temu-probe-9p-write", "guest-probes/ninep_write.zig" },
-        .{ "temu-probe-console", "guest-probes/console.zig" },
-        .{ "temu-probe-timer", "guest-probes/timer.zig" },
-        .{ "temu-probe-fd-arith", "guest-probes/fd_arith.zig" },
+        .{ "tinyarm-probe-smoke", "guest-probes/smoke.zig" },
+        .{ "tinyarm-probe-9p", "guest-probes/ninep.zig" },
+        .{ "tinyarm-probe-9p-errors", "guest-probes/ninep_errors.zig" },
+        .{ "tinyarm-probe-9p-write", "guest-probes/ninep_write.zig" },
+        .{ "tinyarm-probe-console", "guest-probes/console.zig" },
+        .{ "tinyarm-probe-timer", "guest-probes/timer.zig" },
+        .{ "tinyarm-probe-fd-arith", "guest-probes/fd_arith.zig" },
     };
     const guest_probes_step = b.step("guest-probes", "Build aarch64 Linux guest probe binaries");
     inline for (guest_probes) |probe| {
@@ -152,7 +152,7 @@ pub fn build(b: *std.Build) void {
 
     const guest_benchmark_optimize = b.option(std.builtin.OptimizeMode, "guest-benchmark-optimize", "Optimize guest benchmark binaries") orelse .ReleaseFast;
     const guest_benchmarks = .{
-        .{ "temu-net-bench", "guest-benchmarks/net_bench.zig" },
+        .{ "tinyarm-net-bench", "guest-benchmarks/net_bench.zig" },
     };
     const guest_benchmarks_step = b.step("guest-benchmarks", "Build aarch64 Linux guest benchmark binaries");
     inline for (guest_benchmarks) |benchmark| {
@@ -185,7 +185,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const tinyarm_tests_module = if (target_supports_oma_simd) b.createModule(.{
-        .root_source_file = b.path("src/temu/tests.zig"),
+        .root_source_file = b.path("src/tinyarm/tests.zig"),
         .target = target,
         .optimize = test_optimize,
         .link_libc = false,
@@ -194,7 +194,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "oma", .module = oma_dep.module("oma") },
         },
     }) else b.createModule(.{
-        .root_source_file = b.path("src/temu/tests.zig"),
+        .root_source_file = b.path("src/tinyarm/tests.zig"),
         .target = target,
         .optimize = test_optimize,
         .link_libc = false,
@@ -224,9 +224,9 @@ pub fn build(b: *std.Build) void {
             .link_libc = false,
             .imports = &.{
                 .{
-                    .name = "temu-simd",
+                    .name = "tinyarm-simd",
                     .module = b.createModule(.{
-                        .root_source_file = b.path("src/temu/simd.zig"),
+                        .root_source_file = b.path("src/tinyarm/simd.zig"),
                         .target = target,
                         .optimize = bench_optimize,
                         .link_libc = false,
@@ -296,7 +296,7 @@ fn supportsOmaSimdTarget(arch: std.Target.Cpu.Arch) bool {
 fn createEmbeddedPackModule(b: *std.Build) *std.Build.Module {
     const pack_path = b.option([]const u8, "embedded-pack", "Embed a TinyARM pack directory into the tinyarm executable") orelse {
         return b.createModule(.{
-            .root_source_file = b.path("src/temu/embedded_pack_none.zig"),
+            .root_source_file = b.path("src/tinyarm/embedded_pack_none.zig"),
         });
     };
 
@@ -334,7 +334,7 @@ fn addAarch64SimdBypassKernels(
 ) void {
     const arch = compile.root_module.resolved_target.?.query.cpu_arch orelse @import("builtin").cpu.arch;
     oma_build.addMultiVersion(oma_dep, compile, .{
-        .source = b.path("src/temu/aarch64_simd_bypass_kernels.zig"),
+        .source = b.path("src/tinyarm/aarch64_simd_bypass_kernels.zig"),
         .levels = switch (arch) {
             .aarch64 => &.{.aarch64},
             else => null,

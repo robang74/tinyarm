@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     try expectBits64(io, "fmadd.d", bits64(@mulAdd(f64, loadF64(0), loadF64(3), loadF64(1))), 0x4020_8000_0000_0000);
     try expectBits64(io, "fsqrt.d -0", bits64(@sqrt(loadF64(5))), 0x8000_0000_0000_0000);
     if (!std.math.isNan(@sqrt(loadF64(6)))) {
-        return fail(io, "temu-probe-fd-arith: fsqrt.d negative input did not produce NaN\n");
+        return fail(io, "tinyarm-probe-fd-arith: fsqrt.d negative input did not produce NaN\n");
     }
 
     try expectBits32(io, "fadd.s", bits32(loadF32(0) + loadF32(1)), 0x4070_0000);
@@ -40,14 +40,14 @@ pub fn main(init: std.process.Init) !void {
 
     const converted: i64 = @intFromFloat(loadF64(2));
     if (converted != 7) {
-        return fail(io, "temu-probe-fd-arith: fcvt integer conversion mismatch\n");
+        return fail(io, "tinyarm-probe-fd-arith: fcvt integer conversion mismatch\n");
     }
     const converted_u32: u32 = @intFromFloat(loadF64(7));
     if (converted_u32 != 0x8000_0000) {
-        return fail(io, "temu-probe-fd-arith: fcvt unsigned conversion mismatch\n");
+        return fail(io, "tinyarm-probe-fd-arith: fcvt unsigned conversion mismatch\n");
     }
 
-    try std.Io.File.stdout().writeStreamingAll(io, "TEMU_PROBE_FD_ARITH_OK\n");
+    try std.Io.File.stdout().writeStreamingAll(io, "TINYARM_PROBE_FD_ARITH_OK\n");
 }
 
 fn loadF64(index: usize) f64 {
@@ -70,14 +70,14 @@ fn bits32(value: f32) u32 {
 
 fn expectBits64(io: std.Io, name: []const u8, actual: u64, expected: u64) !void {
     if (actual == expected) return;
-    try std.Io.File.stdout().writeStreamingAll(io, "temu-probe-fd-arith: ");
+    try std.Io.File.stdout().writeStreamingAll(io, "tinyarm-probe-fd-arith: ");
     try std.Io.File.stdout().writeStreamingAll(io, name);
     return fail(io, " mismatch\n");
 }
 
 fn expectBits32(io: std.Io, name: []const u8, actual: u32, expected: u32) !void {
     if (actual == expected) return;
-    try std.Io.File.stdout().writeStreamingAll(io, "temu-probe-fd-arith: ");
+    try std.Io.File.stdout().writeStreamingAll(io, "tinyarm-probe-fd-arith: ");
     try std.Io.File.stdout().writeStreamingAll(io, name);
     return fail(io, " mismatch\n");
 }
