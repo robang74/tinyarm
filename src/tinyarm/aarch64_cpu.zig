@@ -124,8 +124,29 @@ fn hostSleepNanos(ns: u64) void {
             .nsec = @intCast(nsec),
         };
         _ = std.os.linux.nanosleep(&req, null);
+    } else if (builtin.os.tag == .wasi) {
+        const wasi = std.os.wasi;
+        var subscription: wasi.subscription_t = .{
+            .userdata = 0,
+            .u = .{
+                .tag = .CLOCK,
+                .u = .{
+                    .clock = .{
+                        .id = .MONOTONIC,
+                        .timeout = ns,
+                        .precision = 0,
+                        .flags = 0,
+                    },
+                },
+            },
+        };
+        var event: wasi.event_t = undefined;
+        var nevents: usize = 0;
+        _ = wasi.poll_oneoff(&subscription, &event, 1, &nevents);
     }
 }
+
+const wfi_poll_sleep_max_ns = 10 * std.time.ns_per_ms;
 
 const FloatToIntRound = enum {
     nearest_even,
@@ -553,10 +574,13 @@ pub const Cpu = struct {
             if (self.power_down) return;
             if (self.wfi_wait) {
                 if (hooks) |step_hooks| try step_hooks.after_step(step_hooks.context, self, mem);
-                if (!self.hasPendingIrq(mem)) {
-                    hostSleepNanos(1 * std.time.ns_per_ms);
+                if (self.power_down) return;
+                if (self.hasPendingIrq(mem)) {
+                    self.wfi_wait = false;
+                    continue;
                 }
-                self.wfi_wait = false;
+
+                hostSleepNanos(self.wfiSleepNanos(wfi_poll_sleep_max_ns));
                 steps +%= 1;
                 continue;
             }
@@ -4402,6 +4426,26 @@ pub const Cpu = struct {
         const bus = mem.devices orelse return false;
         self.refreshTimerInterrupts(bus);
         return bus.hasPendingGicIrq();
+    }
+
+    fn wfiSleepNanos(self: *Cpu, max_ns: u64) u64 {
+        var sleep_ns = max_ns;
+        if (self.timerSleepNanos(self.cntp_ctl_el0, self.cntp_cval_el0)) |timer_ns| {
+            if (timer_ns != 0) sleep_ns = @min(sleep_ns, timer_ns);
+        }
+        if (self.timerSleepNanos(self.cntv_ctl_el0, self.cntv_cval_el0)) |timer_ns| {
+            if (timer_ns != 0) sleep_ns = @min(sleep_ns, timer_ns);
+        }
+        return sleep_ns;
+    }
+
+    fn timerSleepNanos(self: *Cpu, ctl: u32, cval: u64) ?u64 {
+        if ((ctl & 0x3) != 0x1) return null;
+        const counter = self.genericTimerCounter();
+        if (counter >= cval) return 0;
+        const ticks = cval - counter;
+        const ns = (@as(u128, ticks) * std.time.ns_per_s + boot.arch_timer_freq - 1) / boot.arch_timer_freq;
+        return @intCast(@min(ns, std.math.maxInt(u64)));
     }
 
     fn refreshTimerInterrupts(self: *Cpu, bus: anytype) void {
@@ -11908,6 +11952,38 @@ test "aarch64 icc pmr sysreg and timer irq entry" {
     try std.testing.expectEqual(boot.ram_base_addr + 0x1000 + 0x280, cpu.pc);
     try std.testing.expectEqual(boot.ram_base_addr + 0x100, cpu.elr_el1);
     try std.testing.expectEqual(@as(u64, 0x3c0), cpu.daif);
+}
+
+test "aarch64 wfi remains idle until gic wake event" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var bus = try devices.DeviceBus.init(std.testing.allocator, &.{}, &.{});
+    defer bus.deinit(std.testing.allocator);
+    fixture.mem.devices = &bus;
+
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0xd503_207f);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0xd280_0540);
+
+    try cpu.runFor(&fixture.mem, 1);
+    try std.testing.expect(cpu.wfi_wait);
+    try std.testing.expectEqual(boot.ram_base_addr + 4, cpu.pc);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[0]);
+
+    try cpu.runFor(&fixture.mem, 1);
+    try std.testing.expect(cpu.wfi_wait);
+    try std.testing.expectEqual(boot.ram_base_addr + 4, cpu.pc);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[0]);
+
+    bus.gic.dist_ctlr = 1;
+    bus.gic.cpu_ctlr = 1;
+    bus.gic.enabled[1] = @as(u32, 1) << 1;
+    bus.setGicIrq(33, true);
+
+    try cpu.runFor(&fixture.mem, 1);
+    try std.testing.expect(!cpu.wfi_wait);
+    try std.testing.expectEqual(@as(u64, 42), cpu.regs[0]);
 }
 
 test "aarch64 address translate instruction updates par_el1" {

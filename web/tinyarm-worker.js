@@ -197,7 +197,26 @@ function waitForClockSubscription(view, ptr) {
   const flags = view.getUint16(ptr + 40, true);
   const absolute = (flags & wasi.SUBCLOCKFLAGS_SUBSCRIPTION_CLOCK_ABSTIME) !== 0;
   const deadline = absolute ? timeout : wasiNow(clockId) + timeout;
-  while (deadline > wasiNow(clockId)) {}
+  const now = wasiNow(clockId);
+  if (deadline <= now) return;
+  blockingSleepMillis(nanosToMillisCeil(deadline - now));
+}
+
+function nanosToMillisCeil(ns) {
+  const ms = (ns + 999999n) / 1000000n;
+  return Number(ms > 2147483647n ? 2147483647n : ms);
+}
+
+function blockingSleepMillis(ms) {
+  if (ms <= 0) return;
+  if (typeof SharedArrayBuffer === 'function' && typeof Atomics.wait === 'function') {
+    const sleeper = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(sleeper, 0, 0, ms);
+    return;
+  }
+
+  const end = performance.now() + ms;
+  while (performance.now() < end) {}
 }
 
 function wasiNow(clockId) {
