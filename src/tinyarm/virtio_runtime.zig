@@ -37,6 +37,8 @@ pub const DebugOptions = struct {
     console_channel: usize = 0,
 };
 
+pub const WorkspaceOptions = ninep.WorkspaceOptions;
+
 const BlockBackend = struct {
     file: ?std.Io.File = null,
     data: ?[]const u8 = null,
@@ -192,6 +194,12 @@ pub const Runtime = struct {
         self.console.host_stdin = debug.host_stdin;
         self.console.host_stdin_eof = false;
         self.console.input_channel = debug.console_channel;
+    }
+
+    pub fn configureWorkspace(self: *Runtime, options: WorkspaceOptions) void {
+        for (&self.ninep_backends) |*backend| {
+            backend.configureWorkspace(options);
+        }
     }
 
     pub fn stepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
@@ -987,12 +995,17 @@ fn ninePIndexFor(bus: *devices.DeviceBus, virtio_index: usize) ?usize {
 }
 
 fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
-    _ = io;
+    const workspace_root = workspaceRootPath(io);
     return .{
         ninep.Backend.init("/", null, &.{}),
         ninep.Backend.init("pack", "pack/info", info_text),
-        ninep.Backend.init("workspace", null, &.{}),
+        ninep.Backend.initWorkspace(workspace_root),
     };
+}
+
+fn workspaceRootPath(io: std.Io) []const u8 {
+    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = false }) catch return "";
+    return if (stat.kind == .directory) "workspace" else "";
 }
 
 fn containsAlpineVersion(output: []const u8) bool {

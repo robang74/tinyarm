@@ -173,6 +173,7 @@ const SnapshotState = struct {
         self.io = io;
         self.runtime.setIo(io);
         self.runtime.setInfoText(info_text);
+        self.runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
         self.runtime.configureConsole(.{
             .console_input = options.console_input,
             .host_stdin = !options.no_stdin,
@@ -325,6 +326,7 @@ fn runCold(init: std.process.Init) !void {
     const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0) network_config.devices[0] else null;
     var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
     defer runtime.deinit();
+    runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
 
     var mem = memory.MachineMemory{
         .low_ram = image.low_ram,
@@ -693,6 +695,19 @@ fn optionalEnvU64(init: std.process.Init, comptime name: []const u8) !?u64 {
     const value = try optionalEnvAlloc(init.gpa, init, name) orelse return null;
     defer init.gpa.free(value);
     return try std.fmt.parseUnsigned(u64, value, 0);
+}
+
+fn workspaceOptionsFromEnv(init: std.process.Init) !virtio_runtime.WorkspaceOptions {
+    return .{
+        .quota_bytes = try optionalEnvU64Lenient(init, "WORKSPACE_QUOTA_BYTES"),
+        .usage_bytes = try optionalEnvU64Lenient(init, "WORKSPACE_USAGE_BYTES"),
+    };
+}
+
+fn optionalEnvU64Lenient(init: std.process.Init, comptime name: []const u8) !?u64 {
+    const value = try optionalEnvAlloc(init.gpa, init, name) orelse return null;
+    defer init.gpa.free(value);
+    return std.fmt.parseUnsigned(u64, value, 0) catch null;
 }
 
 fn optionalEnvAlloc(allocator: std.mem.Allocator, init: std.process.Init, comptime name: []const u8) !?[]u8 {

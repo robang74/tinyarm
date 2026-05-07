@@ -35,6 +35,7 @@ const p9_eexist: u32 = 17;
 const p9_enotdir: u32 = 20;
 const p9_eisdir: u32 = 21;
 const p9_einval: u32 = 22;
+const p9_enospc: u32 = 28;
 const p9_enotempty: u32 = 39;
 const p9_eproto: u32 = 71;
 const p9_eopnotsupp: u32 = 95;
@@ -48,12 +49,35 @@ const dt_reg: u8 = 8;
 const dt_lnk: u8 = 10;
 const dt_sock: u8 = 12;
 
+const workspace_statfs_bsize: u64 = 4096;
+const workspace_statfs_min_quota: u64 = 2 * 1024 * 1024 * 1024;
+const workspace_meta_dir = ".tinyarm-9p-meta";
+const workspace_mode_db_file = "workspace-mode-v1.txt";
+
+pub const WorkspaceOptions = struct {
+    quota_bytes: ?u64 = null,
+    usage_bytes: ?u64 = null,
+};
+
+const WorkspaceModeEntry = struct {
+    rel_path: []u8,
+    mode: u32,
+};
+
 pub const Backend = struct {
     root_path: []const u8,
     info_path: ?[]const u8 = null,
     info_text: []const u8 = &.{},
     fids: std.ArrayList(Fid) = .empty,
     msize: u32 = 8192,
+    is_workspace: bool = false,
+    workspace_mode_db_enabled: bool = true,
+    workspace_modes: std.ArrayList(WorkspaceModeEntry) = .empty,
+    workspace_mode_db_path: ?[]u8 = null,
+    workspace_mode_last_refresh_sec: ?i64 = null,
+    workspace_has_statfs_quota: bool = false,
+    workspace_statfs_quota_bytes: u64 = 0,
+    workspace_statfs_usage_bytes: u64 = 0,
 
     pub fn init(root_path: []const u8, info_path: ?[]const u8, info_text: []const u8) Backend {
         return .{
@@ -63,9 +87,25 @@ pub const Backend = struct {
         };
     }
 
+    pub fn initWorkspace(root_path: []const u8) Backend {
+        var backend = init(root_path, null, &.{});
+        backend.is_workspace = true;
+        return backend;
+    }
+
+    pub fn configureWorkspace(self: *Backend, options: WorkspaceOptions) void {
+        if (!self.is_workspace) return;
+        self.workspace_has_statfs_quota = options.quota_bytes != null;
+        self.workspace_statfs_quota_bytes = options.quota_bytes orelse 0;
+        self.workspace_statfs_usage_bytes = options.usage_bytes orelse 0;
+    }
+
     pub fn deinit(self: *Backend, allocator: std.mem.Allocator) void {
         for (self.fids.items) |fid| allocator.free(fid.path);
         self.fids.deinit(allocator);
+        for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
+        self.workspace_modes.deinit(allocator);
+        if (self.workspace_mode_db_path) |path| allocator.free(path);
     }
 
     fn findIndex(self: Backend, fid: u32) ?usize {
@@ -119,6 +159,196 @@ pub const Backend = struct {
         const stat = statHost(io, self.root_path) catch return .{ .type = p9_qtdir, .path = 0 };
         return qidFromStat(stat);
     }
+
+    fn workspaceRelPath(self: Backend, path: []const u8) []const u8 {
+        if (self.root_path.len == 0) return trimLeadingSlash(path);
+        if (std.mem.eql(u8, self.root_path, "/")) return trimLeadingSlash(path);
+        if (std.mem.startsWith(u8, path, self.root_path)) {
+            var rel = path[self.root_path.len..];
+            if (rel.len > 0 and rel[0] == '/') rel = rel[1..];
+            return rel;
+        }
+        return trimLeadingSlash(path);
+    }
+
+    fn workspaceModeFind(self: Backend, rel_path: []const u8) ?usize {
+        for (self.workspace_modes.items, 0..) |entry, index| {
+            if (std.mem.eql(u8, entry.rel_path, rel_path)) return index;
+        }
+        return null;
+    }
+
+    fn workspaceModeSetNoFlush(self: *Backend, allocator: std.mem.Allocator, rel_path: []const u8, mode: u32) !void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled or rel_path.len == 0) return;
+        if (self.workspaceModeFind(rel_path)) |index| {
+            self.workspace_modes.items[index].mode = mode & 0o777;
+            return;
+        }
+        const owned_path = try allocator.dupe(u8, rel_path);
+        errdefer allocator.free(owned_path);
+        try self.workspace_modes.append(allocator, .{
+            .rel_path = owned_path,
+            .mode = mode & 0o777,
+        });
+    }
+
+    fn workspaceModeRemoveAt(self: *Backend, allocator: std.mem.Allocator, index: usize) void {
+        allocator.free(self.workspace_modes.items[index].rel_path);
+        _ = self.workspace_modes.swapRemove(index);
+    }
+
+    fn workspaceModeRemovePrefixNoFlush(self: *Backend, allocator: std.mem.Allocator, rel_path: []const u8) void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled or rel_path.len == 0) return;
+        var index: usize = 0;
+        while (index < self.workspace_modes.items.len) {
+            const entry_path = self.workspace_modes.items[index].rel_path;
+            if (pathEqualsOrBelow(entry_path, rel_path)) {
+                self.workspaceModeRemoveAt(allocator, index);
+                continue;
+            }
+            index += 1;
+        }
+    }
+
+    fn workspaceModeRenamePrefixNoFlush(
+        self: *Backend,
+        allocator: std.mem.Allocator,
+        from_rel: []const u8,
+        to_rel: []const u8,
+    ) !void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled or from_rel.len == 0) return;
+        if (std.mem.eql(u8, from_rel, to_rel)) return;
+
+        self.workspaceModeRemovePrefixNoFlush(allocator, to_rel);
+        for (self.workspace_modes.items) |*entry| {
+            if (!pathEqualsOrBelow(entry.rel_path, from_rel)) continue;
+            const suffix = entry.rel_path[from_rel.len..];
+            const next = try std.mem.concat(allocator, u8, &.{ to_rel, suffix });
+            allocator.free(entry.rel_path);
+            entry.rel_path = next;
+        }
+        self.workspaceModeDedupe(allocator);
+    }
+
+    fn workspaceModeDedupe(self: *Backend, allocator: std.mem.Allocator) void {
+        var i: usize = 0;
+        while (i < self.workspace_modes.items.len) : (i += 1) {
+            var j = i + 1;
+            while (j < self.workspace_modes.items.len) {
+                if (std.mem.eql(u8, self.workspace_modes.items[i].rel_path, self.workspace_modes.items[j].rel_path)) {
+                    self.workspace_modes.items[i].mode = self.workspace_modes.items[j].mode;
+                    self.workspaceModeRemoveAt(allocator, j);
+                    continue;
+                }
+                j += 1;
+            }
+        }
+    }
+
+    fn workspaceModeGet(self: Backend, rel_path: []const u8) ?u32 {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled or rel_path.len == 0) return null;
+        const index = self.workspaceModeFind(rel_path) orelse return null;
+        return self.workspace_modes.items[index].mode;
+    }
+
+    fn workspaceModeSet(self: *Backend, allocator: std.mem.Allocator, io: std.Io, path: []const u8, mode: u32) !void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
+        try self.workspaceModePrepareDbPath(allocator);
+        try self.workspaceModeSetNoFlush(allocator, self.workspaceRelPath(path), mode);
+        self.workspaceModeFlush(io) catch {};
+    }
+
+    fn workspaceModeRemovePrefix(self: *Backend, allocator: std.mem.Allocator, io: std.Io, path: []const u8) void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
+        self.workspaceModeRemovePrefixNoFlush(allocator, self.workspaceRelPath(path));
+        self.workspaceModeFlush(io) catch {};
+    }
+
+    fn workspaceModeRenamePrefix(self: *Backend, allocator: std.mem.Allocator, io: std.Io, from_path: []const u8, to_path: []const u8) !void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
+        try self.workspaceModeRenamePrefixNoFlush(allocator, self.workspaceRelPath(from_path), self.workspaceRelPath(to_path));
+        self.workspaceModeFlush(io) catch {};
+    }
+
+    fn refreshWorkspaceModes(self: *Backend, allocator: std.mem.Allocator, io: std.Io) !void {
+        if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
+        const now_sec = std.Io.Timestamp.now(io, .real).toSeconds();
+        if (self.workspace_mode_last_refresh_sec) |last| {
+            if (last == now_sec) return;
+        }
+        try self.workspaceModeLoad(allocator, io, now_sec);
+    }
+
+    fn workspaceModePrepareDbPath(self: *Backend, allocator: std.mem.Allocator) !void {
+        if (self.workspace_mode_db_path != null) return;
+        self.workspace_mode_db_path = if (self.root_path.len == 0 or std.mem.eql(u8, self.root_path, "/"))
+            try std.fs.path.join(allocator, &.{ workspace_meta_dir, workspace_mode_db_file })
+        else
+            try std.fs.path.join(allocator, &.{ self.root_path, workspace_meta_dir, workspace_mode_db_file });
+    }
+
+    fn workspaceModeLoad(self: *Backend, allocator: std.mem.Allocator, io: std.Io, refresh_sec: i64) !void {
+        try self.workspaceModePrepareDbPath(allocator);
+        const db_path = self.workspace_mode_db_path orelse return;
+        var file = std.Io.Dir.cwd().openFile(io, hostPath(db_path), .{
+            .mode = .read_only,
+            .allow_directory = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                self.workspace_mode_last_refresh_sec = refresh_sec;
+                return;
+            },
+            else => return,
+        };
+        defer file.close(io);
+
+        const stat = file.stat(io) catch {
+            self.workspace_mode_last_refresh_sec = refresh_sec;
+            return;
+        };
+        const size: usize = @intCast(@min(stat.size, 1024 * 1024));
+        const data = try allocator.alloc(u8, size);
+        defer allocator.free(data);
+        const read_count = file.readPositionalAll(io, data, 0) catch {
+            self.workspace_mode_last_refresh_sec = refresh_sec;
+            return;
+        };
+
+        for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
+        self.workspace_modes.clearRetainingCapacity();
+
+        var lines = std.mem.splitScalar(u8, data[0..read_count], '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trim(u8, raw_line, " \t\r");
+            if (line.len == 0 or line[0] == '#') continue;
+            const sep_index = std.mem.indexOfAny(u8, line, " \t") orelse continue;
+            const mode_text = line[0..sep_index];
+            const rel_path = std.mem.trim(u8, line[sep_index + 1 ..], " \t");
+            if (rel_path.len == 0 or isHiddenMetaPath(rel_path)) continue;
+            const mode = std.fmt.parseUnsigned(u32, mode_text, 8) catch continue;
+            try self.workspaceModeSetNoFlush(allocator, rel_path, mode & 0o777);
+        }
+        self.workspace_mode_last_refresh_sec = refresh_sec;
+    }
+
+    fn workspaceModeFlush(self: *Backend, io: std.Io) !void {
+        const db_path = self.workspace_mode_db_path orelse return;
+        if (std.fs.path.dirname(db_path)) |parent| {
+            try std.Io.Dir.cwd().createDirPath(io, hostPath(parent));
+        }
+        var file = try std.Io.Dir.cwd().createFile(io, hostPath(db_path), .{
+            .read = false,
+            .truncate = true,
+        });
+        defer file.close(io);
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writerStreaming(io, &buffer);
+        for (self.workspace_modes.items) |entry| {
+            try writer.interface.print("{o:0>3} {s}\n", .{ entry.mode & 0o777, entry.rel_path });
+        }
+        try writer.interface.flush();
+        self.workspace_mode_last_refresh_sec = std.Io.Timestamp.now(io, .real).toSeconds();
+    }
 };
 
 const Fid = struct {
@@ -165,6 +395,7 @@ const P9Error = error{
     Perm,
     Exist,
     Invalid,
+    NoSpace,
     NotEmpty,
     Unsupported,
 };
@@ -217,18 +448,11 @@ fn handleRequest(
     out: *std.ArrayList(u8),
     id: u8,
 ) !void {
+    try backend.refreshWorkspaceModes(allocator, io);
     switch (id) {
         8 => {
             _ = try reader.readU32();
-            try appendU32(allocator, out, 0);
-            try appendU32(allocator, out, 4096);
-            try appendU64(allocator, out, 1024 * 1024);
-            try appendU64(allocator, out, 1024 * 1024);
-            try appendU64(allocator, out, 1024 * 1024);
-            try appendU64(allocator, out, 1024 * 1024);
-            try appendU64(allocator, out, 1024 * 1024);
-            try appendU64(allocator, out, 0);
-            try appendU32(allocator, out, 255);
+            try appendStatFs(allocator, io, backend.*, out);
         },
         12 => {
             const fid = try reader.readU32();
@@ -261,7 +485,9 @@ fn handleRequest(
             const file = backend.find(fid) orelse return P9Error.Proto;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
+            if (isHiddenMetaPath(path)) return P9Error.Perm;
             if (backend.isInfoPath(path)) return P9Error.Perm;
+            const existed = if (statHost(io, path)) |_| true else |_| false;
             var created = std.Io.Dir.cwd().createFile(io, hostPath(path), .{
                 .read = accessMode(flags) == p9_o_rdonly or accessMode(flags) == p9_o_rdwr,
                 .truncate = (flags & p9_o_trunc) != 0,
@@ -269,6 +495,7 @@ fn handleRequest(
                 .permissions = permissionsFromMode(mode),
             }) catch |err| return mapFileError(err);
             created.close(io);
+            if (!existed) try backend.workspaceModeSet(allocator, io, path, mode);
             const st = try statPath(io, backend.*, path, file.uid);
             try backend.setFid(allocator, fid, path, file.uid);
             const updated = backend.find(fid).?;
@@ -288,6 +515,7 @@ fn handleRequest(
             const file = backend.find(fid) orelse return P9Error.Proto;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
+            if (isHiddenMetaPath(path)) return P9Error.Perm;
             std.Io.Dir.cwd().symLink(io, target, hostPath(path), .{}) catch |err| return mapFileError(err);
             const st = try statPath(io, backend.*, path, file.uid);
             try appendQid(allocator, out, st.qid);
@@ -295,6 +523,7 @@ fn handleRequest(
         22 => {
             const fid = try reader.readU32();
             const file = backend.find(fid) orelse return P9Error.Proto;
+            if (isHiddenMetaPath(file.path)) return P9Error.NoEnt;
             if (backend.isInfoPath(file.path)) return P9Error.Invalid;
             var target_buf: [1024]u8 = undefined;
             const len = std.Io.Dir.cwd().readLink(io, hostPath(file.path), &target_buf) catch |err| return mapFileError(err);
@@ -329,14 +558,18 @@ fn handleRequest(
                 host_file.setLength(io, size) catch |err| return mapFileError(err);
             }
             if ((mask & p9_setattr_mode) != 0) {
-                var host_file = std.Io.Dir.cwd().openFile(io, hostPath(file.path), .{
-                    .mode = .read_only,
-                    .allow_directory = true,
-                    .path_only = true,
-                    .follow_symlinks = false,
-                }) catch |err| return mapFileError(err);
-                defer host_file.close(io);
-                host_file.setPermissions(io, permissionsFromMode(mode)) catch |err| return mapFileError(err);
+                if (backend.is_workspace and backend.workspace_mode_db_enabled) {
+                    try backend.workspaceModeSet(allocator, io, file.path, mode);
+                } else {
+                    var host_file = std.Io.Dir.cwd().openFile(io, hostPath(file.path), .{
+                        .mode = .read_only,
+                        .allow_directory = true,
+                        .path_only = true,
+                        .follow_symlinks = false,
+                    }) catch |err| return mapFileError(err);
+                    defer host_file.close(io);
+                    host_file.setPermissions(io, permissionsFromMode(mode)) catch |err| return mapFileError(err);
+                }
             }
         },
         30 => return P9Error.Unsupported,
@@ -365,7 +598,9 @@ fn handleRequest(
             const file = backend.find(fid) orelse return P9Error.Proto;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
+            if (isHiddenMetaPath(path)) return P9Error.Perm;
             std.Io.Dir.cwd().createDir(io, hostPath(path), permissionsFromMode(mode)) catch |err| return mapFileError(err);
+            try backend.workspaceModeSet(allocator, io, path, mode);
             const st = try statPath(io, backend.*, path, file.uid);
             try appendQid(allocator, out, st.qid);
         },
@@ -380,7 +615,9 @@ fn handleRequest(
             defer allocator.free(old_path);
             const new_path = try childPath(allocator, backend.*, new_file.path, new_name);
             defer allocator.free(new_path);
+            if (isHiddenMetaPath(old_path) or isHiddenMetaPath(new_path)) return P9Error.Perm;
             std.Io.Dir.cwd().rename(hostPath(old_path), std.Io.Dir.cwd(), hostPath(new_path), io) catch |err| return mapFileError(err);
+            try backend.workspaceModeRenamePrefix(allocator, io, old_path, new_path);
         },
         76 => {
             const fid = try reader.readU32();
@@ -389,11 +626,13 @@ fn handleRequest(
             const file = backend.find(fid) orelse return P9Error.Proto;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
+            if (isHiddenMetaPath(path)) return P9Error.Perm;
             if ((flags & p9_at_removedir) != 0) {
                 std.Io.Dir.cwd().deleteDir(io, hostPath(path)) catch |err| return mapFileError(err);
             } else {
                 std.Io.Dir.cwd().deleteFile(io, hostPath(path)) catch |err| return mapFileError(err);
             }
+            backend.workspaceModeRemovePrefix(allocator, io, path);
         },
         100 => {
             const msize = try reader.readU32();
@@ -524,6 +763,7 @@ fn p9Errno(err: anyerror) u32 {
         P9Error.Perm => p9_eperm,
         P9Error.Exist => p9_eexist,
         P9Error.Invalid => p9_einval,
+        P9Error.NoSpace => p9_enospc,
         P9Error.NotEmpty => p9_enotempty,
         P9Error.Unsupported => p9_eopnotsupp,
         P9Error.Proto => p9_eproto,
@@ -531,7 +771,65 @@ fn p9Errno(err: anyerror) u32 {
     };
 }
 
+fn appendStatFs(allocator: std.mem.Allocator, io: std.Io, backend: Backend, out: *std.ArrayList(u8)) !void {
+    if (backend.is_workspace) {
+        const st = try workspaceStatFs(allocator, io, backend);
+        try appendU32(allocator, out, 0);
+        try appendU32(allocator, out, @intCast(st.bsize));
+        try appendU64(allocator, out, st.blocks);
+        try appendU64(allocator, out, st.bfree);
+        try appendU64(allocator, out, st.bfree);
+        try appendU64(allocator, out, st.blocks);
+        try appendU64(allocator, out, st.bfree);
+        try appendU64(allocator, out, 0);
+        try appendU32(allocator, out, 255);
+        return;
+    }
+
+    try appendU32(allocator, out, 0);
+    try appendU32(allocator, out, 4096);
+    try appendU64(allocator, out, 1024 * 1024);
+    try appendU64(allocator, out, 1024 * 1024);
+    try appendU64(allocator, out, 1024 * 1024);
+    try appendU64(allocator, out, 1024 * 1024);
+    try appendU64(allocator, out, 1024 * 1024);
+    try appendU64(allocator, out, 0);
+    try appendU32(allocator, out, 255);
+}
+
+const StatFs = struct {
+    bsize: u64,
+    blocks: u64,
+    bfree: u64,
+};
+
+fn workspaceStatFs(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !StatFs {
+    var usage = backend.workspace_statfs_usage_bytes;
+    if (backend.root_path.len != 0) {
+        usage = try estimateTreeUsageBytes(allocator, io, backend.root_path);
+    }
+
+    var quota: u64 = if (backend.workspace_has_statfs_quota) backend.workspace_statfs_quota_bytes else 0;
+    if (quota > 0 and quota < workspace_statfs_min_quota) quota = workspace_statfs_min_quota;
+    if (quota == 0) {
+        quota = if (usage >= workspace_statfs_min_quota)
+            usage *| 2
+        else
+            workspace_statfs_min_quota;
+    }
+    if (usage > quota) usage = quota;
+
+    const blocks = divCeilU64(quota, workspace_statfs_bsize);
+    const used_blocks = @min(divCeilU64(usage, workspace_statfs_bsize), blocks);
+    return .{
+        .bsize = workspace_statfs_bsize,
+        .blocks = blocks,
+        .bfree = blocks - used_blocks,
+    };
+}
+
 fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
+    if (isHiddenMetaPath(path)) return P9Error.NoEnt;
     if (backend.isInfoRoot(path)) {
         return .{
             .qid = .{ .type = p9_qtdir, .path = 2 },
@@ -540,7 +838,7 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
             .gid = uid,
             .nlink = 1,
             .size = 0,
-            .blocks = 0,
+            .blocks = 1,
         };
     }
 
@@ -548,7 +846,7 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
         const size = backend.info_text.len;
         return .{
             .qid = .{ .type = 0, .path = 1 },
-            .mode = p9_s_ifreg | 0o666,
+            .mode = p9_s_ifreg | 0o777,
             .uid = uid,
             .gid = uid,
             .size = size,
@@ -565,12 +863,16 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
                 .gid = uid,
                 .nlink = 1,
                 .size = 0,
-                .blocks = 0,
+                .blocks = 1,
             };
         }
         return P9Error.NoEnt;
     };
-    return p9StatFromHost(stat, uid);
+    var p9_stat = p9StatFromHost(stat, uid);
+    if (backend.workspaceModeGet(backend.workspaceRelPath(path))) |saved_mode| {
+        p9_stat.mode = (p9_stat.mode & ~@as(u32, 0o777)) | (saved_mode & 0o777);
+    }
+    return p9_stat;
 }
 
 fn statHost(io: std.Io, path: []const u8) !std.Io.File.Stat {
@@ -581,6 +883,7 @@ fn p9StatFromHost(stat: std.Io.File.Stat, uid: u32) P9Stat {
     const size = stat.size;
     const atime = stat.atime orelse std.Io.Timestamp.zero;
     const mode = modeFromKind(stat.kind) | hostPermissionBits(stat.permissions);
+    const block_size = if (stat.block_size == 0) 4096 else stat.block_size;
     return .{
         .qid = qidFromStat(stat),
         .mode = mode,
@@ -588,7 +891,7 @@ fn p9StatFromHost(stat: std.Io.File.Stat, uid: u32) P9Stat {
         .gid = uid,
         .nlink = stat.nlink,
         .size = size,
-        .blksize = stat.block_size,
+        .blksize = block_size,
         .blocks = (size + 511) / 512,
         .atime_sec = timestampSec(atime),
         .atime_nsec = timestampNsec(atime),
@@ -710,6 +1013,58 @@ fn hostPath(path: []const u8) []const u8 {
     return if (relative.len == 0) "." else relative;
 }
 
+fn trimLeadingSlash(path: []const u8) []const u8 {
+    var start: usize = 0;
+    while (start < path.len and path[start] == '/') : (start += 1) {}
+    return path[start..];
+}
+
+fn pathEqualsOrBelow(path: []const u8, prefix: []const u8) bool {
+    if (std.mem.eql(u8, path, prefix)) return true;
+    return std.mem.startsWith(u8, path, prefix) and path.len > prefix.len and path[prefix.len] == '/';
+}
+
+fn isHiddenMetaPath(path: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, workspace_meta_dir)) return true;
+    }
+    return false;
+}
+
+fn divCeilU64(value: u64, divisor: u64) u64 {
+    if (value == 0) return 0;
+    return 1 + (value - 1) / divisor;
+}
+
+fn estimateTreeUsageBytes(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
+    var dir = std.Io.Dir.cwd().openDir(io, hostPath(path), .{
+        .access_sub_paths = false,
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch return 0;
+    defer dir.close(io);
+
+    var total: u64 = 0;
+    var iter = dir.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        const child_path = if (std.mem.eql(u8, path, "/"))
+            try std.fs.path.join(allocator, &.{ "/", entry.name })
+        else
+            try std.fs.path.join(allocator, &.{ path, entry.name });
+        defer allocator.free(child_path);
+
+        const stat = statHost(io, child_path) catch continue;
+        if (stat.kind == .directory) {
+            total +|= try estimateTreeUsageBytes(allocator, io, child_path);
+        } else if (stat.size > 0) {
+            total +|= stat.size;
+        }
+    }
+    return total;
+}
+
 fn mapFileError(err: anyerror) P9Error {
     return switch (err) {
         error.FileNotFound => P9Error.NoEnt,
@@ -720,6 +1075,7 @@ fn mapFileError(err: anyerror) P9Error {
         error.ReadOnlyFileSystem,
         => P9Error.Perm,
         error.PathAlreadyExists => P9Error.Exist,
+        error.NoSpaceLeft => P9Error.NoSpace,
         error.DirNotEmpty => P9Error.NotEmpty,
         error.NameTooLong,
         error.BadPathName,
@@ -737,6 +1093,7 @@ fn readFile(
     count: u32,
     out: *std.ArrayList(u8),
 ) !void {
+    if (isHiddenMetaPath(fid.path)) return P9Error.NoEnt;
     if (fid.is_dir) return P9Error.IsDir;
     const max_count: usize = @intCast(@min(count, backend.msize));
     if (backend.isInfoPath(fid.path)) {
@@ -765,6 +1122,7 @@ fn writeFile(
     offset: u64,
     data: []const u8,
 ) !u32 {
+    if (isHiddenMetaPath(fid.path)) return P9Error.NoEnt;
     if (fid.is_dir) return P9Error.IsDir;
     if (backend.isInfoPath(fid.path)) return P9Error.Perm;
     var file = std.Io.Dir.cwd().openFile(io, hostPath(fid.path), .{
@@ -786,6 +1144,7 @@ fn readDirectory(
     count: u32,
     out: *std.ArrayList(u8),
 ) !void {
+    if (isHiddenMetaPath(path)) return P9Error.NoEnt;
     if (backend.isInfoRoot(path)) {
         if (backend.info_path) |info_path| {
             if (offset == 0) {
@@ -812,6 +1171,7 @@ fn readDirectory(
     var iter = dir.iterate();
     var entry_index: u64 = 0;
     while (try iter.next(io)) |entry| {
+        if (std.mem.eql(u8, entry.name, workspace_meta_dir)) continue;
         if (entry_index >= offset) {
             const before = out.items.len;
             try appendDirEntry(allocator, out, .{
@@ -981,4 +1341,153 @@ test "9p backend serves synthetic info file" {
     const count = std.mem.readInt(u32, out.items[0..4], .little);
     try std.testing.expectEqual(@as(u32, 11), count);
     try std.testing.expectEqualStrings("e: /bin/sh\n", out.items[4..]);
+}
+
+test "workspace statfs reports quota with two GiB floor" {
+    const allocator = std.testing.allocator;
+    var backend = Backend.initWorkspace("");
+    backend.workspace_mode_db_enabled = false;
+    defer backend.deinit(allocator);
+    backend.configureWorkspace(.{
+        .quota_bytes = 1024,
+        .usage_bytes = 4096,
+    });
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try appendStatFs(allocator, std.testing.io, backend, &out);
+
+    const bsize = std.mem.readInt(u32, out.items[4..8], .little);
+    const blocks = std.mem.readInt(u64, out.items[8..16], .little);
+    const bfree = std.mem.readInt(u64, out.items[16..24], .little);
+    try std.testing.expectEqual(@as(u32, workspace_statfs_bsize), bsize);
+    try std.testing.expectEqual(@as(u64, workspace_statfs_min_quota / workspace_statfs_bsize), blocks);
+    try std.testing.expectEqual(blocks - 1, bfree);
+}
+
+test "workspace chmod modes persist in hidden backend metadata" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root_path = try testWorkspaceRoot(allocator, &tmp);
+    defer allocator.free(root_path);
+    const file_path = try std.fs.path.join(allocator, &.{ root_path, "tool" });
+    defer allocator.free(file_path);
+
+    var host_file = try std.Io.Dir.cwd().createFile(std.testing.io, file_path, .{ .read = true });
+    host_file.close(std.testing.io);
+
+    var backend = Backend.initWorkspace(root_path);
+    backend.workspace_mode_db_enabled = true;
+    defer backend.deinit(allocator);
+    try backend.setFid(allocator, 1, file_path, 1000);
+
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(allocator);
+    try appendTestU32(allocator, &request, 1);
+    try appendTestU32(allocator, &request, p9_setattr_mode);
+    try appendTestU32(allocator, &request, 0o755);
+    try appendTestU32(allocator, &request, 1000);
+    try appendTestU32(allocator, &request, 1000);
+    try appendTestU64(allocator, &request, 0);
+    try appendTestU64(allocator, &request, 0);
+    try appendTestU64(allocator, &request, 0);
+    try appendTestU64(allocator, &request, 0);
+    try appendTestU64(allocator, &request, 0);
+    var reader = P9Reader{ .data = request.items };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try handleRequest(allocator, std.testing.io, &backend, &reader, &out, 26);
+
+    const st = try statPath(std.testing.io, backend, file_path, 1000);
+    try std.testing.expectEqual(@as(u32, 0o755), st.mode & 0o777);
+
+    const meta_path = try std.fs.path.join(allocator, &.{ root_path, workspace_meta_dir });
+    defer allocator.free(meta_path);
+    try std.testing.expectError(P9Error.NoEnt, statPath(std.testing.io, backend, meta_path, 1000));
+    var dir_out: std.ArrayList(u8) = .empty;
+    defer dir_out.deinit(allocator);
+    try readDirectory(allocator, std.testing.io, backend, root_path, 0, 4096, &dir_out);
+    try std.testing.expect(std.mem.indexOf(u8, dir_out.items, workspace_meta_dir) == null);
+
+    var reloaded = Backend.initWorkspace(root_path);
+    reloaded.workspace_mode_db_enabled = true;
+    defer reloaded.deinit(allocator);
+    try reloaded.refreshWorkspaceModes(allocator, std.testing.io);
+    const reloaded_st = try statPath(std.testing.io, reloaded, file_path, 1000);
+    try std.testing.expectEqual(@as(u32, 0o755), reloaded_st.mode & 0o777);
+}
+
+test "workspace mode metadata follows rename and unlink" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root_path = try testWorkspaceRoot(allocator, &tmp);
+    defer allocator.free(root_path);
+    const old_path = try std.fs.path.join(allocator, &.{ root_path, "old" });
+    defer allocator.free(old_path);
+    const new_path = try std.fs.path.join(allocator, &.{ root_path, "renamed" });
+    defer allocator.free(new_path);
+
+    var host_file = try std.Io.Dir.cwd().createFile(std.testing.io, old_path, .{ .read = true });
+    host_file.close(std.testing.io);
+
+    var backend = Backend.initWorkspace(root_path);
+    backend.workspace_mode_db_enabled = true;
+    defer backend.deinit(allocator);
+    try backend.setFid(allocator, 1, root_path, 1000);
+    try backend.setFid(allocator, 2, root_path, 1000);
+    try backend.workspaceModeSet(allocator, std.testing.io, old_path, 0o751);
+
+    var rename_request: std.ArrayList(u8) = .empty;
+    defer rename_request.deinit(allocator);
+    try appendTestU32(allocator, &rename_request, 1);
+    try appendTestString(allocator, &rename_request, "old");
+    try appendTestU32(allocator, &rename_request, 2);
+    try appendTestString(allocator, &rename_request, "renamed");
+    var rename_reader = P9Reader{ .data = rename_request.items };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try handleRequest(allocator, std.testing.io, &backend, &rename_reader, &out, 74);
+
+    const renamed_st = try statPath(std.testing.io, backend, new_path, 1000);
+    try std.testing.expectEqual(@as(u32, 0o751), renamed_st.mode & 0o777);
+    try std.testing.expect(backend.workspaceModeGet("old") == null);
+    try std.testing.expectEqual(@as(u32, 0o751), backend.workspaceModeGet("renamed").?);
+
+    var unlink_request: std.ArrayList(u8) = .empty;
+    defer unlink_request.deinit(allocator);
+    try appendTestU32(allocator, &unlink_request, 1);
+    try appendTestString(allocator, &unlink_request, "renamed");
+    try appendTestU32(allocator, &unlink_request, 0);
+    var unlink_reader = P9Reader{ .data = unlink_request.items };
+    out.clearRetainingCapacity();
+    try handleRequest(allocator, std.testing.io, &backend, &unlink_reader, &out, 76);
+    try std.testing.expect(backend.workspaceModeGet("renamed") == null);
+}
+
+fn testWorkspaceRoot(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
+    const root_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "workspace" });
+    errdefer allocator.free(root_path);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, root_path);
+    return root_path;
+}
+
+fn appendTestU32(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, value, .little);
+    try out.appendSlice(allocator, &buf);
+}
+
+fn appendTestU64(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: u64) !void {
+    var buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &buf, value, .little);
+    try out.appendSlice(allocator, &buf);
+}
+
+fn appendTestString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value: []const u8) !void {
+    var len_buf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &len_buf, @intCast(value.len), .little);
+    try out.appendSlice(allocator, &len_buf);
+    try out.appendSlice(allocator, value);
 }
