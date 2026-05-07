@@ -2,12 +2,18 @@ const std = @import("std");
 const builtin = @import("builtin");
 const config = @import("config.zig");
 const simd = @import("simd.zig");
+const wasi = std.os.wasi;
 
 pub const default_mac: [6]u8 = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
+
+pub const SocketBackendSpec = struct {
+    listen_fd: wasi.fd_t = 3,
+};
 
 pub const BackendSpec = union(enum) {
     none,
     wsproxy: []const u8,
+    socket: SocketBackendSpec,
 };
 
 const default_wsproxy_endpoint = "127.0.0.1:8888";
@@ -63,6 +69,15 @@ fn backendFromConfigDriver(eth: config.Eth) !BackendSpec {
     if (std.mem.eql(u8, eth.driver, "wsproxy") or std.mem.eql(u8, eth.driver, "layers-net")) {
         return .{ .wsproxy = eth.ifname orelse default_wsproxy_endpoint };
     }
+    if (std.mem.eql(u8, eth.driver, "socket")) {
+        if (eth.ifname) |ifname| {
+            if (std.mem.eql(u8, ifname, "socket") or std.mem.startsWith(u8, ifname, "socket=")) {
+                return parseBackendSpec(ifname);
+            }
+            return parseSocketBackendSpec(ifname);
+        }
+        return .{ .socket = .{} };
+    }
     return error.UnsupportedNetworkDriver;
 }
 
@@ -82,6 +97,32 @@ pub fn parseBackendSpec(text: []const u8) !BackendSpec {
         const endpoint = text["layers-net=".len..];
         if (endpoint.len == 0) return error.MissingSocketEndpoint;
         return .{ .wsproxy = endpoint };
+    }
+    if (std.mem.eql(u8, text, "socket")) {
+        return .{ .socket = .{} };
+    }
+    if (std.mem.startsWith(u8, text, "socket=")) {
+        const options = text["socket=".len..];
+        if (options.len == 0) return error.MissingSocketEndpoint;
+        return parseSocketBackendSpec(options);
+    }
+    return error.UnsupportedNetworkMode;
+}
+
+fn parseSocketBackendSpec(text: []const u8) !BackendSpec {
+    if (std.mem.startsWith(u8, text, "listenfd=")) {
+        const fd_text = text["listenfd=".len..];
+        if (fd_text.len == 0) return error.InvalidNetworkEndpoint;
+        const listen_fd = std.fmt.parseInt(wasi.fd_t, fd_text, 10) catch return error.InvalidNetworkEndpoint;
+        if (listen_fd < 0) return error.InvalidNetworkEndpoint;
+        return .{ .socket = .{ .listen_fd = listen_fd } };
+    }
+    if (std.mem.startsWith(u8, text, "fd=")) {
+        const fd_text = text["fd=".len..];
+        if (fd_text.len == 0) return error.InvalidNetworkEndpoint;
+        const listen_fd = std.fmt.parseInt(wasi.fd_t, fd_text, 10) catch return error.InvalidNetworkEndpoint;
+        if (listen_fd < 0) return error.InvalidNetworkEndpoint;
+        return .{ .socket = .{ .listen_fd = listen_fd } };
     }
     return error.UnsupportedNetworkMode;
 }
@@ -110,11 +151,13 @@ pub fn formatMac(buffer: *[17]u8, mac: [6]u8) ![]const u8 {
 pub const Backend = union(enum) {
     none,
     wsproxy: WsProxyBackend,
+    socket: SocketBackend,
 
     pub fn init(allocator: std.mem.Allocator, io: std.Io, spec: DeviceSpec) !Backend {
         return switch (spec.backend) {
             .none => .none,
             .wsproxy => |endpoint| .{ .wsproxy = try WsProxyBackend.connect(allocator, io, endpoint, spec.mac) },
+            .socket => |socket| .{ .socket = try SocketBackend.open(socket) },
         };
     }
 
@@ -122,6 +165,7 @@ pub const Backend = union(enum) {
         switch (self.*) {
             .none => {},
             .wsproxy => |*wsproxy| wsproxy.deinit(allocator, io),
+            .socket => |*socket| socket.deinit(allocator),
         }
         self.* = .none;
     }
@@ -130,6 +174,7 @@ pub const Backend = union(enum) {
         switch (self.*) {
             .none => {},
             .wsproxy => |*wsproxy| try wsproxy.sendPacket(allocator, packet),
+            .socket => |*socket| try socket.sendPacket(allocator, packet),
         }
     }
 
@@ -137,6 +182,7 @@ pub const Backend = union(enum) {
         return switch (self.*) {
             .none => null,
             .wsproxy => |*wsproxy| try wsproxy.pollPacket(allocator),
+            .socket => |*socket| try socket.pollPacket(allocator),
         };
     }
 
@@ -144,7 +190,170 @@ pub const Backend = union(enum) {
         switch (self.*) {
             .none => {},
             .wsproxy => |*wsproxy| try wsproxy.flushPendingWrites(),
+            .socket => |*socket| try socket.flushPendingWrites(),
         }
+    }
+};
+
+pub const SocketBackend = struct {
+    listen_fd: wasi.fd_t,
+    fd: ?wasi.fd_t = null,
+    rx_raw: std.ArrayList(u8) = .empty,
+    tx_pending: std.ArrayList(u8) = .empty,
+
+    const max_packet_size = 64 * 1024;
+    const max_rx_raw_size = 1024 * 1024;
+    const max_tx_pending_size = 16 * 1024 * 1024;
+
+    pub fn open(spec: SocketBackendSpec) !SocketBackend {
+        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+        return .{ .listen_fd = spec.listen_fd };
+    }
+
+    fn deinit(self: *SocketBackend, allocator: std.mem.Allocator) void {
+        self.closeConnection();
+        self.rx_raw.deinit(allocator);
+        self.tx_pending.deinit(allocator);
+    }
+
+    fn sendPacket(self: *SocketBackend, allocator: std.mem.Allocator, packet: []const u8) !void {
+        if (packet.len > max_packet_size) return error.PacketTooLarge;
+        try self.flushPendingWrites();
+        if (!try self.ensureAccepted()) return error.WouldBlock;
+
+        const frame_len = 4 + packet.len;
+        if (self.tx_pending.items.len + frame_len > max_tx_pending_size) return error.WouldBlock;
+
+        const frame = try allocator.alloc(u8, frame_len);
+        defer allocator.free(frame);
+        std.mem.writeInt(u32, frame[0..4], @intCast(packet.len), .big);
+        @memcpy(frame[4..], packet);
+        try self.tx_pending.appendSlice(allocator, frame);
+        try self.flushPendingWrites();
+    }
+
+    fn pollPacket(self: *SocketBackend, allocator: std.mem.Allocator) !?[]u8 {
+        try self.flushPendingWrites();
+        if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+        if (!try self.ensureAccepted()) return null;
+
+        var tmp: [4096]u8 = undefined;
+        var reads: usize = 0;
+        while (reads < 32) : (reads += 1) {
+            const n = try self.readSome(&tmp);
+            if (n == 0) break;
+            if (self.rx_raw.items.len + n > max_rx_raw_size) return error.PacketTooLarge;
+            try self.rx_raw.appendSlice(allocator, tmp[0..n]);
+            if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+        }
+
+        return null;
+    }
+
+    fn takeQueuedPacket(self: *SocketBackend, allocator: std.mem.Allocator) !?[]u8 {
+        if (self.rx_raw.items.len < 4) return null;
+        const packet_len = std.mem.readInt(u32, self.rx_raw.items[0..4], .big);
+        if (packet_len > max_packet_size) return error.PacketTooLarge;
+        if (self.rx_raw.items.len < 4 + packet_len) return null;
+        const packet = try allocator.dupe(u8, self.rx_raw.items[4..][0..packet_len]);
+        self.discardRx(4 + packet_len);
+        return packet;
+    }
+
+    fn ensureAccepted(self: *SocketBackend) !bool {
+        if (self.fd != null) return true;
+        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+
+        var accepted_fd: wasi.fd_t = -1;
+        const errno = wasi.sock_accept(self.listen_fd, .{ .NONBLOCK = true }, &accepted_fd);
+        switch (errno) {
+            .SUCCESS => {
+                self.fd = accepted_fd;
+                return true;
+            },
+            .AGAIN, .INTR => return false,
+            else => return error.NetworkSocketFailed,
+        }
+    }
+
+    fn flushPendingWrites(self: *SocketBackend) !void {
+        if (self.tx_pending.items.len == 0) return;
+        if (!try self.ensureAccepted()) return;
+
+        while (self.tx_pending.items.len > 0) {
+            const n = try self.writeSome(self.tx_pending.items);
+            if (n == 0) return;
+            self.discardTx(n);
+        }
+    }
+
+    fn readSome(self: *SocketBackend, dest: []u8) !usize {
+        if (dest.len == 0) return 0;
+        const fd = self.fd orelse return 0;
+        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+
+        var iovs = [_]wasi.iovec_t{.{ .base = dest.ptr, .len = dest.len }};
+        var nread: usize = 0;
+        const errno = wasi.fd_read(fd, iovs[0..].ptr, iovs.len, &nread);
+        switch (errno) {
+            .SUCCESS => {
+                if (nread == 0) self.closeConnection();
+                return nread;
+            },
+            .AGAIN, .INTR => return 0,
+            .CONNRESET, .PIPE, .NOTCONN => {
+                self.closeConnection();
+                return 0;
+            },
+            else => {
+                self.closeConnection();
+                return error.NetworkSocketFailed;
+            },
+        }
+    }
+
+    fn writeSome(self: *SocketBackend, bytes: []const u8) !usize {
+        if (bytes.len == 0) return 0;
+        const fd = self.fd orelse return 0;
+        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+
+        const iovs = [_]wasi.ciovec_t{.{ .base = bytes.ptr, .len = bytes.len }};
+        var nwritten: usize = 0;
+        const errno = wasi.fd_write(fd, iovs[0..].ptr, iovs.len, &nwritten);
+        switch (errno) {
+            .SUCCESS => {
+                if (nwritten == 0) self.closeConnection();
+                return nwritten;
+            },
+            .AGAIN, .INTR => return 0,
+            .CONNRESET, .PIPE, .NOTCONN => {
+                self.closeConnection();
+                return 0;
+            },
+            else => {
+                self.closeConnection();
+                return error.NetworkSocketFailed;
+            },
+        }
+    }
+
+    fn closeConnection(self: *SocketBackend) void {
+        const fd = self.fd orelse return;
+        if (builtin.os.tag == .wasi) {
+            _ = wasi.fd_close(fd);
+        }
+        self.fd = null;
+        self.rx_raw.shrinkRetainingCapacity(0);
+    }
+
+    fn discardRx(self: *SocketBackend, count: usize) void {
+        std.mem.copyForwards(u8, self.rx_raw.items[0..], self.rx_raw.items[count..]);
+        self.rx_raw.shrinkRetainingCapacity(self.rx_raw.items.len - count);
+    }
+
+    fn discardTx(self: *SocketBackend, count: usize) void {
+        std.mem.copyForwards(u8, self.tx_pending.items[0..], self.tx_pending.items[count..]);
+        self.tx_pending.shrinkRetainingCapacity(self.tx_pending.items.len - count);
     }
 };
 
@@ -591,6 +800,12 @@ test "parse network CLI modes" {
     const wsproxy = try parseBackendSpec("wsproxy=127.0.0.1:8888");
     try std.testing.expect(wsproxy == .wsproxy);
     try std.testing.expectEqualStrings("127.0.0.1:8888", wsproxy.wsproxy);
+    const socket = try parseBackendSpec("socket=listenfd=4");
+    try std.testing.expect(socket == .socket);
+    try std.testing.expectEqual(@as(wasi.fd_t, 4), socket.socket.listen_fd);
+    const socket_default = try parseBackendSpec("socket");
+    try std.testing.expect(socket_default == .socket);
+    try std.testing.expectEqual(@as(wasi.fd_t, 3), socket_default.socket.listen_fd);
     try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("user"));
     try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("slirp"));
     try std.testing.expectError(error.UnsupportedNetworkMode, parseBackendSpec("c2w"));
@@ -618,4 +833,30 @@ test "network runtime config combines config and CLI" {
     try std.testing.expectEqual(@as(usize, 1), runtime.devices.len);
     try std.testing.expect(runtime.devices[0].backend == .wsproxy);
     try std.testing.expectEqualSlices(u8, &.{ 0x02, 0, 0, 0, 0, 2 }, &runtime.devices[0].mac);
+}
+
+test "network runtime config supports WASI socket listenfd" {
+    const allocator = std.testing.allocator;
+    const runtime = try buildRuntimeConfig(allocator, &.{}, "socket=listenfd=4", "02:00:00:00:00:03");
+    defer runtime.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), runtime.devices.len);
+    try std.testing.expect(runtime.devices[0].backend == .socket);
+    try std.testing.expectEqual(@as(wasi.fd_t, 4), runtime.devices[0].backend.socket.listen_fd);
+    try std.testing.expectEqualSlices(u8, &.{ 0x02, 0, 0, 0, 0, 3 }, &runtime.devices[0].mac);
+}
+
+test "socket backend decodes framed packets" {
+    const allocator = std.testing.allocator;
+    var backend = SocketBackend{ .listen_fd = 4 };
+    defer backend.deinit(allocator);
+
+    var frame: [9]u8 = undefined;
+    std.mem.writeInt(u32, frame[0..4], 5, .big);
+    @memcpy(frame[4..], "hello");
+    try backend.rx_raw.appendSlice(allocator, &frame);
+
+    const packet = try backend.takeQueuedPacket(allocator) orelse return error.ExpectedPacket;
+    defer allocator.free(packet);
+    try std.testing.expectEqualStrings("hello", packet);
+    try std.testing.expectEqual(@as(usize, 0), backend.rx_raw.items.len);
 }

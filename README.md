@@ -76,6 +76,25 @@ This writes `zig-out/wasmtime/tinyarm.wasm`. The WASI build targets
 The Wasmtime gates require a `wasmtime` CLI on `PATH`, or
 `WASMTIME=/path/to/wasmtime`.
 
+### WASI networking fd layout
+
+TinyARM has two network adapter families:
+
+- Native TinyARM uses `wsproxy`/`layers-net` directly, for example
+  `-net wsproxy=127.0.0.1:8888`. The `socket=listenfd=<fd>` backend is WASI
+  only and is not available in the native binary.
+- Browser-style WASI hosts should keep the preopened pack filesystem at fd `3`
+  and pass the network listener as fd `4`, then run TinyARM with
+  `--net=socket=listenfd=4`.
+- Wasmtime's legacy WASI listen-fd support (`-S preview2=false -S listenfd=y`)
+  follows the systemd convention and exposes the inherited listener at fd `3`.
+  In that mode, run TinyARM with `--net=socket=listenfd=3`; TinyARM shifts its
+  WASI cwd/preopen access to fd `4` so `/pack/config`, `/pack/bzImage`, and
+  `/pack/rootfs.bin` still resolve through the `--dir ...::.` preopen.
+
+This fd split is intentional: it preserves browser compatibility while making
+the same WASI socket backend usable under Wasmtime.
+
 ## Acceptance Gates
 
 AArch64 through TinyARM:

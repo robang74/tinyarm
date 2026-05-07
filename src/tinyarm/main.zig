@@ -14,6 +14,13 @@ const virtio_runtime = @import("virtio_runtime.zig");
 
 const default_config_path = "/pack/config";
 
+var wasi_cwd_fd: std.Io.Dir.Handle = 3;
+
+pub fn std_options_cwd() std.Io.Dir {
+    if (builtin.os.tag == .wasi) return .{ .handle = wasi_cwd_fd };
+    return .{ .handle = std.posix.AT.FDCWD };
+}
+
 const CliOptions = struct {
     config_path: []const u8 = default_config_path,
     inspect: bool = false,
@@ -239,6 +246,8 @@ fn runCold(init: std.process.Init) !void {
     };
     defer allocator.free(options.command_args);
     defer allocator.free(options.mounts);
+
+    configureWasiCwd(options.net);
 
     var loaded = try loadVm(allocator, io, options.config_path);
     defer loaded.deinit(allocator);
@@ -712,6 +721,22 @@ fn hostPath(path: []const u8) []const u8 {
     return if (relative.len == 0) "." else relative;
 }
 
+fn configureWasiCwd(cli_net: ?[]const u8) void {
+    if (builtin.os.tag != .wasi) return;
+    wasi_cwd_fd = wasiCwdFdForNetworkMode(cli_net);
+}
+
+fn wasiCwdFdForNetworkMode(cli_net: ?[]const u8) std.Io.Dir.Handle {
+    const default_cwd_fd: std.Io.Dir.Handle = 3;
+    const wasmtime_listenfd_cwd_fd: std.Io.Dir.Handle = 4;
+    const net_text = cli_net orelse return default_cwd_fd;
+    const backend = netmod.parseBackendSpec(net_text) catch return default_cwd_fd;
+    return switch (backend) {
+        .socket => |socket| if (socket.listen_fd == 3) wasmtime_listenfd_cwd_fd else default_cwd_fd,
+        else => default_cwd_fd,
+    };
+}
+
 fn printInspection(
     io: std.Io,
     loaded: LoadedVm,
@@ -829,10 +854,30 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.net = args[i];
             continue;
         }
+        if (std.mem.startsWith(u8, arg, "--net=")) {
+            options.net = arg["--net=".len..];
+            if (options.net.?.len == 0) return error.MissingOptionValue;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-net=")) {
+            options.net = arg["-net=".len..];
+            if (options.net.?.len == 0) return error.MissingOptionValue;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--mac") or std.mem.eql(u8, arg, "-mac")) {
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
             options.mac = args[i];
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "--mac=")) {
+            options.mac = arg["--mac=".len..];
+            if (options.mac.?.len == 0) return error.MissingOptionValue;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-mac=")) {
+            options.mac = arg["-mac=".len..];
+            if (options.mac.?.len == 0) return error.MissingOptionValue;
             continue;
         }
         if (std.mem.eql(u8, arg, "--external-bundle") or std.mem.eql(u8, arg, "-external-bundle")) {
@@ -869,7 +914,7 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -console-channel <n>       virtio-console channel for host stdin (default: 0)
         \\  -config <path>             TinyARM config path (default: /pack/config)
         \\  -inspect                   load pack and print Zig loader details
-        \\  -net <mode>                enable networking (wsproxy/layers-net[=<host:port>])
+        \\  -net <mode>                enable networking (wsproxy/layers-net[=<host:port>], socket=listenfd=<fd>)
         \\  -mac <mac address>         VM MAC address (default: 02:00:00:00:00:01)
         \\  -external-bundle <address> external bundle mount passed to the guest
         \\  -mount <path>              bind host path from wasi0 into the guest container
@@ -879,4 +924,29 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         .stdout => try std.Io.File.stdout().writeStreamingAll(io, text),
         .stderr => try std.Io.File.stderr().writeStreamingAll(io, text),
     }
+}
+
+test "parse equals-form network flags" {
+    const allocator = std.testing.allocator;
+    const args = [_][:0]const u8{
+        "tinyarm",
+        "--net=socket=listenfd=4",
+        "--mac=02:4c:88:a6:a1:2c",
+    };
+    const options = try parseArgs(allocator, &args);
+    defer allocator.free(options.command_args);
+    defer allocator.free(options.mounts);
+
+    try std.testing.expectEqualStrings("socket=listenfd=4", options.net.?);
+    try std.testing.expectEqualStrings("02:4c:88:a6:a1:2c", options.mac.?);
+    try std.testing.expectEqual(@as(usize, 0), options.command_args.len);
+}
+
+test "WASI cwd fd shifts only for listenfd 3 socket networking" {
+    try std.testing.expectEqual(@as(std.Io.Dir.Handle, 3), wasiCwdFdForNetworkMode(null));
+    try std.testing.expectEqual(@as(std.Io.Dir.Handle, 3), wasiCwdFdForNetworkMode("none"));
+    try std.testing.expectEqual(@as(std.Io.Dir.Handle, 3), wasiCwdFdForNetworkMode("wsproxy=127.0.0.1:8888"));
+    try std.testing.expectEqual(@as(std.Io.Dir.Handle, 4), wasiCwdFdForNetworkMode("socket"));
+    try std.testing.expectEqual(@as(std.Io.Dir.Handle, 4), wasiCwdFdForNetworkMode("socket=listenfd=3"));
+    try std.testing.expectEqual(@as(std.Io.Dir.Handle, 3), wasiCwdFdForNetworkMode("socket=listenfd=4"));
 }

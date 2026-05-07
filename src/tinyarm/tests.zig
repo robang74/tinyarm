@@ -9,6 +9,7 @@ test {
     _ = @import("profile.zig");
     _ = @import("aarch64_cpu.zig");
     _ = @import("info.zig");
+    _ = @import("main.zig");
     _ = @import("network.zig");
     _ = @import("ninep.zig");
     _ = @import("simd.zig");
