@@ -272,7 +272,7 @@
             id="args"
             type="text"
             spellcheck="false"
-            value='-mount workspace -entrypoint /bin/sh -- -c "export TERM=xterm-256color COLORTERM=truecolor COLUMNS={cols} LINES={rows}; cd /workspace && exec /bin/sh -i"'
+            value='-console-channel 1 -mount workspace'
           />
         </label>
         <div class="buttons">
@@ -297,6 +297,11 @@
       const encoder = new TextEncoder();
       const stdoutDecoder = new TextDecoder();
       const stderrDecoder = new TextDecoder();
+      const bootChannel = 0;
+      const terminalChannel = 1;
+      const muxInputChunkBytes = 16 * 1024;
+      const dockerReadyMarker = encoder.encode('[DOCKER]');
+      const loginReadyMarker = encoder.encode('localhost login:');
 
       const engine = {
         label: 'AArch64 / TinyARM',
@@ -326,6 +331,7 @@
         stdinCtrl: null,
         stdinData: null,
         muxBuffer: '',
+        bootDone: false,
         term: null,
         fitAddon: null,
         resizeObserver: null,
@@ -433,6 +439,7 @@
         state.stdinCtrl = null;
         state.stdinData = null;
         state.muxBuffer = '';
+        state.bootDone = false;
         els.stop.disabled = true;
         els.boot.disabled = !state.packSource;
       }
@@ -570,11 +577,18 @@
       }
 
       function writeInputBytes(bytes) {
-        if (state.stdinData && state.stdinCtrl) {
-          writeRing(bytes);
-        } else if (state.worker) {
-          const copy = new Uint8Array(bytes);
-          state.worker.postMessage({type: 'stdin-bytes', buffer: copy.buffer}, [copy.buffer]);
+        if (!state.worker || bytes.length === 0) return;
+        for (let offset = 0; offset < bytes.length; offset += muxInputChunkBytes) {
+          const frame = encodeMuxInputFrame(
+            terminalChannel,
+            bytes.slice(offset, offset + muxInputChunkBytes),
+          );
+          if (state.stdinData && state.stdinCtrl) {
+            if (!writeRing(frame)) break;
+          } else {
+            const copy = new Uint8Array(frame);
+            state.worker.postMessage({type: 'stdin-bytes', buffer: copy.buffer}, [copy.buffer]);
+          }
         }
       }
 
@@ -584,14 +598,15 @@
         let write = Atomics.load(state.stdinCtrl, 1);
         let used = write >= read ? write - read : capacity - read + write;
         let free = capacity - used - 1;
+        if (bytes.length > free) return false;
         for (const byte of bytes) {
-          if (free <= 0) break;
           state.stdinData[write] = byte;
           write = (write + 1) % capacity;
           free -= 1;
         }
         Atomics.store(state.stdinCtrl, 1, write);
         Atomics.notify(state.stdinCtrl, 1);
+        return true;
       }
 
       function handleWorkerMessage(event) {
@@ -624,10 +639,46 @@
       function handleMuxLine(line) {
         if (line.startsWith('\x1eMTMUX1|D|')) {
           const parts = line.split('|');
-          writeTerminal(hexToBytes(parts[3] || ''));
+          const channel = Number.parseInt(parts[2] || '', 10);
+          const bytes = hexToBytes(parts[3] || '');
+          if (channel === terminalChannel) {
+            writeTerminal(bytes);
+          } else if (channel === bootChannel && !state.bootDone) {
+            writeBootChannel(bytes);
+          }
           return;
         }
         appendLog(`${line}\n`);
+      }
+
+      function writeBootChannel(bytes) {
+        const dockerIndex = indexOfBytes(bytes, dockerReadyMarker);
+        if (dockerIndex !== -1) {
+          writeTerminal(bytes.slice(0, dockerIndex + dockerReadyMarker.length));
+          state.bootDone = true;
+          return;
+        }
+        const loginIndex = indexOfBytes(bytes, loginReadyMarker);
+        if (loginIndex !== -1) {
+          writeTerminal(bytes.slice(0, loginIndex));
+          state.bootDone = true;
+          return;
+        }
+        writeTerminal(bytes);
+      }
+
+      function encodeMuxInputFrame(channel, bytes) {
+        const prefix = encoder.encode(`\x1eMTMUX1|I|${channel}|`);
+        const frame = new Uint8Array(prefix.length + bytes.length * 2 + 1);
+        frame.set(prefix);
+        let out = prefix.length;
+        for (const byte of bytes) {
+          frame[out] = hexDigit(byte >> 4);
+          frame[out + 1] = hexDigit(byte & 0x0f);
+          out += 2;
+        }
+        frame[out] = 0x0a;
+        return frame;
       }
 
       function hexToBytes(hex) {
@@ -639,11 +690,32 @@
         return bytes;
       }
 
+      function hexDigit(nibble) {
+        return nibble < 10 ? 0x30 + nibble : 0x61 + nibble - 10;
+      }
+
+      function indexOfBytes(haystack, needle) {
+        if (needle.length === 0 || needle.length > haystack.length) return -1;
+        const limit = haystack.length - needle.length;
+        for (let i = 0; i <= limit; i += 1) {
+          let matched = true;
+          for (let j = 0; j < needle.length; j += 1) {
+            if (haystack[i + j] !== needle[j]) {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) return i;
+        }
+        return -1;
+      }
+
       function clearOutput() {
         if (state.term) {
           state.term.reset();
           state.term.clear();
         }
+        state.bootDone = false;
         els.log.textContent = '';
       }
 

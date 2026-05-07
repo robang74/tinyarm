@@ -73,6 +73,19 @@ class StdinFd extends Fd {
     Atomics.store(this.ctrl, 0, read);
     return {ret: wasi.ERRNO_SUCCESS, data};
   }
+
+  fd_read_ready() {
+    if (this.initialOffset < this.initial.length) return true;
+    if (!this.ctrl || !this.data) return false;
+    return this.availableSharedBytes() > 0;
+  }
+
+  availableSharedBytes() {
+    const capacity = this.data.length;
+    const read = Atomics.load(this.ctrl, 0);
+    const write = Atomics.load(this.ctrl, 1);
+    return write >= read ? write - read : capacity - read + write;
+  }
 }
 
 self.onmessage = event => {
@@ -119,6 +132,7 @@ async function boot(message) {
   const args = [message.programName || 'tinyarm', ...(message.args || [])];
   const env = message.env || [];
   const instance = new WASI(args, env, fds, {debug: false});
+  installPollOneoff(instance);
 
   postStatus('instantiating', 'instantiating wasm');
   const result = await WebAssembly.instantiate(wasm, {
@@ -128,6 +142,81 @@ async function boot(message) {
   postStatus('running', `running ${args.join(' ')}`);
   const code = instance.start(result.instance);
   postStatus('exit', `exited with status ${code}`, code);
+}
+
+function installPollOneoff(instance) {
+  instance.wasiImport.poll_oneoff = (subscriptionsPtr, eventsPtr, subscriptionCount, eventCountPtr) => {
+    if (subscriptionCount === 0 || !eventCountPtr) return wasi.ERRNO_INVAL;
+    const memory = instance.inst && instance.inst.exports && instance.inst.exports.memory;
+    if (!memory) return wasi.ERRNO_INVAL;
+
+    const view = new DataView(memory.buffer);
+    const subscriptionSize = 48;
+    const eventSize = 32;
+    let emitted = 0;
+
+    for (let i = 0; i < subscriptionCount; i += 1) {
+      const ptr = subscriptionsPtr + i * subscriptionSize;
+      const userdata = view.getBigUint64(ptr, true);
+      const eventType = view.getUint8(ptr + 8);
+
+      if (eventType === wasi.EVENTTYPE_FD_READ) {
+        const fd = view.getInt32(ptr + 16, true);
+        const fdObj = instance.fds[fd];
+        if (fdObj && (!fdObj.fd_read_ready || fdObj.fd_read_ready())) {
+          writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType, 0n, 0);
+          emitted += 1;
+        }
+        continue;
+      }
+
+      if (eventType === wasi.EVENTTYPE_FD_WRITE) {
+        writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType, 0n, 0);
+        emitted += 1;
+        continue;
+      }
+
+      if (eventType === wasi.EVENTTYPE_CLOCK) {
+        waitForClockSubscription(view, ptr);
+        writePollEvent(view, eventsPtr + emitted * eventSize, userdata, eventType, 0n, 0);
+        emitted += 1;
+        continue;
+      }
+
+      return wasi.ERRNO_INVAL;
+    }
+
+    view.setUint32(eventCountPtr, emitted, true);
+    return wasi.ERRNO_SUCCESS;
+  };
+}
+
+function waitForClockSubscription(view, ptr) {
+  const clockId = view.getUint32(ptr + 16, true);
+  const timeout = view.getBigUint64(ptr + 24, true);
+  const flags = view.getUint16(ptr + 40, true);
+  const absolute = (flags & wasi.SUBCLOCKFLAGS_SUBSCRIPTION_CLOCK_ABSTIME) !== 0;
+  const deadline = absolute ? timeout : wasiNow(clockId) + timeout;
+  while (deadline > wasiNow(clockId)) {}
+}
+
+function wasiNow(clockId) {
+  if (clockId === wasi.CLOCKID_REALTIME) {
+    return BigInt(Date.now()) * 1000000n;
+  }
+  return BigInt(Math.round(performance.now() * 1000000));
+}
+
+function writePollEvent(view, ptr, userdata, eventType, nbytes, flags) {
+  view.setBigUint64(ptr, userdata, true);
+  view.setUint16(ptr + 8, wasi.ERRNO_SUCCESS, true);
+  view.setUint8(ptr + 10, eventType);
+  view.setUint8(ptr + 11, 0);
+  view.setUint32(ptr + 12, 0, true);
+  view.setBigUint64(ptr + 16, nbytes, true);
+  view.setUint16(ptr + 24, flags, true);
+  view.setUint16(ptr + 26, 0, true);
+  view.setUint32(ptr + 28, 0, true);
 }
 
 function buildRoot(packFiles) {
