@@ -20,6 +20,10 @@ const virtio_blk_s_ok = 0;
 const virtio_blk_s_ioerr = 1;
 const virtio_blk_s_unsupp = 2;
 const virtio_net_header_size = 12;
+const max_console_channels = 8;
+const mux_record_separator = 0x1e;
+const max_stdin_mux_frame_bytes = 64 * 1024;
+const max_pending_console_input_bytes = 256 * 1024;
 
 pub const BlockSpec = struct {
     path: []const u8,
@@ -100,6 +104,8 @@ pub const Runtime = struct {
     console: ConsoleState = .{},
     block_scratch: std.ArrayList(u8) = .empty,
     mux_scratch: std.ArrayList(u8) = .empty,
+    stdin_mux_scratch: std.ArrayList(u8) = .empty,
+    console_input_queues: [max_console_channels]std.ArrayList(u8) = [_]std.ArrayList(u8){.empty} ** max_console_channels,
     guest_output: std.ArrayList(u8) = .empty,
     acceptance_seen_boot: bool = false,
     acceptance_seen_arch: bool = false,
@@ -167,6 +173,8 @@ pub const Runtime = struct {
         for (&self.ninep_backends) |*backend| backend.deinit(self.allocator);
         self.block_scratch.deinit(self.allocator);
         self.mux_scratch.deinit(self.allocator);
+        self.stdin_mux_scratch.deinit(self.allocator);
+        for (&self.console_input_queues) |*queue| queue.deinit(self.allocator);
         self.guest_output.deinit(self.allocator);
     }
 
@@ -557,48 +565,59 @@ pub const Runtime = struct {
     fn serviceConsoleInput(self: *Runtime, mem: *memory.MachineMemory) !void {
         if (!self.console.init_start) return;
         const bus = mem.devices orelse return;
-        const channel = if (self.console.init_done) self.console.input_channel else 0;
-        const virtio_index = consoleVirtioIndexForChannel(bus, channel) orelse return;
+
+        if (!self.console.init_done) {
+            const init_done = "=\n";
+            const remaining = init_done[self.console.init_done_pos..];
+            if (remaining.len == 0) return;
+            const count = try self.writeConsoleInput(mem, bus, 0, remaining);
+            if (count == 0) return;
+            self.consumeConsoleInput(count);
+            return;
+        }
+
+        const scripted_remaining = self.console.scripted_input[self.console.scripted_pos..];
+        if (scripted_remaining.len > 0) {
+            const count = try self.writeConsoleInput(mem, bus, self.console.input_channel, scripted_remaining);
+            if (count > 0) self.consumeConsoleInput(count);
+            return;
+        }
+
+        try self.pollHostStdinMux();
+        for (0..max_console_channels) |channel| {
+            try self.servicePendingConsoleInput(mem, bus, channel);
+        }
+    }
+
+    fn writeConsoleInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, channel: usize, source: []const u8) !usize {
+        if (source.len == 0) return 0;
+        const virtio_index = consoleVirtioIndexForChannel(bus, channel) orelse return 0;
         const dev = &bus.virtio[virtio_index];
         const queue = &dev.queues[0];
-        const desc_index = (try virtq.nextAvailable(mem, queue)) orelse return;
+        const desc_index = (try virtq.nextAvailable(mem, queue)) orelse return 0;
         const stats = try virtq.chainStats(mem, queue, desc_index);
-        if (stats.write_size == 0) return;
+        if (stats.write_size == 0) return 0;
 
-        var input_buffer: [512]u8 = undefined;
-        const input = input_buffer[0..@min(input_buffer.len, @as(usize, @intCast(stats.write_size)))];
-        const count = try self.readConsoleInput(input);
-        if (count == 0) return;
+        const count = @min(source.len, @as(usize, @intCast(stats.write_size)));
         if (cpu_profile_options.runtime_profile_enabled) {
             if (self.profile) |counters| {
                 counters.virtio_console_rx_reqs +|= 1;
                 counters.virtio_console_bytes +|= @intCast(count);
             }
         }
-        try virtq.copyToChain(mem, queue, desc_index, 0, input[0..count]);
+        try virtq.copyToChain(mem, queue, desc_index, 0, source[0..count]);
         try virtq.consume(mem, queue, desc_index, @intCast(count));
         bus.raiseVirtioUsedBufferInterrupt(dev);
-        self.consumeConsoleInput(count);
+        return count;
     }
 
-    fn readConsoleInput(self: *Runtime, dest: []u8) !usize {
-        if (!self.console.init_done) {
-            const init_done = "=\n";
-            const remaining = init_done[self.console.init_done_pos..];
-            if (remaining.len == 0) return 0;
-            const count = @min(remaining.len, dest.len);
-            @memcpy(dest[0..count], remaining[0..count]);
-            return count;
-        }
-
-        const scripted_remaining = self.console.scripted_input[self.console.scripted_pos..];
-        if (scripted_remaining.len > 0) {
-            const count = @min(scripted_remaining.len, dest.len);
-            @memcpy(dest[0..count], scripted_remaining[0..count]);
-            return count;
-        }
-
-        return self.readHostStdin(dest);
+    fn servicePendingConsoleInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, channel: usize) !void {
+        if (channel >= self.console_input_queues.len) return;
+        const queue = &self.console_input_queues[channel];
+        if (queue.items.len == 0) return;
+        const count = try self.writeConsoleInput(mem, bus, channel, queue.items);
+        if (count == 0) return;
+        discardInputPrefix(queue, count);
     }
 
     fn consumeConsoleInput(self: *Runtime, count: usize) void {
@@ -611,6 +630,111 @@ pub const Runtime = struct {
         if (self.console.scripted_pos < self.console.scripted_input.len) {
             self.console.scripted_pos += count;
         }
+    }
+
+    fn pollHostStdinMux(self: *Runtime) !void {
+        var read_buf: [1024]u8 = undefined;
+        var reads: usize = 0;
+        while (reads < 8) : (reads += 1) {
+            const count = try self.readHostStdin(read_buf[0..]);
+            if (count == 0) return;
+            try self.consumeHostStdinBytes(read_buf[0..count]);
+            if (count < read_buf.len) return;
+        }
+    }
+
+    fn consumeHostStdinBytes(self: *Runtime, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len > 0) {
+            if (self.stdin_mux_scratch.items.len == 0) {
+                const rs_index = std.mem.indexOfScalar(u8, rest, mux_record_separator) orelse {
+                    try self.enqueueConsoleInput(self.console.input_channel, rest);
+                    return;
+                };
+                if (rs_index > 0) {
+                    try self.enqueueConsoleInput(self.console.input_channel, rest[0..rs_index]);
+                }
+                try self.stdin_mux_scratch.append(self.allocator, mux_record_separator);
+                rest = rest[rs_index + 1 ..];
+                continue;
+            }
+
+            const newline_index = std.mem.indexOfScalar(u8, rest, '\n') orelse {
+                try self.appendStdinMuxFragment(rest);
+                return;
+            };
+            try self.appendStdinMuxFragment(rest[0..newline_index]);
+            try self.consumeStdinMuxFrame(self.stdin_mux_scratch.items);
+            self.stdin_mux_scratch.clearRetainingCapacity();
+            rest = rest[newline_index + 1 ..];
+        }
+    }
+
+    fn appendStdinMuxFragment(self: *Runtime, bytes: []const u8) !void {
+        if (self.stdin_mux_scratch.items.len + bytes.len > max_stdin_mux_frame_bytes) {
+            self.stdin_mux_scratch.clearRetainingCapacity();
+            return;
+        }
+        try self.stdin_mux_scratch.appendSlice(self.allocator, bytes);
+    }
+
+    fn consumeStdinMuxFrame(self: *Runtime, frame: []const u8) !void {
+        if (frame.len == 0 or frame[0] != mux_record_separator) {
+            try self.enqueueConsoleInput(self.console.input_channel, frame);
+            return;
+        }
+        var line = frame[1..];
+        if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
+        if (!std.mem.startsWith(u8, line, "MTMUX1|")) {
+            try self.enqueueConsoleInput(self.console.input_channel, line);
+            return;
+        }
+
+        var parts = std.mem.splitScalar(u8, line, '|');
+        const prefix = parts.next() orelse return;
+        const kind = parts.next() orelse return;
+        const channel_text = parts.next() orelse return;
+        if (!std.mem.eql(u8, prefix, "MTMUX1")) return;
+        const channel = std.fmt.parseInt(usize, channel_text, 10) catch return;
+        if (channel >= max_console_channels) return;
+
+        if (std.mem.eql(u8, kind, "I")) {
+            const payload_hex = parts.next() orelse return;
+            const payload = self.decodeMuxHex(payload_hex) catch |err| switch (err) {
+                error.InvalidMuxInput => return,
+                else => return err,
+            };
+            defer self.allocator.free(payload);
+            try self.enqueueConsoleInput(channel, payload);
+            return;
+        }
+
+        // Resize frames are accepted for protocol compatibility. TinyARM does
+        // not currently resize virtio-console devices at runtime.
+        if (std.mem.eql(u8, kind, "R")) return;
+    }
+
+    fn decodeMuxHex(self: *Runtime, hex: []const u8) ![]u8 {
+        if ((hex.len & 1) != 0) return error.InvalidMuxInput;
+        const out = try self.allocator.alloc(u8, hex.len / 2);
+        errdefer self.allocator.free(out);
+        var i: usize = 0;
+        while (i < hex.len) : (i += 2) {
+            const hi = hexNibble(hex[i]) orelse return error.InvalidMuxInput;
+            const lo = hexNibble(hex[i + 1]) orelse return error.InvalidMuxInput;
+            out[i / 2] = (hi << 4) | lo;
+        }
+        return out;
+    }
+
+    fn enqueueConsoleInput(self: *Runtime, channel: usize, bytes: []const u8) !void {
+        if (channel >= self.console_input_queues.len or bytes.len == 0) return;
+        const queue = &self.console_input_queues[channel];
+        if (queue.items.len + bytes.len > max_pending_console_input_bytes) {
+            const overflow = queue.items.len + bytes.len - max_pending_console_input_bytes;
+            discardInputPrefix(queue, @min(overflow, queue.items.len));
+        }
+        try queue.appendSlice(self.allocator, bytes);
     }
 
     fn readHostStdin(self: *Runtime, dest: []u8) !usize {
@@ -833,6 +957,23 @@ fn consoleVirtioIndexForChannel(bus: *devices.DeviceBus, wanted_channel: usize) 
         if (channel == wanted_channel) return index;
         channel += 1;
     }
+    return null;
+}
+
+fn discardInputPrefix(queue: *std.ArrayList(u8), count: usize) void {
+    if (count == 0) return;
+    if (count >= queue.items.len) {
+        queue.clearRetainingCapacity();
+        return;
+    }
+    std.mem.copyForwards(u8, queue.items[0..], queue.items[count..]);
+    queue.shrinkRetainingCapacity(queue.items.len - count);
+}
+
+fn hexNibble(ch: u8) ?u8 {
+    if (ch >= '0' and ch <= '9') return ch - '0';
+    if (ch >= 'a' and ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' and ch <= 'F') return ch - 'A' + 10;
     return null;
 }
 
