@@ -38,6 +38,16 @@ pub const Counters = struct {
     virtio_console_tx_reqs: u64 = 0,
     virtio_console_rx_reqs: u64 = 0,
     virtio_9p_reqs: u64 = 0,
+    virtio_9p_read_reqs: u64 = 0,
+    virtio_9p_read_request_bytes: u64 = 0,
+    virtio_9p_read_reply_bytes: u64 = 0,
+    virtio_9p_read_max_request: u64 = 0,
+    virtio_9p_read_max_reply: u64 = 0,
+    virtio_9p_write_reqs: u64 = 0,
+    virtio_9p_write_request_bytes: u64 = 0,
+    virtio_9p_write_reply_bytes: u64 = 0,
+    virtio_9p_write_max_request: u64 = 0,
+    virtio_9p_write_max_reply: u64 = 0,
     virtio_net_tx_reqs: u64 = 0,
     virtio_net_rx_reqs: u64 = 0,
     virtio_block_bytes: u64 = 0,
@@ -351,6 +361,7 @@ pub fn printReport(writer: *std.Io.Writer, counters: Counters, status: []const u
     });
     try writer.print(
         \\tinyarm profile: virtio notifies={d} block_reqs={d} block_bytes={d} console_tx_reqs={d} console_rx_reqs={d} console_bytes={d} htif_console_bytes={d} guest_output_bytes={d} ninep_reqs={d} net_tx_reqs={d} net_tx_bytes={d} net_rx_reqs={d} net_rx_bytes={d}
+        \\tinyarm profile: ninep read_reqs={d} read_request_bytes={d} read_reply_bytes={d} read_max_request={d} read_max_reply={d} write_reqs={d} write_request_bytes={d} write_reply_bytes={d} write_max_request={d} write_max_reply={d}
         \\tinyarm profile: alloc calls={d} bytes={d} frees={d} free_bytes={d} resizes={d} remaps={d} live_bytes={d} peak_live_bytes={d}
         \\
     , .{
@@ -367,6 +378,16 @@ pub fn printReport(writer: *std.Io.Writer, counters: Counters, status: []const u
         counters.virtio_net_tx_bytes,
         counters.virtio_net_rx_reqs,
         counters.virtio_net_rx_bytes,
+        counters.virtio_9p_read_reqs,
+        counters.virtio_9p_read_request_bytes,
+        counters.virtio_9p_read_reply_bytes,
+        counters.virtio_9p_read_max_request,
+        counters.virtio_9p_read_max_reply,
+        counters.virtio_9p_write_reqs,
+        counters.virtio_9p_write_request_bytes,
+        counters.virtio_9p_write_reply_bytes,
+        counters.virtio_9p_write_max_request,
+        counters.virtio_9p_write_max_reply,
         counters.alloc_calls,
         counters.alloc_bytes,
         counters.free_calls,

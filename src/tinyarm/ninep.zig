@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const devices = @import("devices.zig");
 const memory = @import("memory.zig");
+const profile = @import("profile.zig");
 const virtq = @import("virtio_queue.zig");
 
 const p9_qtdir: u8 = 0x80;
@@ -100,8 +101,11 @@ pub const Backend = struct {
         self.workspace_statfs_usage_bytes = options.usage_bytes orelse 0;
     }
 
-    pub fn deinit(self: *Backend, allocator: std.mem.Allocator) void {
-        for (self.fids.items) |fid| allocator.free(fid.path);
+    pub fn deinit(self: *Backend, allocator: std.mem.Allocator, io: std.Io) void {
+        for (self.fids.items) |*fid| {
+            fid.closeHostFile(io);
+            allocator.free(fid.path);
+        }
         self.fids.deinit(allocator);
         for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
         self.workspace_modes.deinit(allocator);
@@ -120,11 +124,12 @@ pub const Backend = struct {
         return &self.fids.items[index];
     }
 
-    fn setFid(self: *Backend, allocator: std.mem.Allocator, fid: u32, path: []const u8, uid: u32) !void {
+    fn setFid(self: *Backend, allocator: std.mem.Allocator, io: std.Io, fid: u32, path: []const u8, uid: u32) !void {
         const owned_path = try allocator.dupe(u8, path);
         errdefer allocator.free(owned_path);
 
         if (self.findIndex(fid)) |index| {
+            self.fids.items[index].closeHostFile(io);
             allocator.free(self.fids.items[index].path);
             self.fids.items[index] = .{
                 .fid = fid,
@@ -140,8 +145,9 @@ pub const Backend = struct {
         });
     }
 
-    fn deleteFid(self: *Backend, allocator: std.mem.Allocator, fid: u32) void {
+    fn deleteFid(self: *Backend, allocator: std.mem.Allocator, io: std.Io, fid: u32) void {
         const index = self.findIndex(fid) orelse return;
+        self.fids.items[index].closeHostFile(io);
         allocator.free(self.fids.items[index].path);
         _ = self.fids.swapRemove(index);
     }
@@ -355,11 +361,17 @@ const Fid = struct {
     fid: u32,
     path: []u8,
     uid: u32,
+    host_file: ?std.Io.File = null,
     opened: bool = false,
     is_dir: bool = false,
     readable: bool = false,
     writable: bool = false,
     append: bool = false,
+
+    fn closeHostFile(self: *Fid, io: std.Io) void {
+        if (self.host_file) |file| file.close(io);
+        self.host_file = null;
+    }
 };
 
 const Qid = struct {
@@ -410,6 +422,7 @@ pub fn service(
     queue: *devices.VirtioDevice.Queue,
     desc_index: u16,
     stats: virtq.ChainStats,
+    profile_counters: ?*profile.Counters,
 ) !void {
     if (stats.read_size < 7) {
         try sendError(mem, bus, dev, queue, desc_index, 0, p9_eproto);
@@ -432,7 +445,7 @@ pub fn service(
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(allocator);
 
-    const result = handleRequest(allocator, io, backend, &reader, &payload, id);
+    const result = handleRequest(allocator, io, backend, &reader, &payload, id, profile_counters);
     if (result) |_| {
         try sendReply(allocator, mem, bus, dev, queue, desc_index, id +% 1, tag, payload.items);
     } else |err| {
@@ -447,6 +460,7 @@ fn handleRequest(
     reader: *P9Reader,
     out: *std.ArrayList(u8),
     id: u8,
+    profile_counters: ?*profile.Counters,
 ) !void {
     try backend.refreshWorkspaceModes(allocator, io);
     switch (id) {
@@ -461,12 +475,16 @@ fn handleRequest(
             const st = try statPath(io, backend.*, file.path, file.uid);
             if ((flags & p9_o_directory) != 0 and (st.qid.type & p9_qtdir) == 0) return P9Error.NotDir;
             if (backend.isInfoPath(file.path) and accessMode(flags) != p9_o_rdonly) return P9Error.Perm;
+            file.closeHostFile(io);
             if ((st.qid.type & p9_qtdir) == 0 and !backend.isInfoPath(file.path)) {
                 var host_file = std.Io.Dir.cwd().openFile(io, hostPath(file.path), openOptionsFromP9(flags)) catch |err| return mapFileError(err);
+                var keep_host_file = false;
+                defer if (!keep_host_file) host_file.close(io);
                 if ((flags & p9_o_trunc) != 0 and accessMode(flags) != p9_o_rdonly) {
                     host_file.setLength(io, 0) catch |err| return mapFileError(err);
                 }
-                host_file.close(io);
+                file.host_file = host_file;
+                keep_host_file = true;
             }
             file.opened = true;
             file.is_dir = (st.qid.type & p9_qtdir) != 0;
@@ -483,6 +501,7 @@ fn handleRequest(
             const mode = try reader.readU32();
             _ = try reader.readU32();
             const file = backend.find(fid) orelse return P9Error.Proto;
+            const uid = file.uid;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
@@ -494,11 +513,14 @@ fn handleRequest(
                 .exclusive = (flags & p9_o_excl) != 0,
                 .permissions = permissionsFromMode(mode),
             }) catch |err| return mapFileError(err);
-            created.close(io);
+            var keep_created = false;
+            defer if (!keep_created) created.close(io);
             if (!existed) try backend.workspaceModeSet(allocator, io, path, mode);
-            const st = try statPath(io, backend.*, path, file.uid);
-            try backend.setFid(allocator, fid, path, file.uid);
+            const st = try statPath(io, backend.*, path, uid);
+            try backend.setFid(allocator, io, fid, path, uid);
             const updated = backend.find(fid).?;
+            updated.host_file = created;
+            keep_created = true;
             updated.opened = true;
             updated.is_dir = false;
             updated.readable = accessMode(flags) != p9_o_wronly;
@@ -646,8 +668,9 @@ fn handleRequest(
             _ = try reader.readU32();
             _ = try reader.readString();
             _ = try reader.readString();
-            const uid = try reader.readU32();
-            try backend.setFid(allocator, fid, backend.root_path, uid);
+            const raw_uid = try reader.readU32();
+            const uid = if (raw_uid == std.math.maxInt(u32)) 0 else raw_uid;
+            try backend.setFid(allocator, io, fid, backend.root_path, uid);
             try appendQid(allocator, out, backend.rootQid(io));
         },
         108 => {
@@ -658,6 +681,7 @@ fn handleRequest(
             const newfid = try reader.readU32();
             const nwname = try reader.readU16();
             const file = backend.find(fid) orelse return P9Error.Proto;
+            const uid = file.uid;
 
             var current_path = try allocator.dupe(u8, file.path);
             defer allocator.free(current_path);
@@ -668,7 +692,7 @@ fn handleRequest(
             while (i < nwname) : (i += 1) {
                 const name = try reader.readString();
                 const next_path = try walkPath(allocator, backend.*, current_path, name);
-                const st = statPath(io, backend.*, next_path, file.uid) catch {
+                const st = statPath(io, backend.*, next_path, uid) catch {
                     allocator.free(next_path);
                     break;
                 };
@@ -677,7 +701,7 @@ fn handleRequest(
                 current_path = next_path;
             }
 
-            try backend.setFid(allocator, newfid, current_path, file.uid);
+            try backend.setFid(allocator, io, newfid, current_path, uid);
             try appendU16(allocator, out, @intCast(qids.items.len));
             for (qids.items) |qid| try appendQid(allocator, out, qid);
         },
@@ -691,8 +715,15 @@ fn handleRequest(
             const count_pos = out.items.len;
             try appendU32(allocator, out, 0);
             const before = out.items.len;
-            try readFile(allocator, io, backend.*, file.*, offset, count, out);
+            try readFile(allocator, io, backend.*, file, offset, count, out);
             const written: u32 = @intCast(out.items.len - before);
+            if (profile_counters) |counters| {
+                counters.virtio_9p_read_reqs +|= 1;
+                counters.virtio_9p_read_request_bytes +|= count;
+                counters.virtio_9p_read_reply_bytes +|= written;
+                counters.virtio_9p_read_max_request = @max(counters.virtio_9p_read_max_request, count);
+                counters.virtio_9p_read_max_reply = @max(counters.virtio_9p_read_max_reply, written);
+            }
             std.mem.writeInt(u32, out.items[count_pos..][0..4], written, .little);
         },
         118 => {
@@ -702,12 +733,19 @@ fn handleRequest(
             const data = try reader.readBytes(count);
             const file = backend.find(fid) orelse return P9Error.Proto;
             if (!file.opened or !file.writable) return P9Error.Perm;
-            const written = try writeFile(io, backend.*, file.*, offset, data);
+            const written = try writeFile(io, backend.*, file, offset, data);
+            if (profile_counters) |counters| {
+                counters.virtio_9p_write_reqs +|= 1;
+                counters.virtio_9p_write_request_bytes +|= count;
+                counters.virtio_9p_write_reply_bytes +|= written;
+                counters.virtio_9p_write_max_request = @max(counters.virtio_9p_write_max_request, count);
+                counters.virtio_9p_write_max_reply = @max(counters.virtio_9p_write_max_reply, written);
+            }
             try appendU32(allocator, out, written);
         },
         120 => {
             const fid = try reader.readU32();
-            backend.deleteFid(allocator, fid);
+            backend.deleteFid(allocator, io, fid);
         },
         else => return P9Error.Proto,
     }
@@ -1088,7 +1126,7 @@ fn readFile(
     allocator: std.mem.Allocator,
     io: std.Io,
     backend: Backend,
-    fid: Fid,
+    fid: *Fid,
     offset: u64,
     count: u32,
     out: *std.ArrayList(u8),
@@ -1103,28 +1141,36 @@ fn readFile(
         return;
     }
 
-    var file = std.Io.Dir.cwd().openFile(io, hostPath(fid.path), .{
-        .mode = .read_only,
-        .allow_directory = false,
-    }) catch return P9Error.NoEnt;
-    defer file.close(io);
-
     const start = out.items.len;
     try out.resize(allocator, start + max_count);
-    const read_count = file.readPositionalAll(io, out.items[start..], offset) catch return P9Error.Io;
+    const read_count = if (fid.host_file) |*file|
+        file.readPositionalAll(io, out.items[start..], offset) catch return P9Error.Io
+    else read_count: {
+        var file = std.Io.Dir.cwd().openFile(io, hostPath(fid.path), .{
+            .mode = .read_only,
+            .allow_directory = false,
+        }) catch return P9Error.NoEnt;
+        defer file.close(io);
+        break :read_count file.readPositionalAll(io, out.items[start..], offset) catch return P9Error.Io;
+    };
     try out.resize(allocator, start + read_count);
 }
 
 fn writeFile(
     io: std.Io,
     backend: Backend,
-    fid: Fid,
+    fid: *Fid,
     offset: u64,
     data: []const u8,
 ) !u32 {
     if (isHiddenMetaPath(fid.path)) return P9Error.NoEnt;
     if (fid.is_dir) return P9Error.IsDir;
     if (backend.isInfoPath(fid.path)) return P9Error.Perm;
+    if (fid.host_file) |*file| {
+        const write_offset = if (fid.append) file.length(io) catch return P9Error.Io else offset;
+        file.writePositionalAll(io, data, write_offset) catch return P9Error.Io;
+        return @intCast(data.len);
+    }
     var file = std.Io.Dir.cwd().openFile(io, hostPath(fid.path), .{
         .mode = .read_write,
         .allow_directory = false,
@@ -1312,9 +1358,9 @@ fn appendDirEntry(
 test "9p backend serves synthetic info file" {
     const allocator = std.testing.allocator;
     var backend = Backend.init(".", "./info", "e: /bin/sh\n");
-    defer backend.deinit(allocator);
+    defer backend.deinit(allocator, std.testing.io);
 
-    try backend.setFid(allocator, 1, ".", 0);
+    try backend.setFid(allocator, std.testing.io, 1, ".", 0);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     var reader = P9Reader{ .data = &[_]u8{
@@ -1323,12 +1369,12 @@ test "9p backend serves synthetic info file" {
         1,   0,   4,   0,
         'i', 'n', 'f', 'o',
     } };
-    try handleRequest(allocator, std.testing.io, &backend, &reader, &out, 110);
+    try handleRequest(allocator, std.testing.io, &backend, &reader, &out, 110, null);
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, out.items[0..2], .little));
 
     out.clearRetainingCapacity();
     var open_reader = P9Reader{ .data = &[_]u8{ 2, 0, 0, 0, 0, 0, 0, 0 } };
-    try handleRequest(allocator, std.testing.io, &backend, &open_reader, &out, 12);
+    try handleRequest(allocator, std.testing.io, &backend, &open_reader, &out, 12, null);
 
     out.clearRetainingCapacity();
     var read_reader = P9Reader{ .data = &[_]u8{
@@ -1337,17 +1383,40 @@ test "9p backend serves synthetic info file" {
         0,  0, 0, 0,
         64, 0, 0, 0,
     } };
-    try handleRequest(allocator, std.testing.io, &backend, &read_reader, &out, 116);
+    try handleRequest(allocator, std.testing.io, &backend, &read_reader, &out, 116, null);
     const count = std.mem.readInt(u32, out.items[0..4], .little);
     try std.testing.expectEqual(@as(u32, 11), count);
     try std.testing.expectEqualStrings("e: /bin/sh\n", out.items[4..]);
+}
+
+test "attach maps invalid numeric uname to root uid" {
+    const allocator = std.testing.allocator;
+    var backend = Backend.initWorkspace("");
+    backend.workspace_mode_db_enabled = false;
+    defer backend.deinit(allocator, std.testing.io);
+
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(allocator);
+    try appendU32(allocator, &request, 7);
+    try appendU32(allocator, &request, std.math.maxInt(u32));
+    try appendString(allocator, &request, "root");
+    try appendString(allocator, &request, "");
+    try appendU32(allocator, &request, std.math.maxInt(u32));
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    var reader = P9Reader{ .data = request.items };
+    try handleRequest(allocator, std.testing.io, &backend, &reader, &out, 104, null);
+
+    const fid = backend.find(7) orelse return error.MissingFid;
+    try std.testing.expectEqual(@as(u32, 0), fid.uid);
 }
 
 test "workspace statfs reports quota with two GiB floor" {
     const allocator = std.testing.allocator;
     var backend = Backend.initWorkspace("");
     backend.workspace_mode_db_enabled = false;
-    defer backend.deinit(allocator);
+    defer backend.deinit(allocator, std.testing.io);
     backend.configureWorkspace(.{
         .quota_bytes = 1024,
         .usage_bytes = 4096,
@@ -1379,8 +1448,8 @@ test "workspace chmod modes persist in hidden backend metadata" {
 
     var backend = Backend.initWorkspace(root_path);
     backend.workspace_mode_db_enabled = true;
-    defer backend.deinit(allocator);
-    try backend.setFid(allocator, 1, file_path, 1000);
+    defer backend.deinit(allocator, std.testing.io);
+    try backend.setFid(allocator, std.testing.io, 1, file_path, 1000);
 
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(allocator);
@@ -1397,7 +1466,7 @@ test "workspace chmod modes persist in hidden backend metadata" {
     var reader = P9Reader{ .data = request.items };
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
-    try handleRequest(allocator, std.testing.io, &backend, &reader, &out, 26);
+    try handleRequest(allocator, std.testing.io, &backend, &reader, &out, 26, null);
 
     const st = try statPath(std.testing.io, backend, file_path, 1000);
     try std.testing.expectEqual(@as(u32, 0o755), st.mode & 0o777);
@@ -1412,7 +1481,7 @@ test "workspace chmod modes persist in hidden backend metadata" {
 
     var reloaded = Backend.initWorkspace(root_path);
     reloaded.workspace_mode_db_enabled = true;
-    defer reloaded.deinit(allocator);
+    defer reloaded.deinit(allocator, std.testing.io);
     try reloaded.refreshWorkspaceModes(allocator, std.testing.io);
     const reloaded_st = try statPath(std.testing.io, reloaded, file_path, 1000);
     try std.testing.expectEqual(@as(u32, 0o755), reloaded_st.mode & 0o777);
@@ -1434,9 +1503,9 @@ test "workspace mode metadata follows rename and unlink" {
 
     var backend = Backend.initWorkspace(root_path);
     backend.workspace_mode_db_enabled = true;
-    defer backend.deinit(allocator);
-    try backend.setFid(allocator, 1, root_path, 1000);
-    try backend.setFid(allocator, 2, root_path, 1000);
+    defer backend.deinit(allocator, std.testing.io);
+    try backend.setFid(allocator, std.testing.io, 1, root_path, 1000);
+    try backend.setFid(allocator, std.testing.io, 2, root_path, 1000);
     try backend.workspaceModeSet(allocator, std.testing.io, old_path, 0o751);
 
     var rename_request: std.ArrayList(u8) = .empty;
@@ -1448,7 +1517,7 @@ test "workspace mode metadata follows rename and unlink" {
     var rename_reader = P9Reader{ .data = rename_request.items };
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
-    try handleRequest(allocator, std.testing.io, &backend, &rename_reader, &out, 74);
+    try handleRequest(allocator, std.testing.io, &backend, &rename_reader, &out, 74, null);
 
     const renamed_st = try statPath(std.testing.io, backend, new_path, 1000);
     try std.testing.expectEqual(@as(u32, 0o751), renamed_st.mode & 0o777);
@@ -1462,7 +1531,7 @@ test "workspace mode metadata follows rename and unlink" {
     try appendTestU32(allocator, &unlink_request, 0);
     var unlink_reader = P9Reader{ .data = unlink_request.items };
     out.clearRetainingCapacity();
-    try handleRequest(allocator, std.testing.io, &backend, &unlink_reader, &out, 76);
+    try handleRequest(allocator, std.testing.io, &backend, &unlink_reader, &out, 76, null);
     try std.testing.expect(backend.workspaceModeGet("renamed") == null);
 }
 

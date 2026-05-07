@@ -24,6 +24,7 @@ pub const VirtioDevice = struct {
     pub const max_queue = 8;
     pub const default_queue_num = 16;
     pub const net_queue_num = 256;
+    pub const ninep_queue_num = 256;
     pub const config_space_size = 256;
 
     pub const Queue = struct {
@@ -112,6 +113,12 @@ pub const VirtioDevice = struct {
                     queue.num_max = net_queue_num;
                 }
                 self.queues[0].manual_recv = true;
+            },
+            .@"9p" => {
+                for (&self.queues) |*queue| {
+                    queue.num = ninep_queue_num;
+                    queue.num_max = ninep_queue_num;
+                }
             },
             else => {},
         }

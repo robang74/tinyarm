@@ -172,7 +172,7 @@ pub const Runtime = struct {
         for (self.blocks) |*block| block.close(self.io);
         self.allocator.free(self.blocks);
         if (self.net) |*net_backend| net_backend.deinit(self.allocator, self.io);
-        for (&self.ninep_backends) |*backend| backend.deinit(self.allocator);
+        for (&self.ninep_backends) |*backend| backend.deinit(self.allocator, self.io);
         self.block_scratch.deinit(self.allocator);
         self.mux_scratch.deinit(self.allocator);
         self.stdin_mux_scratch.deinit(self.allocator);
@@ -318,6 +318,7 @@ pub const Runtime = struct {
                         queue,
                         desc_index,
                         stats,
+                        self.profile,
                     );
                 },
             }

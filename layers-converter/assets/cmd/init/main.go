@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -29,6 +30,7 @@ const (
 	rootFSTag      = "wasi0"
 	packFSTag      = "wasi1"
 	workspaceFSTag = "wasi2"
+	tinyARM9PMSize = "512000"
 )
 
 func main() {
@@ -88,10 +90,7 @@ func doInit() error {
 		if err := os.Mkdir(dst, 0777); err != nil {
 			return err
 		}
-		mountData := "trans=virtio,version=9p2000.L,msize=8192"
-		if qemuMode {
-			mountData = "trans=virtio,version=9p2000.L,msize=65536"
-		}
+		mountData := tinyARM9PMountData()
 		log.Printf("mounting %q to %q\n", tag, dst)
 		if err := syscall.Mount(tag, dst, "9p", 0, mountData); err != nil {
 			if tag == workspaceFSTag {
@@ -313,6 +312,34 @@ func doInit() error {
 		return fmt.Errorf("failed running poweroff: %w", err)
 	}
 	return lastErr
+}
+
+func tinyARM9PMountData() string {
+	msize := tinyARM9PMSize
+	if override := strings.TrimSpace(os.Getenv("TINYARM_9P_MSIZE")); override != "" {
+		if parsed, err := strconv.Atoi(override); err == nil && parsed >= 8192 {
+			msize = strconv.Itoa(parsed)
+		} else {
+			log.Printf("ignoring invalid TINYARM_9P_MSIZE=%q", override)
+		}
+	}
+	mountData := fmt.Sprintf("trans=virtio,version=9p2000.L,msize=%s", msize)
+	if extra := tinyARM9PExtraMountOptions(); extra != "" {
+		mountData += "," + extra
+	}
+	return mountData
+}
+
+func tinyARM9PExtraMountOptions() string {
+	extra := strings.Trim(strings.TrimSpace(os.Getenv("TINYARM_9P_EXTRA_OPTS")), ",")
+	if extra == "" {
+		return ""
+	}
+	if strings.ContainsAny(extra, " \t\r\n") {
+		log.Printf("ignoring invalid TINYARM_9P_EXTRA_OPTS=%q", extra)
+		return ""
+	}
+	return extra
 }
 
 func runStty(args ...string) error {

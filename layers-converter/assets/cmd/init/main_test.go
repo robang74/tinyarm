@@ -2,6 +2,28 @@ package main
 
 import "testing"
 
+func TestTinyARM9PMountDataDefaultAndOverrides(t *testing.T) {
+	t.Setenv("TINYARM_9P_MSIZE", "")
+	t.Setenv("TINYARM_9P_EXTRA_OPTS", "")
+	if got, want := tinyARM9PMountData(), "trans=virtio,version=9p2000.L,msize=512000"; got != want {
+		t.Fatalf("mount data = %q, want %q", got, want)
+	}
+
+	t.Setenv("TINYARM_9P_MSIZE", "512000")
+	t.Setenv("TINYARM_9P_EXTRA_OPTS", ",cache=loose,directio,")
+	if got, want := tinyARM9PMountData(), "trans=virtio,version=9p2000.L,msize=512000,cache=loose,directio"; got != want {
+		t.Fatalf("mount data = %q, want %q", got, want)
+	}
+}
+
+func TestTinyARM9PMountDataRejectsInvalidOverrides(t *testing.T) {
+	t.Setenv("TINYARM_9P_MSIZE", "4096")
+	t.Setenv("TINYARM_9P_EXTRA_OPTS", "cache=loose directio")
+	if got, want := tinyARM9PMountData(), "trans=virtio,version=9p2000.L,msize=512000"; got != want {
+		t.Fatalf("mount data = %q, want %q", got, want)
+	}
+}
+
 func TestParseInfoCommandArgs(t *testing.T) {
 	info := parseInfo([]byte("e: /bin/sh\nc: -c echo\\ TINYARM_AARCH64_BOOT_OK;\\ uname\\ -m;\\ cat\\ /etc/alpine-release\nt: 1777386805\n"))
 
