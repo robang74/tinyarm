@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
+)
 
 func TestTinyARM9PMountDataDefaultAndOverrides(t *testing.T) {
 	t.Setenv("TINYARM_9P_MSIZE", "")
@@ -21,6 +25,47 @@ func TestTinyARM9PMountDataRejectsInvalidOverrides(t *testing.T) {
 	t.Setenv("TINYARM_9P_EXTRA_OPTS", "cache=loose directio")
 	if got, want := tinyARM9PMountData(), "trans=virtio,version=9p2000.L,msize=512000"; got != want {
 		t.Fatalf("mount data = %q, want %q", got, want)
+	}
+}
+
+func TestEnsureCgroup2Mount(t *testing.T) {
+	spec := runtimespec.Spec{
+		Mounts: []runtimespec.Mount{
+			{Destination: "/proc", Type: "proc", Source: "proc"},
+			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"ro"}},
+		},
+	}
+
+	got := ensureCgroup2Mount(spec)
+	if len(got.Mounts) != 3 {
+		t.Fatalf("mounts = %#v", got.Mounts)
+	}
+	mount := got.Mounts[2]
+	if mount.Destination != "/sys/fs/cgroup" || mount.Type != "cgroup2" || mount.Source != "cgroup2" {
+		t.Fatalf("cgroup mount = %#v", mount)
+	}
+}
+
+func TestDisableDeviceCgroup(t *testing.T) {
+	major := int64(1)
+	minor := int64(3)
+	spec := runtimespec.Spec{
+		Linux: &runtimespec.Linux{
+			Resources: &runtimespec.LinuxResources{
+				Devices: []runtimespec.LinuxDeviceCgroup{
+					{Allow: false, Access: "rwm"},
+					{Allow: true, Type: "c", Major: &major, Minor: &minor, Access: "rwm"},
+				},
+			},
+		},
+	}
+
+	got := disableDeviceCgroup(spec)
+	if got.Linux == nil || got.Linux.Resources == nil {
+		t.Fatalf("linux resources unexpectedly removed: %#v", got)
+	}
+	if got.Linux.Resources.Devices != nil {
+		t.Fatalf("device cgroup rules = %#v, want nil", got.Linux.Resources.Devices)
 	}
 }
 

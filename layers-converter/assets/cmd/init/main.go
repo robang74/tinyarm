@@ -728,8 +728,9 @@ func patchSpec(s runtimespec.Spec, info runtimeFlags, imageConfig imagespec.Imag
 	s.Mounts = append(s.Mounts, info.mounts...)
 	s.Process.Env = append(s.Process.Env, info.env...)
 	s.Process.Capabilities = ensureCapability(s.Process.Capabilities, "CAP_SYS_ADMIN")
+	s = ensureCgroup2Mount(s)
 	s = ensureHVCDevices(s)
-	s = ensureHVCDeviceAccess(s)
+	s = disableDeviceCgroup(s)
 	if info.withNet {
 		s.Process.Capabilities = ensureCapability(s.Process.Capabilities, "CAP_NET_ADMIN")
 	}
@@ -749,6 +750,37 @@ func patchSpec(s runtimespec.Spec, info runtimeFlags, imageConfig imagespec.Imag
 		processArgs[len(entrypoint)+i] = value
 	}
 	s.Process.Args = processArgs
+	return s
+}
+
+func ensureCgroup2Mount(s runtimespec.Spec) runtimespec.Spec {
+	const dst = "/sys/fs/cgroup"
+	for i, m := range s.Mounts {
+		if m.Destination != dst {
+			continue
+		}
+		s.Mounts[i] = runtimespec.Mount{
+			Destination: dst,
+			Type:        "cgroup2",
+			Source:      "cgroup2",
+			Options:     []string{"nosuid", "noexec", "nodev"},
+		}
+		return s
+	}
+	s.Mounts = append(s.Mounts, runtimespec.Mount{
+		Destination: dst,
+		Type:        "cgroup2",
+		Source:      "cgroup2",
+		Options:     []string{"nosuid", "noexec", "nodev"},
+	})
+	return s
+}
+
+func disableDeviceCgroup(s runtimespec.Spec) runtimespec.Spec {
+	if s.Linux == nil || s.Linux.Resources == nil {
+		return s
+	}
+	s.Linux.Resources.Devices = nil
 	return s
 }
 

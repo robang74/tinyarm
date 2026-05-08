@@ -18,7 +18,7 @@ if [ "$#" -gt 0 ]; then
   GUEST_CMD=$*
   CHECK_MARKERS=${CHECK_MARKERS:-0}
 else
-  GUEST_CMD='echo TINYARM_AARCH64_BOOT_OK; uname -m; cat /etc/alpine-release'
+  GUEST_CMD='echo TINYARM_AARCH64_BOOT_OK; uname -m; cat /etc/os-release'
   CHECK_MARKERS=${CHECK_MARKERS:-1}
 fi
 
@@ -126,5 +126,6 @@ fi
 if [ "$CHECK_MARKERS" = 1 ]; then
   grep -q 'TINYARM_AARCH64_BOOT_OK' "$output_file"
   grep -q '^aarch64$' "$output_file"
-  grep -Eq '^3\.[0-9]+\.[0-9]+$' "$output_file"
+  grep -q '^ID=debian$' "$output_file"
+  grep -q 'Debian GNU/Linux' "$output_file"
 fi

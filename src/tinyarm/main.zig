@@ -192,7 +192,7 @@ const SnapshotState = struct {
     }
 };
 
-const runtime_hook_interval = 1_000;
+const runtime_hook_interval = 10_000;
 
 pub fn main(init: std.process.Init) !void {
     if (snapshot_state) |state| {

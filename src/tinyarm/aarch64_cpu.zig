@@ -2044,6 +2044,30 @@ pub const Cpu = struct {
             self.execScalarCompareZero(insn, .le);
             return;
         }
+        if ((insn & 0xffe0_fc00) == 0x7ee0_8c00) {
+            self.execScalarCompareRegister(insn, .eq);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x5ee0_8c00) {
+            self.execScalarCompareRegister(insn, .test_bits);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x5ee0_3400) {
+            self.execScalarCompareRegister(insn, .signed_gt);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x5ee0_3c00) {
+            self.execScalarCompareRegister(insn, .signed_ge);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x7ee0_3400) {
+            self.execScalarCompareRegister(insn, .unsigned_hi);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x7ee0_3c00) {
+            self.execScalarCompareRegister(insn, .unsigned_hs);
+            return;
+        }
         if ((insn & 0xff80_f800) == 0x5f00_0000) {
             try self.execScalarShiftRightImmediate(insn, true);
             return;
@@ -2122,6 +2146,22 @@ pub const Cpu = struct {
         }
         if ((insn & 0xbf20_fc00) == 0x2e20_4400) {
             self.execVectorShiftByVector(insn, false);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x0e20_4000) {
+            try self.execVectorAddSubNarrowHigh(insn, false, false);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x2e20_4000) {
+            try self.execVectorAddSubNarrowHigh(insn, false, true);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x0e20_6000) {
+            try self.execVectorAddSubNarrowHigh(insn, true, false);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x2e20_6000) {
+            try self.execVectorAddSubNarrowHigh(insn, true, true);
             return;
         }
         if ((insn & 0xbf20_fc00) == 0x0e20_0000) {
@@ -2314,6 +2354,10 @@ pub const Cpu = struct {
         }
         if ((insn & 0xbfa0_fc00) == 0x2e20_fc00) {
             try self.execVectorFloatBinary(insn, .div);
+            return;
+        }
+        if ((insn & 0xbf80_f400) == 0x0f80_9000) {
+            try self.execVectorFloatMultiplyByElement(insn);
             return;
         }
         if ((insn & 0xbf20_fc00) == 0x2e20_a400) {
@@ -6642,6 +6686,32 @@ pub const Cpu = struct {
         self.vregs[rd] = if (matched) std.math.maxInt(u64) else 0;
     }
 
+    const ScalarCompareRegisterOp = enum {
+        eq,
+        test_bits,
+        signed_gt,
+        signed_ge,
+        unsigned_hi,
+        unsigned_hs,
+    };
+
+    fn execScalarCompareRegister(self: *Cpu, insn: u32, op: ScalarCompareRegisterOp) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const lhs = vectorElement(self.vregs[rn], 0, 64);
+        const rhs = vectorElement(self.vregs[rm], 0, 64);
+        const matched = switch (op) {
+            .eq => lhs == rhs,
+            .test_bits => (lhs & rhs) != 0,
+            .signed_gt => @as(i64, @bitCast(lhs)) > @as(i64, @bitCast(rhs)),
+            .signed_ge => @as(i64, @bitCast(lhs)) >= @as(i64, @bitCast(rhs)),
+            .unsigned_hi => lhs > rhs,
+            .unsigned_hs => lhs >= rhs,
+        };
+        self.vregs[rd] = if (matched) std.math.maxInt(u64) else 0;
+    }
+
     fn execVectorAddElements(self: *Cpu, insn: u32) void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -6953,6 +7023,31 @@ pub const Cpu = struct {
                 break :blk value >> @intCast(amount);
             };
             setVectorElement(&result, index, elem_bits, shifted);
+        }
+        self.vregs[rd] = result;
+    }
+
+    fn execVectorAddSubNarrowHigh(self: *Cpu, insn: u32, subtract: bool, rounding: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const top = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size == 3) return error.UnsupportedInstruction;
+        const dst_bits: u7 = @as(u7, 8) << size;
+        const src_bits: u7 = dst_bits * 2;
+        const lanes: usize = 64 / @as(usize, dst_bits);
+        const dst_base: usize = if (top) lanes else 0;
+        const dst_mask = maskForBits(dst_bits);
+        const src_mask = maskForBits(src_bits);
+        const round_add = if (rounding) @as(u64, 1) << @intCast(dst_bits - 1) else 0;
+
+        var result: u128 = if (top) self.vregs[rd] & std.math.maxInt(u64) else 0;
+        for (0..lanes) |index| {
+            const lhs = vectorElement(self.vregs[rn], index, src_bits);
+            const rhs = vectorElement(self.vregs[rm], index, src_bits);
+            const value = ((if (subtract) lhs -% rhs else lhs +% rhs) +% round_add) & src_mask;
+            setVectorElement(&result, dst_base + index, dst_bits, (value >> @intCast(dst_bits)) & dst_mask);
         }
         self.vregs[rd] = result;
     }
@@ -7504,6 +7599,35 @@ pub const Cpu = struct {
                     .div => lhs / rhs,
                 };
                 setVectorElement(&result, index, 32, @as(u32, @bitCast(value)));
+            }
+        }
+        self.vregs[rd] = result;
+    }
+
+    fn execVectorFloatMultiplyByElement(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const is_double = ((insn >> 22) & 1) != 0;
+        if (is_double and (!q or ((insn >> 21) & 1) != 0)) return error.UnsupportedInstruction;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const lanes = vectorLaneCount(q, elem_bits);
+        const elem_index: usize = if (is_double)
+            @intCast((insn >> 11) & 1)
+        else
+            @intCast((((insn >> 11) & 1) << 1) | ((insn >> 21) & 1));
+        const rhs_bits = vectorElement(self.vregs[rm], elem_index, elem_bits);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            if (is_double) {
+                const lhs: f64 = @bitCast(vectorElement(self.vregs[rn], index, 64));
+                const rhs: f64 = @bitCast(rhs_bits);
+                setVectorElement(&result, index, 64, @as(u64, @bitCast(lhs * rhs)));
+            } else {
+                const lhs: f32 = @bitCast(@as(u32, @truncate(vectorElement(self.vregs[rn], index, 32))));
+                const rhs: f32 = @bitCast(@as(u32, @truncate(rhs_bits)));
+                setVectorElement(&result, index, 32, @as(u32, @bitCast(lhs * rhs)));
             }
         }
         self.vregs[rd] = result;
@@ -10894,6 +11018,55 @@ test "aarch64 vector floating arithmetic" {
     try std.testing.expectEqual(expected_s, cpu.vregs[6]);
 }
 
+test "aarch64 vector floating multiply by element" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.vregs[30] = vector4x32(
+        @as(u32, @bitCast(@as(f32, 1.5))),
+        @as(u32, @bitCast(@as(f32, -2.0))),
+        @as(u32, @bitCast(@as(f32, 7.0))),
+        @as(u32, @bitCast(@as(f32, -8.0))),
+    );
+    cpu.vregs[31] = vector4x32(
+        @as(u32, @bitCast(@as(f32, 2.0))),
+        @as(u32, @bitCast(@as(f32, -3.0))),
+        @as(u32, @bitCast(@as(f32, 4.0))),
+        @as(u32, @bitCast(@as(f32, -5.0))),
+    );
+    cpu.vregs[1] = vector4x32(
+        @as(u32, @bitCast(@as(f32, 2.0))),
+        @as(u32, @bitCast(@as(f32, -4.0))),
+        @as(u32, @bitCast(@as(f32, 1.5))),
+        @as(u32, @bitCast(@as(f32, 0.25))),
+    );
+    cpu.vregs[2] = (@as(u128, @as(u64, @bitCast(@as(f64, -2.0)))) << 64) |
+        @as(u64, @bitCast(@as(f64, 1.5)));
+    cpu.vregs[18] = (@as(u128, @as(u64, @bitCast(@as(f64, -0.5)))) << 64) |
+        @as(u64, @bitCast(@as(f64, 4.0)));
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x0f9f_93de);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x4fbf_9823);
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x4fd2_9844);
+    try cpu.runFor(&fixture.mem, 3);
+
+    try std.testing.expectEqual(vector4x32(
+        @as(u32, @bitCast(@as(f32, 3.0))),
+        @as(u32, @bitCast(@as(f32, -4.0))),
+        0,
+        0,
+    ), cpu.vregs[30]);
+    try std.testing.expectEqual(vector4x32(
+        @as(u32, @bitCast(@as(f32, -10.0))),
+        @as(u32, @bitCast(@as(f32, 20.0))),
+        @as(u32, @bitCast(@as(f32, -7.5))),
+        @as(u32, @bitCast(@as(f32, -1.25))),
+    ), cpu.vregs[3]);
+    try std.testing.expectEqual((@as(u128, @as(u64, @bitCast(@as(f64, 1.0)))) << 64) |
+        @as(u64, @bitCast(@as(f64, -0.75))), cpu.vregs[4]);
+}
+
 test "aarch64 vector floating unary arithmetic" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
@@ -11079,6 +11252,41 @@ test "aarch64 scalar signed compare against zero" {
         try std.testing.expectEqual(@as(u128, std.math.maxInt(u64)), cpu.vregs[reg]);
     }
     inline for (.{ 10, 12, 14, 16 }) |reg| {
+        try std.testing.expectEqual(@as(u128, 0), cpu.vregs[reg]);
+    }
+}
+
+test "aarch64 scalar compare register" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[0] = 9;
+    cpu.vregs[1] = 7;
+    cpu.vregs[4] = std.math.maxInt(u64);
+    cpu.vregs[5] = 5;
+    cpu.vregs[7] = 0x1234;
+    cpu.vregs[8] = 0x1234;
+    cpu.vregs[10] = @as(u64, @bitCast(@as(i64, -2)));
+    cpu.vregs[11] = 4;
+    cpu.vregs[13] = @as(u64, @bitCast(@as(i64, -2)));
+    cpu.vregs[14] = @as(u64, @bitCast(@as(i64, -2)));
+    cpu.vregs[16] = 0x1000;
+    cpu.vregs[17] = 0x0100;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x7ee1_3402);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x7ee5_3c83);
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x7ee8_8ce6);
+    writeInsn(fixture.ram, boot.ram_base_addr + 12, 0x5eeb_3549);
+    writeInsn(fixture.ram, boot.ram_base_addr + 16, 0x5eee_3dac);
+    writeInsn(fixture.ram, boot.ram_base_addr + 20, 0x5ef1_8e0f);
+    try cpu.runFor(&fixture.mem, 6);
+
+    inline for (.{ 2, 3, 6, 12 }) |reg| {
+        try std.testing.expectEqual(@as(u128, std.math.maxInt(u64)), cpu.vregs[reg]);
+    }
+    inline for (.{ 9, 15 }) |reg| {
         try std.testing.expectEqual(@as(u128, 0), cpu.vregs[reg]);
     }
 }
@@ -11692,6 +11900,50 @@ test "aarch64 vector narrow lower and upper halves" {
 
     try std.testing.expectEqual(@as(u128, 0x3333_4444_cccc_dddd), cpu.vregs[3]);
     try std.testing.expectEqual((@as(u128, 0x7777_8888_bbbb_cccc) << 64) | 0x1234_5678_9abc_def0, cpu.vregs[8]);
+}
+
+test "aarch64 vector add and subtract high narrow" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    const add_lhs = [_]u16{ 0x00ff, 0x0001, 0x0180, 0x8000, 0x0100, 0xffff, 0x0000, 0x7fff };
+    const add_rhs = [_]u16{ 0x0001, 0x00ff, 0x0000, 0x8000, 0xff00, 0x0001, 0xffff, 0x0001 };
+    const sub_lhs = [_]u16{ 0x0200, 0x0000, 0x1000, 0x8000, 0x7fff, 0x0001, 0xffff, 0x1234 };
+    const sub_rhs = [_]u16{ 0x0100, 0x0001, 0x2000, 0x7fff, 0x8000, 0xffff, 0x0001, 0x0234 };
+    for (add_lhs, add_rhs, sub_lhs, sub_rhs, 0..) |a, b, c, d, index| {
+        setVectorElement(&cpu.vregs[1], index, 16, a);
+        setVectorElement(&cpu.vregs[2], index, 16, b);
+        setVectorElement(&cpu.vregs[5], index, 16, c);
+        setVectorElement(&cpu.vregs[6], index, 16, d);
+    }
+    cpu.vregs[4] = 0x8877_6655_4433_2211;
+    cpu.vregs[7] = 0x1122_3344_5566_7788;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x0e20_4000 | (@as(u32, 2) << 16) | (@as(u32, 1) << 5) | 10);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x2e20_4000 | (@as(u32, 2) << 16) | (@as(u32, 1) << 5) | 11);
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x4e20_6000 | (@as(u32, 6) << 16) | (@as(u32, 5) << 5) | 4);
+    writeInsn(fixture.ram, boot.ram_base_addr + 12, 0x6e20_6000 | (@as(u32, 6) << 16) | (@as(u32, 5) << 5) | 7);
+    try cpu.runFor(&fixture.mem, 4);
+
+    var expected_add: u128 = 0;
+    var expected_radd: u128 = 0;
+    var expected_sub: u128 = 0x8877_6655_4433_2211;
+    var expected_rsub: u128 = 0x1122_3344_5566_7788;
+    for (add_lhs, add_rhs, sub_lhs, sub_rhs, 0..) |a, b, c, d, index| {
+        const sum = a +% b;
+        const rounded_sum = sum +% 0x80;
+        const diff = c -% d;
+        const rounded_diff = diff +% 0x80;
+        setVectorElement(&expected_add, index, 8, sum >> 8);
+        setVectorElement(&expected_radd, index, 8, rounded_sum >> 8);
+        setVectorElement(&expected_sub, index + 8, 8, diff >> 8);
+        setVectorElement(&expected_rsub, index + 8, 8, rounded_diff >> 8);
+    }
+    try std.testing.expectEqual(expected_add, cpu.vregs[10]);
+    try std.testing.expectEqual(expected_radd, cpu.vregs[11]);
+    try std.testing.expectEqual(expected_sub, cpu.vregs[4]);
+    try std.testing.expectEqual(expected_rsub, cpu.vregs[7]);
 }
 
 test "aarch64 vector extract bytes" {

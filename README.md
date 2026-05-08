@@ -24,7 +24,7 @@ Build the AArch64 microterm image pack:
 make microterm-pack-aarch64
 ```
 
-The default source image is `docker.direct/aarch64/alpine/microterm`.
+The default source image is `docker.direct/aarch64/debian/microterm`.
 The default kernel is Linux `v7.0.3`, built from the stable kernel tree with
 `layers-converter/assets/config/tinyarm/linux_arm64_config`.
 
@@ -46,7 +46,7 @@ make web
 
 This rebuilds:
 
-- `zig-out/layers/aarch64/pack` from `docker.direct/aarch64/alpine/microterm`
+- `zig-out/layers/aarch64/pack` from `docker.direct/aarch64/debian/microterm`
 - `zig-out/web/tinyarm.wasm` from this repo
 
 It also copies the pack into `zig-out/web/pack` with a static manifest, so

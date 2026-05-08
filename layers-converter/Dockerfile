@@ -69,9 +69,11 @@ RUN GOARCH=arm64 go build -ldflags "-s -w -extldflags '-static'" -tags "osusergo
 FROM golang:1.24-bullseye AS runc-aarch64-dev
 ARG RUNC_VERSION
 RUN apt-get update -y && apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross git make gperf
+COPY --link --from=assets /patches/runc-tinyarm-device-rules.patch /tmp/runc-tinyarm-device-rules.patch
 RUN git clone https://github.com/opencontainers/runc.git /go/src/github.com/opencontainers/runc && \
     cd /go/src/github.com/opencontainers/runc && \
     git checkout "${RUNC_VERSION}" && \
+    git apply /tmp/runc-tinyarm-device-rules.patch && \
     make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc GO_BUILDMODE_STATIC= LDFLAGS_STATIC='-linkmode external -extldflags -static' EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
     mkdir -p /out/ && mv runc /out/runc
 
