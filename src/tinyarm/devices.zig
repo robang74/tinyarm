@@ -531,6 +531,7 @@ pub const Gic = struct {
             0x000 => self.dist_ctlr,
             0x004 => 1,
             0x008 => 0x0102_043b,
+            0xf00 => 0,
             0xfe8 => 0x20,
             else => 0,
         };
@@ -555,8 +556,25 @@ pub const Gic = struct {
         }
         switch (offset) {
             0x000 => self.dist_ctlr = value & 1,
+            0xf00 => self.writeSgir(value),
             else => {},
         }
+    }
+
+    fn writeSgir(self: *Gic, value: u32) void {
+        const intid = value & 0xf;
+        const target_list = (value >> 16) & 0xff;
+        const target_filter = (value >> 24) & 0x3;
+
+        const targets_self = switch (target_filter) {
+            0 => (target_list & 0x1) != 0,
+            1 => false,
+            2 => true,
+            else => false,
+        };
+        if (!targets_self) return;
+
+        self.setIrq(intid, true);
     }
 
     fn readCpu32(self: *Gic, offset: u64) u32 {
@@ -907,6 +925,19 @@ test "device bus exposes minimal gicv2 registers" {
     try std.testing.expectEqual(@as(?u64, 0x20), bus.read(boot.gic_dist_base_addr + 0x100, .u32));
     try std.testing.expectEqual(@as(?u32, 0), bus.write(boot.gic_dist_base_addr + 0x180, 0x20, .u32));
     try std.testing.expectEqual(@as(?u64, 0), bus.read(boot.gic_dist_base_addr + 0x100, .u32));
+}
+
+test "gicv2 software generated interrupt targets local cpu" {
+    var bus = try DeviceBus.init(std.testing.allocator, &.{}, &.{});
+    defer bus.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(?u32, 0), bus.write(boot.gic_dist_base_addr + 0x000, 1, .u32));
+    try std.testing.expectEqual(@as(?u32, 0), bus.write(boot.gic_cpu_base_addr + 0x000, 1, .u32));
+    try std.testing.expectEqual(@as(?u32, 0), bus.write(boot.gic_dist_base_addr + 0x100, 1 << 3, .u32));
+    try std.testing.expectEqual(@as(?u32, 0), bus.write(boot.gic_dist_base_addr + 0xf00, (1 << 16) | 3, .u32));
+
+    try std.testing.expect(bus.hasPendingGicIrq());
+    try std.testing.expectEqual(@as(?u64, 3), bus.read(boot.gic_cpu_base_addr + 0x00c, .u32));
 }
 
 test "virtio used-buffer interrupt asserts and ack clears plic" {

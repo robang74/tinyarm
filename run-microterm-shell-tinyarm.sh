@@ -5,9 +5,10 @@ usage() {
   cat <<'EOF'
 USAGE: ./run-microterm-shell-tinyarm.sh [workspace-dir]
 
-Boots the AArch64 microterm image normally and attaches an interactive shell.
-The image entrypoint starts a shell console; [workspace-dir] is mounted as
-/workspace in the guest. The default workspace is ./var.
+Boots the AArch64 microterm image normally and attaches to the first getty VT.
+The image entrypoint starts init, which spawns gettys on hvc0..hvc7;
+[workspace-dir] is mounted as /workspace in the guest. The default workspace is
+./var.
 
 Environment:
   IMAGE_DIR       AArch64 microterm image directory
@@ -35,7 +36,7 @@ if [ -z "${INPUT_CHANNEL+x}" ]; then
   if [ -n "${GUEST_CMD:-}" ]; then
     INPUT_CHANNEL=0
   else
-    INPUT_CHANNEL=0
+    INPUT_CHANNEL=1
   fi
 fi
 
@@ -167,10 +168,10 @@ echo "microterm tinyarm shell: host workspace $WORKSPACE_DIR -> guest /workspace
 if [ -n "${GUEST_CMD:-}" ]; then
   echo "microterm tinyarm shell: GUEST_CMD override active; image init is bypassed" >&2
 else
-  echo "microterm tinyarm shell: booting image entrypoint with shell console" >&2
+  echo "microterm tinyarm shell: booting image entrypoint with init/gettys" >&2
 fi
-echo "microterm tinyarm shell: muxing boot logs and one shell" >&2
-echo "microterm tinyarm shell: keyboard input attached to the guest shell" >&2
+echo "microterm tinyarm shell: muxing boot logs and channel $INPUT_CHANNEL" >&2
+echo "microterm tinyarm shell: keyboard input attached to channel $INPUT_CHANNEL" >&2
 if network_enabled; then
   echo "microterm tinyarm shell: network $TINYARM_NET mac $VM_MAC" >&2
 else
@@ -214,12 +215,16 @@ if ($ch eq $shell) {
 }
 
 if ($ch eq "0" && !$boot_done) {
+  $handoff = index($s, "init: about to wait on exec fifo");
   $docker = index($s, "[DOCKER]");
-  if ($docker >= 0) {
+  if ($handoff >= 0) {
+    $s = substr($s, 0, $handoff + length("init: about to wait on exec fifo"));
+    $boot_done = 1;
+  } elsif ($docker >= 0) {
     $s = substr($s, 0, $docker + length("[DOCKER]"));
     $boot_done = 1;
   } else {
-    $login = index($s, "localhost login:");
+    $login = index($s, "login:");
     if ($login >= 0) {
       $s = substr($s, 0, $login);
       $boot_done = 1;
