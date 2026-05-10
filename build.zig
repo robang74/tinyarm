@@ -269,6 +269,11 @@ pub fn build(b: *std.Build) void {
     const bench_tinyarm_step = b.step("microterm-bench-tinyarm", "Run the microterm Node benchmark with tinyarm");
     bench_tinyarm_step.dependOn(&bench_tinyarm.step);
 
+    const bench_tinyarm_bun = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm-bun.sh" });
+    bench_tinyarm_bun.step.dependOn(b.getInstallStep());
+    const bench_tinyarm_bun_step = b.step("microterm-bench-tinyarm-bun", "Run the microterm Bun benchmark with tinyarm");
+    bench_tinyarm_bun_step.dependOn(&bench_tinyarm_bun.step);
+
     const bench_tinyarm_wasmtime = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm-wasmtime.sh" });
     bench_tinyarm_wasmtime.step.dependOn(wasmtime_wasi_step);
     const bench_tinyarm_wasmtime_step = b.step("microterm-bench-tinyarm-wasmtime", "Run the microterm Node benchmark with tinyarm under Wasmtime");

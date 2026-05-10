@@ -301,7 +301,7 @@
       const terminalChannel = 1;
       const muxInputChunkBytes = 16 * 1024;
       const dockerReadyMarker = encoder.encode('[DOCKER]');
-      const loginReadyMarker = encoder.encode('localhost login:');
+      const loginReadyMarker = encoder.encode('login:');
 
       const engine = {
         label: 'AArch64 / TinyARM',

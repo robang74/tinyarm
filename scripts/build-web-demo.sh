@@ -8,7 +8,7 @@ ZIG="${ZIG:-zig}"
 LAYERS_OUTPUT_DIR="${LAYERS_OUTPUT_DIR:-${ROOT_DIR}/zig-out/layers}"
 WEB_OUT_DIR="${WEB_OUT_DIR:-${ROOT_DIR}/zig-out/web}"
 DEFAULT_WEB_OUT_DIR="${ROOT_DIR}/zig-out/web"
-MICROTERM_AARCH64_IMAGE="${MICROTERM_AARCH64_IMAGE:-docker.direct/aarch64/debian/microterm}"
+MICROTERM_AARCH64_IMAGE="${MICROTERM_AARCH64_IMAGE:-docker.direct/aarch64/alpine/microterm}"
 DOCKER_BUILDX_NETWORK="${DOCKER_BUILDX_NETWORK:-host}"
 export DOCKER_BUILDX_NETWORK
 

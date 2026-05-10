@@ -18,7 +18,7 @@ if [ "$#" -gt 0 ]; then
   GUEST_CMD=$*
   CHECK_MARKERS=${CHECK_MARKERS:-0}
 else
-  GUEST_CMD='echo TINYARM_AARCH64_BOOT_OK; uname -m; cat /etc/os-release'
+  GUEST_CMD='echo TINYARM_AARCH64_BOOT_OK; uname -m; cat /etc/alpine-release'
   CHECK_MARKERS=${CHECK_MARKERS:-1}
 fi
 
@@ -53,11 +53,12 @@ fi
 WASMTIME_ARGS=(--dir "$IMAGE_DIR::.")
 TINYARM_ARGS=(-no-stdin)
 workspace_stage=
+workspace_stage_created=
 status_file=
 output_file=
 cleanup() {
   rm -f "$status_file" "$output_file"
-  if [ -n "$workspace_stage" ]; then
+  if [ -n "$workspace_stage_created" ]; then
     rm -rf "$workspace_stage"
   fi
 }
@@ -79,13 +80,16 @@ for env_name in TINYARM_PROFILE TINYARM_INSN_PROFILE TINYARM_MAX_STEPS TINYARM_T
     WASMTIME_ARGS+=(--env "$env_name=${!env_name}")
   fi
 done
-if [ -n "${WORKSPACE_DIR:-}" ]; then
-  workspace_stage="$IMAGE_DIR/workspace"
-  if [ -e "$workspace_stage" ]; then
-    echo "error: staged Wasmtime workspace already exists: $workspace_stage" >&2
-    exit 1
-  fi
+workspace_stage="$IMAGE_DIR/workspace"
+if [ -n "${WORKSPACE_DIR:-}" ] && [ -e "$workspace_stage" ]; then
+  echo "error: staged Wasmtime workspace already exists: $workspace_stage" >&2
+  exit 1
+fi
+if [ ! -e "$workspace_stage" ]; then
   mkdir -p "$workspace_stage"
+  workspace_stage_created=1
+fi
+if [ -n "${WORKSPACE_DIR:-}" ]; then
   cp -a "$WORKSPACE_DIR/." "$workspace_stage/"
   TINYARM_ARGS+=(-mount workspace)
 fi
@@ -126,6 +130,5 @@ fi
 if [ "$CHECK_MARKERS" = 1 ]; then
   grep -q 'TINYARM_AARCH64_BOOT_OK' "$output_file"
   grep -q '^aarch64$' "$output_file"
-  grep -q '^ID=debian$' "$output_file"
-  grep -q 'Debian GNU/Linux' "$output_file"
+  grep -Eq '^3[.][0-9]+[.][0-9]+' "$output_file"
 fi
