@@ -1892,7 +1892,7 @@ pub const Cpu = struct {
             try self.execVectorLd4r(mem, insn, false);
             return;
         }
-        if ((insn & 0xffff_f000) == 0x4d40_c000) {
+        if ((insn & 0xbfff_f000) == 0x0d40_c000) {
             try self.execVectorLd1r(mem, insn);
             return;
         }
@@ -3169,7 +3169,7 @@ pub const Cpu = struct {
         if ((insn & 0xffff_f000) == 0x4c40_7000) return .vector_ld1_1;
         if ((insn & 0xffff_f000) == 0x4c40_a000) return .vector_ld1_2;
         if ((insn & 0xffff_fc00) == 0x4d60_e800) return .vector_ld4r;
-        if ((insn & 0xffff_f000) == 0x4d40_c000) return .vector_ld1r;
+        if ((insn & 0xbfff_f000) == 0x0d40_c000) return .vector_ld1r;
         if ((insn & 0xffff_fc00) == 0x4dff_e800) return .vector_ld4r_post;
         if ((insn & 0xffff_f000) == 0x4cdf_7000) return .vector_ld1_1_post;
         if ((insn & 0xffff_f000) == 0x4cdf_a000) return .vector_ld1_2_post;
@@ -4392,7 +4392,7 @@ pub const Cpu = struct {
             try self.execVectorLd4r(mem, insn, false);
             return true;
         }
-        if ((insn & 0xffff_f000) == 0x4d40_c000) {
+        if ((insn & 0xbfff_f000) == 0x0d40_c000) {
             try self.execVectorLd1r(mem, insn);
             return true;
         }
@@ -6162,6 +6162,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const size: u3 = @intCast((insn >> 10) & 0x3);
+        const q = ((insn >> 30) & 1) != 0;
         const elem_bits: u7 = @as(u7, 8) << size;
         const addr = self.readRegOrSp(rn, 64);
         const elem = switch (size) {
@@ -6172,6 +6173,7 @@ pub const Cpu = struct {
             else => unreachable,
         };
         self.vregs[rt] = replicateElement(elem, elem_bits);
+        if (!q) self.vregs[rt] &= @as(u128, std.math.maxInt(u64));
     }
 
     fn execVectorSingleStructure(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
@@ -10773,6 +10775,21 @@ test "aarch64 vector ld1r replicated word from sp" {
     try cpu.runFor(&fixture.mem, 1);
 
     try std.testing.expectEqual(@as(u128, 0xaabb_ccdd_aabb_ccdd_aabb_ccdd_aabb_ccdd), cpu.vregs[12]);
+}
+
+test "aarch64 vector ld1r replicated word q0" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const data = boot.ram_base_addr + 0x810;
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.regs[8] = data;
+    try fixture.mem.writeInt(u32, data, 0x1122_3344);
+
+    writeInsn(fixture.ram, boot.ram_base_addr, 0x0d40_c900);
+    try cpu.runFor(&fixture.mem, 1);
+
+    try std.testing.expectEqual(@as(u128, 0x1122_3344_1122_3344), cpu.vregs[0]);
 }
 
 test "aarch64 vector ld1r replicated byte" {
