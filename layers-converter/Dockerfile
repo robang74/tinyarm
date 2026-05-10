@@ -1,5 +1,5 @@
-ARG BUSYBOX_VERSION=1.36.1
-ARG RUNC_VERSION=v1.3.0
+ARG BUSYBOX_VERSION=1.37.0
+ARG RUNC_VERSION=v1.4.2
 ARG LINUX_BRANCH=v7.0.3
 
 ARG LINUX_LOGLEVEL=7
@@ -12,7 +12,7 @@ ARG EXTERNAL_BUNDLE=
 FROM scratch AS oci-image-src
 COPY . .
 
-FROM golang:1.24-bullseye AS bundle-dev
+FROM golang:1.26-trixie AS bundle-dev
 ARG TARGETPLATFORM
 ARG INIT_DEBUG
 ARG NO_VMTOUCH
@@ -58,7 +58,7 @@ RUN make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig && \
     cp /work-buildlinux/linux/System.map /out/System.map && \
     make clean
 
-FROM golang:1.24-bullseye AS init-aarch64-dev
+FROM golang:1.26-trixie AS init-aarch64-dev
 COPY --link --from=assets / /work
 WORKDIR /work
 ENV GOCACHE=/tmp/gocache GOMODCACHE=/tmp/gomod
@@ -66,7 +66,7 @@ ARG INIT_CACHEBUST=0
 RUN echo "init cachebust ${INIT_CACHEBUST}" >/dev/null
 RUN GOARCH=arm64 go build -ldflags "-s -w -extldflags '-static'" -tags "osusergo netgo static_build" -o /out/init ./cmd/init
 
-FROM golang:1.24-bullseye AS runc-aarch64-dev
+FROM golang:1.26-trixie AS runc-aarch64-dev
 ARG RUNC_VERSION
 RUN apt-get update -y && apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross git make gperf
 COPY --link --from=assets /patches/runc-tinyarm-device-rules.patch /tmp/runc-tinyarm-device-rules.patch
@@ -93,6 +93,8 @@ RUN tar xvf busybox-${BUSYBOX_VERSION}.tar
 WORKDIR /work/busybox-${BUSYBOX_VERSION}
 RUN make CROSS_COMPILE=aarch64-linux-gnu- LDFLAGS=--static defconfig && \
     sed -i \
+        -e 's/^CONFIG_SHA1_HWACCEL=y/# CONFIG_SHA1_HWACCEL is not set/' \
+        -e 's/^CONFIG_SHA256_HWACCEL=y/# CONFIG_SHA256_HWACCEL is not set/' \
         -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
         -e 's/^CONFIG_FEATURE_TC_INGRESS=y/# CONFIG_FEATURE_TC_INGRESS is not set/' \
         .config
@@ -100,6 +102,8 @@ RUN make CROSS_COMPILE=aarch64-linux-gnu- LDFLAGS=--static -j$(nproc)
 RUN mkdir -p /out/bin && mv busybox /out/bin/busybox
 RUN make LDFLAGS=--static defconfig && \
     sed -i \
+        -e 's/^CONFIG_SHA1_HWACCEL=y/# CONFIG_SHA1_HWACCEL is not set/' \
+        -e 's/^CONFIG_SHA256_HWACCEL=y/# CONFIG_SHA256_HWACCEL is not set/' \
         -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
         -e 's/^CONFIG_FEATURE_TC_INGRESS=y/# CONFIG_FEATURE_TC_INGRESS is not set/' \
         .config

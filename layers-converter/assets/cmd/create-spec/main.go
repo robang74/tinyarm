@@ -29,6 +29,8 @@ const (
 	runtimeRootfsPath = "/run/rootfs"
 	// runtimeBundlePath is the OCI filesystem bundle path in the VM used by runc
 	runtimeBundlePath = "/run/bundle"
+	// runtimeContainerID is the runc container ID for the single guest container.
+	runtimeContainerID = "tinyarm"
 )
 
 func main() {
@@ -387,10 +389,8 @@ func generateSpec(config ocispec.Image, rootfs string) (_ *specs.Spec, err error
 }
 
 func generateBootConfig(debug, debugInit bool, imageConfigPath, runtimeConfigPath, imageRootfsPath string, noVmtouch bool, binfmtArch string, externalBundle bool) (*inittype.BootConfig, error) {
-	runcArgs := []string{"run", "-b", runtimeBundlePath, "foo"}
-	if debug {
-		runcArgs = append([]string{"--debug"}, runcArgs...)
-	}
+	// Boot debug is intentionally not forwarded to runc; runc --debug floods startup logs.
+	runcArgs := []string{"run", "-b", runtimeBundlePath, "--no-new-keyring", runtimeContainerID}
 	var cmdPreRun [][]string
 	if !noVmtouch {
 		cmdPreRun = [][]string{
