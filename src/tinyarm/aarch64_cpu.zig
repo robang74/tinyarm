@@ -2024,6 +2024,18 @@ pub const Cpu = struct {
             self.execScalarVectorAdd(insn);
             return;
         }
+        if ((insn & 0xffe0_fc00) == 0x7ee0_8400) {
+            self.execScalarVectorSub(insn);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x5ee0_b800) {
+            self.execScalarAbs(insn);
+            return;
+        }
+        if ((insn & 0xffe0_fc00) == 0x7ee0_b800) {
+            self.execScalarNeg(insn);
+            return;
+        }
         if ((insn & 0xffe0_fc00) == 0x5ee0_9800) {
             self.execScalarCompareZero(insn, .eq);
             return;
@@ -6679,10 +6691,31 @@ pub const Cpu = struct {
         self.vregs[rd] = (@as(u64, @truncate(self.vregs[rn])) +% @as(u64, @truncate(self.vregs[rm])));
     }
 
+    fn execScalarVectorSub(self: *Cpu, insn: u32) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        self.vregs[rd] = (@as(u64, @truncate(self.vregs[rn])) -% @as(u64, @truncate(self.vregs[rm])));
+    }
+
     fn execScalarAddPairwise(self: *Cpu, insn: u32) void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         self.vregs[rd] = vectorElement(self.vregs[rn], 0, 64) +% vectorElement(self.vregs[rn], 1, 64);
+    }
+
+    fn execScalarAbs(self: *Cpu, insn: u32) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const value: u64 = @truncate(self.vregs[rn]);
+        self.vregs[rd] = if ((value & signBit(64)) != 0) 0 -% value else value;
+    }
+
+    fn execScalarNeg(self: *Cpu, insn: u32) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const value: u64 = @truncate(self.vregs[rn]);
+        self.vregs[rd] = 0 -% value;
     }
 
     const ScalarCompareZeroOp = enum {
@@ -11245,6 +11278,33 @@ test "aarch64 vector abs and neg" {
     try std.testing.expectEqual(vector4x32(0xffff_ffff, 2, 0, 0), cpu.vregs[29]);
     try std.testing.expectEqual(vector4x32(1, 2, 0x8000_0000, 0x7fff_ffff), cpu.vregs[28]);
     try std.testing.expectEqual((@as(u128, @as(u64, @bitCast(@as(i64, -3)))) << 64) | 5, cpu.vregs[27]);
+}
+
+test "aarch64 scalar abs and neg doublewords" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[31] = (@as(u128, 0xdead_beef_dead_beef) << 64) | @as(u64, @bitCast(@as(i64, -5)));
+    cpu.vregs[30] = (@as(u128, 0x1234_5678_9abc_def0) << 64) | @as(u64, @bitCast(@as(i64, -7)));
+    cpu.vregs[28] = (@as(u128, 0xffff_ffff_ffff_ffff) << 64) | 0x8000_0000_0000_0000;
+    cpu.vregs[27] = (@as(u128, 0x1111_2222_3333_4444) << 64) | 42;
+    cpu.vregs[26] = (@as(u128, 0xaaaa_bbbb_cccc_dddd) << 64) | 100;
+    cpu.vregs[25] = (@as(u128, 0xeeee_ffff_1111_2222) << 64) | 16;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x7ee0_bbff);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x5ee0_bbdd);
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x5ee0_bb9c);
+    writeInsn(fixture.ram, boot.ram_base_addr + 12, 0x7ee0_bb7b);
+    writeInsn(fixture.ram, boot.ram_base_addr + 16, 0x7ef9_875a);
+    try cpu.runFor(&fixture.mem, 5);
+
+    try std.testing.expectEqual(@as(u128, 5), cpu.vregs[31]);
+    try std.testing.expectEqual(@as(u128, 7), cpu.vregs[29]);
+    try std.testing.expectEqual(@as(u128, 0x8000_0000_0000_0000), cpu.vregs[28]);
+    try std.testing.expectEqual(@as(u128, @as(u64, @bitCast(@as(i64, -42)))), cpu.vregs[27]);
+    try std.testing.expectEqual(@as(u128, 84), cpu.vregs[26]);
 }
 
 test "aarch64 vector signed compare against zero greater forms" {
