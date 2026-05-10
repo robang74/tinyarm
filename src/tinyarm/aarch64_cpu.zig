@@ -5086,6 +5086,10 @@ pub const Cpu = struct {
             self.writeReg(rd, width, shiftValue(self.readReg(rn, width), width, shift_type, amount));
             return;
         }
+        if ((insn & 0x7fe0_0000) == 0x1ac0_0000 and opcode >= 16 and opcode <= 23) {
+            try self.execCrc32(insn);
+            return;
+        }
         if ((insn & 0x1fe0_0800) == 0x1a80_0000) {
             const cond: u4 = @intCast((insn >> 12) & 0xf);
             const op = ((insn >> 30) & 1) != 0;
@@ -5127,6 +5131,21 @@ pub const Cpu = struct {
             return;
         }
         return error.UnsupportedInstruction;
+    }
+
+    fn execCrc32(self: *Cpu, insn: u32) !void {
+        const sf = ((insn >> 31) & 1) != 0;
+        const opcode = (insn >> 10) & 0x3f;
+        const bytes: u4 = @as(u4, 1) << @intCast(opcode & 0x3);
+        if (sf != (bytes == 8)) return error.UnsupportedInstruction;
+
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const accumulator: u32 = @truncate(self.readReg(rn, 32));
+        const value = self.readReg(rm, if (bytes == 8) 64 else 32);
+        const reflected_poly: u32 = if (opcode >= 20) 0x82f6_3b78 else 0xedb8_8320;
+        self.writeReg(rd, 32, crc32Update(accumulator, value, bytes, reflected_poly));
     }
 
     fn execDataProcessing3Source(self: *Cpu, insn: u32) !void {
@@ -9040,6 +9059,18 @@ fn signBit(width: u8) u64 {
     return @as(u64, 1) << @intCast(width - 1);
 }
 
+fn crc32Update(accumulator: u32, value: u64, bytes: u4, reflected_poly: u32) u32 {
+    var crc = accumulator;
+    const count: usize = @intCast(bytes);
+    for (0..count) |index| {
+        crc ^= @as(u8, @truncate(value >> @intCast(index * 8)));
+        for (0..8) |_| {
+            crc = (crc >> 1) ^ if ((crc & 1) != 0) reflected_poly else 0;
+        }
+    }
+    return crc;
+}
+
 inline fn signExtend(value: u64, bits: u7) u64 {
     if (bits == 64) return value;
     const mask = maskForBits(bits);
@@ -12165,6 +12196,36 @@ test "aarch64 divide register" {
 
     try std.testing.expectEqual(@as(u64, 6), cpu.regs[0]);
     try std.testing.expectEqual(@as(u64, @bitCast(@as(i64, -11))), cpu.regs[1]);
+}
+
+test "aarch64 crc32 register variants" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    const accumulator: u64 = 0x1234_5678;
+    const data: u64 = 0x1122_3344_5566_7788;
+    inline for (.{ 2, 5, 8, 11, 14, 17, 20, 23 }) |reg| cpu.regs[reg] = accumulator;
+    inline for (.{ 3, 6, 9, 12, 15, 18, 21, 24 }) |reg| cpu.regs[reg] = data;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x1ac3_4041);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x1ac6_44a4);
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x1ac9_4907);
+    writeInsn(fixture.ram, boot.ram_base_addr + 12, 0x9acc_4d6a);
+    writeInsn(fixture.ram, boot.ram_base_addr + 16, 0x1acf_51cd);
+    writeInsn(fixture.ram, boot.ram_base_addr + 20, 0x1ad2_5630);
+    writeInsn(fixture.ram, boot.ram_base_addr + 24, 0x1ad5_5a93);
+    writeInsn(fixture.ram, boot.ram_base_addr + 28, 0x9ad8_5ef6);
+    try cpu.runFor(&fixture.mem, 8);
+
+    try std.testing.expectEqual(@as(u64, 0xbdaf_c64a), cpu.regs[1]);
+    try std.testing.expectEqual(@as(u64, 0x58d5_e3d7), cpu.regs[4]);
+    try std.testing.expectEqual(@as(u64, 0xdfdc_d195), cpu.regs[7]);
+    try std.testing.expectEqual(@as(u64, 0xc26d_f9b6), cpu.regs[10]);
+    try std.testing.expectEqual(@as(u64, 0xf37c_5b23), cpu.regs[13]);
+    try std.testing.expectEqual(@as(u64, 0x964c_3197), cpu.regs[16]);
+    try std.testing.expectEqual(@as(u64, 0xf164_2438), cpu.regs[19]);
+    try std.testing.expectEqual(@as(u64, 0x693b_8e8b), cpu.regs[22]);
 }
 
 test "aarch64 add sub with carry" {
