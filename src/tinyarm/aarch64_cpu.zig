@@ -2208,6 +2208,22 @@ pub const Cpu = struct {
             try self.execVectorAddSubWide(insn, false, true);
             return;
         }
+        if ((insn & 0xbf20_fc00) == 0x0e20_8000) {
+            try self.execVectorMultiplyLongAccumulate(insn, true, false);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x2e20_8000) {
+            try self.execVectorMultiplyLongAccumulate(insn, false, false);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x0e20_a000) {
+            try self.execVectorMultiplyLongAccumulate(insn, true, true);
+            return;
+        }
+        if ((insn & 0xbf20_fc00) == 0x2e20_a000) {
+            try self.execVectorMultiplyLongAccumulate(insn, false, true);
+            return;
+        }
         if ((insn & 0xbf20_fc00) == 0x0e20_c000) {
             try self.execVectorMultiplyLong(insn, true);
             return;
@@ -7183,6 +7199,36 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
+    fn execVectorMultiplyLongAccumulate(self: *Cpu, insn: u32, signed: bool, subtract: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const top = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size == 3) return error.UnsupportedInstruction;
+        const src_bits: u7 = @as(u7, 8) << size;
+        const dst_bits: u7 = src_bits * 2;
+        const lanes: usize = 64 / @as(usize, src_bits);
+        const src_base: usize = if (top) lanes else 0;
+        const dst_mask = maskForBits(dst_bits);
+        var result = self.vregs[rd];
+        for (0..lanes) |index| {
+            const lhs_raw = vectorElement(self.vregs[rn], src_base + index, src_bits);
+            const rhs_raw = vectorElement(self.vregs[rm], src_base + index, src_bits);
+            const product = if (signed) blk: {
+                const lhs = signedInt(lhs_raw, @intCast(src_bits));
+                const rhs = signedInt(rhs_raw, @intCast(src_bits));
+                break :blk @as(u64, @truncate(@as(u128, @bitCast(lhs * rhs)))) & dst_mask;
+            } else blk: {
+                break :blk (lhs_raw *% rhs_raw) & dst_mask;
+            };
+            const acc = vectorElement(result, index, dst_bits);
+            const value = if (subtract) acc -% product else acc +% product;
+            setVectorElement(&result, index, dst_bits, value & dst_mask);
+        }
+        self.vregs[rd] = result;
+    }
+
     fn execVectorMultiplyAccumulate(self: *Cpu, insn: u32, subtract: bool) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -11653,6 +11699,27 @@ test "aarch64 vector widening multiply" {
     try std.testing.expectEqual((@as(u128, 63) << 64) | 48, cpu.vregs[2]);
     try std.testing.expectEqual((@as(u128, 80) << 64) | 30, cpu.vregs[5]);
     try std.testing.expectEqual((@as(u128, 48) << 64) | 35, cpu.vregs[8]);
+}
+
+test "aarch64 vector widening multiply accumulate long" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[0] = 0x0006_0005_0004_0003_0000_0000_0000_0000;
+    cpu.vregs[1] = 0x000a_0009_0008_0007_0000_0000_0000_0000;
+    cpu.vregs[3] = vector4x32(100, 200, 300, 400);
+    cpu.vregs[2] = 0x0807_0605_fc03_02ff;
+    cpu.vregs[4] = 0x0908_0706_05fe_0302;
+    cpu.vregs[5] = replicateElement(100, 16);
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x6e61_8003);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x0e24_a045);
+    try cpu.runFor(&fixture.mem, 2);
+
+    try std.testing.expectEqual(vector4x32(121, 232, 345, 460), cpu.vregs[3]);
+    try std.testing.expectEqual(@as(u128, 0x001c_002c_003a_0046_0078_006a_005e_0066), cpu.vregs[5]);
 }
 
 test "aarch64 vector multiply accumulate" {
