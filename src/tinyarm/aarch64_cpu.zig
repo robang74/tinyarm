@@ -2152,6 +2152,22 @@ pub const Cpu = struct {
             try self.execVectorShiftRightInsertImmediate(insn);
             return;
         }
+        if ((insn & 0xbf00_f400) == 0x0f00_c000) {
+            try self.execVectorSaturatingDoublingMultiplyHighByElement(insn, false);
+            return;
+        }
+        if ((insn & 0xbf00_f400) == 0x0f00_d000) {
+            try self.execVectorSaturatingDoublingMultiplyHighByElement(insn, true);
+            return;
+        }
+        if ((insn & 0xbf00_f400) == 0x2f00_0000) {
+            try self.execVectorMultiplyAccumulateByElement(insn, false);
+            return;
+        }
+        if ((insn & 0xbf00_f400) == 0x2f00_4000) {
+            try self.execVectorMultiplyAccumulateByElement(insn, true);
+            return;
+        }
         if ((insn & 0xbf20_fc00) == 0x0e20_4400) {
             self.execVectorShiftByVector(insn, true);
             return;
@@ -7275,6 +7291,54 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
+    fn execVectorMultiplyAccumulateByElement(self: *Cpu, insn: u32, subtract: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0xf);
+        const q = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size != 1 and size != 2) return error.UnsupportedInstruction;
+        const elem_bits: u7 = @as(u7, 8) << size;
+        const elem_index: usize = if (size == 1)
+            @intCast(((insn >> 20) & 1) | (((insn >> 21) & 1) << 1) | (((insn >> 11) & 1) << 2))
+        else
+            @intCast(((insn >> 21) & 1) | (((insn >> 11) & 1) << 1));
+        const rhs = vectorElement(self.vregs[rm], elem_index, elem_bits);
+        const elem_mask = maskForBits(elem_bits);
+        const lanes = vectorLaneCount(q, elem_bits);
+        var result = self.vregs[rd] & vectorActiveMask(q);
+        for (0..lanes) |index| {
+            const product = (vectorElement(self.vregs[rn], index, elem_bits) *% rhs) & elem_mask;
+            const acc = vectorElement(result, index, elem_bits);
+            const value = if (subtract) acc -% product else acc +% product;
+            setVectorElement(&result, index, elem_bits, value & elem_mask);
+        }
+        self.vregs[rd] = result;
+    }
+
+    fn execVectorSaturatingDoublingMultiplyHighByElement(self: *Cpu, insn: u32, rounding: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0xf);
+        const q = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size != 1 and size != 2) return error.UnsupportedInstruction;
+        const elem_bits: u7 = @as(u7, 8) << size;
+        const elem_index: usize = if (size == 1)
+            @intCast(((insn >> 20) & 1) | (((insn >> 21) & 1) << 1) | (((insn >> 11) & 1) << 2))
+        else
+            @intCast(((insn >> 21) & 1) | (((insn >> 11) & 1) << 1));
+        const rhs = vectorElement(self.vregs[rm], elem_index, elem_bits);
+        const lanes = vectorLaneCount(q, elem_bits);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const lhs = vectorElement(self.vregs[rn], index, elem_bits);
+            const value = saturatingDoublingMultiplyHigh(lhs, rhs, elem_bits, rounding);
+            setVectorElement(&result, index, elem_bits, value);
+        }
+        self.vregs[rd] = result;
+    }
+
     fn execVectorAddPairwise(self: *Cpu, insn: u32) void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -9415,6 +9479,17 @@ fn saturatingSignedAddSub(lhs: u64, rhs: u64, width: u7, subtract: bool) u64 {
     const min = -(@as(i128, 1) << @intCast(width - 1));
     const max = (@as(i128, 1) << @intCast(width - 1)) - 1;
     const clamped = @max(min, @min(max, raw));
+    if (clamped >= 0) return @intCast(clamped);
+    return @as(u64, @truncate(@as(u128, @bitCast(clamped)))) & maskForBits(width);
+}
+
+fn saturatingDoublingMultiplyHigh(lhs: u64, rhs: u64, width: u7, rounding: bool) u64 {
+    var raw = signedInt(lhs, width) * signedInt(rhs, width) * 2;
+    if (rounding) raw += @as(i128, 1) << @intCast(width - 1);
+    const shifted = raw >> @intCast(width);
+    const min = -(@as(i128, 1) << @intCast(width - 1));
+    const max = (@as(i128, 1) << @intCast(width - 1)) - 1;
+    const clamped = @max(min, @min(max, shifted));
     if (clamped >= 0) return @intCast(clamped);
     return @as(u64, @truncate(@as(u128, @bitCast(clamped)))) & maskForBits(width);
 }
@@ -11720,6 +11795,46 @@ test "aarch64 vector widening multiply accumulate long" {
 
     try std.testing.expectEqual(vector4x32(121, 232, 345, 460), cpu.vregs[3]);
     try std.testing.expectEqual(@as(u128, 0x001c_002c_003a_0046_0078_006a_005e_0066), cpu.vregs[5]);
+}
+
+test "aarch64 vector saturating doubling multiply high by element" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[0] = 0x8000_0000;
+    cpu.vregs[1] = (@as(u128, 0x4000_0000) << 32) | 0x8000_0000;
+    setVectorElement(&cpu.vregs[3], 5, 16, 0x4000);
+    cpu.vregs[7] = 0x7fff_0001_8000_4000;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x0f80_c022);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x0f53_d8e6);
+    try cpu.runFor(&fixture.mem, 2);
+
+    try std.testing.expectEqual(@as(u128, 0xc000_0000_7fff_ffff), cpu.vregs[2]);
+    try std.testing.expectEqual(@as(u128, 0x4000_0001_c000_2000), cpu.vregs[6]);
+}
+
+test "aarch64 vector multiply accumulate by element" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[0] = @as(u128, 7) << 32;
+    cpu.vregs[1] = vector4x32(10, 20, 0, 0);
+    cpu.vregs[2] = vector4x32(3, 4, 0, 0);
+    setVectorElement(&cpu.vregs[3], 5, 16, 4);
+    cpu.vregs[6] = 0x0064_0064_0064_0064;
+    cpu.vregs[7] = 0x0004_0003_0002_0001;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x2fa0_0041);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x2f53_48e6);
+    try cpu.runFor(&fixture.mem, 2);
+
+    try std.testing.expectEqual(vector4x32(31, 48, 0, 0), cpu.vregs[1]);
+    try std.testing.expectEqual(@as(u128, 0x0054_0058_005c_0060), cpu.vregs[6]);
 }
 
 test "aarch64 vector multiply accumulate" {
