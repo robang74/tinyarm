@@ -2124,8 +2124,8 @@ pub const Cpu = struct {
             try self.execVectorShiftRightImmediate(insn, false, true, true);
             return;
         }
-        if ((insn & 0xbf80_f000) == 0x0f00_8000) {
-            try self.execVectorShiftRightNarrowImmediate(insn);
+        if ((insn & 0xbf00_f400) == 0x0f00_8000) {
+            try self.execVectorMultiplyByElement(insn);
             return;
         }
         if ((insn & 0xbf80_f800) == 0x0f00_5000) {
@@ -2150,6 +2150,10 @@ pub const Cpu = struct {
         }
         if ((insn & 0xbf80_f800) == 0x2f00_4000) {
             try self.execVectorShiftRightInsertImmediate(insn);
+            return;
+        }
+        if ((insn & 0xbf80_f000) == 0x0f00_8000) {
+            try self.execVectorShiftRightNarrowImmediate(insn);
             return;
         }
         if ((insn & 0xbf00_f400) == 0x0f00_c000) {
@@ -2398,6 +2402,10 @@ pub const Cpu = struct {
         }
         if ((insn & 0xbfa0_fc00) == 0x2e20_fc00) {
             try self.execVectorFloatBinary(insn, .div);
+            return;
+        }
+        if ((insn & 0xff80_f400) == 0x5f80_9000) {
+            try self.execScalarFloatMultiplyByElement(insn);
             return;
         }
         if ((insn & 0xbf80_f400) == 0x0f80_9000) {
@@ -7291,6 +7299,29 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
+    fn execVectorMultiplyByElement(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0xf);
+        const q = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size != 1 and size != 2) return error.UnsupportedInstruction;
+        const elem_bits: u7 = @as(u7, 8) << size;
+        const elem_index: usize = if (size == 1)
+            @intCast(((insn >> 20) & 1) | (((insn >> 21) & 1) << 1) | (((insn >> 11) & 1) << 2))
+        else
+            @intCast(((insn >> 21) & 1) | (((insn >> 11) & 1) << 1));
+        const rhs = vectorElement(self.vregs[rm], elem_index, elem_bits);
+        const elem_mask = maskForBits(elem_bits);
+        const lanes = vectorLaneCount(q, elem_bits);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const product = (vectorElement(self.vregs[rn], index, elem_bits) *% rhs) & elem_mask;
+            setVectorElement(&result, index, elem_bits, product);
+        }
+        self.vregs[rd] = result;
+    }
+
     fn execVectorMultiplyAccumulateByElement(self: *Cpu, insn: u32, subtract: bool) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -7766,6 +7797,29 @@ pub const Cpu = struct {
             }
         }
         self.vregs[rd] = result;
+    }
+
+    fn execScalarFloatMultiplyByElement(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const is_double = ((insn >> 22) & 1) != 0;
+        if (is_double and ((insn >> 21) & 1) != 0) return error.UnsupportedInstruction;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const elem_index: usize = if (is_double)
+            @intCast((insn >> 11) & 1)
+        else
+            @intCast((((insn >> 11) & 1) << 1) | ((insn >> 21) & 1));
+        const rhs_bits = vectorElement(self.vregs[rm], elem_index, elem_bits);
+        if (is_double) {
+            const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
+            const rhs: f64 = @bitCast(rhs_bits);
+            self.vregs[rd] = @as(u64, @bitCast(lhs * rhs));
+        } else {
+            const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
+            const rhs: f32 = @bitCast(@as(u32, @truncate(rhs_bits)));
+            self.vregs[rd] = @as(u32, @bitCast(lhs * rhs));
+        }
     }
 
     fn execVectorFloatMultiplyByElement(self: *Cpu, insn: u32) !void {
@@ -10381,6 +10435,25 @@ test "aarch64 scalar fp negated multiply" {
     try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -15.0))), @as(u64, @truncate(cpu.vregs[2])));
 }
 
+test "aarch64 scalar fp multiply by element" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[4] = @as(u32, @bitCast(@as(f32, 3.0)));
+    setVectorElement(&cpu.vregs[0], 1, 32, @as(u32, @bitCast(@as(f32, 2.5))));
+    cpu.vregs[6] = @as(u64, @bitCast(@as(f64, -3.0)));
+    setVectorElement(&cpu.vregs[7], 1, 64, @as(u64, @bitCast(@as(f64, 4.5))));
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x5fa0_9084);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x5fc7_98c5);
+    try cpu.runFor(&fixture.mem, 2);
+
+    try std.testing.expectEqual(@as(u32, @bitCast(@as(f32, 7.5))), @as(u32, @truncate(cpu.vregs[4])));
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -13.5))), @as(u64, @truncate(cpu.vregs[5])));
+}
+
 test "aarch64 scalar fp min and max" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
@@ -11835,6 +11908,27 @@ test "aarch64 vector multiply accumulate by element" {
 
     try std.testing.expectEqual(vector4x32(31, 48, 0, 0), cpu.vregs[1]);
     try std.testing.expectEqual(@as(u128, 0x0054_0058_005c_0060), cpu.vregs[6]);
+}
+
+test "aarch64 vector multiply by element" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+
+    cpu.vregs[5] = vector4x32(2, 3, 4, 5);
+    cpu.vregs[6] = vector4x32(0, 0, 7, 0);
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x4f86_88a6);
+    try cpu.runFor(&fixture.mem, 1);
+    try std.testing.expectEqual(vector4x32(14, 21, 28, 35), cpu.vregs[6]);
+
+    setVectorElement(&cpu.vregs[3], 5, 16, 4);
+    cpu.vregs[7] = 0x0004_0003_0002_0001;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x0f53_88e6);
+    try cpu.runFor(&fixture.mem, 1);
+    try std.testing.expectEqual(@as(u128, 0x0010_000c_0008_0004), cpu.vregs[6]);
 }
 
 test "aarch64 vector multiply accumulate" {
