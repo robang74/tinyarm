@@ -13435,6 +13435,52 @@ test "aarch64 fault inside a user block stops at the faulting instruction" {
     try std.testing.expectEqual(@as(u64, 4), cpu.insn_counter);
 }
 
+test "aarch64 fault on the second of two loads in a user block is precise" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0xf940_0041); // ldr x1, [x2]
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0xf940_0003); // ldr x3, [x0]  (unmapped: data abort)
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x8, 0x1400_0000); // b .
+    writeInsn(fixture.ram, boot.ram_base_addr + 0xc00, 0x1400_0000); // lower-EL sync vector: b .
+    try fixture.mem.writeInt(u64, boot.ram_base_addr + 0x300, 0xabcd);
+
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+    cpu.regs[0] = boot.ram_base_addr - 8;
+    cpu.regs[2] = boot.ram_base_addr + 0x300;
+    try cpu.runFor(&fixture.mem, 4);
+
+    try std.testing.expectEqual(@as(u64, 0xabcd), cpu.regs[1]);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[3]);
+    try std.testing.expectEqual(boot.ram_base_addr + 4, cpu.elr_el1);
+    try std.testing.expectEqual(boot.ram_base_addr - 8, cpu.far_el1);
+    try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
+    try std.testing.expectEqual(@as(u64, 4), cpu.insn_counter);
+}
+
+test "aarch64 user compare and branch loop runs exactly" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0xf100_0484); // l: subs x4, x4, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0x54ff_ffe1); //    b.ne l
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x8, 0x1400_0000); //    b .
+
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    cpu.regs[4] = 5;
+    try cpu.runFor(&fixture.mem, 11); // 5 iterations of 2, then one `b .`
+
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[4]);
+    try std.testing.expectEqual(boot.ram_base_addr + 8, cpu.pc);
+    try std.testing.expectEqual(@as(u32, 0x6000_0000), cpu.nzcv); // Z and C set by the last subs
+    try std.testing.expectEqual(@as(u64, 11), cpu.insn_counter);
+}
+
 test "aarch64 stage1 ttbr0 block translation for fetch load and store" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
