@@ -88,11 +88,16 @@ rm -f "$status_file" "$output_file"
 trap 'rm -f "$status_file" "$output_file"; [ -z "$run_dir" ] || rm -rf "$run_dir"' EXIT HUP INT TERM
 
 if [ "$TINYARM_SANDBOX" = none ]; then
-  # tinyarm serves ./pack and ./workspace over 9p from its cwd, and the pack
-  # config names /pack/... paths, so build a run dir that provides both.
+  # tinyarm serves ./pack and ./workspace over 9p from its cwd, so run from a
+  # scratch dir that provides them.
   run_dir=$(mktemp -d "${TMPDIR:-/tmp}/tinyarm-run.XXXXXX")
   ln -s "$PACK_DIR" "$run_dir/pack"
-  sed "s#\"/pack/#\"$PACK_DIR/#g" "$PACK_DIR/config" > "$run_dir/tinyarm.config"
+  run_config=$PACK_DIR/config
+  if grep -q '"/pack/' "$PACK_DIR/config"; then
+    # Packs built before relative config paths name /pack/... absolutely.
+    run_config=$run_dir/tinyarm.config
+    sed "s#\"/pack/#\"$PACK_DIR/#g" "$PACK_DIR/config" > "$run_config"
+  fi
   run_cwd=$run_dir
   if [ -n "${WORKSPACE_DIR:-}" ]; then
     if [ "$(basename -- "$WORKSPACE_DIR")" != workspace ]; then
@@ -102,7 +107,7 @@ if [ "$TINYARM_SANDBOX" = none ]; then
     run_cwd=$(dirname -- "$WORKSPACE_DIR")
     [ -e "$run_cwd/pack" ] || ln -s "$PACK_DIR" "$run_cwd/pack"
   fi
-  TINYARM_ARGS=(-config "$run_dir/tinyarm.config" "${TINYARM_ARGS[@]}")
+  TINYARM_ARGS=(-config "$run_config" "${TINYARM_ARGS[@]}")
 fi
 
 run_tinyarm() {

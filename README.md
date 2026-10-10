@@ -40,9 +40,12 @@ The pack includes a TinyARM config at `pack/config`:
 
 ```text
 machine: "aarch64"
-kernel: "/pack/bzImage"
-drive0: { file: "/pack/rootfs.bin" }
+kernel: "bzImage"
+drive0: { file: "rootfs.bin" }
 ```
+
+Relative paths resolve against the config file's directory, so a pack can be
+used in place (`tinyarm -config path/to/pack/config`) or mounted at `/pack`.
 
 ## WASI Web Demo
 
