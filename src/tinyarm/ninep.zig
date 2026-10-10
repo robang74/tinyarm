@@ -308,32 +308,31 @@ pub const Backend = struct {
         };
         defer file.close(io);
 
-        const stat = file.stat(io) catch {
-            self.workspace_mode_last_refresh_sec = refresh_sec;
-            return;
-        };
-        const size: usize = @intCast(@min(stat.size, 1024 * 1024));
-        const data = try allocator.alloc(u8, size);
-        defer allocator.free(data);
-        const read_count = file.readPositionalAll(io, data, 0) catch {
-            self.workspace_mode_last_refresh_sec = refresh_sec;
-            return;
-        };
+        var read_buffer: [64 * 1024]u8 = undefined;
+        var file_reader = file.readerStreaming(io, &read_buffer);
+        var loaded = initWorkspace(self.root_path);
+        defer loaded.deinit(allocator, io);
 
-        for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
-        self.workspace_modes.clearRetainingCapacity();
-
-        var lines = std.mem.splitScalar(u8, data[0..read_count], '\n');
-        while (lines.next()) |raw_line| {
-            const line = std.mem.trim(u8, raw_line, " \t\r");
+        while (true) {
+            const raw_line = file_reader.interface.takeDelimiter('\n') catch {
+                self.workspace_mode_last_refresh_sec = refresh_sec;
+                return;
+            };
+            const line_data = raw_line orelse break;
+            const line = std.mem.trim(u8, line_data, " \t\r");
             if (line.len == 0 or line[0] == '#') continue;
             const sep_index = std.mem.indexOfAny(u8, line, " \t") orelse continue;
             const mode_text = line[0..sep_index];
             const rel_path = std.mem.trim(u8, line[sep_index + 1 ..], " \t");
             if (rel_path.len == 0 or isHiddenMetaPath(rel_path)) continue;
             const mode = std.fmt.parseUnsigned(u32, mode_text, 8) catch continue;
-            try self.workspaceModeSetNoFlush(allocator, rel_path, mode & 0o777);
+            try loaded.workspaceModeSetNoFlush(allocator, rel_path, mode & 0o777);
         }
+
+        for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
+        self.workspace_modes.deinit(allocator);
+        self.workspace_modes = loaded.workspace_modes;
+        loaded.workspace_modes = .empty;
         self.workspace_mode_last_refresh_sec = refresh_sec;
     }
 
@@ -1485,6 +1484,47 @@ test "workspace chmod modes persist in hidden backend metadata" {
     try reloaded.refreshWorkspaceModes(allocator, std.testing.io);
     const reloaded_st = try statPath(std.testing.io, reloaded, file_path, 1000);
     try std.testing.expectEqual(@as(u32, 0o755), reloaded_st.mode & 0o777);
+}
+
+test "workspace mode metadata loads entries past one MiB" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root_path = try testWorkspaceRoot(allocator, &tmp);
+    defer allocator.free(root_path);
+    const file_path = try std.fs.path.join(allocator, &.{ root_path, "tool" });
+    defer allocator.free(file_path);
+
+    var host_file = try std.Io.Dir.cwd().createFile(std.testing.io, file_path, .{ .read = true });
+    host_file.close(std.testing.io);
+
+    const meta_dir = try std.fs.path.join(allocator, &.{ root_path, workspace_meta_dir });
+    defer allocator.free(meta_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, meta_dir);
+    const db_path = try std.fs.path.join(allocator, &.{ meta_dir, workspace_mode_db_file });
+    defer allocator.free(db_path);
+
+    var db_file = try std.Io.Dir.cwd().createFile(std.testing.io, db_path, .{ .read = false, .truncate = true });
+    defer db_file.close(std.testing.io);
+    var write_buffer: [4096]u8 = undefined;
+    var writer = db_file.writerStreaming(std.testing.io, &write_buffer);
+    var index: usize = 0;
+    while (index < 12_000) : (index += 1) {
+        try writer.interface.print(
+            "644 filler-{d:0>5}/some-long-name-to-push-the-mode-db-past-the-old-one-mebibyte-loader-limit\n",
+            .{index},
+        );
+    }
+    try writer.interface.print("755 tool\n", .{});
+    try writer.interface.flush();
+
+    var backend = Backend.initWorkspace(root_path);
+    backend.workspace_mode_db_enabled = true;
+    defer backend.deinit(allocator, std.testing.io);
+    try backend.refreshWorkspaceModes(allocator, std.testing.io);
+
+    const st = try statPath(std.testing.io, backend, file_path, 1000);
+    try std.testing.expectEqual(@as(u32, 0o755), st.mode & 0o777);
 }
 
 test "workspace mode metadata follows rename and unlink" {
