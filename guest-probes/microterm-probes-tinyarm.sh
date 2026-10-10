@@ -28,10 +28,10 @@ if [ ! -d "$PROBE_DIR" ]; then
   exit 1
 fi
 
-workspace_dir=${TMPDIR:-/tmp}/tinyarm-guest-probes.$$.workspace
+workspace_dir=${TMPDIR:-/tmp}/tinyarm-guest-probes.$$/workspace
 rm -rf "$workspace_dir"
 mkdir -p "$workspace_dir"
 cp -a "$PROBE_DIR"/. "$workspace_dir"/
-trap 'rm -rf "$workspace_dir"' EXIT HUP INT TERM
+trap 'rm -rf "$(dirname -- "$workspace_dir")"' EXIT HUP INT TERM
 
 TIMEOUT="$TIMEOUT" WORKSPACE_DIR="$workspace_dir" CHECK_MARKERS=0 "$TINYARM_DIR/acceptance/microterm-aarch64-tinyarm.sh" "$GUEST_CMD"

@@ -28,12 +28,22 @@ if [ ! -x "$TINYARM" ]; then
   exit 1
 fi
 
-for tool in timeout bwrap perl; do
+# Linux sandboxes the run with bwrap so the pack appears at /pack. Hosts
+# without bwrap (macOS) run tinyarm directly from a scratch run directory.
+if [ -z "${TINYARM_SANDBOX:-}" ]; then
+  if command -v bwrap >/dev/null 2>&1; then TINYARM_SANDBOX=bwrap; else TINYARM_SANDBOX=none; fi
+fi
+
+for tool in timeout perl; do
   if ! command -v "$tool" >/dev/null 2>&1; then
-    echo "error: $tool is required" >&2
+    echo "error: $tool is required (macOS: brew install coreutils)" >&2
     exit 1
   fi
 done
+if [ "$TINYARM_SANDBOX" = bwrap ] && ! command -v bwrap >/dev/null 2>&1; then
+  echo "error: bwrap is required" >&2
+  exit 1
+fi
 
 if [ ! -f "$PACK_DIR/config" ]; then
   echo "error: AArch64 TinyARM image pack is missing: $PACK_DIR/config" >&2
@@ -73,18 +83,43 @@ TINYARM_ARGS+=(-entrypoint /bin/sh -- -c "$GUEST_CMD")
 
 status_file=${TMPDIR:-/tmp}/tinyarm-aarch64.$$.status
 output_file=${TMPDIR:-/tmp}/tinyarm-aarch64.$$.output
+run_dir=
 rm -f "$status_file" "$output_file"
-trap 'rm -f "$status_file" "$output_file"' EXIT HUP INT TERM
+trap 'rm -f "$status_file" "$output_file"; [ -z "$run_dir" ] || rm -rf "$run_dir"' EXIT HUP INT TERM
+
+if [ "$TINYARM_SANDBOX" = none ]; then
+  # tinyarm serves ./pack and ./workspace over 9p from its cwd, and the pack
+  # config names /pack/... paths, so build a run dir that provides both.
+  run_dir=$(mktemp -d "${TMPDIR:-/tmp}/tinyarm-run.XXXXXX")
+  ln -s "$PACK_DIR" "$run_dir/pack"
+  sed "s#\"/pack/#\"$PACK_DIR/#g" "$PACK_DIR/config" > "$run_dir/tinyarm.config"
+  run_cwd=$run_dir
+  if [ -n "${WORKSPACE_DIR:-}" ]; then
+    if [ "$(basename -- "$WORKSPACE_DIR")" != workspace ]; then
+      echo "error: without bwrap, WORKSPACE_DIR must be a directory named 'workspace': $WORKSPACE_DIR" >&2
+      exit 1
+    fi
+    run_cwd=$(dirname -- "$WORKSPACE_DIR")
+    [ -e "$run_cwd/pack" ] || ln -s "$PACK_DIR" "$run_cwd/pack"
+  fi
+  TINYARM_ARGS=(-config "$run_dir/tinyarm.config" "${TINYARM_ARGS[@]}")
+fi
+
+run_tinyarm() {
+  if [ "$TINYARM_SANDBOX" = none ]; then
+    (cd "$run_cwd" && exec timeout "$TIMEOUT" "$TINYARM" "${TINYARM_ARGS[@]}")
+  else
+    timeout "$TIMEOUT" bwrap \
+      "${BWRAP_ARGS[@]}" \
+      --chdir /tinyarm \
+      "$TINYARM" \
+      "${TINYARM_ARGS[@]}"
+  fi
+}
 
 set +e
 {
-  timeout "$TIMEOUT" bwrap \
-    "${BWRAP_ARGS[@]}" \
-    --chdir /tinyarm \
-    "$TINYARM" \
-    "${TINYARM_ARGS[@]}" \
-    </dev/null \
-    2>&1
+  run_tinyarm </dev/null 2>&1
   printf '%s\n' "$?" > "$status_file"
 } | perl -Mbytes -ne 'BEGIN { $| = 1 } if (/\x1eMTMUX1\|D\|\d+\|([0-9a-fA-F]*)/) { $s = pack("H*", $1); } else { $s = $_; } $s =~ s/\r//g; print $s' | tee "$output_file"
 decode_status=$?
