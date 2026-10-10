@@ -328,6 +328,18 @@ const DecodedExecKind = enum(u8) {
     user_scalar,
 };
 
+/// How runDecodedBlockOnceHot executes a block, decided once when the block
+/// is filled instead of re-checked every time it runs.
+const DecodedBlockDispatch = enum(u8) {
+    empty,
+    kernel_preempt_helper,
+    kernel_preempt_wrapper_one_arg,
+    kernel_preempt_wrapper_two_arg,
+    trace,
+    user_scalar,
+    general,
+};
+
 const LogicalImm64Op = enum {
     @"and",
     orr,
@@ -343,6 +355,12 @@ const DecodedBlock = struct {
     len: u8 = 0,
     trace_kind: DecodedTraceKind = .none,
     exec_kind: DecodedExecKind = .general,
+    dispatch: DecodedBlockDispatch = .empty,
+    /// Successor hints: the blocks that followed this one last time, keyed by
+    /// guest pc. Always re-validated before use, so a stale link only costs a
+    /// regular lookup.
+    next_pc: [2]u64 = @splat(tlb_invalid_tag),
+    next: [2]*DecodedBlock = undefined,
     insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
 };
 
@@ -694,28 +712,34 @@ pub const Cpu = struct {
         if (cpu_profile_options.runtime_debug_trace_enabled and self.debug_user_trace_enabled) return 0;
 
         var total_steps: u32 = 0;
+        var prev: ?*DecodedBlock = null;
         while (total_steps < max_steps and !self.power_down and !self.wfi_wait) {
-            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps);
+            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev);
             if (block_steps == 0) break;
             total_steps += @intCast(block_steps);
         }
         return total_steps;
     }
 
-    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32) !u64 {
+    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*DecodedBlock) !u64 {
         @setEvalBranchQuota(10000);
         const start_pc = self.pc;
-        const block = self.decodedBlockFor(mem, start_pc) catch |err| {
-            return self.handleDecodedBlockFetchError(mem, start_pc, err);
+        const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
+            const found = self.decodedBlockFor(mem, start_pc) catch |err| {
+                prev.* = null;
+                return self.handleDecodedBlockFetchError(mem, start_pc, err);
+            };
+            linkDecodedBlock(prev.*, start_pc, found);
+            break :blk found;
         };
-        if (block.len == 0) return 0;
-        if (cpu_profile_options.kernel_helper_fastpath_enabled and
-            !cpu_profile_options.enabled and
-            !cpu_profile_options.runtime_debug_trace_enabled)
-        {
-            if (start_pc == hot_kernel_preempt_helper_pc and (!cpu_profile_options.runtime_profile_enabled or mem.profile == null)) {
+        prev.* = block;
+        const kernel_fast_ok = !cpu_profile_options.runtime_profile_enabled or mem.profile == null;
+        switch (block.dispatch) {
+            .empty => return 0,
+            .kernel_preempt_helper => if (kernel_fast_ok) {
                 if (self.runKernelPreemptHelperFast(mem, block, max_steps)) |fast_steps| return fast_steps;
-            } else if (start_pc == hot_kernel_preempt_wrapper_one_arg_pc and (!cpu_profile_options.runtime_profile_enabled or mem.profile == null)) {
+            },
+            .kernel_preempt_wrapper_one_arg => if (kernel_fast_ok) {
                 if (self.runKernelPreemptWrapperFast(
                     mem,
                     block,
@@ -724,7 +748,8 @@ pub const Cpu = struct {
                     hot_kernel_preempt_wrapper_one_arg_ret_pc,
                     hot_kernel_preempt_wrapper_one_arg_steps,
                 )) |fast_steps| return fast_steps;
-            } else if (start_pc == hot_kernel_preempt_wrapper_two_arg_pc and (!cpu_profile_options.runtime_profile_enabled or mem.profile == null)) {
+            },
+            .kernel_preempt_wrapper_two_arg => if (kernel_fast_ok) {
                 if (self.runKernelPreemptWrapperFast(
                     mem,
                     block,
@@ -733,18 +758,20 @@ pub const Cpu = struct {
                     hot_kernel_preempt_wrapper_two_arg_ret_pc,
                     hot_kernel_preempt_wrapper_two_arg_steps,
                 )) |fast_steps| return fast_steps;
-            }
-        }
-        self.recordDecodedBlockTrace(start_pc, block);
-        if (block.exec_kind == .user_scalar and block.trace_kind == .none) {
-            return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
-        }
-        if (cpu_profile_options.trace_fusion_enabled and block.trace_kind != .none) {
-            const trace_steps = try self.runDecodedTraceHot(mem, start_pc, block, max_steps);
-            if (trace_steps != 0) return trace_steps;
-        }
-        if (block.exec_kind == .user_scalar) {
-            return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
+            },
+            .user_scalar => {
+                self.recordDecodedBlockTrace(start_pc, block);
+                return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
+            },
+            .trace => {
+                self.recordDecodedBlockTrace(start_pc, block);
+                const trace_steps = try self.runDecodedTraceHot(mem, start_pc, block, max_steps);
+                if (trace_steps != 0) return trace_steps;
+                if (block.exec_kind == .user_scalar) {
+                    return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
+                }
+            },
+            .general => self.recordDecodedBlockTrace(start_pc, block),
         }
 
         const block_cache_epoch = block.cache_epoch;
@@ -2600,10 +2627,57 @@ pub const Cpu = struct {
         block.len = @intCast(len);
         block.trace_kind = if (cpu_profile_options.trace_fusion_enabled) classifyDecodedTrace(self.current_el, block) else .none;
         block.exec_kind = classifyDecodedExec(self.current_el, block);
+        block.dispatch = classifyDecodedDispatch(pc, block);
+        block.next_pc = @splat(tlb_invalid_tag);
         // Only keep blocks whose code page is tracked, so stores invalidate them.
         if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
             block.tag = tlb_invalid_tag;
         }
+    }
+
+    fn classifyDecodedDispatch(pc: u64, block: *const DecodedBlock) DecodedBlockDispatch {
+        if (block.len == 0) return .empty;
+        if (cpu_profile_options.kernel_helper_fastpath_enabled and
+            !cpu_profile_options.enabled and
+            !cpu_profile_options.runtime_debug_trace_enabled)
+        {
+            switch (pc) {
+                hot_kernel_preempt_helper_pc => return .kernel_preempt_helper,
+                hot_kernel_preempt_wrapper_one_arg_pc => return .kernel_preempt_wrapper_one_arg,
+                hot_kernel_preempt_wrapper_two_arg_pc => return .kernel_preempt_wrapper_two_arg,
+                else => {},
+            }
+        }
+        if (cpu_profile_options.trace_fusion_enabled and block.trace_kind != .none) return .trace;
+        return if (block.exec_kind == .user_scalar) .user_scalar else .general;
+    }
+
+    inline fn decodedBlockValid(self: *const Cpu, block: *const DecodedBlock, pc: u64) bool {
+        return block.tag == pc and
+            block.cache_epoch == self.cache_epoch and
+            block.decoded_epoch == self.decoded_epoch and
+            block.current_el == self.current_el;
+    }
+
+    /// Follows `prev`'s successor hints to the block for `pc`, if still valid.
+    inline fn chainedDecodedBlock(self: *const Cpu, prev: ?*DecodedBlock, pc: u64) ?*DecodedBlock {
+        const from = prev orelse return null;
+        inline for (0..2) |slot| {
+            if (from.next_pc[slot] == pc) {
+                const candidate = from.next[slot];
+                if (self.decodedBlockValid(candidate, pc)) return candidate;
+                return null;
+            }
+        }
+        return null;
+    }
+
+    inline fn linkDecodedBlock(prev: ?*DecodedBlock, pc: u64, next: *DecodedBlock) void {
+        const from = prev orelse return;
+        from.next_pc[1] = from.next_pc[0];
+        from.next[1] = from.next[0];
+        from.next_pc[0] = pc;
+        from.next[0] = next;
     }
 
     inline fn decodedBlockSetIndex(pc: u64) usize {
