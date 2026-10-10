@@ -1029,21 +1029,21 @@ fn openOptionsFromP9(flags: u32) std.Io.Dir.OpenFileOptions {
 }
 
 fn permissionsFromMode(mode: u32) std.Io.File.Permissions {
-    if (builtin.os.tag == .wasi) {
+    if (builtin.target.os.tag == .wasi) {
         return .default_file;
     }
     return std.Io.File.Permissions.fromMode(@intCast(mode & 0o777));
 }
 
 fn hostPermissionBits(permissions: std.Io.File.Permissions) u32 {
-    if (builtin.os.tag == .wasi) {
+    if (builtin.target.os.tag == .wasi) {
         return 0o777;
     }
     return @intCast(permissions.toMode() & 0o777);
 }
 
 fn hostPath(path: []const u8) []const u8 {
-    if (builtin.os.tag != .wasi) return path;
+    if (builtin.target.os.tag != .wasi) return path;
     if (path.len == 0) return path;
     if (path[0] != '/') return path;
     const relative = path[1..];

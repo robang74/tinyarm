@@ -206,7 +206,7 @@ pub const SocketBackend = struct {
     const max_tx_pending_size = 16 * 1024 * 1024;
 
     pub fn open(spec: SocketBackendSpec) !SocketBackend {
-        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+        if (builtin.target.os.tag != .wasi) return error.UnsupportedNetworkMode;
         return .{ .listen_fd = spec.listen_fd };
     }
 
@@ -262,7 +262,7 @@ pub const SocketBackend = struct {
 
     fn ensureAccepted(self: *SocketBackend) !bool {
         if (self.fd != null) return true;
-        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+        if (builtin.target.os.tag != .wasi) return error.UnsupportedNetworkMode;
 
         var accepted_fd: wasi.fd_t = -1;
         const errno = wasi.sock_accept(self.listen_fd, .{ .NONBLOCK = true }, &accepted_fd);
@@ -290,7 +290,7 @@ pub const SocketBackend = struct {
     fn readSome(self: *SocketBackend, dest: []u8) !usize {
         if (dest.len == 0) return 0;
         const fd = self.fd orelse return 0;
-        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+        if (builtin.target.os.tag != .wasi) return error.UnsupportedNetworkMode;
 
         var iovs = [_]wasi.iovec_t{.{ .base = dest.ptr, .len = dest.len }};
         var nread: usize = 0;
@@ -315,7 +315,7 @@ pub const SocketBackend = struct {
     fn writeSome(self: *SocketBackend, bytes: []const u8) !usize {
         if (bytes.len == 0) return 0;
         const fd = self.fd orelse return 0;
-        if (builtin.os.tag != .wasi) return error.UnsupportedNetworkMode;
+        if (builtin.target.os.tag != .wasi) return error.UnsupportedNetworkMode;
 
         const iovs = [_]wasi.ciovec_t{.{ .base = bytes.ptr, .len = bytes.len }};
         var nwritten: usize = 0;
@@ -339,7 +339,7 @@ pub const SocketBackend = struct {
 
     fn closeConnection(self: *SocketBackend) void {
         const fd = self.fd orelse return;
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             _ = wasi.fd_close(fd);
         }
         self.fd = null;
@@ -371,7 +371,7 @@ pub const WsProxyBackend = struct {
     const websocket_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
     pub fn connect(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, mac: [6]u8) !WsProxyBackend {
-        if (builtin.os.tag == .wasi) return error.UnsupportedNetworkMode;
+        if (builtin.target.os.tag == .wasi) return error.UnsupportedNetworkMode;
         const host = endpointHost(endpoint);
         var address = try parseSocketEndpoint(host);
         var backend = WsProxyBackend{ .stream = try std.Io.net.IpAddress.connect(&address, io, .{
@@ -577,7 +577,7 @@ pub const WsProxyBackend = struct {
     }
 
     fn flushPendingWrites(self: *WsProxyBackend) !void {
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
         while (self.connected and self.ws_tx_pending.items.len > 0) {
@@ -613,7 +613,7 @@ pub const WsProxyBackend = struct {
     }
 
     fn readable(self: WsProxyBackend) bool {
-        if (builtin.os.tag == .wasi) return false;
+        if (builtin.target.os.tag == .wasi) return false;
         var fds = [_]std.posix.pollfd{.{
             .fd = self.stream.socket.handle,
             .events = std.posix.POLL.IN,
@@ -624,7 +624,7 @@ pub const WsProxyBackend = struct {
     }
 
     fn waitReadable(self: WsProxyBackend, timeout_ms: i32) !bool {
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
         var fds = [_]std.posix.pollfd{.{
@@ -638,7 +638,7 @@ pub const WsProxyBackend = struct {
 
     fn readSome(self: *WsProxyBackend, dest: []u8) !usize {
         if (dest.len == 0) return 0;
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
         const rc = std.os.linux.recvfrom(
@@ -670,7 +670,7 @@ pub const WsProxyBackend = struct {
 
     fn readBlockingSome(self: *WsProxyBackend, dest: []u8) !usize {
         if (dest.len == 0) return 0;
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
         const rc = std.os.linux.recvfrom(
@@ -697,7 +697,7 @@ pub const WsProxyBackend = struct {
     }
 
     fn writeAll(self: *WsProxyBackend, bytes: []const u8) !void {
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
         var offset: usize = 0;
@@ -729,7 +729,7 @@ pub const WsProxyBackend = struct {
     }
 
     fn writeBlocking(self: *WsProxyBackend, bytes: []const u8) !void {
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
         var offset: usize = 0;

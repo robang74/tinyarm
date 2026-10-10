@@ -749,7 +749,7 @@ pub const Runtime = struct {
     fn readHostStdin(self: *Runtime, dest: []u8) !usize {
         if (!self.console.host_stdin or self.console.host_stdin_eof or dest.len == 0) return 0;
 
-        if (builtin.os.tag == .wasi) {
+        if (builtin.target.os.tag == .wasi) {
             if (!wasiStdinReady()) return 0;
             const count = std.Io.File.stdin().readStreaming(self.io, &.{dest}) catch |err| switch (err) {
                 error.EndOfStream => return 0,
@@ -915,7 +915,7 @@ pub const Runtime = struct {
 };
 
 fn hostPath(path: []const u8) []const u8 {
-    if (builtin.os.tag != .wasi) return path;
+    if (builtin.target.os.tag != .wasi) return path;
     if (path.len == 0) return path;
     if (path[0] != '/') return path;
     const relative = path[1..];

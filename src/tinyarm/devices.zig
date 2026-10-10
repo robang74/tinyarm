@@ -391,7 +391,7 @@ pub const Clint = struct {
 };
 
 fn hostMonotonicNanos() ?i128 {
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         var ts: std.os.linux.timespec = undefined;
         if (std.os.linux.clock_gettime(.MONOTONIC, &ts) != 0) return null;
         return @as(i128, @intCast(ts.sec)) * @as(i128, std.time.ns_per_s) + @as(i128, @intCast(ts.nsec));
@@ -401,7 +401,7 @@ fn hostMonotonicNanos() ?i128 {
 
 fn hostSleepNanos(ns: u64) void {
     if (ns == 0) return;
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         const sec = ns / std.time.ns_per_s;
         const nsec = ns % std.time.ns_per_s;
         var req: std.os.linux.timespec = .{

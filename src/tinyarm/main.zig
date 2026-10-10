@@ -17,7 +17,7 @@ const default_config_path = "/pack/config";
 var wasi_cwd_fd: std.Io.Dir.Handle = 3;
 
 pub fn std_options_cwd() std.Io.Dir {
-    if (builtin.os.tag == .wasi) return .{ .handle = wasi_cwd_fd };
+    if (builtin.target.os.tag == .wasi) return .{ .handle = wasi_cwd_fd };
     return .{ .handle = std.posix.AT.FDCWD };
 }
 
@@ -207,7 +207,7 @@ fn wizerInitialize() callconv(.c) void {
 }
 
 comptime {
-    if (builtin.os.tag == .wasi) {
+    if (builtin.target.os.tag == .wasi) {
         @export(&wizerInitialize, .{ .name = "wizer.initialize" });
     }
 }
@@ -532,7 +532,7 @@ fn readEntireFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![
 }
 
 fn containsUnemptyEnv(init: std.process.Init, comptime name: []const u8) !bool {
-    if (builtin.os.tag == .wasi and !builtin.link_libc) {
+    if (builtin.target.os.tag == .wasi and !builtin.link_libc) {
         return try init.minimal.environ.containsUnempty(init.gpa, name);
     }
     return init.minimal.environ.containsUnemptyConstant(name);
@@ -711,8 +711,8 @@ fn optionalEnvU64Lenient(init: std.process.Init, comptime name: []const u8) !?u6
 }
 
 fn optionalEnvAlloc(allocator: std.mem.Allocator, init: std.process.Init, comptime name: []const u8) !?[]u8 {
-    if (builtin.os.tag == .windows) return null;
-    if (builtin.os.tag == .wasi and !builtin.link_libc) {
+    if (builtin.target.os.tag == .windows) return null;
+    if (builtin.target.os.tag == .wasi and !builtin.link_libc) {
         const value = init.minimal.environ.getAlloc(allocator, name) catch |err| switch (err) {
             error.EnvironmentVariableMissing => return null,
             else => return err,
@@ -729,7 +729,7 @@ fn optionalEnvAlloc(allocator: std.mem.Allocator, init: std.process.Init, compti
 }
 
 fn hostPath(path: []const u8) []const u8 {
-    if (builtin.os.tag != .wasi) return path;
+    if (builtin.target.os.tag != .wasi) return path;
     if (path.len == 0) return path;
     if (path[0] != '/') return path;
     const relative = path[1..];
@@ -737,7 +737,7 @@ fn hostPath(path: []const u8) []const u8 {
 }
 
 fn configureWasiCwd(cli_net: ?[]const u8) void {
-    if (builtin.os.tag != .wasi) return;
+    if (builtin.target.os.tag != .wasi) return;
     wasi_cwd_fd = wasiCwdFdForNetworkMode(cli_net);
 }
 

@@ -116,7 +116,7 @@ const sys_cntv_cval_el0: u16 = 0xdf1a;
 
 fn hostSleepNanos(ns: u64) void {
     if (ns == 0) return;
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         const sec = ns / std.time.ns_per_s;
         const nsec = ns % std.time.ns_per_s;
         var req: std.os.linux.timespec = .{
@@ -124,7 +124,7 @@ fn hostSleepNanos(ns: u64) void {
             .nsec = @intCast(nsec),
         };
         _ = std.os.linux.nanosleep(&req, null);
-    } else if (builtin.os.tag == .wasi) {
+    } else if (builtin.target.os.tag == .wasi) {
         const wasi = std.os.wasi;
         var subscription: wasi.subscription_t = .{
             .userdata = 0,
