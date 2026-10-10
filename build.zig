@@ -156,6 +156,7 @@ pub fn build(b: *std.Build) void {
     const guest_benchmark_optimize = b.option(std.lang.Optimize, "guest-benchmark-optimize", "Optimize guest benchmark binaries") orelse .fast;
     const guest_benchmarks = .{
         .{ "tinyarm-net-bench", "guest-benchmarks/net_bench.zig" },
+        .{ "tinyarm-dispatch-bench", "guest-benchmarks/dispatch_bench.zig" },
     };
     const guest_benchmarks_step = b.step("guest-benchmarks", "Build aarch64 Linux guest benchmark binaries");
     inline for (guest_benchmarks) |benchmark| {
