@@ -751,6 +751,9 @@ pub const Cpu = struct {
         const block_decoded_epoch = block.decoded_epoch;
         const step_limit: u8 = if (max_steps < @as(u32, block.len)) @intCast(max_steps) else block.len;
         var steps: u8 = 0;
+        // Retired instructions are counted in a register and published once
+        // per block; a per-instruction increment through memory serializes.
+        defer self.insn_counter +%= steps;
         var pc = start_pc;
         while (steps < step_limit and !self.power_down) {
             const decoded = block.insns[steps];
@@ -762,7 +765,6 @@ pub const Cpu = struct {
             self.executeDecoded(mem, decoded, pc_before) catch |err| {
                 return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
             };
-            self.insn_counter +%= 1;
             steps += 1;
             if (steps == step_limit) return @as(u64, steps);
             if (self.cache_epoch != block_cache_epoch or self.decoded_epoch != block_decoded_epoch) return @as(u64, steps);
@@ -775,6 +777,7 @@ pub const Cpu = struct {
         const block_decoded_epoch = block.decoded_epoch;
         const step_limit: u8 = if (max_steps < @as(u32, block.len)) @intCast(max_steps) else block.len;
         var steps: u8 = 0;
+        defer self.insn_counter +%= steps;
         var pc = start_pc;
         while (steps < step_limit) {
             const decoded = block.insns[steps];
@@ -786,7 +789,6 @@ pub const Cpu = struct {
             const may_invalidate_decoded = self.executeDecodedUserScalar(mem, decoded, pc_before) catch |err| {
                 return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
             };
-            self.insn_counter +%= 1;
             steps += 1;
             if (steps == step_limit) return @as(u64, steps);
             if (may_invalidate_decoded and
