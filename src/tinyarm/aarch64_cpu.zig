@@ -363,6 +363,8 @@ const DecodedBlock = struct {
     next: [2]*DecodedBlock = undefined,
     /// AotProfile slot when profiling (-Daot-profile).
     profile_slot: u32 = 0,
+    /// Physical address the block was decoded from (see revalidateDecodedBlock).
+    paddr: u64 = 0,
     insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
     /// Threaded code for user-scalar blocks: one handler per instruction plus
     /// a block-end handler at index `len`. Unset for other dispatch kinds.
@@ -823,6 +825,8 @@ pub const Cpu = struct {
     aot_enabled: bool = true,
     /// Decoded blocks that got an AOT handler (diagnostics and tests).
     aot_blocks_installed: u64 = 0,
+    /// Decoded blocks reused after a translation change (diagnostics, tests).
+    decoded_revalidations: u64 = 0,
     /// Block execution counts for AOT selection (-Daot-profile builds only).
     aot_profile: ?*AotProfile = null,
     power_down: bool = false,
@@ -3032,9 +3036,9 @@ pub const Cpu = struct {
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
             if (entry.tag == pc and
-                entry.cache_epoch == self.cache_epoch and
                 entry.decoded_epoch == self.decoded_epoch and
-                entry.current_el == self.current_el)
+                entry.current_el == self.current_el and
+                (entry.cache_epoch == self.cache_epoch or self.revalidateDecodedBlock(mem, entry, pc)))
             {
                 if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
                 return entry;
@@ -3110,6 +3114,7 @@ pub const Cpu = struct {
         if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
             block.tag = tlb_invalid_tag;
         }
+        block.paddr = self.code_cache_paddr_base | (pc & min_page_mask);
     }
 
     fn classifyDecodedDispatch(pc: u64, block: *const DecodedBlock) DecodedBlockDispatch {
@@ -9619,11 +9624,26 @@ pub const Cpu = struct {
         self.bumpPageCacheEpoch();
     }
 
+    /// Invalidates cached translations. Decoded blocks survive: one decoded
+    /// under an older epoch is revalidated on its next lookup (same physical
+    /// code), so TLB flushes and context switches do not force re-decoding.
     inline fn bumpPageCacheEpoch(self: *Cpu) void {
         self.cache_epoch +%= 1;
         if (self.cache_epoch == 0) self.cache_epoch = 1;
         self.invalidateCodeCache();
-        self.bumpDecodedEpoch();
+    }
+
+    /// A block decoded under an older translation epoch is still correct if
+    /// its pc still translates (with execute permission at the current EL) to
+    /// the same physical code: changes to that code are tracked separately by
+    /// the code-page bitmap and decoded_epoch. Faults are left to the refill.
+    fn revalidateDecodedBlock(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, pc: u64) bool {
+        const word = self.fetchCodeWord(mem, pc) catch return false;
+        if (word != block.insns[0].insn) return false;
+        if ((self.code_cache_paddr_base | (pc & min_page_mask)) != block.paddr) return false;
+        block.cache_epoch = self.cache_epoch;
+        self.decoded_revalidations +%= 1;
+        return true;
     }
 
     fn invalidateCodeCache(self: *Cpu) void {
@@ -13807,6 +13827,50 @@ test "aarch64 stage1 ttbr0 block translation for fetch load and store" {
     cpu.sctlr_el1 = sctlr_m;
     try cpu.runFor(&fixture.mem, 1);
     try std.testing.expectEqual(@as(u64, 0xfeed_face_cafe_beef), cpu.regs[1]);
+}
+
+test "aarch64 decoded blocks survive TLB flushes but not remapping" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const l1 = boot.ram_base_addr + 0x1000;
+    const l2 = boot.ram_base_addr + 0x2000;
+    const l3 = boot.ram_base_addr + 0x3000;
+    const code_a: u64 = 0x5000;
+    const code_b: u64 = 0x6000;
+    try fixture.mem.writeInt(u64, l1, l2 | pte_valid | pte_table | pte_af);
+    try fixture.mem.writeInt(u64, l2, l3 | pte_valid | pte_table | pte_af);
+    try fixture.mem.writeInt(u64, l3, code_a | pte_valid | pte_table | pte_af);
+    // Same first instruction, different code after it.
+    try fixture.mem.writeInt(u32, code_a, 0xd503_201f); // nop
+    try fixture.mem.writeInt(u32, code_a + 4, 0xd280_0020); // movz x0, #1
+    try fixture.mem.writeInt(u32, code_a + 8, 0x1400_0000); // b .
+    try fixture.mem.writeInt(u32, code_b, 0xd503_201f); // nop
+    try fixture.mem.writeInt(u32, code_b + 4, 0xd280_0040); // movz x0, #2
+    try fixture.mem.writeInt(u32, code_b + 8, 0x1400_0000); // b .
+
+    var cpu = Cpu.init(0, 0);
+    defer cpu.deinit();
+    cpu.ttbr0_el1 = l1;
+    cpu.tcr_el1 = 25;
+    cpu.sctlr_el1 = sctlr_m;
+    try cpu.runFor(&fixture.mem, 3);
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[0]);
+
+    // A flush with the same mapping reuses the decoded block.
+    cpu.flushTlb();
+    cpu.pc = 0;
+    cpu.regs[0] = 0;
+    try cpu.runFor(&fixture.mem, 3);
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[0]);
+    try std.testing.expect(cpu.decoded_revalidations > 0);
+
+    // Remapping the page to other code must run the new code.
+    try fixture.mem.writeInt(u64, l3, code_b | pte_valid | pte_table | pte_af);
+    cpu.flushTlb();
+    cpu.pc = 0;
+    try cpu.runFor(&fixture.mem, 3);
+    try std.testing.expectEqual(@as(u64, 2), cpu.regs[0]);
 }
 
 test "aarch64 stage1 unaligned access crossing pages translates both pages" {
