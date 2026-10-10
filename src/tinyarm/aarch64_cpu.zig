@@ -2412,6 +2412,14 @@ pub const Cpu = struct {
             try self.execVectorFloatBinary(insn, .div);
             return;
         }
+        if ((insn & 0xbfa0_fc00) == 0x2ea0_d400) {
+            try self.execVectorFloatBinary(insn, .abd);
+            return;
+        }
+        if ((insn & 0xffa0_fc00) == 0x7ea0_d400) {
+            self.execScalarFloatBinary(insn, .abd);
+            return;
+        }
         if ((insn & 0xff80_f400) == 0x5f80_9000) {
             try self.execScalarFloatMultiplyByElement(insn);
             return;
@@ -7703,6 +7711,18 @@ pub const Cpu = struct {
         sub,
         mul,
         div,
+        /// FABD: |n - m| (FPAbs(FPSub), so a NaN result also loses its sign).
+        abd,
+
+        inline fn apply(op: VectorFloatBinaryOp, comptime T: type, lhs: T, rhs: T) T {
+            return switch (op) {
+                .add => lhs + rhs,
+                .sub => lhs - rhs,
+                .mul => lhs * rhs,
+                .div => lhs / rhs,
+                .abd => @abs(lhs - rhs),
+            };
+        }
     };
 
     const VectorFloatUnaryOp = enum {
@@ -7785,26 +7805,32 @@ pub const Cpu = struct {
             if (is_double) {
                 const lhs: f64 = @bitCast(vectorElement(self.vregs[rn], index, 64));
                 const rhs: f64 = @bitCast(vectorElement(self.vregs[rm], index, 64));
-                const value = switch (op) {
-                    .add => lhs + rhs,
-                    .sub => lhs - rhs,
-                    .mul => lhs * rhs,
-                    .div => lhs / rhs,
-                };
+                const value = op.apply(f64, lhs, rhs);
                 setVectorElement(&result, index, 64, @as(u64, @bitCast(value)));
             } else {
                 const lhs: f32 = @bitCast(@as(u32, @truncate(vectorElement(self.vregs[rn], index, 32))));
                 const rhs: f32 = @bitCast(@as(u32, @truncate(vectorElement(self.vregs[rm], index, 32))));
-                const value = switch (op) {
-                    .add => lhs + rhs,
-                    .sub => lhs - rhs,
-                    .mul => lhs * rhs,
-                    .div => lhs / rhs,
-                };
+                const value = op.apply(f32, lhs, rhs);
                 setVectorElement(&result, index, 32, @as(u32, @bitCast(value)));
             }
         }
         self.vregs[rd] = result;
+    }
+
+    /// Scalar AdvSIMD three-same float op (e.g. FABD Sd/Dd); upper bits of Vd are zeroed.
+    fn execScalarFloatBinary(self: *Cpu, insn: u32, op: VectorFloatBinaryOp) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        if (((insn >> 22) & 1) != 0) {
+            const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
+            const rhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
+            self.vregs[rd] = @as(u64, @bitCast(op.apply(f64, lhs, rhs)));
+        } else {
+            const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
+            const rhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
+            self.vregs[rd] = @as(u32, @bitCast(op.apply(f32, lhs, rhs)));
+        }
     }
 
     fn execScalarFloatMultiplyByElement(self: *Cpu, insn: u32) !void {
@@ -11299,6 +11325,48 @@ test "aarch64 vector floating arithmetic" {
     try std.testing.expectEqual(expected_sub_s, cpu.vregs[11]);
     try std.testing.expectEqual(expected_mul_s, cpu.vregs[12]);
     try std.testing.expectEqual(expected_s, cpu.vregs[6]);
+}
+
+test "aarch64 floating absolute difference" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.vregs[2] = (@as(u128, @as(u64, @bitCast(@as(f64, 1.0)))) << 64) |
+        @as(u64, @bitCast(@as(f64, 2.5)));
+    cpu.vregs[3] = (@as(u128, @as(u64, @bitCast(@as(f64, 3.0)))) << 64) |
+        @as(u64, @bitCast(@as(f64, 7.5)));
+    cpu.vregs[4] = vector4x32(
+        @as(u32, @bitCast(@as(f32, 8.0))),
+        @as(u32, @bitCast(@as(f32, -9.0))),
+        @as(u32, @bitCast(@as(f32, 2.5))),
+        @as(u32, @bitCast(@as(f32, -2.0))),
+    );
+    cpu.vregs[5] = vector4x32(
+        @as(u32, @bitCast(@as(f32, 2.0))),
+        @as(u32, @bitCast(@as(f32, 3.0))),
+        @as(u32, @bitCast(@as(f32, 7.5))),
+        @as(u32, @bitCast(@as(f32, -4.0))),
+    );
+    cpu.vregs[13] = ~@as(u128, 0);
+    cpu.vregs[14] = ~@as(u128, 0);
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x6ee3_d447); // fabd v7.2d, v2.2d, v3.2d
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x6ea5_d48a); // fabd v10.4s, v4.4s, v5.4s
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x7ee3_d44d); // fabd d13, d2, d3
+    writeInsn(fixture.ram, boot.ram_base_addr + 12, 0x7ea5_d48e); // fabd s14, s4, s5
+    try cpu.runFor(&fixture.mem, 4);
+
+    try std.testing.expectEqual((@as(u128, @as(u64, @bitCast(@as(f64, 2.0)))) << 64) |
+        @as(u64, @bitCast(@as(f64, 5.0))), cpu.vregs[7]);
+    try std.testing.expectEqual(vector4x32(
+        @as(u32, @bitCast(@as(f32, 6.0))),
+        @as(u32, @bitCast(@as(f32, 12.0))),
+        @as(u32, @bitCast(@as(f32, 5.0))),
+        @as(u32, @bitCast(@as(f32, 2.0))),
+    ), cpu.vregs[10]);
+    try std.testing.expectEqual(@as(u128, @as(u64, @bitCast(@as(f64, 5.0)))), cpu.vregs[13]);
+    try std.testing.expectEqual(@as(u128, @as(u32, @bitCast(@as(f32, 6.0)))), cpu.vregs[14]);
 }
 
 test "aarch64 vector floating multiply by element" {
