@@ -417,7 +417,7 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
                 cpu.threaded_error = err;
                 return .{ .index = index, .status = .fault };
             };
-            if (terminates) return .{ .index = index + 1, .status = .done };
+            if (terminates) return threadedNextBlock(cpu, mem, block, index + 1);
             if (may_invalidate and
                 (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
@@ -431,9 +431,24 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
 
 /// Block-end handler: the block ran off its end without a branch.
 fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
-    _ = mem;
     cpu.pc = block.tag +% @as(u64, index) * 4;
-    return .{ .index = index, .status = .done };
+    return threadedNextBlock(cpu, mem, block, index);
+}
+
+/// After `block` completed `completed` instructions and set cpu.pc, continue
+/// straight into the successor block's threaded code when its link is valid
+/// and it fits in the remaining budget; otherwise return to the run loop.
+inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, completed: u8) ThreadedExit {
+    const retired = cpu.threaded_retired + completed;
+    const pc = cpu.pc;
+    const slot: usize = if (block.next_pc[0] == pc) 0 else if (block.next_pc[1] == pc) 1 else return .{ .index = completed, .status = .done };
+    const next = block.next[slot];
+    if (next.dispatch != .user_scalar or retired + next.len > cpu.threaded_budget or !cpu.decodedBlockValid(next, pc)) {
+        return .{ .index = completed, .status = .done };
+    }
+    cpu.threaded_retired = retired;
+    cpu.threaded_block = next;
+    return @call(.always_tail, next.handlers[0], .{ cpu, mem, next, 0 });
 }
 
 /// Placeholder for kinds that never appear in user-scalar blocks.
@@ -471,6 +486,11 @@ pub const Cpu = struct {
     insn_counter: u64 = 0,
     /// Error raised inside threaded code, handed back with ThreadedExit.fault.
     threaded_error: anyerror = error.Unexpected,
+    /// Threaded run state: instructions retired by blocks that already
+    /// finished in this run, the block now executing, and the step budget.
+    threaded_retired: u32 = 0,
+    threaded_block: *DecodedBlock = undefined,
+    threaded_budget: u32 = 0,
     power_down: bool = false,
     wfi_wait: bool = false,
     debug_insn: u32 = 0,
@@ -841,7 +861,7 @@ pub const Cpu = struct {
             },
             .user_scalar => {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and max_steps >= block.len) return self.runThreadedBlock(mem, block);
+                if (threaded_dispatch and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
                 return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
             },
             .trace => {
@@ -880,16 +900,24 @@ pub const Cpu = struct {
         return @as(u64, steps);
     }
 
-    inline fn runThreadedBlock(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock) !u64 {
+    /// Runs `block` and any linked successors as threaded code, within
+    /// `max_steps`. Leaves `prev` at the last block executed for chaining.
+    inline fn runThreadedBlocks(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, max_steps: u32, prev: *?*DecodedBlock) !u64 {
+        self.threaded_retired = 0;
+        self.threaded_block = block;
+        self.threaded_budget = max_steps;
         const exit = block.handlers[0](self, mem, block, 0);
-        self.insn_counter +%= exit.index;
+        const last = self.threaded_block;
+        prev.* = last;
+        const retired = @as(u64, self.threaded_retired) + exit.index;
+        self.insn_counter +%= retired;
         switch (exit.status) {
-            .done => return exit.index,
+            .done => return retired,
             .fault => {
                 @branchHint(.unlikely);
-                const pc_before = block.tag +% @as(u64, exit.index) * 4;
+                const pc_before = last.tag +% @as(u64, exit.index) * 4;
                 self.pc = pc_before +% 4;
-                return self.handleDecodedBlockExecutionError(mem, block.insns[exit.index], pc_before, self.threaded_error, exit.index);
+                return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index], pc_before, self.threaded_error, retired);
             },
         }
     }
