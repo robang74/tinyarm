@@ -2566,7 +2566,7 @@ pub const Cpu = struct {
         block.tag = tlb_invalid_tag;
         block.len = 0;
 
-        const vtag = pc & ~min_page_mask;
+        const vtag = self.pageCacheTag(pc);
         const page_offset: usize = @intCast(pc & min_page_mask);
         const page_remaining = min_page_size - page_offset;
         const page_insns = page_remaining / @sizeOf(u32);
@@ -4695,7 +4695,7 @@ pub const Cpu = struct {
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
         const entry: PageCacheEntry = .{
-            .tag = base & ~min_page_mask,
+            .tag = self.pageCacheTag(base),
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
@@ -4917,10 +4917,17 @@ pub const Cpu = struct {
         return @as(u64, self.nzcv) | (self.daif & 0x3c0) | mode;
     }
 
+    /// Page caches, the code cache and decoded blocks are all keyed by
+    /// exception level, so switching EL keeps every cached translation.
     inline fn setCurrentEl(self: *Cpu, new_el: u2) void {
-        if (self.current_el == new_el) return;
         self.current_el = new_el;
-        self.bumpPageCacheEpoch();
+    }
+
+    /// Page-cache tag: the virtual page with the exception level in its low
+    /// bits. Permissions are checked when an entry is filled, so an entry
+    /// filled at EL1 must never satisfy an EL0 access (and vice versa).
+    inline fn pageCacheTag(self: *const Cpu, addr: u64) u64 {
+        return (addr & ~min_page_mask) | self.current_el;
     }
 
     fn fpSimdAccessTrapped(self: *const Cpu, insn: u32) bool {
@@ -8117,7 +8124,7 @@ pub const Cpu = struct {
 
     fn loadVector128(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u128 {
         if (!accessCrossesMinPage(addr, 16)) {
-            const vtag = addr & ~min_page_mask;
+            const vtag = self.pageCacheTag(addr);
             if (self.readFastCacheEntry(vtag)) |entry| {
                 const paddr = entry.paddr_base + (addr & min_page_mask);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8148,7 +8155,7 @@ pub const Cpu = struct {
             };
             if (mem.physicalPagePtr(paddr)) |page_ptr| {
                 const new_entry: PageCacheEntry = .{
-                    .tag = addr & ~min_page_mask,
+                    .tag = self.pageCacheTag(addr),
                     .paddr_base = paddr & ~min_page_mask,
                     .page_ptr = page_ptr,
                     .epoch = self.cache_epoch,
@@ -8172,7 +8179,7 @@ pub const Cpu = struct {
     fn loadVectorPair128(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !?[2]u128 {
         if (accessCrossesMinPage(addr, 32)) return null;
 
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         if (self.readFastCacheEntry(vtag)) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8213,7 +8220,7 @@ pub const Cpu = struct {
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return null;
         const new_entry: PageCacheEntry = .{
-            .tag = addr & ~min_page_mask,
+            .tag = self.pageCacheTag(addr),
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
@@ -8236,7 +8243,7 @@ pub const Cpu = struct {
 
     fn storeVector128(self: *Cpu, mem: *memory.MachineMemory, addr: u64, value: u128) !void {
         if (!accessCrossesMinPage(addr, 16)) {
-            const vtag = addr & ~min_page_mask;
+            const vtag = self.pageCacheTag(addr);
             if (self.writeFastCacheEntry(vtag)) |entry| {
                 const paddr = entry.paddr_base + (addr & min_page_mask);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8275,7 +8282,7 @@ pub const Cpu = struct {
             };
             if (mem.physicalPagePtr(paddr)) |page_ptr| {
                 const new_entry: PageCacheEntry = .{
-                    .tag = addr & ~min_page_mask,
+                    .tag = self.pageCacheTag(addr),
                     .paddr_base = paddr & ~min_page_mask,
                     .page_ptr = page_ptr,
                     .epoch = self.cache_epoch,
@@ -8302,7 +8309,7 @@ pub const Cpu = struct {
     fn storeVectorPair128(self: *Cpu, mem: *memory.MachineMemory, addr: u64, first: u128, second: u128) !bool {
         if (accessCrossesMinPage(addr, 32)) return false;
 
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         if (self.writeFastCacheEntry(vtag)) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8345,7 +8352,7 @@ pub const Cpu = struct {
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
         const new_entry: PageCacheEntry = .{
-            .tag = addr & ~min_page_mask,
+            .tag = self.pageCacheTag(addr),
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
@@ -8522,7 +8529,7 @@ pub const Cpu = struct {
     }
 
     inline fn fetchCodeWord(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u32 {
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         const page_offset = addr & min_page_mask;
         if (self.code_cache_vtag == vtag) {
             @branchHint(.likely);
@@ -8597,7 +8604,7 @@ pub const Cpu = struct {
         if (access == .read) {
             if (mem.physicalPagePtr(paddr)) |page_ptr| {
                 const entry: PageCacheEntry = .{
-                    .tag = addr & ~min_page_mask,
+                    .tag = self.pageCacheTag(addr),
                     .paddr_base = paddr & ~min_page_mask,
                     .page_ptr = page_ptr,
                     .epoch = self.cache_epoch,
@@ -8655,7 +8662,7 @@ pub const Cpu = struct {
         };
         if (mem.physicalPagePtr(paddr)) |page_ptr| {
             const entry: PageCacheEntry = .{
-                .tag = addr & ~min_page_mask,
+                .tag = self.pageCacheTag(addr),
                 .paddr_base = paddr & ~min_page_mask,
                 .page_ptr = page_ptr,
                 .epoch = self.cache_epoch,
@@ -8709,7 +8716,7 @@ pub const Cpu = struct {
         const stride = @sizeOf(T);
         if (accessCrossesMinPage(addr, stride * 2)) return null;
 
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         if (self.readFastCacheEntry(vtag)) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8746,7 +8753,7 @@ pub const Cpu = struct {
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return null;
         const new_entry: PageCacheEntry = .{
-            .tag = addr & ~min_page_mask,
+            .tag = self.pageCacheTag(addr),
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
@@ -8769,7 +8776,7 @@ pub const Cpu = struct {
         const stride = @sizeOf(T);
         if (accessCrossesMinPage(addr, stride * 2)) return false;
 
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         if (self.writeFastCacheEntry(vtag)) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8810,7 +8817,7 @@ pub const Cpu = struct {
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
         const new_entry: PageCacheEntry = .{
-            .tag = addr & ~min_page_mask,
+            .tag = self.pageCacheTag(addr),
             .paddr_base = paddr & ~min_page_mask,
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
@@ -8832,7 +8839,7 @@ pub const Cpu = struct {
     }
 
     inline fn readCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) ?u64 {
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         if (self.readFastCacheEntry(vtag)) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -8858,7 +8865,7 @@ pub const Cpu = struct {
     }
 
     inline fn writeCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: T) bool {
-        const vtag = addr & ~min_page_mask;
+        const vtag = self.pageCacheTag(addr);
         if (self.writeFastCacheEntry(vtag)) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -13090,6 +13097,32 @@ test "aarch64 el0 write to readonly user page faults" {
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(@as(u64, 0x300), cpu.far_el1);
     try std.testing.expectEqual(@as(u64, esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
+}
+
+test "aarch64 page caches do not leak EL1 permissions to EL0" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const table = boot.ram_base_addr + 0x1000;
+    // Kernel-only mapping: no AP[1] (unprivileged) bit.
+    try fixture.mem.writeInt(u64, table, boot.ram_base_addr | pte_valid | pte_af);
+    try fixture.mem.writeInt(u64, boot.ram_base_addr + 0x300, 0x1234_5678);
+
+    var cpu = Cpu.init(0x200, 0);
+    defer cpu.deinit();
+    cpu.ttbr0_el1 = table;
+    cpu.tcr_el1 = 0;
+    cpu.sctlr_el1 = sctlr_m;
+
+    // EL1 fills the read and write caches for the page...
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), try cpu.load(&fixture.mem, u64, 0x300, .read));
+    try cpu.store(&fixture.mem, u64, 0x308, 1);
+    // ...and EL0 must still fault on it, without any cache flush in between.
+    cpu.setCurrentEl(0);
+    try std.testing.expectError(error.PermissionFault, cpu.load(&fixture.mem, u64, 0x300, .read));
+    try std.testing.expectError(error.PermissionFault, cpu.store(&fixture.mem, u64, 0x308, 2));
+    cpu.setCurrentEl(1);
+    try std.testing.expectEqual(@as(u64, 1), try cpu.load(&fixture.mem, u64, 0x308, .read));
 }
 
 test "aarch64 stage1 ttbr0 block translation for fetch load and store" {
