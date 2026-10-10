@@ -429,6 +429,37 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
     }.run;
 }
 
+/// Handlers for general blocks (kernel code, or user blocks with system,
+/// FP/SIMD or generic instructions). They keep the interpreter loop's rules:
+/// pc written before every instruction, and an exit after any instruction
+/// that powers down or changes the cache epochs.
+const threaded_general_handler_table = blk: {
+    @setEvalBranchQuota(100_000);
+    const kinds = std.enums.values(DecodedKind);
+    var table: [kinds.len]ThreadedHandler = undefined;
+    for (kinds) |kind| table[@backingInt(kind)] = threadedGeneralHandlerFor(kind);
+    break :blk table;
+};
+
+fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+            const decoded = block.insns[index];
+            const pc_before = block.tag +% @as(u64, index) * 4;
+            cpu.pc = pc_before +% 4;
+            cpu.executeDecoded(mem, kind, decoded, pc_before) catch |err| {
+                cpu.threaded_error = err;
+                return .{ .index = index, .status = .fault };
+            };
+            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, block, index + 1);
+            if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
+                return .{ .index = index + 1, .status = .done };
+            }
+            return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1 });
+        }
+    }.run;
+}
+
 /// Block-end handler: the block ran off its end without a branch.
 fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
@@ -443,7 +474,11 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, block: *const
     const pc = cpu.pc;
     const slot: usize = if (block.next_pc[0] == pc) 0 else if (block.next_pc[1] == pc) 1 else return .{ .index = completed, .status = .done };
     const next = block.next[slot];
-    if (next.dispatch != .user_scalar or retired + next.len > cpu.threaded_budget or !cpu.decodedBlockValid(next, pc)) {
+    if ((next.dispatch != .user_scalar and next.dispatch != .general) or
+        retired + next.len > cpu.threaded_budget or
+        cpu.power_down or cpu.wfi_wait or
+        !cpu.decodedBlockValid(next, pc))
+    {
         return .{ .index = completed, .status = .done };
     }
     cpu.threaded_retired = retired;
@@ -872,7 +907,10 @@ pub const Cpu = struct {
                     return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
                 }
             },
-            .general => self.recordDecodedBlockTrace(start_pc, block),
+            .general => {
+                self.recordDecodedBlockTrace(start_pc, block);
+                if (threaded_dispatch and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
+            },
         }
 
         const block_cache_epoch = block.cache_epoch;
@@ -890,7 +928,7 @@ pub const Cpu = struct {
             pc +%= 4;
             self.pc = pc;
             self.recordDecodedProfile(pc_before, decoded);
-            self.executeDecoded(mem, decoded, pc_before) catch |err| {
+            self.executeDecoded(mem, decoded.kind(), decoded, pc_before) catch |err| {
                 return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
             };
             steps += 1;
@@ -2752,9 +2790,10 @@ pub const Cpu = struct {
         block.exec_kind = classifyDecodedExec(self.current_el, block);
         block.dispatch = classifyDecodedDispatch(pc, block);
         block.next_pc = @splat(tlb_invalid_tag);
-        if (threaded_dispatch and block.dispatch == .user_scalar) {
+        if (threaded_dispatch and (block.dispatch == .user_scalar or block.dispatch == .general)) {
+            const table = if (block.dispatch == .user_scalar) &threaded_handler_table else &threaded_general_handler_table;
             for (block.insns[0..block.len], block.handlers[0..block.len]) |decoded, *handler| {
-                handler.* = threaded_handler_table[@backingInt(decoded.kind())];
+                handler.* = table[@backingInt(decoded.kind())];
             }
             block.handlers[block.len] = &threadedBlockEnd;
         }
@@ -3697,10 +3736,11 @@ pub const Cpu = struct {
         };
     }
 
-    inline fn executeDecoded(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
+    /// Executes one decoded instruction of any kind. `kind` is
+    /// `decoded.kind()`; threaded handlers pass it as a compile-time constant.
+    inline fn executeDecoded(self: *Cpu, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !void {
         @setEvalBranchQuota(30000);
         const insn = decoded.insn;
-        const kind = decoded.kind();
         if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         switch (kind) {
             .generic => try self.execute(mem, insn, pc_before),
