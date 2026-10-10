@@ -194,12 +194,12 @@ const SnapshotState = struct {
 
 const runtime_hook_interval = 10_000;
 
-pub fn main(init: std.process.Init) !void {
+pub fn main(init: std.process.Init) !u8 {
     if (snapshot_state) |state| {
         try state.resumeFromSnapshot(init);
-        return;
+        return 0;
     }
-    try runCold(init);
+    return run(init);
 }
 
 fn wizerInitialize() callconv(.c) void {
@@ -222,7 +222,12 @@ fn snapshotInitialize() !void {
     snapshot_state = state;
 }
 
-fn runCold(init: std.process.Init) !void {
+/// Exit status when the VM stops before the guest powers down.
+pub const exit_vm_stopped: u8 = 78;
+
+/// Runs one VM to completion with CLI semantics and returns the process exit
+/// status. Embedders (see lib.zig) call this instead of `main`.
+pub fn run(init: std.process.Init) !u8 {
     const io = init.io;
     const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TINYARM_PROFILE");
     const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TINYARM_INSN_PROFILE");
@@ -240,7 +245,7 @@ fn runCold(init: std.process.Init) !void {
     const options = parseArgs(allocator, args) catch |err| {
         if (err == error.HelpRequested) {
             try usage(io, .stdout);
-            return;
+            return 0;
         }
         try usage(io, .stderr);
         return err;
@@ -279,7 +284,7 @@ fn runCold(init: std.process.Init) !void {
 
     if (options.inspect) {
         try printInspection(io, loaded, runtime_devices, options, info_text);
-        return;
+        return 0;
     }
 
     const boot_cmdline = try loaded.config.getBootCmdline(allocator);
@@ -366,7 +371,7 @@ fn runCold(init: std.process.Init) !void {
         }
         if (insn_profile_enabled) try printInsnProfileReports(allocator, io, init, &stderr.interface, insn_profile);
         try stderr.end();
-        return;
+        return 0;
     }
 
     if (bios_result) |_| {
@@ -443,7 +448,7 @@ fn runCold(init: std.process.Init) !void {
         if (insn_profile_enabled) try printInsnProfileReports(allocator, io, init, &stderr.interface, insn_profile);
     }
     try stderr.end();
-    std.process.exit(78);
+    return exit_vm_stopped;
 }
 
 const LoadedVm = struct {

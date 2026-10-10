@@ -59,6 +59,28 @@ pub fn build(b: *std.Build) void {
         }
     }
 
+    // Static library with a C ABI (include/tinyarm.h) for embedding, e.g.
+    // `zig build lib -Dtarget=aarch64-ios`. Same code path as the CLI.
+    const lib_module = b.createModule(.{
+        .root_source_file = b.path("src/tinyarm/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+            .{ .name = "embedded_pack", .module = embedded_pack_module },
+        },
+    });
+    const tinyarm_lib = b.addLibrary(.{
+        .name = "tinyarm",
+        .linkage = .static,
+        .root_module = lib_module,
+    });
+    tinyarm_lib.bundle_compiler_rt = true;
+    const lib_step = b.step("lib", "Build the embeddable tinyarm static library and C header");
+    lib_step.dependOn(&b.addInstallArtifact(tinyarm_lib, .{}).step);
+    lib_step.dependOn(&b.addInstallHeaderFile(b.path("include/tinyarm.h"), "tinyarm.h").step);
+
     const wasi_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .cpu_model = .baseline,

@@ -16,6 +16,14 @@ This writes:
 - `zig-out/bin/splitimg-zig`
 - `zig-out/bin/build_filelist-zig`
 
+## Embedding
+
+`zig build lib` produces `zig-out/lib/libtinyarm.a` and
+`zig-out/include/tinyarm.h`. The library exposes the CLI as one C function,
+`tinyarm_main(argc, argv, envp)`, which runs a VM to completion and returns
+the exit status instead of exiting the host process. Cross-compile it with
+`-Dtarget`, e.g. `-Dtarget=aarch64-ios`.
+
 ## Image Packs
 
 Build the AArch64 microterm image pack:

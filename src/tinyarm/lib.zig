@@ -1,0 +1,57 @@
+//! C ABI entry point for embedding tinyarm in a host application.
+//!
+//! The library runs the exact CLI code path: `tinyarm_main` takes the same
+//! arguments and environment variables as the `tinyarm` executable and
+//! returns its exit status instead of exiting the host process. Guest console
+//! output goes to the host process's stdout/stderr.
+const std = @import("std");
+const cli = @import("main.zig");
+
+/// std resolves relative paths through this root hook (see main.zig).
+pub const std_options_cwd = cli.std_options_cwd;
+
+/// int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
+///
+/// `argv[0]` is the program name. `envp` is a NULL-terminated array of
+/// "NAME=value" strings, or NULL for an empty environment. Blocks until the
+/// guest powers down. Not reentrant: run at most one VM per process.
+export fn tinyarm_main(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) c_int {
+    const status = runFromC(argc, argv, envp) catch |err| {
+        std.log.err("tinyarm: {t}", .{err});
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
+        return 1;
+    };
+    return status;
+}
+
+fn runFromC(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) !u8 {
+    const gpa = std.heap.c_allocator;
+    const args: std.process.Args.Vector = argv[0..@intCast(argc)];
+    const environ_block: std.process.Environ.Block = .{
+        .slice = if (envp) |e| std.mem.sliceTo(e, null) else &.{},
+    };
+
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+
+    var threaded: std.Io.Threaded = .init(gpa, .{
+        .argv0 = .init(.{ .vector = args }),
+        .environ = .{ .block = environ_block },
+    });
+    defer threaded.deinit();
+
+    var environ_map = try std.process.Environ.createMap(.{ .block = environ_block }, gpa);
+    defer environ_map.deinit();
+
+    return cli.run(.{
+        .minimal = .{
+            .args = .{ .vector = args },
+            .environ = .{ .block = environ_block },
+        },
+        .arena = &arena,
+        .gpa = gpa,
+        .io = threaded.io(),
+        .environ_map = &environ_map,
+        .preopens = try std.process.Preopens.init(arena.allocator()),
+    });
+}
