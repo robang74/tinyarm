@@ -25,7 +25,13 @@ pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
             std.mem.eql(u8, options.args[0], "-c");
         if (shell_script) {
             try writeEscapedLine(allocator, &out, "a: ", options.args[0], .escape_newline);
-            try writeEscapedLine(allocator, &out, "s: ", options.args[1], .shell_single_line);
+            // Multi-line scripts travel hex-encoded so for/if/do blocks keep
+            // their newlines; one-liners stay readable in the info dump.
+            if (std.mem.indexOfScalar(u8, options.args[1], '\n') != null) {
+                try writeHexLine(allocator, &out, "x: ", options.args[1]);
+            } else {
+                try writeEscapedLine(allocator, &out, "s: ", options.args[1], .none);
+            }
         } else {
             for (options.args) |arg| {
                 try writeEscapedLine(allocator, &out, "a: ", arg, .escape_newline);
@@ -62,7 +68,6 @@ const EscapeMode = enum {
     none,
     escape_newline,
     escape_backslash_newline,
-    shell_single_line,
 };
 
 fn writeEscapedLine(
@@ -84,11 +89,6 @@ fn writeEscapedLine(
                 '\\' => try out.appendSlice(allocator, "\\\\"),
                 '\n' => try out.appendSlice(allocator, "\\n"),
                 else => try out.append(allocator, c),
-            },
-            .shell_single_line => if (c == '\n') {
-                try out.appendSlice(allocator, "; ");
-            } else {
-                try out.append(allocator, c);
             },
             .none => try out.append(allocator, c),
         }
@@ -134,7 +134,7 @@ test "runtime info matches patched TinyARM conventions" {
     , info);
 }
 
-test "runtime info writes multiline shell script as escaped line" {
+test "runtime info writes multiline shell script hex-encoded" {
     const allocator = std.testing.allocator;
     const args = [_][]const u8{ "-c", "set -eu\nprintf \"%s\\n\" ok\n" };
     const info = try buildInfo(allocator, .{
@@ -147,7 +147,7 @@ test "runtime info writes multiline shell script as escaped line" {
     try std.testing.expectEqualStrings(
         \\e: /bin/sh
         \\a: -c
-        \\s: set -eu; printf "%s\n" ok; 
+        \\x: 736574202d65750a7072696e7466202225735c6e22206f6b0a
         \\t: 123
         \\
     , info);
