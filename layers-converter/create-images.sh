@@ -24,9 +24,20 @@ mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
 if [ -z "${DOCKER_CONFIG:-}" ]; then
+    # The isolated config drops the active context, so pin its endpoint first.
+    if [ -z "${DOCKER_HOST:-}" ]; then
+        DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)"
+        [ -n "${DOCKER_HOST}" ] && export DOCKER_HOST || unset DOCKER_HOST
+    fi
     DOCKER_CONFIG="$(mktemp -d)"
     export DOCKER_CONFIG
+    trap 'rm -rf "${DOCKER_CONFIG}"' EXIT
     printf '%s\n' '{ "auths": {} }' > "${DOCKER_CONFIG}/config.json"
+    # Keep user-installed CLI plugins (buildx) visible to the isolated config;
+    # Docker Desktop and OrbStack install buildx only under ~/.docker.
+    if [ -d "${HOME}/.docker/cli-plugins" ]; then
+        ln -s "${HOME}/.docker/cli-plugins" "${DOCKER_CONFIG}/cli-plugins"
+    fi
 fi
 export DOCKER_AUTH_CONFIG='{}'
 
