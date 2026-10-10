@@ -1,5 +1,36 @@
 const std = @import("std");
 const builtin = @import("builtin");
+
+/// Non-blocking socket I/O for the native wsproxy backend. Linux issues raw
+/// syscalls (the build does not link libc); Apple platforms must go through
+/// libSystem and suppress SIGPIPE per socket via SO_NOSIGPIPE.
+const sock = struct {
+    const is_linux = builtin.target.os.tag == .linux;
+    const sys = if (is_linux) std.os.linux else std.c;
+    const dontwait: u32 = sys.MSG.DONTWAIT;
+    const nosignal: u32 = if (is_linux) sys.MSG.NOSIGNAL else 0;
+
+    const Result = struct { n: usize, errno: std.posix.E };
+
+    fn result(rc: anytype) Result {
+        const errno = std.posix.errno(rc);
+        return .{ .n = if (errno == .SUCCESS) @intCast(rc) else 0, .errno = errno };
+    }
+
+    fn send(fd: std.posix.socket_t, bytes: []const u8, flags: u32) Result {
+        return result(sys.sendto(fd, bytes.ptr, bytes.len, flags | nosignal, null, 0));
+    }
+
+    fn recv(fd: std.posix.socket_t, dest: []u8, flags: u32) Result {
+        return result(sys.recvfrom(fd, dest.ptr, dest.len, flags, null, null));
+    }
+
+    fn disableSigpipe(fd: std.posix.socket_t) void {
+        if (comptime !builtin.target.os.tag.isDarwin()) return;
+        const one: c_int = 1;
+        _ = std.c.setsockopt(fd, std.c.SOL.SOCKET, std.c.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    }
+};
 const config = @import("config.zig");
 const simd = @import("simd.zig");
 const wasi = std.os.wasi;
@@ -378,6 +409,7 @@ pub const WsProxyBackend = struct {
             .mode = .stream,
         }) };
         errdefer backend.stream.close(io);
+        sock.disableSigpipe(backend.stream.socket.handle);
 
         var mac_buf: [17]u8 = undefined;
         const mac_text = try formatMac(&mac_buf, mac);
@@ -582,17 +614,10 @@ pub const WsProxyBackend = struct {
         }
         while (self.connected and self.ws_tx_pending.items.len > 0) {
             const pending = self.ws_tx_pending.items;
-            const rc = std.os.linux.sendto(
-                self.stream.socket.handle,
-                pending.ptr,
-                pending.len,
-                std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL,
-                null,
-                0,
-            );
-            switch (std.posix.errno(rc)) {
+            const rc = sock.send(self.stream.socket.handle, pending, sock.dontwait);
+            switch (rc.errno) {
                 .SUCCESS => {
-                    const n: usize = @intCast(rc);
+                    const n = rc.n;
                     if (n == 0) return error.WouldBlock;
                     self.discardTx(n);
                 },
@@ -641,17 +666,10 @@ pub const WsProxyBackend = struct {
         if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
-        const rc = std.os.linux.recvfrom(
-            self.stream.socket.handle,
-            dest.ptr,
-            dest.len,
-            std.os.linux.MSG.DONTWAIT,
-            null,
-            null,
-        );
-        switch (std.posix.errno(rc)) {
+        const rc = sock.recv(self.stream.socket.handle, dest, sock.dontwait);
+        switch (rc.errno) {
             .SUCCESS => {
-                const n: usize = @intCast(rc);
+                const n = rc.n;
                 if (n == 0) {
                     self.connected = false;
                     return 0;
@@ -673,17 +691,10 @@ pub const WsProxyBackend = struct {
         if (builtin.target.os.tag == .wasi) {
             return error.UnsupportedNetworkMode;
         }
-        const rc = std.os.linux.recvfrom(
-            self.stream.socket.handle,
-            dest.ptr,
-            dest.len,
-            0,
-            null,
-            null,
-        );
-        switch (std.posix.errno(rc)) {
+        const rc = sock.recv(self.stream.socket.handle, dest, 0);
+        switch (rc.errno) {
             .SUCCESS => {
-                const n: usize = @intCast(rc);
+                const n = rc.n;
                 if (n == 0) self.connected = false;
                 return n;
             },
@@ -703,17 +714,10 @@ pub const WsProxyBackend = struct {
         var offset: usize = 0;
         while (offset < bytes.len) {
             const chunk = bytes[offset..];
-            const rc = std.os.linux.sendto(
-                self.stream.socket.handle,
-                chunk.ptr,
-                chunk.len,
-                std.os.linux.MSG.DONTWAIT | std.os.linux.MSG.NOSIGNAL,
-                null,
-                0,
-            );
-            switch (std.posix.errno(rc)) {
+            const rc = sock.send(self.stream.socket.handle, chunk, sock.dontwait);
+            switch (rc.errno) {
                 .SUCCESS => {
-                    const n: usize = @intCast(rc);
+                    const n = rc.n;
                     if (n == 0) return error.WouldBlock;
                     offset += n;
                 },
@@ -735,17 +739,10 @@ pub const WsProxyBackend = struct {
         var offset: usize = 0;
         while (offset < bytes.len) {
             const chunk = bytes[offset..];
-            const rc = std.os.linux.sendto(
-                self.stream.socket.handle,
-                chunk.ptr,
-                chunk.len,
-                std.os.linux.MSG.NOSIGNAL,
-                null,
-                0,
-            );
-            switch (std.posix.errno(rc)) {
+            const rc = sock.send(self.stream.socket.handle, chunk, 0);
+            switch (rc.errno) {
                 .SUCCESS => {
-                    const n: usize = @intCast(rc);
+                    const n = rc.n;
                     if (n == 0) return error.WouldBlock;
                     offset += n;
                 },
