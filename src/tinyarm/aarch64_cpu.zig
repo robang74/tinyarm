@@ -1900,7 +1900,7 @@ pub const Cpu = struct {
             try self.execVectorLd4r(mem, insn, false);
             return;
         }
-        if ((insn & 0xbfff_f000) == 0x0d40_c000) {
+        if (isVectorLd1r(insn)) {
             try self.execVectorLd1r(mem, insn);
             return;
         }
@@ -3237,7 +3237,7 @@ pub const Cpu = struct {
         if ((insn & 0xffff_f000) == 0x4c40_7000) return .vector_ld1_1;
         if ((insn & 0xffff_f000) == 0x4c40_a000) return .vector_ld1_2;
         if ((insn & 0xffff_fc00) == 0x4d60_e800) return .vector_ld4r;
-        if ((insn & 0xbfff_f000) == 0x0d40_c000) return .vector_ld1r;
+        if (isVectorLd1r(insn)) return .vector_ld1r;
         if ((insn & 0xffff_fc00) == 0x4dff_e800) return .vector_ld4r_post;
         if ((insn & 0xffff_f000) == 0x4cdf_7000) return .vector_ld1_1_post;
         if ((insn & 0xffff_f000) == 0x4cdf_a000) return .vector_ld1_2_post;
@@ -4460,7 +4460,7 @@ pub const Cpu = struct {
             try self.execVectorLd4r(mem, insn, false);
             return true;
         }
-        if ((insn & 0xbfff_f000) == 0x0d40_c000) {
+        if (isVectorLd1r(insn)) {
             try self.execVectorLd1r(mem, insn);
             return true;
         }
@@ -6226,9 +6226,16 @@ pub const Cpu = struct {
         if (post_index) self.writeRegOrSp(rn, 64, addr +% (4 * elem_bytes));
     }
 
+    /// LD1R {Vt.<T>}, [Xn] plus both post-index forms ([Xn], #imm and [Xn], Xm).
+    inline fn isVectorLd1r(insn: u32) bool {
+        return (insn & 0xbfff_f000) == 0x0d40_c000 or (insn & 0xbfe0_f000) == 0x0dc0_c000;
+    }
+
     fn execVectorLd1r(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const rt: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const post_index = ((insn >> 23) & 1) != 0;
         const size: u3 = @intCast((insn >> 10) & 0x3);
         const q = ((insn >> 30) & 1) != 0;
         const elem_bits: u7 = @as(u7, 8) << size;
@@ -6242,6 +6249,10 @@ pub const Cpu = struct {
         };
         self.vregs[rt] = replicateElement(elem, elem_bits);
         if (!q) self.vregs[rt] &= @as(u128, std.math.maxInt(u64));
+        if (post_index) {
+            const advance: u64 = if (rm == 31) @as(u64, 1) << size else self.readReg(rm, 64);
+            self.writeRegOrSp(rn, 64, addr +% advance);
+        }
     }
 
     fn execVectorSingleStructure(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
@@ -11066,6 +11077,33 @@ test "aarch64 vector ld1r replicated byte" {
     try cpu.runFor(&fixture.mem, 1);
 
     try std.testing.expectEqual(@as(u128, 0xa5a5_a5a5_a5a5_a5a5_a5a5_a5a5_a5a5_a5a5), cpu.vregs[31]);
+}
+
+test "aarch64 vector ld1r post-index immediate and register" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const data = boot.ram_base_addr + 0x820;
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    try fixture.mem.writeInt(u8, data, 0x5a);
+    try fixture.mem.writeInt(u32, data + 0x10, 0x1122_3344);
+    try fixture.mem.writeInt(u64, data + 0x20, 0x0102_0304_0506_0708);
+    cpu.regs[11] = data;
+    cpu.regs[2] = data + 0x10;
+    cpu.regs[3] = 0x40;
+    cpu.regs[4] = data + 0x20;
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x4ddf_c160); // ld1r {v0.16b}, [x11], #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x4dc3_c841); // ld1r {v1.4s}, [x2], x3
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x4ddf_cc82); // ld1r {v2.2d}, [x4], #8
+    try cpu.runFor(&fixture.mem, 3);
+
+    try std.testing.expectEqual(@as(u128, 0x5a5a_5a5a_5a5a_5a5a_5a5a_5a5a_5a5a_5a5a), cpu.vregs[0]);
+    try std.testing.expectEqual(@as(u128, 0x1122_3344_1122_3344_1122_3344_1122_3344), cpu.vregs[1]);
+    try std.testing.expectEqual(@as(u128, 0x0102_0304_0506_0708_0102_0304_0506_0708), cpu.vregs[2]);
+    try std.testing.expectEqual(data + 1, cpu.regs[11]);
+    try std.testing.expectEqual(data + 0x50, cpu.regs[2]);
+    try std.testing.expectEqual(data + 0x28, cpu.regs[4]);
 }
 
 test "aarch64 vector single structure lane load store" {
