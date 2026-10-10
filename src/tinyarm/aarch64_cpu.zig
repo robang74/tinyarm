@@ -526,6 +526,9 @@ pub const Cpu = struct {
     threaded_retired: u32 = 0,
     threaded_block: *DecodedBlock = undefined,
     threaded_budget: u32 = 0,
+    /// Run-time engine switches, so tests (and embedders) can compare engines
+    /// in one build. Compile-time support still decides what is available.
+    threaded_enabled: bool = true,
     power_down: bool = false,
     wfi_wait: bool = false,
     debug_insn: u32 = 0,
@@ -896,7 +899,7 @@ pub const Cpu = struct {
             },
             .user_scalar => {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
                 return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
             },
             .trace => {
@@ -909,7 +912,7 @@ pub const Cpu = struct {
             },
             .general => {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
             },
         }
 
