@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/containerd/containerd/archive"
@@ -56,6 +57,11 @@ func main() {
 			Name:  "target-arch",
 			Usage: "Target architecture (aarch64 or arm64).",
 			Value: defaultTargetArch,
+		},
+		cli.StringFlag{
+			Name:  "build-platform",
+			Usage: "Platform the build stages run on; the guest is cross-compiled from it (default: host architecture, avoiding emulation).",
+			Value: "linux/" + runtime.GOARCH,
 		},
 		cli.StringSliceFlag{
 			Name:  "build-arg",
@@ -142,7 +148,7 @@ func build(builderPath, srcImgPath, assetsPath, outputDir string, target targetI
 		"buildx", "build", "--progress=plain",
 		"--build-arg", fmt.Sprintf("TARGETARCH=%s", target.dockerArch),
 		"--build-arg", fmt.Sprintf("TARGETPLATFORM=%s", target.dockerPlatform),
-		"--platform=linux/amd64",
+		"--platform=" + clicontext.String("build-platform"),
 		"--target=" + target.stage,
 		"--output", fmt.Sprintf("type=local,dest=%s", outputDir),
 		"--build-context", fmt.Sprintf("assets=%s", assetsPath),

@@ -39,7 +39,14 @@ RUN if test -f image.json; then mv image.json /out/oci/ ; fi && \
 RUN mv initconfig.json /out/oci/
 
 FROM ubuntu:26.04 AS gcc-aarch64-linux-gnu-base
-RUN apt-get update && apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross linux-libc-dev-arm64-cross git make
+# On an arm64 build host the native toolchain already answers to the
+# aarch64-linux-gnu- prefix; elsewhere install the cross toolchain.
+RUN apt-get update && \
+    if [ "$(dpkg --print-architecture)" = arm64 ]; then \
+        apt-get install -y gcc libc6-dev linux-libc-dev git make; \
+    else \
+        apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross linux-libc-dev-arm64-cross git make; \
+    fi
 
 FROM gcc-aarch64-linux-gnu-base AS linux-aarch64-dev-common
 ARG LINUX_BRANCH
@@ -68,7 +75,12 @@ RUN GOARCH=arm64 go build -ldflags "-s -w -extldflags '-static'" -tags "osusergo
 
 FROM golang:1.26-trixie AS runc-aarch64-dev
 ARG RUNC_VERSION
-RUN apt-get update -y && apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross git make gperf
+RUN apt-get update -y && \
+    if [ "$(dpkg --print-architecture)" = arm64 ]; then \
+        apt-get install -y gcc libc6-dev git make gperf; \
+    else \
+        apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross git make gperf; \
+    fi
 COPY --link --from=assets /patches/runc-tinyarm-device-rules.patch /tmp/runc-tinyarm-device-rules.patch
 RUN git clone https://github.com/opencontainers/runc.git /go/src/github.com/opencontainers/runc && \
     cd /go/src/github.com/opencontainers/runc && \
