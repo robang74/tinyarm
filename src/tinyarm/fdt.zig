@@ -173,7 +173,7 @@ const Builder = struct {
     }
 
     fn beginNodeNum(self: *Builder, name: []const u8, n: u64) !void {
-        const full_name = try std.fmt.allocPrint(self.allocator, "{s}@{x}", .{ name, n });
+        const full_name = try self.allocator.print("{s}@{x}", .{ name, n });
         defer self.allocator.free(full_name);
         try self.beginNode(full_name);
     }

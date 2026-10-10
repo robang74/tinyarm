@@ -1,4 +1,4 @@
-ZIG ?= $(or $(wildcard .tools/zig-x86_64-linux-0.16.0/zig),$(wildcard /opt/zig0.16.0/zig),zig)
+ZIG ?= $(or $(wildcard .tools/zig-x86_64-linux-0.17.0/zig),$(wildcard /opt/zig-0.17.0/zig),zig)
 ZIG_BUILD_FLAGS ?=
 PREFIX ?= /usr/local
 HOST ?= 127.0.0.1

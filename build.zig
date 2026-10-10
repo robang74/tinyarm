@@ -1,15 +1,14 @@
 const std = @import("std");
-const oma_build = @import("oma");
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const requested_optimize = b.option(std.builtin.OptimizeMode, "optimize", "Optimize installed TinyARM tools");
+    const requested_optimize = b.option(std.lang.Optimize, "optimize", "Optimize installed TinyARM tools");
     const release_optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = .ReleaseFast,
+        .preferred_optimize_mode = .fast,
     });
-    const optimize = requested_optimize orelse if (release_optimize == .Debug) .ReleaseFast else release_optimize;
-    const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimize Zig unit tests") orelse .Debug;
-    const bench_optimize = b.option(std.builtin.OptimizeMode, "bench-optimize", "Optimize Zig microbenchmarks") orelse .ReleaseFast;
+    const optimize = requested_optimize orelse if (release_optimize == .debug) .fast else release_optimize;
+    const test_optimize = b.option(std.lang.Optimize, "test-optimize", "Optimize Zig unit tests") orelse .debug;
+    const bench_optimize = b.option(std.lang.Optimize, "bench-optimize", "Optimize Zig microbenchmarks") orelse .fast;
     const cpu_profile_enabled = b.option(bool, "cpu-profile", "Compile optional CPU instruction mix profiler") orelse false;
     const decode_cache_enabled = b.option(bool, "decode-cache", "Compile the AArch64 decoded basic-block cache") orelse true;
     const trace_fusion_enabled = b.option(bool, "trace-fusion", "Compile AArch64 decoded trace/superinstruction fusions") orelse true;
@@ -30,11 +29,6 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
     cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
     const embedded_pack_module = createEmbeddedPackModule(b);
-    const oma_dep = b.dependency("oma", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    const target_supports_oma_simd = supportsOmaSimdTarget(target.result.cpu.arch);
 
     const tools = .{
         .{ "tinyarm", "src/tinyarm/main.zig" },
@@ -45,17 +39,7 @@ pub fn build(b: *std.Build) void {
     const target_is_wasi = target.result.os.tag == .wasi;
     inline for (tools) |tool| {
         if (!target_is_wasi or std.mem.eql(u8, tool[0], "tinyarm")) {
-            const tool_uses_oma_simd = target_supports_oma_simd and std.mem.eql(u8, tool[0], "tinyarm");
-            const root_module = if (tool_uses_oma_simd) b.createModule(.{
-                .root_source_file = b.path(tool[1]),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = false,
-                .imports = &.{
-                    .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
-                    .{ .name = "oma", .module = oma_dep.module("oma") },
-                },
-            }) else b.createModule(.{
+            const root_module = b.createModule(.{
                 .root_source_file = b.path(tool[1]),
                 .target = target,
                 .optimize = optimize,
@@ -71,9 +55,6 @@ pub fn build(b: *std.Build) void {
                 .name = tool[0],
                 .root_module = root_module,
             });
-            if (tool_uses_oma_simd) {
-                addAarch64SimdBypassKernels(b, oma_dep, exe);
-            }
             b.installArtifact(exe);
         }
     }
@@ -84,7 +65,7 @@ pub fn build(b: *std.Build) void {
         .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
         .os_tag = .wasi,
     });
-    const wasi_optimize = b.option(std.builtin.OptimizeMode, "wasm-optimize", "Optimize tinyarm WASI build") orelse .ReleaseFast;
+    const wasi_optimize = b.option(std.lang.Optimize, "wasm-optimize", "Optimize tinyarm WASI build") orelse .fast;
     const wasi_tinyarm_module = b.createModule(.{
         .root_source_file = b.path("src/tinyarm/main.zig"),
         .target = wasi_target,
@@ -123,7 +104,7 @@ pub fn build(b: *std.Build) void {
         .os_tag = .linux,
         .abi = .musl,
     });
-    const guest_probe_optimize = b.option(std.builtin.OptimizeMode, "guest-probe-optimize", "Optimize guest probe binaries") orelse .ReleaseSmall;
+    const guest_probe_optimize = b.option(std.lang.Optimize, "guest-probe-optimize", "Optimize guest probe binaries") orelse .small;
     const guest_probes = .{
         .{ "tinyarm-probe-smoke", "guest-probes/smoke.zig" },
         .{ "tinyarm-probe-9p", "guest-probes/ninep.zig" },
@@ -150,7 +131,7 @@ pub fn build(b: *std.Build) void {
         guest_probes_step.dependOn(&install_guest_probe.step);
     }
 
-    const guest_benchmark_optimize = b.option(std.builtin.OptimizeMode, "guest-benchmark-optimize", "Optimize guest benchmark binaries") orelse .ReleaseFast;
+    const guest_benchmark_optimize = b.option(std.lang.Optimize, "guest-benchmark-optimize", "Optimize guest benchmark binaries") orelse .fast;
     const guest_benchmarks = .{
         .{ "tinyarm-net-bench", "guest-benchmarks/net_bench.zig" },
     };
@@ -184,16 +165,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const tinyarm_tests_module = if (target_supports_oma_simd) b.createModule(.{
-        .root_source_file = b.path("src/tinyarm/tests.zig"),
-        .target = target,
-        .optimize = test_optimize,
-        .link_libc = false,
-        .imports = &.{
-            .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
-            .{ .name = "oma", .module = oma_dep.module("oma") },
-        },
-    }) else b.createModule(.{
+    const tinyarm_tests_module = b.createModule(.{
         .root_source_file = b.path("src/tinyarm/tests.zig"),
         .target = target,
         .optimize = test_optimize,
@@ -206,9 +178,6 @@ pub fn build(b: *std.Build) void {
         .name = "tinyarm_tests",
         .root_module = tinyarm_tests_module,
     });
-    if (target_supports_oma_simd) {
-        addAarch64SimdBypassKernels(b, oma_dep, tinyarm_tests);
-    }
     tinyarm_tests.root_module.addImport("embedded_pack", embedded_pack_module);
 
     const test_step = b.step("test", "Run Zig unit tests");
@@ -291,13 +260,6 @@ pub fn build(b: *std.Build) void {
     microterm_guest_probes_step.dependOn(&microterm_guest_probes.step);
 }
 
-fn supportsOmaSimdTarget(arch: std.Target.Cpu.Arch) bool {
-    return switch (arch) {
-        .x86_64, .aarch64 => true,
-        else => false,
-    };
-}
-
 fn createEmbeddedPackModule(b: *std.Build) *std.Build.Module {
     const pack_path = b.option([]const u8, "embedded-pack", "Embed a TinyARM pack directory into the tinyarm executable") orelse {
         return b.createModule(.{
@@ -329,20 +291,5 @@ fn createEmbeddedPackModule(b: *std.Build) *std.Build.Module {
     );
     return b.createModule(.{
         .root_source_file = root_source,
-    });
-}
-
-fn addAarch64SimdBypassKernels(
-    b: *std.Build,
-    oma_dep: *std.Build.Dependency,
-    compile: *std.Build.Step.Compile,
-) void {
-    const arch = compile.root_module.resolved_target.?.query.cpu_arch orelse @import("builtin").cpu.arch;
-    oma_build.addMultiVersion(oma_dep, compile, .{
-        .source = b.path("src/tinyarm/aarch64_simd_bypass_kernels.zig"),
-        .levels = switch (arch) {
-            .aarch64 => &.{.aarch64},
-            else => null,
-        },
     });
 }

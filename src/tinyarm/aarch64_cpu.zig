@@ -288,10 +288,10 @@ const decoded_operand_mask: u32 = 0x00ff_ffff;
 const DecodedInsn = struct {
     op0: u64 = 0,
     insn: u32 = 0,
-    op1: u32 = @as(u32, @intFromEnum(DecodedKind.generic)) << 24,
+    op1: u32 = @as(u32, @backingInt(DecodedKind.generic)) << 24,
 
     inline fn kind(self: DecodedInsn) DecodedKind {
-        return @enumFromInt(self.op1 >> 24);
+        return @fromBackingInt(@intCast(self.op1 >> 24));
     }
 
     inline fn operand(self: DecodedInsn) u32 {
@@ -341,20 +341,28 @@ const DecodedBlock = struct {
     len: u8 = 0,
     trace_kind: DecodedTraceKind = .none,
     exec_kind: DecodedExecKind = .general,
-    insns: [decoded_block_max_insns]DecodedInsn = [_]DecodedInsn{.{}} ** decoded_block_max_insns,
+    insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
 };
 
 const DecodedCacheStorage = struct {
-    blocks: [decoded_block_cache_size]DecodedBlock = [_]DecodedBlock{.{}} ** decoded_block_cache_size,
-    code_pages: [decoded_page_tracking_size]u64 = [_]u64{tlb_invalid_tag} ** decoded_page_tracking_size,
-    replacement: [decoded_block_cache_sets]u8 = [_]u8{0} ** decoded_block_cache_sets,
+    blocks: [decoded_block_cache_size]DecodedBlock = @splat(.{}),
+    code_pages: [decoded_page_tracking_size]u64 = @splat(tlb_invalid_tag),
+    replacement: [decoded_block_cache_sets]u8 = @splat(0),
+
+    /// Resets in place; assigning `.{}` would build a multi-megabyte temporary
+    /// on the stack in unoptimized builds.
+    fn reset(self: *DecodedCacheStorage) void {
+        @memset(&self.blocks, .{});
+        @memset(&self.code_pages, tlb_invalid_tag);
+        @memset(&self.replacement, 0);
+    }
 };
 
 var fallback_decoded_cache_storage: DecodedCacheStorage = .{};
 
 pub const Cpu = struct {
     pc: u64 = boot.kernel_load_addr,
-    regs: [31]u64 = [_]u64{0} ** 31,
+    regs: [31]u64 = @splat(0),
     sp: u64 = 0,
     sp_el0: u64 = 0,
     nzcv: u32 = 0,
@@ -391,25 +399,25 @@ pub const Cpu = struct {
     debug_last_lower_sync_user_branch_pc: u64 = 0,
     debug_last_lower_sync_user_branch_insn: u32 = 0,
     debug_last_lower_sync_user_branch_target: u64 = 0,
-    debug_last_lower_sync_regs: [31]u64 = [_]u64{0} ** 31,
+    debug_last_lower_sync_regs: [31]u64 = @splat(0),
     debug_last_lower_sync_sp: u64 = 0,
     debug_last_unknown_pc: u64 = 0,
     debug_last_unknown_insn: u32 = 0,
-    debug_last_unknown_regs: [31]u64 = [_]u64{0} ** 31,
+    debug_last_unknown_regs: [31]u64 = @splat(0),
     debug_last_unknown_sp: u64 = 0,
     debug_lower_trace_index: u8 = 0,
     debug_lower_trace_count: u8 = 0,
-    debug_lower_trace_pc: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_insn: [debug_lower_trace_len]u32 = [_]u32{0} ** debug_lower_trace_len,
-    debug_lower_trace_esr: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_far: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_branch_pc: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_branch_insn: [debug_lower_trace_len]u32 = [_]u32{0} ** debug_lower_trace_len,
-    debug_lower_trace_branch_target: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_x0: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_x1: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_x2: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
-    debug_lower_trace_x19: [debug_lower_trace_len]u64 = [_]u64{0} ** debug_lower_trace_len,
+    debug_lower_trace_pc: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_insn: [debug_lower_trace_len]u32 = @splat(0),
+    debug_lower_trace_esr: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_far: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_branch_pc: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_branch_insn: [debug_lower_trace_len]u32 = @splat(0),
+    debug_lower_trace_branch_target: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_x0: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_x1: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_x2: [debug_lower_trace_len]u64 = @splat(0),
+    debug_lower_trace_x19: [debug_lower_trace_len]u64 = @splat(0),
     debug_last_branch_pc: u64 = 0,
     debug_last_branch_insn: u32 = 0,
     debug_last_branch_target: u64 = 0,
@@ -418,16 +426,16 @@ pub const Cpu = struct {
     debug_last_user_branch_target: u64 = 0,
     debug_user_trace_index: u8 = 0,
     debug_user_trace_count: u8 = 0,
-    debug_user_trace_pc: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_insn: [debug_user_trace_len]u32 = [_]u32{0} ** debug_user_trace_len,
-    debug_user_trace_sp: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_lr: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_x0: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_x1: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_x2: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_x16: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_x17: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
-    debug_user_trace_x8: [debug_user_trace_len]u64 = [_]u64{0} ** debug_user_trace_len,
+    debug_user_trace_pc: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_insn: [debug_user_trace_len]u32 = @splat(0),
+    debug_user_trace_sp: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_lr: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_x0: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_x1: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_x2: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_x16: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_x17: [debug_user_trace_len]u64 = @splat(0),
+    debug_user_trace_x8: [debug_user_trace_len]u64 = @splat(0),
     sctlr_el1: u64 = 0,
     tcr_el1: u64 = 0,
     ttbr0_el1: u64 = 0,
@@ -454,19 +462,19 @@ pub const Cpu = struct {
     cntv_tval_el0: u32 = 0,
     cntv_ctl_el0: u32 = 0,
     cntv_cval_el0: u64 = 0,
-    vregs: [32]u128 = [_]u128{0} ** 32,
-    tlb_read: [tlb_size]TlbEntry = [_]TlbEntry{.{}} ** tlb_size,
-    tlb_write: [tlb_size]TlbEntry = [_]TlbEntry{.{}} ** tlb_size,
-    tlb_execute: [tlb_size]TlbEntry = [_]TlbEntry{.{}} ** tlb_size,
+    vregs: [32]u128 = @splat(0),
+    tlb_read: [tlb_size]TlbEntry = @splat(.{}),
+    tlb_write: [tlb_size]TlbEntry = @splat(.{}),
+    tlb_execute: [tlb_size]TlbEntry = @splat(.{}),
     code_cache_vtag: u64 = tlb_invalid_tag,
     code_cache_paddr_base: u64 = 0,
     code_cache_page_ptr: [*]u8 = undefined,
     cache_epoch: u64 = 1,
-    code_cache: [page_cache_size]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_cache_size,
-    read_cache: [page_cache_size]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_cache_size,
-    write_cache: [page_cache_size]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_cache_size,
-    read_fast_cache: [page_fast_slots]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_fast_slots,
-    write_fast_cache: [page_fast_slots]PageCacheEntry = [_]PageCacheEntry{.{}} ** page_fast_slots,
+    code_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
+    read_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
+    write_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
+    read_fast_cache: [page_fast_slots]PageCacheEntry = @splat(.{}),
+    write_fast_cache: [page_fast_slots]PageCacheEntry = @splat(.{}),
     decoded_epoch: u64 = 1,
     decoded_last_non_code_store_page: u64 = tlb_invalid_tag,
     decoded_cache: *DecodedCacheStorage = &fallback_decoded_cache_storage,
@@ -501,7 +509,7 @@ pub const Cpu = struct {
 
     pub fn initWithAllocator(allocator: std.mem.Allocator, kernel_addr: u64, fdt_addr: u64) !Cpu {
         const decoded_cache = try allocator.create(DecodedCacheStorage);
-        decoded_cache.* = .{};
+        decoded_cache.reset();
         var cpu: Cpu = .{
             .pc = kernel_addr,
             .decoded_cache = decoded_cache,
@@ -812,7 +820,7 @@ pub const Cpu = struct {
     inline fn recordDecodedProfile(self: *Cpu, pc_before: u64, decoded: DecodedInsn) void {
         if (!cpu_profile_options.enabled) return;
         const insn_profile = self.insn_profile orelse return;
-        const kind: u8 = @intCast(@intFromEnum(decoded.kind()));
+        const kind: u8 = @intCast(@backingInt(decoded.kind()));
         insn_profile.recordDecoded(pc_before, decoded.insn, kind, self.current_el);
         if (self.profile_has_last_decoded_kind) {
             insn_profile.recordDecodedTransition(self.profile_last_decoded_kind, kind);
@@ -824,12 +832,12 @@ pub const Cpu = struct {
     inline fn recordDecodedBlockTrace(self: *Cpu, pc: u64, block: *const DecodedBlock) void {
         if (!cpu_profile_options.enabled) return;
         const insn_profile = self.insn_profile orelse return;
-        var kinds = [_]u8{0} ** profile.decoded_trace_profile_insns;
-        var insns = [_]u32{0} ** profile.decoded_trace_profile_insns;
+        var kinds: [profile.decoded_trace_profile_insns]u8 = @splat(0);
+        var insns: [profile.decoded_trace_profile_insns]u32 = @splat(0);
         const len = @min(@as(usize, block.len), profile.decoded_trace_profile_insns);
         for (0..len) |index| {
             const decoded = block.insns[index];
-            kinds[index] = @intCast(@intFromEnum(decoded.kind()));
+            kinds[index] = @intCast(@backingInt(decoded.kind()));
             insns[index] = decoded.insn;
         }
         insn_profile.recordDecodedTrace(pc, block.len, kinds, insns, self.current_el, block.trace_kind != .none);
@@ -1509,7 +1517,7 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn branchConditionalDecodedHolds(self: Cpu, decoded: DecodedInsn) bool {
+    inline fn branchConditionalDecodedHolds(self: *const Cpu, decoded: DecodedInsn) bool {
         const nzcv = self.nzcv;
         return switch (decoded.kind()) {
             .branch_conditional_eq => (nzcv & flag_z) != 0,
@@ -2800,7 +2808,7 @@ pub const Cpu = struct {
     }
 
     inline fn packDecodedOp1(kind: DecodedKind, operand: u32) u32 {
-        return (@as(u32, @intFromEnum(kind)) << 24) | (operand & decoded_operand_mask);
+        return (@as(u32, @backingInt(kind)) << 24) | (operand & decoded_operand_mask);
     }
 
     inline fn decodedBranchConditionalKind(cond: u4) DecodedKind {
@@ -3339,8 +3347,8 @@ pub const Cpu = struct {
     }
 
     inline fn decodedKindIsFpSimd(kind: DecodedKind) bool {
-        return @intFromEnum(kind) >= @intFromEnum(DecodedKind.vector_multiple_structure) and
-            @intFromEnum(kind) <= @intFromEnum(DecodedKind.vector_bif);
+        return @backingInt(kind) >= @backingInt(DecodedKind.vector_multiple_structure) and
+            @backingInt(kind) <= @backingInt(DecodedKind.vector_bif);
     }
 
     inline fn decodedKindIsAddSubImmediate(kind: DecodedKind) bool {
@@ -4592,7 +4600,7 @@ pub const Cpu = struct {
         const counter = self.genericTimerCounter();
         if (counter >= cval) return 0;
         const ticks = cval - counter;
-        const ns = (@as(u128, ticks) * std.time.ns_per_s + boot.arch_timer_freq - 1) / boot.arch_timer_freq;
+        const ns = @divCeil(@as(u128, ticks) * std.time.ns_per_s, boot.arch_timer_freq);
         return @intCast(@min(ns, std.math.maxInt(u64)));
     }
 
@@ -4601,7 +4609,7 @@ pub const Cpu = struct {
         bus.setGicIrq(gic_intid_virt_timer, self.timerDue(self.cntv_ctl_el0, self.cntv_cval_el0));
     }
 
-    fn irqUnmasked(self: Cpu) bool {
+    fn irqUnmasked(self: *const Cpu) bool {
         if ((self.daif & 0x80) != 0) return false;
         if (self.icc_pmr_el1 <= @as(u64, gic_default_irq_priority)) return false;
         return true;
@@ -4896,7 +4904,7 @@ pub const Cpu = struct {
         }
     }
 
-    fn currentPstate(self: Cpu) u64 {
+    fn currentPstate(self: *const Cpu) u64 {
         const mode: u64 = if (self.current_el == 0) 0 else 0x5;
         return @as(u64, self.nzcv) | (self.daif & 0x3c0) | mode;
     }
@@ -4907,12 +4915,12 @@ pub const Cpu = struct {
         self.bumpPageCacheEpoch();
     }
 
-    fn fpSimdAccessTrapped(self: Cpu, insn: u32) bool {
+    fn fpSimdAccessTrapped(self: *const Cpu, insn: u32) bool {
         if (self.current_el != 0 or !isFpSimdInstruction(insn)) return false;
         return ((self.cpacr_el1 >> 20) & 0x3) != 0x3;
     }
 
-    fn faultStatus(self: Cpu, base: u64) u64 {
+    fn faultStatus(self: *const Cpu, base: u64) u64 {
         return base + @as(u64, self.debug_pt_level);
     }
 
@@ -9043,7 +9051,7 @@ pub const Cpu = struct {
         if (self.decoded_epoch == 0) self.decoded_epoch = 1;
     }
 
-    fn translationParams(self: Cpu, vaddr: u64, access: memory.Access) ?TranslationParams {
+    fn translationParams(self: *const Cpu, vaddr: u64, access: memory.Access) ?TranslationParams {
         const select: u1 = @intCast((vaddr >> 55) & 1);
         var tbi = @as(u2, @intCast((self.tcr_el1 >> 37) & 0x3));
         if (access == .execute) {
@@ -9135,7 +9143,7 @@ pub const Cpu = struct {
         }
     }
 
-    fn currentSp(self: Cpu) u64 {
+    fn currentSp(self: *const Cpu) u64 {
         return if (self.current_el == 0) self.sp_el0 else self.sp;
     }
 
@@ -9184,7 +9192,7 @@ pub const Cpu = struct {
         }
     }
 
-    fn currentFloatRoundMode(self: Cpu) FloatToIntRound {
+    fn currentFloatRoundMode(self: *const Cpu) FloatToIntRound {
         return switch ((self.fpcr >> 22) & 0x3) {
             0 => .nearest_even,
             1 => .plus,
@@ -9208,7 +9216,7 @@ pub const Cpu = struct {
         return result;
     }
 
-    inline fn conditionHolds(self: Cpu, cond: u4) bool {
+    inline fn conditionHolds(self: *const Cpu, cond: u4) bool {
         const nzcv = self.nzcv;
         return switch (cond) {
             0x0 => (nzcv & flag_z) != 0,
@@ -12790,7 +12798,7 @@ test "aarch64 system daif immediate and dc zva" {
     writeInsn(fixture.ram, boot.ram_base_addr + 8, 0xd50b_7420);
     try cpu.runFor(&fixture.mem, 3);
     try std.testing.expectEqual(@as(u64, 0), cpu.daif & 0xc0);
-    try std.testing.expectEqualSlices(u8, &([_]u8{0} ** 64), fixture.ram[0x100..0x140]);
+    try std.testing.expectEqualSlices(u8, &@as([64]u8, @splat(0)), fixture.ram[0x100..0x140]);
 }
 
 test "aarch64 icc pmr sysreg and timer irq entry" {

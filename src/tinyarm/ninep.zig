@@ -856,8 +856,8 @@ fn workspaceStatFs(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !
     }
     if (usage > quota) usage = quota;
 
-    const blocks = divCeilU64(quota, workspace_statfs_bsize);
-    const used_blocks = @min(divCeilU64(usage, workspace_statfs_bsize), blocks);
+    const blocks = @divCeil(quota, workspace_statfs_bsize);
+    const used_blocks = @min(@divCeil(usage, workspace_statfs_bsize), blocks);
     return .{
         .bsize = workspace_statfs_bsize,
         .blocks = blocks,
@@ -1067,11 +1067,6 @@ fn isHiddenMetaPath(path: []const u8) bool {
         if (std.mem.eql(u8, part, workspace_meta_dir)) return true;
     }
     return false;
-}
-
-fn divCeilU64(value: u64, divisor: u64) u64 {
-    if (value == 0) return 0;
-    return 1 + (value - 1) / divisor;
 }
 
 fn estimateTreeUsageBytes(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {

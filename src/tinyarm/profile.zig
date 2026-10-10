@@ -147,19 +147,19 @@ pub const CountingAllocator = struct {
 };
 
 pub const InsnProfile = struct {
-    compressed: [4][8]u64 = [_][8]u64{[_]u64{0} ** 8} ** 4,
-    opcode: [128]u64 = [_]u64{0} ** 128,
-    opcode_funct3: [128][8]u64 = [_][8]u64{[_]u64{0} ** 8} ** 128,
-    load_aligned: [4]u64 = [_]u64{0} ** 4,
-    load_unaligned: [4]u64 = [_]u64{0} ** 4,
-    store_aligned: [4]u64 = [_]u64{0} ** 4,
-    store_unaligned: [4]u64 = [_]u64{0} ** 4,
-    pc: [pc_profile_slots]PcEntry = [_]PcEntry{.{}} ** pc_profile_slots,
-    decoded_kind: [decoded_profile_kind_slots]u64 = [_]u64{0} ** decoded_profile_kind_slots,
-    decoded_kind_el0: [decoded_profile_kind_slots]u64 = [_]u64{0} ** decoded_profile_kind_slots,
-    decoded_kind_el1: [decoded_profile_kind_slots]u64 = [_]u64{0} ** decoded_profile_kind_slots,
-    decoded_transition: [decoded_profile_kind_slots][decoded_profile_kind_slots]u64 = [_][decoded_profile_kind_slots]u64{[_]u64{0} ** decoded_profile_kind_slots} ** decoded_profile_kind_slots,
-    decoded_block_len: [decoded_block_len_slots]u64 = [_]u64{0} ** decoded_block_len_slots,
+    compressed: [4][8]u64 = @splat(@splat(0)),
+    opcode: [128]u64 = @splat(0),
+    opcode_funct3: [128][8]u64 = @splat(@splat(0)),
+    load_aligned: [4]u64 = @splat(0),
+    load_unaligned: [4]u64 = @splat(0),
+    store_aligned: [4]u64 = @splat(0),
+    store_unaligned: [4]u64 = @splat(0),
+    pc: [pc_profile_slots]PcEntry = @splat(.{}),
+    decoded_kind: [decoded_profile_kind_slots]u64 = @splat(0),
+    decoded_kind_el0: [decoded_profile_kind_slots]u64 = @splat(0),
+    decoded_kind_el1: [decoded_profile_kind_slots]u64 = @splat(0),
+    decoded_transition: [decoded_profile_kind_slots][decoded_profile_kind_slots]u64 = @splat(@splat(0)),
+    decoded_block_len: [decoded_block_len_slots]u64 = @splat(0),
     decoded_block_hits: u64 = 0,
     decoded_block_misses: u64 = 0,
     decoded_block_collisions: u64 = 0,
@@ -167,9 +167,9 @@ pub const InsnProfile = struct {
     decoded_steps: u64 = 0,
     decoded_el0_steps: u64 = 0,
     decoded_el1_steps: u64 = 0,
-    decoded_trace: [decoded_trace_slots]TraceEntry = [_]TraceEntry{.{}} ** decoded_trace_slots,
-    decoded_trace_el0: [decoded_trace_slots]TraceEntry = [_]TraceEntry{.{}} ** decoded_trace_slots,
-    decoded_trace_el0_unfused: [decoded_trace_slots]TraceEntry = [_]TraceEntry{.{}} ** decoded_trace_slots,
+    decoded_trace: [decoded_trace_slots]TraceEntry = @splat(.{}),
+    decoded_trace_el0: [decoded_trace_slots]TraceEntry = @splat(.{}),
+    decoded_trace_el0_unfused: [decoded_trace_slots]TraceEntry = @splat(.{}),
 
     pub fn recordCompressed(self: *InsnProfile, pc: u64, insn: u16) void {
         const quadrant: usize = insn & 3;
@@ -504,8 +504,8 @@ const TraceEntry = struct {
     pc: u64 = 0,
     count: u64 = 0,
     len: u8 = 0,
-    kinds: [decoded_trace_profile_insns]u8 = [_]u8{0} ** decoded_trace_profile_insns,
-    insns: [decoded_trace_profile_insns]u32 = [_]u32{0} ** decoded_trace_profile_insns,
+    kinds: [decoded_trace_profile_insns]u8 = @splat(0),
+    insns: [decoded_trace_profile_insns]u32 = @splat(0),
 };
 
 const pc_profile_slots: usize = if (cpu_profile_options.enabled) 32768 else 0;
@@ -606,7 +606,7 @@ fn printTopDecodedKindArray(writer: *std.Io.Writer, label: []const u8, counts: [
 
 fn printTopDecodedTransitions(writer: *std.Io.Writer, insns: InsnProfile) !void {
     if (comptime decoded_profile_kind_slots == 0) return;
-    var top = [_]TransitionEntry{.{}} ** 24;
+    var top: [24]TransitionEntry = @splat(.{});
     for (insns.decoded_transition, 0..) |row, from| {
         for (row, 0..) |count, to| {
             if (count == 0) continue;
@@ -638,7 +638,7 @@ fn printTopDecodedTraces(writer: *std.Io.Writer, insns: InsnProfile) !void {
 }
 
 fn printTopDecodedTraceArray(writer: *std.Io.Writer, label: []const u8, traces: *const [decoded_trace_slots]TraceEntry) !void {
-    var top = [_]TraceEntry{.{}} ** 16;
+    var top: [16]TraceEntry = @splat(.{});
     for (traces) |entry| {
         if (entry.count == 0) continue;
         if (entry.count <= top[top.len - 1].count) continue;
@@ -672,7 +672,7 @@ pub fn printSymbolizedReport(writer: *std.Io.Writer, insns: InsnProfile, symbols
 
 fn printSymbolizedDecodedTraces(writer: *std.Io.Writer, insns: InsnProfile, symbols: SymbolMap) !void {
     if (comptime decoded_trace_slots == 0) return;
-    var top = [_]TraceEntry{.{}} ** 16;
+    var top: [16]TraceEntry = @splat(.{});
     for (insns.decoded_trace) |entry| {
         if (entry.count == 0) continue;
         if (entry.count <= top[top.len - 1].count) continue;
@@ -700,7 +700,7 @@ fn printSymbolizedDecodedTraces(writer: *std.Io.Writer, insns: InsnProfile, symb
 
 fn printSymbolizedTopPc(writer: *std.Io.Writer, insns: InsnProfile, symbols: SymbolMap) !void {
     if (comptime pc_profile_slots == 0) return;
-    var top = [_]PcEntry{.{}} ** pc_profile_top_count;
+    var top: [pc_profile_top_count]PcEntry = @splat(.{});
     for (insns.pc) |entry| {
         if (entry.count == 0) continue;
         if (entry.count <= top[pc_profile_top_count - 1].count) continue;
@@ -956,7 +956,7 @@ fn printVectorOps(writer: *std.Io.Writer, insns: InsnProfile) !void {
 fn printTopPc(writer: *std.Io.Writer, insns: InsnProfile) !void {
     if (comptime pc_profile_slots == 0) return;
 
-    var top = [_]PcEntry{.{}} ** pc_profile_top_count;
+    var top: [pc_profile_top_count]PcEntry = @splat(.{});
     for (insns.pc) |entry| {
         if (entry.count == 0) continue;
         if (entry.count <= top[pc_profile_top_count - 1].count) continue;

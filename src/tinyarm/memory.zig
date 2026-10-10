@@ -226,8 +226,8 @@ pub const MachineMemory = struct {
 };
 
 test "read low ram and high ram ranges" {
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 16;
+    var low: [16]u8 = @splat(0);
+    var ram: [16]u8 = @splat(0);
     var mem = MachineMemory{
         .low_ram = &low,
         .ram = &ram,
@@ -243,8 +243,8 @@ test "read low ram and high ram ranges" {
 test "route MMIO through device bus" {
     var bus = try devices.DeviceBus.init(std.testing.allocator, &.{4096}, &.{});
     defer bus.deinit(std.testing.allocator);
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 16;
+    var low: [16]u8 = @splat(0);
+    var ram: [16]u8 = @splat(0);
     var mem = MachineMemory{
         .low_ram = &low,
         .ram = &ram,
@@ -260,8 +260,8 @@ test "route MMIO through device bus" {
 test "MMIO writes surface device interrupt clear mask" {
     var bus = try devices.DeviceBus.init(std.testing.allocator, &.{4096}, &.{});
     defer bus.deinit(std.testing.allocator);
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 16;
+    var low: [16]u8 = @splat(0);
+    var ram: [16]u8 = @splat(0);
     var mem = MachineMemory{
         .low_ram = &low,
         .ram = &ram,
@@ -275,8 +275,8 @@ test "MMIO writes surface device interrupt clear mask" {
 test "64-bit MMIO accesses split into 32-bit device operations" {
     var bus = try devices.DeviceBus.init(std.testing.allocator, &.{4096}, &.{});
     defer bus.deinit(std.testing.allocator);
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 16;
+    var low: [16]u8 = @splat(0);
+    var ram: [16]u8 = @splat(0);
     var mem = MachineMemory{
         .low_ram = &low,
         .ram = &ram,

@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
             @memset(block[len..], 0);
         }
 
-        const block_path = try std.fmt.allocPrint(allocator, "{s}/blk{d:0>9}.bin", .{ output_path, block_count });
+        const block_path = try allocator.print("{s}/blk{d:0>9}.bin", .{ output_path, block_count });
         defer allocator.free(block_path);
 
         var output = try cwd.createFile(io, block_path, .{
@@ -52,7 +52,7 @@ pub fn main(init: std.process.Init) !void {
         block_count += 1;
     }
 
-    const metadata_path = try std.fmt.allocPrint(allocator, "{s}/blk.txt", .{output_path});
+    const metadata_path = try allocator.print("{s}/blk.txt", .{output_path});
     defer allocator.free(metadata_path);
 
     var metadata = try cwd.createFile(io, metadata_path, .{

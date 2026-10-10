@@ -45,11 +45,11 @@ pub const VirtioDevice = struct {
     device_features_sel: u32 = 0,
     driver_features_sel: u32 = 0,
     queue_sel: u32 = 0,
-    queues: [max_queue]Queue = [_]Queue{.{}} ** max_queue,
+    queues: [max_queue]Queue = @splat(.{}),
     device_id: u32,
     vendor_id: u32 = 0xffff,
     device_features: u32 = 0,
-    config_space: [config_space_size]u8 = [_]u8{0} ** config_space_size,
+    config_space: [config_space_size]u8 = @splat(0),
 
     pub fn console(irq_num: u32) VirtioDevice {
         var dev = VirtioDevice.init(.console, irq_num, 3);
@@ -226,7 +226,7 @@ pub const Htif = struct {
     tohost: u64 = 0,
     fromhost: u64 = 0,
     power_down: bool = false,
-    console_log: [1024]u8 = [_]u8{0} ** 1024,
+    console_log: [1024]u8 = @splat(0),
     console_log_len: usize = 0,
 
     pub fn read(self: *Htif, offset: u64, size: AccessSize) u64 {
@@ -464,9 +464,9 @@ pub const Gic = struct {
     dist_ctlr: u32 = 0,
     cpu_ctlr: u32 = 0,
     pmr: u32 = 0xff,
-    enabled: [2]u32 = [_]u32{0} ** 2,
-    pending: [2]u32 = [_]u32{0} ** 2,
-    active: [2]u32 = [_]u32{0} ** 2,
+    enabled: [2]u32 = @splat(0),
+    pending: [2]u32 = @splat(0),
+    active: [2]u32 = @splat(0),
 
     pub fn readDist(self: *Gic, offset: u64, size: AccessSize) u64 {
         return self.readRegister(offset, size, readDist32);
@@ -661,7 +661,7 @@ pub const DeviceBus = struct {
     plic: Plic = .{},
     gic: Gic = .{},
     virtio: []VirtioDevice,
-    pending_notifies: [64]VirtioNotify = [_]VirtioNotify{.{ .virtio_index = 0, .queue_index = 0 }} ** 64,
+    pending_notifies: [64]VirtioNotify = @splat(.{ .virtio_index = 0, .queue_index = 0 }),
     pending_notify_head: usize = 0,
     pending_notify_len: usize = 0,
 
@@ -823,7 +823,7 @@ pub const AccessSize = enum(u3) {
     }
 
     pub fn bytes(self: AccessSize) usize {
-        return @as(usize, 1) << @intFromEnum(self);
+        return @as(usize, 1) << @backingInt(self);
     }
 };
 

@@ -156,8 +156,8 @@ fn writeDesc(mem: *memory.MachineMemory, queue: devices.VirtioDevice.Queue, inde
 
 test "walk copy and consume split virtqueue descriptors" {
     const base = boot.ram_base_addr;
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 4096;
+    var low: [16]u8 = @splat(0);
+    var ram: [4096]u8 = @splat(0);
     var mem = memory.MachineMemory{
         .low_ram = &low,
         .ram = &ram,

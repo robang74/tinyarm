@@ -89,7 +89,7 @@ const ConsoleState = struct {
     init_done: bool = false,
     init_str_pos: u8 = 0,
     init_done_pos: u8 = 0,
-    pending_equals: [10]u8 = [_]u8{'='} ** 10,
+    pending_equals: [10]u8 = @splat('='),
     scripted_input: []const u8 = &.{},
     scripted_pos: usize = 0,
     host_stdin: bool = true,
@@ -107,7 +107,7 @@ pub const Runtime = struct {
     block_scratch: std.ArrayList(u8) = .empty,
     mux_scratch: std.ArrayList(u8) = .empty,
     stdin_mux_scratch: std.ArrayList(u8) = .empty,
-    console_input_queues: [max_console_channels]std.ArrayList(u8) = [_]std.ArrayList(u8){.empty} ** max_console_channels,
+    console_input_queues: [max_console_channels]std.ArrayList(u8) = @splat(.empty),
     guest_output: std.ArrayList(u8) = .empty,
     acceptance_seen_boot: bool = false,
     acceptance_seen_arch: bool = false,
@@ -1051,7 +1051,7 @@ test "virtio runtime services block read requests" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var disk = [_]u8{0} ** sector_size;
+    var disk: [sector_size]u8 = @splat(0);
     for (&disk, 0..) |*byte, index| byte.* = @truncate(index);
     var file = try tmp.dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
     try file.writeStreamingAll(std.testing.io, &disk);
@@ -1068,8 +1068,8 @@ test "virtio runtime services block read requests" {
 
     var bus = try devices.DeviceBus.init(allocator, &.{disk.len}, &.{});
     defer bus.deinit(allocator);
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 4096;
+    var low: [16]u8 = @splat(0);
+    var ram: [4096]u8 = @splat(0);
     var mem = memory.MachineMemory{
         .low_ram = &low,
         .ram = &ram,
@@ -1108,7 +1108,7 @@ test "virtio runtime services block write requests" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    var disk = [_]u8{0} ** sector_size;
+    var disk: [sector_size]u8 = @splat(0);
     var file = try tmp.dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
     try file.writeStreamingAll(std.testing.io, &disk);
 
@@ -1124,8 +1124,8 @@ test "virtio runtime services block write requests" {
 
     var bus = try devices.DeviceBus.init(allocator, &.{disk.len}, &.{});
     defer bus.deinit(allocator);
-    var low = [_]u8{0} ** 16;
-    var ram = [_]u8{0} ** 4096;
+    var low: [16]u8 = @splat(0);
+    var ram: [4096]u8 = @splat(0);
     var mem = memory.MachineMemory{
         .low_ram = &low,
         .ram = &ram,
@@ -1145,7 +1145,7 @@ test "virtio runtime services block write requests" {
     try writeDesc(&mem, queue, 2, .{ .addr = base + 0x520, .len = 1, .flags = virtq.desc_f_write, .next = 0 });
     try mem.writeInt(u32, base + 0x300, virtio_blk_t_out);
     try mem.writeInt(u64, base + 0x308, 0);
-    var pattern = [_]u8{0} ** sector_size;
+    var pattern: [sector_size]u8 = @splat(0);
     for (&pattern, 0..) |*byte, index| byte.* = @truncate(255 - (index & 0xff));
     @memcpy(try mem.slice(base + 0x320, sector_size, .write), &pattern);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
@@ -1154,7 +1154,7 @@ test "virtio runtime services block write requests" {
 
     try runtime.drainNotifications(&mem);
 
-    var written = [_]u8{0} ** sector_size;
+    var written: [sector_size]u8 = @splat(0);
     try std.testing.expectEqual(sector_size, try file.readPositionalAll(std.testing.io, &written, 0));
     try std.testing.expectEqualSlices(u8, &pattern, &written);
     try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try mem.readInt(u8, base + 0x520, .read));

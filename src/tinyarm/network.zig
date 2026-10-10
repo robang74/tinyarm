@@ -465,8 +465,7 @@ pub const WsProxyBackend = struct {
         var accept_buf: [28]u8 = undefined;
         const expected_accept = websocketAccept(&accept_buf, key);
 
-        const request = try std.fmt.allocPrint(
-            allocator,
+        const request = try allocator.print(
             "GET /join/{s} HTTP/1.1\r\nHost: {s}\r\nOrigin: http://{s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {s}\r\nSec-WebSocket-Version: 13\r\n\r\n",
             .{ mac_text, host, host, key },
         );
