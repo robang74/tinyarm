@@ -31,6 +31,10 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
     cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
     const embedded_pack_module = createEmbeddedPackModule(b);
+    const aot_blocks_module = createAotBlocksModule(b);
+    // Random AArch64 program generator shared by the differential tests and
+    // the test build's AOT block list.
+    const progen_module = b.createModule(.{ .root_source_file = b.path("src/tinyarm/aarch64_progen.zig") });
 
     const tools = .{
         .{ "tinyarm", "src/tinyarm/main.zig" },
@@ -52,6 +56,7 @@ pub fn build(b: *std.Build) void {
             });
             if (std.mem.eql(u8, tool[0], "tinyarm")) {
                 root_module.addImport("embedded_pack", embedded_pack_module);
+                root_module.addImport("aot_blocks", aot_blocks_module);
             }
             const exe = b.addExecutable(.{
                 .name = tool[0],
@@ -71,6 +76,7 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
             .{ .name = "embedded_pack", .module = embedded_pack_module },
+            .{ .name = "aot_blocks", .module = aot_blocks_module },
         },
     });
     const tinyarm_lib = b.addLibrary(.{
@@ -100,6 +106,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     wasi_tinyarm_module.addImport("embedded_pack", embedded_pack_module);
+    wasi_tinyarm_module.addImport("aot_blocks", aot_blocks_module);
     const wasi_tinyarm = b.addExecutable(.{
         .name = "tinyarm",
         .root_module = wasi_tinyarm_module,
@@ -204,6 +211,13 @@ pub fn build(b: *std.Build) void {
         .root_module = tinyarm_tests_module,
     });
     tinyarm_tests.root_module.addImport("embedded_pack", embedded_pack_module);
+    tinyarm_tests.root_module.addImport("aarch64_progen", progen_module);
+    // Tests compile the first differential-test programs as AOT blocks so the
+    // AOT engine is checked against the interpreter on them.
+    tinyarm_tests.root_module.addImport("aot_blocks", b.createModule(.{
+        .root_source_file = b.path("src/tinyarm/aot_blocks_difftest.zig"),
+        .imports = &.{.{ .name = "aarch64_progen", .module = progen_module }},
+    }));
 
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&b.addRunArtifact(fs_utils_tests).step);
@@ -283,6 +297,12 @@ pub fn build(b: *std.Build) void {
     microterm_guest_probes.step.dependOn(guest_probes_step);
     const microterm_guest_probes_step = b.step("microterm-guest-probes", "Boot AArch64 microterm and run mounted guest probe binaries");
     microterm_guest_probes_step.dependOn(&microterm_guest_probes.step);
+}
+
+fn createAotBlocksModule(b: *std.Build) *std.Build.Module {
+    const path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)") orelse
+        return b.createModule(.{ .root_source_file = b.path("src/tinyarm/aot_blocks_none.zig") });
+    return b.createModule(.{ .root_source_file = .{ .cwd_relative = path } });
 }
 
 fn createEmbeddedPackModule(b: *std.Build) *std.Build.Module {

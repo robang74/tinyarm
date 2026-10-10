@@ -460,6 +460,234 @@ fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
     }.run;
 }
 
+// ---------------------------------------------------------------------------
+// Ahead-of-time (AOT) blocks.
+//
+// Hot guest code listed in the aot_blocks module is split into blocks at
+// compile time, exactly as the decoder would split it at run time, and each
+// block is compiled into one native handler. The handler runs the same
+// per-instruction executors as threaded code, but with every kind and operand
+// a compile-time constant, so register numbers and immediates fold away and
+// the compiler optimizes across the whole block (guest registers and flags
+// stay in host registers between instructions). A block whose last
+// instruction branches back to its own start loops natively, within the step
+// budget. At run time a decoded block whose words match a compiled block uses
+// it as its first handler; faults, exits and linking behave as in threaded
+// code, so an AOT miss or mismatch only costs speed.
+// ---------------------------------------------------------------------------
+
+const aot_source = @import("aot_blocks");
+
+const AotBlock = struct {
+    hash: u64,
+    words: []const u32,
+    /// Compiled for the user-scalar class; otherwise for the general class.
+    user: bool,
+    handler: ThreadedHandler,
+};
+
+fn aotHash(words: []const u32) u64 {
+    return std.hash.Wyhash.hash(0x7a1c_aa07, std.mem.sliceAsBytes(words));
+}
+
+fn aotDecode(comptime words: []const u32) [words.len]DecodedInsn {
+    var out: [words.len]DecodedInsn = undefined;
+    for (words, 0..) |word, i| out[i] = Cpu.decodeInsnPayload(word);
+    return out;
+}
+
+fn aotIsDirectBranch(kind: DecodedKind) bool {
+    return switch (kind) {
+        .branch_unconditional,
+        .branch_conditional,
+        .branch_conditional_eq,
+        .branch_conditional_ne,
+        .branch_conditional_hs,
+        .branch_conditional_lo,
+        .branch_conditional_hi,
+        .branch_conditional_ls,
+        .branch_compare,
+        .branch_compare_zero32,
+        .branch_compare_nonzero32,
+        .branch_compare_zero64,
+        .branch_compare_nonzero64,
+        .branch_test,
+        => true,
+        else => false,
+    };
+}
+
+/// Length of the block that starts at `start`, following the run-time rule:
+/// up to and including the first terminator, at most decoded_block_max_insns.
+fn aotBlockLen(comptime words: []const u32, start: usize) usize {
+    var i = start;
+    while (i < words.len and i - start < decoded_block_max_insns) {
+        const kind = Cpu.decodeInsnPayload(words[i]).kind();
+        i += 1;
+        if (Cpu.decodedKindTerminates(kind)) break;
+    }
+    return i - start;
+}
+
+/// Block entry points in a region: its start, every fall-through after a
+/// block, and every direct branch target inside the region (to a fixpoint).
+fn aotBlockStarts(comptime words: []const u32) [words.len]bool {
+    var is_start: [words.len]bool = @splat(false);
+    is_start[0] = true;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (0..words.len) |start| {
+            if (!is_start[start]) continue;
+            const end = start + aotBlockLen(words, start);
+            var next: [2]?usize = .{ if (end < words.len) end else null, null };
+            const last = Cpu.decodeInsnPayload(words[end - 1]);
+            if (aotIsDirectBranch(last.kind())) {
+                const target = @as(i64, @intCast(end - 1)) + @divExact(@as(i64, @bitCast(last.op0)), 4);
+                if (target >= 0 and target < words.len) next[1] = @intCast(target);
+            }
+            for (next) |maybe| if (maybe) |n| if (!is_start[n]) {
+                is_start[n] = true;
+                changed = true;
+            };
+        }
+    }
+    return is_start;
+}
+
+fn aotRegionBlockCount(comptime el: u2, comptime words: []const u32) usize {
+    _ = el;
+    var count: usize = 0;
+    for (aotBlockStarts(words)) |is_start| count += @intFromBool(is_start);
+    return count;
+}
+
+fn aotUserHandler(comptime words: []const u32) ThreadedHandler {
+    const decoded = comptime aotDecode(words);
+    const len: u8 = words.len;
+    const last = decoded[len - 1];
+    const ends_with_branch = comptime Cpu.decodedKindTerminates(last.kind());
+    const self_loop = comptime ends_with_branch and aotIsDirectBranch(last.kind()) and
+        last.op0 == 0 -% @as(u64, len - 1) * 4;
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+            _ = index;
+            while (true) {
+                inline for (decoded, 0..) |decoded_insn, i| {
+                    const kind = comptime decoded_insn.kind();
+                    const terminates = comptime Cpu.decodedKindTerminates(kind);
+                    const pc_before = block.tag +% @as(u64, i) * 4;
+                    if (terminates) cpu.pc = pc_before +% 4;
+                    const may_invalidate = cpu.executeDecodedUserScalar(mem, kind, decoded_insn, pc_before) catch |err| {
+                        cpu.threaded_error = err;
+                        return .{ .index = i, .status = .fault };
+                    };
+                    if (!terminates and may_invalidate and
+                        (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+                    {
+                        cpu.pc = pc_before +% 4;
+                        return .{ .index = i + 1, .status = .done };
+                    }
+                }
+                if (!ends_with_branch) {
+                    cpu.pc = block.tag +% @as(u64, len) * 4;
+                    return threadedNextBlock(cpu, mem, block, len);
+                }
+                if (self_loop and cpu.pc == block.tag) {
+                    const retired = cpu.threaded_retired + len;
+                    if (retired + len <= cpu.threaded_budget) {
+                        cpu.threaded_retired = retired;
+                        continue;
+                    }
+                }
+                return threadedNextBlock(cpu, mem, block, len);
+            }
+        }
+    }.run;
+}
+
+fn aotGeneralHandler(comptime words: []const u32) ThreadedHandler {
+    const decoded = comptime aotDecode(words);
+    const len: u8 = words.len;
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+            _ = index;
+            inline for (decoded, 0..) |decoded_insn, i| {
+                const kind = comptime decoded_insn.kind();
+                const pc_before = block.tag +% @as(u64, i) * 4;
+                cpu.pc = pc_before +% 4;
+                cpu.executeDecoded(mem, kind, decoded_insn, pc_before) catch |err| {
+                    cpu.threaded_error = err;
+                    return .{ .index = i, .status = .fault };
+                };
+                if (comptime !Cpu.decodedKindTerminates(kind)) {
+                    if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
+                        return .{ .index = i + 1, .status = .done };
+                    }
+                }
+            }
+            return threadedNextBlock(cpu, mem, block, len);
+        }
+    }.run;
+}
+
+fn aotRegionBlocks(comptime el: u2, comptime words: []const u32) [aotRegionBlockCount(el, words)]AotBlock {
+    var out: [aotRegionBlockCount(el, words)]AotBlock = undefined;
+    var n: usize = 0;
+    for (aotBlockStarts(words), 0..) |is_start, start| {
+        if (!is_start) continue;
+        const block_words = words[start..][0..aotBlockLen(words, start)];
+        var user = el == 0;
+        for (block_words) |word| user = user and Cpu.decodedKindIsUserScalarHot(Cpu.decodeInsnPayload(word).kind());
+        out[n] = .{
+            .hash = aotHash(block_words),
+            .words = block_words,
+            .user = user,
+            .handler = if (user) aotUserHandler(block_words) else aotGeneralHandler(block_words),
+        };
+        n += 1;
+    }
+    return out;
+}
+
+const aot_blocks: []const AotBlock = if (!threaded_dispatch) &.{} else blk: {
+    @setEvalBranchQuota(100_000_000);
+    var out: []const AotBlock = &.{};
+    for (aot_source.regions) |region| {
+        const blocks = aotRegionBlocks(region.el, region.words);
+        out = out ++ &blocks;
+    }
+    break :blk out;
+};
+
+/// Open-addressing index into aot_blocks by hash (0 = empty, else index+1).
+const aot_lookup_size = std.math.ceilPowerOfTwoAssert(usize, @max(aot_blocks.len * 2, 2));
+const aot_lookup: [aot_lookup_size]u32 = blk: {
+    @setEvalBranchQuota(100_000_000);
+    var table: [aot_lookup_size]u32 = @splat(0);
+    for (aot_blocks, 0..) |entry, i| {
+        var slot: usize = @intCast(entry.hash & (aot_lookup_size - 1));
+        while (table[slot] != 0) slot = (slot + 1) & (aot_lookup_size - 1);
+        table[slot] = i + 1;
+    }
+    break :blk table;
+};
+
+/// The compiled block with exactly `block`'s words and execution class.
+fn findAotBlock(block: *const DecodedBlock) ?*const AotBlock {
+    if (aot_blocks.len == 0) return null;
+    var words: [decoded_block_max_insns]u32 = undefined;
+    for (block.insns[0..block.len], 0..) |decoded, i| words[i] = decoded.insn;
+    const key = words[0..block.len];
+    const hash = aotHash(key);
+    var slot: usize = @intCast(hash & (aot_lookup_size - 1));
+    while (aot_lookup[slot] != 0) : (slot = (slot + 1) & (aot_lookup_size - 1)) {
+        const entry = &aot_blocks[aot_lookup[slot] - 1];
+        if (entry.hash == hash and entry.user == (block.dispatch == .user_scalar) and std.mem.eql(u32, entry.words, key)) return entry;
+    }
+    return null;
+}
+
 /// Block-end handler: the block ran off its end without a branch.
 fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
@@ -529,6 +757,10 @@ pub const Cpu = struct {
     /// Run-time engine switches, so tests (and embedders) can compare engines
     /// in one build. Compile-time support still decides what is available.
     threaded_enabled: bool = true,
+    /// Use AOT-compiled blocks (see aot_blocks) when a decoded block matches.
+    aot_enabled: bool = true,
+    /// Decoded blocks that got an AOT handler (diagnostics and tests).
+    aot_blocks_installed: u64 = 0,
     power_down: bool = false,
     wfi_wait: bool = false,
     debug_insn: u32 = 0,
@@ -2799,6 +3031,12 @@ pub const Cpu = struct {
                 handler.* = table[@backingInt(decoded.kind())];
             }
             block.handlers[block.len] = &threadedBlockEnd;
+            if (aot_blocks.len > 0 and self.aot_enabled) {
+                if (findAotBlock(block)) |aot| {
+                    block.handlers[0] = aot.handler;
+                    self.aot_blocks_installed +%= 1;
+                }
+            }
         }
         // Only keep blocks whose code page is tracked, so stores invalidate them.
         if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
