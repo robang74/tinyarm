@@ -342,6 +342,19 @@ pub fn run(init: std.process.Init) !u8 {
     var cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, image.layout.kernel_addr, image.layout.fdt_addr);
     defer cpu.deinit();
     if (insn_profile_enabled) cpu.insn_profile = &insn_profile;
+    const aot_profile_path: ?[]u8 = if (aarch64_cpu.aot_profile_enabled) try optionalEnvAlloc(allocator, init, "TINYARM_AOT_PROFILE") else null;
+    defer if (aot_profile_path) |path| allocator.free(path);
+    if (aot_profile_path != null) {
+        const aot_profile = try allocator.create(aarch64_cpu.AotProfile);
+        aot_profile.reset();
+        cpu.aot_profile = aot_profile;
+        // AOT blocks would hide the blocks they replace from the profile.
+        cpu.aot_enabled = false;
+    }
+    defer if (cpu.aot_profile) |aot_profile| {
+        writeAotProfile(io, aot_profile_path.?, aot_profile) catch |err| std.log.err("tinyarm: writing AOT profile failed: {t}", .{err});
+        allocator.destroy(aot_profile);
+    };
     cpu.debug_trace_execve = trace_execve_enabled;
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
@@ -449,6 +462,15 @@ pub fn run(init: std.process.Init) !u8 {
     }
     try stderr.end();
     return exit_vm_stopped;
+}
+
+fn writeAotProfile(io: std.Io, path: []const u8, aot_profile: *const aarch64_cpu.AotProfile) !void {
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    var buffer: [64 * 1024]u8 = undefined;
+    var writer = file.writerStreaming(io, &buffer);
+    try aot_profile.write(&writer.interface);
+    try writer.interface.flush();
 }
 
 const LoadedVm = struct {

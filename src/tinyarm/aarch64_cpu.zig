@@ -361,6 +361,8 @@ const DecodedBlock = struct {
     /// regular lookup.
     next_pc: [2]u64 = @splat(tlb_invalid_tag),
     next: [2]*DecodedBlock = undefined,
+    /// AotProfile slot when profiling (-Daot-profile).
+    profile_slot: u32 = 0,
     insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
     /// Threaded code for user-scalar blocks: one handler per instruction plus
     /// a block-end handler at index `len`. Unset for other dispatch kinds.
@@ -688,6 +690,65 @@ fn findAotBlock(block: *const DecodedBlock) ?*const AotBlock {
     return null;
 }
 
+/// Block execution counts by content, for choosing AOT blocks. Compiled in
+/// with -Daot-profile=true; written at exit to TINYARM_AOT_PROFILE.
+pub const aot_profile_enabled = cpu_profile_options.aot_profile_enabled and threaded_dispatch;
+
+pub const AotProfile = struct {
+    pub const capacity = 1 << 20;
+    /// entries[0] collects executions of blocks that found no free slot.
+    entries: [capacity]Entry,
+
+    pub const Entry = struct {
+        hash: u64 = 0,
+        count: u64 = 0,
+        len: u8 = 0,
+        el: u2 = 0,
+        user: bool = false,
+        words: [decoded_block_max_insns]u32 = undefined,
+    };
+
+    pub fn reset(self: *AotProfile) void {
+        @memset(&self.entries, .{});
+    }
+
+    fn slotFor(self: *AotProfile, block: *const DecodedBlock) u32 {
+        var words: [decoded_block_max_insns]u32 = undefined;
+        for (block.insns[0..block.len], 0..) |decoded, i| words[i] = decoded.insn;
+        const user = block.dispatch == .user_scalar;
+        const hash = aotHash(words[0..block.len]) ^ (@as(u64, block.current_el) << 1 | @intFromBool(user));
+        var slot: usize = @intCast(hash & (capacity - 1));
+        for (0..64) |_| {
+            if (slot == 0) slot = 1;
+            const entry = &self.entries[slot];
+            if (entry.len == 0) {
+                entry.* = .{ .hash = hash, .len = block.len, .el = block.current_el, .user = user, .words = words };
+                return @intCast(slot);
+            }
+            if (entry.hash == hash and entry.len == block.len and entry.el == block.current_el and entry.user == user and
+                std.mem.eql(u32, entry.words[0..entry.len], words[0..block.len])) return @intCast(slot);
+            slot = (slot + 1) & (capacity - 1);
+        }
+        return 0;
+    }
+
+    /// One line per block: `count el class len word...` (class u = user, g = general).
+    pub fn write(self: *const AotProfile, writer: *std.Io.Writer) !void {
+        for (self.entries[1..]) |entry| {
+            if (entry.len == 0 or entry.count == 0) continue;
+            try writer.print("{d} {d} {c} {d}", .{ entry.count, entry.el, @as(u8, if (entry.user) 'u' else 'g'), entry.len });
+            for (entry.words[0..entry.len]) |word| try writer.print(" {x:0>8}", .{word});
+            try writer.writeByte('\n');
+        }
+        try writer.print("# unprofiled_block_executions {d}\n", .{self.entries[0].count});
+    }
+};
+
+inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
+    if (!aot_profile_enabled) return;
+    if (cpu.aot_profile) |counts| counts.entries[block.profile_slot].count += 1;
+}
+
 /// Block-end handler: the block ran off its end without a branch.
 fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
@@ -711,6 +772,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, block: *const
     }
     cpu.threaded_retired = retired;
     cpu.threaded_block = next;
+    countAotProfile(cpu, next);
     return @call(.always_tail, next.handlers[0], .{ cpu, mem, next, 0 });
 }
 
@@ -761,6 +823,8 @@ pub const Cpu = struct {
     aot_enabled: bool = true,
     /// Decoded blocks that got an AOT handler (diagnostics and tests).
     aot_blocks_installed: u64 = 0,
+    /// Block execution counts for AOT selection (-Daot-profile builds only).
+    aot_profile: ?*AotProfile = null,
     power_down: bool = false,
     wfi_wait: bool = false,
     debug_insn: u32 = 0,
@@ -1103,6 +1167,7 @@ pub const Cpu = struct {
             break :blk found;
         };
         prev.* = block;
+        countAotProfile(self, block);
         const kernel_fast_ok = !cpu_profile_options.runtime_profile_enabled or mem.profile == null;
         switch (block.dispatch) {
             .empty => return 0,
@@ -3031,6 +3096,9 @@ pub const Cpu = struct {
                 handler.* = table[@backingInt(decoded.kind())];
             }
             block.handlers[block.len] = &threadedBlockEnd;
+            if (aot_profile_enabled) if (self.aot_profile) |counts| {
+                block.profile_slot = counts.slotFor(block);
+            };
             if (aot_blocks.len > 0 and self.aot_enabled) {
                 if (findAotBlock(block)) |aot| {
                     block.handlers[0] = aot.handler;
