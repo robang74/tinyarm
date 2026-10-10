@@ -28,8 +28,8 @@ const tlb_size = 256;
 const tlb_invalid_tag = std.math.maxInt(u64);
 const page_cache_size = 1024;
 const page_fast_slots = if (cpu_profile_options.page_fast_slots_enabled) 2 else 0;
-const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 8192 else 1;
-const decoded_block_cache_ways = 1;
+const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 16384 else 1;
+const decoded_block_cache_ways = 2;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
 const decoded_block_max_insns = if (cpu_profile_options.decode_cache_enabled) 16 else 1;
 /// Physical pages tracked for "holds decoded code": everything below
@@ -827,6 +827,10 @@ pub const Cpu = struct {
     aot_blocks_installed: u64 = 0,
     /// Decoded blocks reused after a translation change (diagnostics, tests).
     decoded_revalidations: u64 = 0,
+    /// Blocks decoded (cache misses), and how many of them evicted a valid
+    /// block for a different pc (conflicts in the direct-mapped cache).
+    decoded_fills: u64 = 0,
+    decoded_conflicts: u64 = 0,
     /// Block execution counts for AOT selection (-Daot-profile builds only).
     aot_profile: ?*AotProfile = null,
     power_down: bool = false,
@@ -3055,6 +3059,8 @@ pub const Cpu = struct {
             break :blk &cache.blocks[set_base + way];
         };
         const eviction = victim.tag != tlb_invalid_tag;
+        self.decoded_fills +%= 1;
+        if (eviction and victim.tag != pc) self.decoded_conflicts +%= 1;
         try self.fillDecodedBlock(mem, victim, pc);
         if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(victim.len, false, collision, eviction);
         return victim;
