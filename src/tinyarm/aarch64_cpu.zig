@@ -32,7 +32,9 @@ const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 8
 const decoded_block_cache_ways = 1;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
 const decoded_block_max_insns = if (cpu_profile_options.decode_cache_enabled) 16 else 1;
-const decoded_page_tracking_size = if (cpu_profile_options.decode_cache_enabled) 8192 else 1;
+/// Physical pages tracked for "holds decoded code": everything below
+/// ram_base plus up to 16 GiB of RAM, one bit per page (~0.6 MiB).
+const decoded_code_page_limit: u64 = if (cpu_profile_options.decode_cache_enabled) (boot.ram_base_addr + (16 << 30)) >> page_shift else 64;
 const hot_kernel_preempt_helper_pc: u64 = 0xffff_ffc0_085b_f45c;
 const hot_kernel_preempt_helper_percpu_base: u64 = 0xffff_ffc0_0871_4008;
 const hot_kernel_preempt_helper_ret_pc: u64 = hot_kernel_preempt_helper_pc + 0x100;
@@ -346,14 +348,16 @@ const DecodedBlock = struct {
 
 const DecodedCacheStorage = struct {
     blocks: [decoded_block_cache_size]DecodedBlock = @splat(.{}),
-    code_pages: [decoded_page_tracking_size]u64 = @splat(tlb_invalid_tag),
+    /// Bit per physical page that has decoded blocks; a store to such a page
+    /// invalidates them. Exact, so tracking never forces a spurious flush.
+    code_page_bits: [decoded_code_page_limit / 64]u64 = @splat(0),
     replacement: [decoded_block_cache_sets]u8 = @splat(0),
 
     /// Resets in place; assigning `.{}` would build a multi-megabyte temporary
     /// on the stack in unoptimized builds.
     fn reset(self: *DecodedCacheStorage) void {
         @memset(&self.blocks, .{});
-        @memset(&self.code_pages, tlb_invalid_tag);
+        @memset(&self.code_page_bits, 0);
         @memset(&self.replacement, 0);
     }
 };
@@ -2594,7 +2598,10 @@ pub const Cpu = struct {
         block.len = @intCast(len);
         block.trace_kind = if (cpu_profile_options.trace_fusion_enabled) classifyDecodedTrace(self.current_el, block) else .none;
         block.exec_kind = classifyDecodedExec(self.current_el, block);
-        if (self.code_cache_vtag == vtag) self.trackDecodedCodePage(self.code_cache_paddr_base);
+        // Only keep blocks whose code page is tracked, so stores invalidate them.
+        if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
+            block.tag = tlb_invalid_tag;
+        }
     }
 
     inline fn decodedBlockSetIndex(pc: u64) usize {
@@ -9066,26 +9073,29 @@ pub const Cpu = struct {
         self.code_cache_vtag = tlb_invalid_tag;
     }
 
-    inline fn trackDecodedCodePage(self: *Cpu, paddr_base: u64) void {
-        const tag = paddr_base & ~min_page_mask;
-        if (self.decoded_last_non_code_store_page == tag) self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        const index: usize = @intCast((tag >> page_shift) & (decoded_page_tracking_size - 1));
-        const current = self.decoded_cache.code_pages[index];
-        if (current == tag) return;
-        if (current != tlb_invalid_tag) self.bumpDecodedEpoch();
-        self.decoded_cache.code_pages[index] = tag;
+    /// Marks a physical page as holding decoded code. Returns false when the
+    /// page is outside the tracked range; such blocks must not be cached.
+    inline fn trackDecodedCodePage(self: *Cpu, paddr_base: u64) bool {
+        const page = paddr_base >> page_shift;
+        if (page >= decoded_code_page_limit) return false;
+        if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        self.decoded_cache.code_page_bits[@intCast(page / 64)] |= @as(u64, 1) << @intCast(page % 64);
+        return true;
     }
 
     inline fn invalidateDecodedForStore(self: *Cpu, paddr: u64) void {
         if (!cpu_profile_options.decode_cache_enabled) return;
         const tag = paddr & ~min_page_mask;
         if (self.decoded_last_non_code_store_page == tag) return;
-        const index: usize = @intCast((tag >> page_shift) & (decoded_page_tracking_size - 1));
-        if (self.decoded_cache.code_pages[index] != tag) {
+        const page = paddr >> page_shift;
+        if (page >= decoded_code_page_limit) return;
+        const word = &self.decoded_cache.code_page_bits[@intCast(page / 64)];
+        const bit = @as(u64, 1) << @intCast(page % 64);
+        if (word.* & bit == 0) {
             self.decoded_last_non_code_store_page = tag;
             return;
         }
-        self.decoded_cache.code_pages[index] = tlb_invalid_tag;
+        word.* &= ~bit;
         self.bumpDecodedEpoch();
     }
 
@@ -13097,6 +13107,24 @@ test "aarch64 el0 write to readonly user page faults" {
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(@as(u64, 0x300), cpu.far_el1);
     try std.testing.expectEqual(@as(u64, esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
+}
+
+test "aarch64 store to a code page invalidates its decoded blocks" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0x9100_0400); // l: add x0, x0, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0x17ff_ffff); //    b l
+
+    try cpu.runFor(&fixture.mem, 4); // block decoded and reused
+    try std.testing.expectEqual(@as(u64, 2), cpu.regs[0]);
+
+    // Rewrite the loop body like a JIT would: add x0, x0, #5.
+    try cpu.store(&fixture.mem, u32, boot.ram_base_addr, 0x9100_1400);
+    try cpu.runFor(&fixture.mem, 2);
+    try std.testing.expectEqual(@as(u64, 7), cpu.regs[0]);
 }
 
 test "aarch64 page caches do not leak EL1 permissions to EL0" {
