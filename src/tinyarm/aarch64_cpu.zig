@@ -362,7 +362,85 @@ const DecodedBlock = struct {
     next_pc: [2]u64 = @splat(tlb_invalid_tag),
     next: [2]*DecodedBlock = undefined,
     insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
+    /// Threaded code for user-scalar blocks: one handler per instruction plus
+    /// a block-end handler at index `len`. Unset for other dispatch kinds.
+    handlers: [if (threaded_dispatch) decoded_block_max_insns + 1 else 0]ThreadedHandler = undefined,
 };
+
+const threaded_dispatch = cpu_profile_options.threaded_dispatch_enabled and
+    cpu_profile_options.decode_cache_enabled and
+    !cpu_profile_options.enabled and
+    !cpu_profile_options.runtime_debug_trace_enabled and
+    targetHasGuaranteedTailCalls();
+
+/// Threaded code needs guaranteed tail calls; WebAssembly only has them with
+/// the tail_call feature (the default wasm build keeps the interpreter loop).
+fn targetHasGuaranteedTailCalls() bool {
+    const target = builtin.target;
+    if (target.cpu.arch.isWasm()) return std.Target.wasm.featureSetHas(target.cpu.features, .tail_call);
+    return true;
+}
+
+/// Result of running a threaded block: how far it got and why it stopped.
+const ThreadedExit = packed struct(u32) {
+    /// .done: instructions completed. .fault: index of the faulting one.
+    index: u8,
+    status: Status,
+    _pad: u16 = 0,
+
+    const Status = enum(u8) { done, fault };
+};
+
+const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit;
+
+/// One handler per DecodedKind, indexed by its backing integer. Each is the
+/// user-scalar executor specialized for that kind, ending in a tail call to
+/// the next instruction's handler.
+const threaded_handler_table = blk: {
+    @setEvalBranchQuota(100_000);
+    const kinds = std.enums.values(DecodedKind);
+    var table: [kinds.len]ThreadedHandler = undefined;
+    for (kinds) |kind| table[@backingInt(kind)] = threadedHandlerFor(kind);
+    break :blk table;
+};
+
+fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
+    if (!Cpu.decodedKindIsUserScalarHot(kind)) return &threadedUnreachable;
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+            const decoded = block.insns[index];
+            const pc_before = block.tag +% @as(u64, index) * 4;
+            const terminates = comptime Cpu.decodedKindTerminates(kind);
+            // Branches read the fall-through pc (BL) or overwrite it.
+            if (terminates) cpu.pc = pc_before +% 4;
+            const may_invalidate = cpu.executeDecodedUserScalar(mem, kind, decoded, pc_before) catch |err| {
+                cpu.threaded_error = err;
+                return .{ .index = index, .status = .fault };
+            };
+            if (terminates) return .{ .index = index + 1, .status = .done };
+            if (may_invalidate and
+                (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+            {
+                cpu.pc = pc_before +% 4;
+                return .{ .index = index + 1, .status = .done };
+            }
+            return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1 });
+        }
+    }.run;
+}
+
+/// Block-end handler: the block ran off its end without a branch.
+fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+    _ = mem;
+    cpu.pc = block.tag +% @as(u64, index) * 4;
+    return .{ .index = index, .status = .done };
+}
+
+/// Placeholder for kinds that never appear in user-scalar blocks.
+fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+    _ = .{ cpu, mem, block, index };
+    unreachable;
+}
 
 const DecodedCacheStorage = struct {
     blocks: [decoded_block_cache_size]DecodedBlock = @splat(.{}),
@@ -391,6 +469,8 @@ pub const Cpu = struct {
     daif: u64 = 0x3c0,
     current_el: u2 = 1,
     insn_counter: u64 = 0,
+    /// Error raised inside threaded code, handed back with ThreadedExit.fault.
+    threaded_error: anyerror = error.Unexpected,
     power_down: bool = false,
     wfi_wait: bool = false,
     debug_insn: u32 = 0,
@@ -761,6 +841,7 @@ pub const Cpu = struct {
             },
             .user_scalar => {
                 self.recordDecodedBlockTrace(start_pc, block);
+                if (threaded_dispatch and max_steps >= block.len) return self.runThreadedBlock(mem, block);
                 return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
             },
             .trace => {
@@ -799,6 +880,20 @@ pub const Cpu = struct {
         return @as(u64, steps);
     }
 
+    inline fn runThreadedBlock(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock) !u64 {
+        const exit = block.handlers[0](self, mem, block, 0);
+        self.insn_counter +%= exit.index;
+        switch (exit.status) {
+            .done => return exit.index,
+            .fault => {
+                @branchHint(.unlikely);
+                const pc_before = block.tag +% @as(u64, exit.index) * 4;
+                self.pc = pc_before +% 4;
+                return self.handleDecodedBlockExecutionError(mem, block.insns[exit.index], pc_before, self.threaded_error, exit.index);
+            },
+        }
+    }
+
     inline fn runDecodedUserScalarBlockHot(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock, max_steps: u32) !u64 {
         const block_cache_epoch = block.cache_epoch;
         const block_decoded_epoch = block.decoded_epoch;
@@ -813,7 +908,7 @@ pub const Cpu = struct {
             pc +%= 4;
             self.pc = pc;
             self.recordDecodedProfile(pc_before, decoded);
-            const may_invalidate_decoded = self.executeDecodedUserScalar(mem, decoded, pc_before) catch |err| {
+            const may_invalidate_decoded = self.executeDecodedUserScalar(mem, decoded.kind(), decoded, pc_before) catch |err| {
                 return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
             };
             steps += 1;
@@ -2629,6 +2724,12 @@ pub const Cpu = struct {
         block.exec_kind = classifyDecodedExec(self.current_el, block);
         block.dispatch = classifyDecodedDispatch(pc, block);
         block.next_pc = @splat(tlb_invalid_tag);
+        if (threaded_dispatch and block.dispatch == .user_scalar) {
+            for (block.insns[0..block.len], block.handlers[0..block.len]) |decoded, *handler| {
+                handler.* = threaded_handler_table[@backingInt(decoded.kind())];
+            }
+            block.handlers[block.len] = &threadedBlockEnd;
+        }
         // Only keep blocks whose code page is tracked, so stores invalidate them.
         if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
             block.tag = tlb_invalid_tag;
@@ -3728,10 +3829,13 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn executeDecodedUserScalar(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !bool {
+    /// Executes one user-scalar instruction. `kind` is `decoded.kind()`; when
+    /// the caller passes it as a compile-time constant (threaded handlers),
+    /// the switch reduces to that single arm.
+    inline fn executeDecodedUserScalar(self: *Cpu, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !bool {
         @setEvalBranchQuota(20000);
         const insn = decoded.insn;
-        switch (decoded.kind()) {
+        switch (kind) {
             .nop => {},
             .adr => self.execAdrDecoded(decoded, pc_before),
             .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),
@@ -13227,6 +13331,40 @@ test "aarch64 page caches do not leak EL1 permissions to EL0" {
     try std.testing.expectError(error.PermissionFault, cpu.store(&fixture.mem, u64, 0x308, 2));
     cpu.setCurrentEl(1);
     try std.testing.expectEqual(@as(u64, 1), try cpu.load(&fixture.mem, u64, 0x308, .read));
+}
+
+test "aarch64 fault inside a user block stops at the faulting instruction" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const table = boot.ram_base_addr + 0x1000;
+    const desc = boot.ram_base_addr | pte_valid | pte_af | pte_ap_unprivileged | pte_ap_read_only;
+    try fixture.mem.writeInt(u64, table, desc);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x200, 0x9100_0442); // add x2, x2, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x204, 0xf900_0001); // str x1, [x0]  (read-only page)
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x208, 0x9100_0442); // add x2, x2, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x20c, 0x1400_0000); // b .
+    writeInsn(fixture.ram, boot.ram_base_addr + 0xc00, 0x1400_0000); // lower-EL sync vector: b .
+
+    var cpu = Cpu.init(0x200, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+    cpu.regs[0] = 0x300;
+    cpu.ttbr0_el1 = table;
+    cpu.tcr_el1 = 0;
+    cpu.sctlr_el1 = sctlr_m;
+    // A budget of at least the block length lets the block run as threaded code.
+    try cpu.runFor(&fixture.mem, 4);
+
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[2]);
+    try std.testing.expectEqual(@as(u64, 0x204), cpu.elr_el1);
+    try std.testing.expectEqual(@as(u64, 0x300), cpu.far_el1);
+    try std.testing.expectEqual(@as(u64, esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+    try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
+    // add + faulting store, then the vector's `b .` twice.
+    try std.testing.expectEqual(@as(u64, 4), cpu.insn_counter);
 }
 
 test "aarch64 stage1 ttbr0 block translation for fetch load and store" {

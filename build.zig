@@ -12,6 +12,7 @@ pub fn build(b: *std.Build) void {
     const cpu_profile_enabled = b.option(bool, "cpu-profile", "Compile optional CPU instruction mix profiler") orelse false;
     const decode_cache_enabled = b.option(bool, "decode-cache", "Compile the AArch64 decoded basic-block cache") orelse true;
     const trace_fusion_enabled = b.option(bool, "trace-fusion", "Compile AArch64 decoded trace/superinstruction fusions") orelse true;
+    const threaded_dispatch_enabled = b.option(bool, "threaded-dispatch", "Run user-mode scalar blocks as threaded code (tail-calling handlers)") orelse true;
     const helper_trace_fusion_enabled = b.option(bool, "helper-trace-fusion", "Compile helper-style AArch64 decoded trace fusions") orelse false;
     const kernel_trace_fusion_enabled = b.option(bool, "kernel-trace-fusion", "Compile experimental exact kernel helper trace fusions") orelse false;
     const kernel_helper_fastpath_enabled = b.option(bool, "kernel-helper-fastpath", "Compile semantic fast path for the hot kernel preemption helper") orelse true;
@@ -22,6 +23,7 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
     cpu_profile_options.addOption(bool, "decode_cache_enabled", decode_cache_enabled);
     cpu_profile_options.addOption(bool, "trace_fusion_enabled", trace_fusion_enabled);
+    cpu_profile_options.addOption(bool, "threaded_dispatch_enabled", threaded_dispatch_enabled);
     cpu_profile_options.addOption(bool, "helper_trace_fusion_enabled", helper_trace_fusion_enabled);
     cpu_profile_options.addOption(bool, "kernel_trace_fusion_enabled", kernel_trace_fusion_enabled);
     cpu_profile_options.addOption(bool, "kernel_helper_fastpath_enabled", kernel_helper_fastpath_enabled);
