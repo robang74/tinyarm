@@ -7430,10 +7430,10 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         if ((insn & 0x0040_0000) != 0) {
             const value: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
-            self.vregs[rd] = @as(u64, @bitCast(@sqrt(value)));
+            self.vregs[rd] = @as(u64, @bitCast(armSqrt(f64, value)));
         } else {
             const value: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
-            self.vregs[rd] = @as(u32, @bitCast(@sqrt(value)));
+            self.vregs[rd] = @as(u32, @bitCast(armSqrt(f32, value)));
         }
     }
 
@@ -7708,11 +7708,11 @@ pub const Cpu = struct {
         if (is_double) {
             const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
             const rhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u64, @bitCast(lhs / rhs));
+            self.vregs[rd] = @as(u64, @bitCast(VectorFloatBinaryOp.div.apply(@TypeOf(lhs), lhs, rhs)));
         } else {
             const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
             const rhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u32, @bitCast(lhs / rhs));
+            self.vregs[rd] = @as(u32, @bitCast(VectorFloatBinaryOp.div.apply(@TypeOf(lhs), lhs, rhs)));
         }
     }
 
@@ -7723,11 +7723,11 @@ pub const Cpu = struct {
         if ((insn & 0x0040_0000) != 0) {
             const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
             const rhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u64, @bitCast(lhs + rhs));
+            self.vregs[rd] = @as(u64, @bitCast(VectorFloatBinaryOp.add.apply(@TypeOf(lhs), lhs, rhs)));
         } else {
             const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
             const rhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u32, @bitCast(lhs + rhs));
+            self.vregs[rd] = @as(u32, @bitCast(VectorFloatBinaryOp.add.apply(@TypeOf(lhs), lhs, rhs)));
         }
     }
 
@@ -7738,11 +7738,11 @@ pub const Cpu = struct {
         if ((insn & 0x0040_0000) != 0) {
             const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
             const rhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u64, @bitCast(lhs * rhs));
+            self.vregs[rd] = @as(u64, @bitCast(VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs)));
         } else {
             const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
             const rhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u32, @bitCast(lhs * rhs));
+            self.vregs[rd] = @as(u32, @bitCast(VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs)));
         }
     }
 
@@ -7753,11 +7753,11 @@ pub const Cpu = struct {
         if ((insn & 0x0040_0000) != 0) {
             const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
             const rhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u64, @bitCast(-(lhs * rhs)));
+            self.vregs[rd] = @as(u64, @bitCast(-VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs)));
         } else {
             const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
             const rhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u32, @bitCast(-(lhs * rhs)));
+            self.vregs[rd] = @as(u32, @bitCast(-VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs)));
         }
     }
 
@@ -7768,11 +7768,11 @@ pub const Cpu = struct {
         if ((insn & 0x0040_0000) != 0) {
             const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
             const rhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u64, @bitCast(lhs - rhs));
+            self.vregs[rd] = @as(u64, @bitCast(VectorFloatBinaryOp.sub.apply(@TypeOf(lhs), lhs, rhs)));
         } else {
             const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
             const rhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
-            self.vregs[rd] = @as(u32, @bitCast(lhs - rhs));
+            self.vregs[rd] = @as(u32, @bitCast(VectorFloatBinaryOp.sub.apply(@TypeOf(lhs), lhs, rhs)));
         }
     }
 
@@ -7817,32 +7817,18 @@ pub const Cpu = struct {
         if (ftype > 1) return error.UnsupportedInstruction;
         const negate = ((insn >> 21) & 1) != 0;
         const subtract = ((insn >> 15) & 1) != 0;
+        // FMADD: a + n*m, FMSUB: a - n*m, FNMADD: -a - n*m, FNMSUB: -a + n*m.
+        const negate_product = negate != subtract;
         if (ftype == 1) {
-            const n: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
-            const m: f64 = @bitCast(@as(u64, @truncate(self.vregs[rm])));
-            const a: f64 = @bitCast(@as(u64, @truncate(self.vregs[ra])));
-            const value = if (!negate and !subtract)
-                @mulAdd(f64, n, m, a)
-            else if (!negate and subtract)
-                @mulAdd(f64, -n, m, a)
-            else if (negate and !subtract)
-                -@mulAdd(f64, n, m, a)
-            else
-                @mulAdd(f64, n, m, -a);
-            self.vregs[rd] = @as(u64, @bitCast(value));
+            const n: u64 = @truncate(self.vregs[rn]);
+            const m: u64 = @truncate(self.vregs[rm]);
+            const a: u64 = @truncate(self.vregs[ra]);
+            self.vregs[rd] = fusedMulAdd(f64, if (negate) a ^ signBit(64) else a, if (negate_product) n ^ signBit(64) else n, m);
         } else {
-            const n: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
-            const m: f32 = @bitCast(@as(u32, @truncate(self.vregs[rm])));
-            const a: f32 = @bitCast(@as(u32, @truncate(self.vregs[ra])));
-            const value = if (!negate and !subtract)
-                @mulAdd(f32, n, m, a)
-            else if (!negate and subtract)
-                @mulAdd(f32, -n, m, a)
-            else if (negate and !subtract)
-                -@mulAdd(f32, n, m, a)
-            else
-                @mulAdd(f32, n, m, -a);
-            self.vregs[rd] = @as(u32, @bitCast(value));
+            const n: u64 = @as(u32, @truncate(self.vregs[rn]));
+            const m: u64 = @as(u32, @truncate(self.vregs[rm]));
+            const a: u64 = @as(u32, @truncate(self.vregs[ra]));
+            self.vregs[rd] = fusedMulAdd(f32, if (negate) a ^ signBit(32) else a, if (negate_product) n ^ signBit(32) else n, m);
         }
     }
 
@@ -10374,14 +10360,20 @@ pub const Cpu = struct {
         /// FABD: |n - m| (FPAbs(FPSub), so a NaN result also loses its sign).
         abd,
 
+        /// The operation with AArch64 NaN results (see processNaNs).
         inline fn apply(op: VectorFloatBinaryOp, comptime T: type, lhs: T, rhs: T) T {
-            return switch (op) {
+            if (std.math.isNan(lhs) or std.math.isNan(rhs)) {
+                const nan = floatFromLane(T, processNaNs(T, &.{ laneFromFloat(T, lhs), laneFromFloat(T, rhs) }).?);
+                return if (op == .abd) @abs(nan) else nan;
+            }
+            const value = switch (op) {
                 .add => lhs + rhs,
                 .sub => lhs - rhs,
                 .mul => lhs * rhs,
                 .div => lhs / rhs,
                 .abd => @abs(lhs - rhs),
             };
+            return armResult(T, value);
         }
     };
 
@@ -10406,7 +10398,7 @@ pub const Cpu = struct {
                 const value = switch (op) {
                     .abs => raw & 0x7fff_ffff_ffff_ffff,
                     .neg => raw ^ 0x8000_0000_0000_0000,
-                    .sqrt => @as(u64, @bitCast(@sqrt(@as(f64, @bitCast(raw))))),
+                    .sqrt => @as(u64, @bitCast(armSqrt(f64, @bitCast(raw)))),
                 };
                 setVectorElement(&result, index, 64, value);
             } else {
@@ -10414,7 +10406,7 @@ pub const Cpu = struct {
                 const value = switch (op) {
                     .abs => raw & 0x7fff_ffff,
                     .neg => raw ^ 0x8000_0000,
-                    .sqrt => @as(u32, @bitCast(@sqrt(@as(f32, @bitCast(raw))))),
+                    .sqrt => @as(u32, @bitCast(armSqrt(f32, @bitCast(raw)))),
                 };
                 setVectorElement(&result, index, 32, value);
             }
@@ -10508,11 +10500,11 @@ pub const Cpu = struct {
         if (is_double) {
             const lhs: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
             const rhs: f64 = @bitCast(rhs_bits);
-            self.vregs[rd] = @as(u64, @bitCast(lhs * rhs));
+            self.vregs[rd] = @as(u64, @bitCast(VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs)));
         } else {
             const lhs: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
             const rhs: f32 = @bitCast(@as(u32, @truncate(rhs_bits)));
-            self.vregs[rd] = @as(u32, @bitCast(lhs * rhs));
+            self.vregs[rd] = @as(u32, @bitCast(VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs)));
         }
     }
 
@@ -10535,11 +10527,11 @@ pub const Cpu = struct {
             if (is_double) {
                 const lhs: f64 = @bitCast(vectorElement(self.vregs[rn], index, 64));
                 const rhs: f64 = @bitCast(rhs_bits);
-                setVectorElement(&result, index, 64, @as(u64, @bitCast(lhs * rhs)));
+                setVectorElement(&result, index, 64, @as(u64, @bitCast(VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs))));
             } else {
                 const lhs: f32 = @bitCast(@as(u32, @truncate(vectorElement(self.vregs[rn], index, 32))));
                 const rhs: f32 = @bitCast(@as(u32, @truncate(rhs_bits)));
-                setVectorElement(&result, index, 32, @as(u32, @bitCast(lhs * rhs)));
+                setVectorElement(&result, index, 32, @as(u32, @bitCast(VectorFloatBinaryOp.mul.apply(@TypeOf(lhs), lhs, rhs))));
             }
         }
         self.vregs[rd] = result;
@@ -12262,8 +12254,58 @@ fn floatMinMaxLane(comptime F: type, lhs: u64, rhs: u64, op: FloatMinMaxOp, nume
 
 /// acc + lhs*rhs (or acc - lhs*rhs) with a single rounding.
 fn fusedMulAddBits(comptime F: type, lhs_bits: u64, rhs_bits: u64, acc_bits: u64, subtract: bool) u64 {
-    const lhs = floatFromLane(F, lhs_bits);
-    return laneFromFloat(F, @mulAdd(F, if (subtract) -lhs else lhs, floatFromLane(F, rhs_bits), floatFromLane(F, acc_bits)));
+    const sign = signBit(@bitSizeOf(F));
+    return fusedMulAdd(F, acc_bits, if (subtract) lhs_bits ^ sign else lhs_bits, rhs_bits);
+}
+
+/// FPMulAdd: addend + op1*op2 with a single rounding and AArch64 NaN
+/// results. A quiet NaN addend with inf * 0 gives the default NaN.
+fn fusedMulAdd(comptime F: type, addend_bits: u64, op1_bits: u64, op2_bits: u64) u64 {
+    const addend = floatFromLane(F, addend_bits);
+    const op1 = floatFromLane(F, op1_bits);
+    const op2 = floatFromLane(F, op2_bits);
+    if (processNaNs(F, &.{ addend_bits, op1_bits, op2_bits })) |nan| {
+        const addend_quiet_nan = std.math.isNan(addend) and nan == addend_bits;
+        if (addend_quiet_nan and infTimesZero(F, op1, op2)) return defaultNaN(F);
+        return nan;
+    }
+    return laneFromFloat(F, armResult(F, @mulAdd(F, op1, op2, addend)));
+}
+
+/// FPProcessNaNs with FPCR.DN clear: the first signalling NaN operand, else
+/// the first quiet NaN operand, quietened; null when no operand is a NaN.
+/// Host float arithmetic does not choose the same NaN everywhere (x86_64
+/// keeps the first operand, and the optimizer may commute or negate
+/// operands), so operations resolve NaN operands with this first.
+fn processNaNs(comptime F: type, operands: []const u64) ?u64 {
+    const bits = @bitSizeOf(F);
+    const quiet: u64 = @as(u64, 1) << (std.math.floatMantissaBits(F) - 1);
+    for (operands) |operand| {
+        const value: u64 = operand & maskForBits(bits);
+        if (std.math.isNan(floatFromLane(F, value)) and (value & quiet) == 0) return value | quiet;
+    }
+    for (operands) |operand| {
+        const value: u64 = operand & maskForBits(bits);
+        if (std.math.isNan(floatFromLane(F, value))) return value;
+    }
+    return null;
+}
+
+/// FSQRT: a NaN operand is quietened; the square root of a negative number
+/// is the default NaN.
+fn armSqrt(comptime F: type, value: F) F {
+    if (processNaNs(F, &.{laneFromFloat(F, value)})) |nan| return floatFromLane(F, nan);
+    return armResult(F, @sqrt(value));
+}
+
+fn defaultNaN(comptime F: type) u64 {
+    return laneFromFloat(F, std.math.nan(F));
+}
+
+/// A NaN computed from non-NaN operands (inf - inf, 0 * inf, sqrt(-1)) is
+/// the default NaN; x86_64 produces a negative one.
+inline fn armResult(comptime F: type, value: F) F {
+    return if (std.math.isNan(value)) std.math.nan(F) else value;
 }
 
 fn infTimesZero(comptime F: type, lhs: F, rhs: F) bool {
@@ -12281,15 +12323,22 @@ fn floatThreeSame(comptime F: type, op: Cpu.FloatThreeSameOp, lhs_bits: u64, rhs
         .min => floatMinMaxLane(F, lhs_bits, rhs_bits, .min, false),
         .maxnm => floatMinMaxLane(F, lhs_bits, rhs_bits, .max, true),
         .minnm => floatMinMaxLane(F, lhs_bits, rhs_bits, .min, true),
-        .mulx => if (infTimesZero(F, lhs, rhs))
+        .mulx => if (processNaNs(F, &.{ lhs_bits, rhs_bits })) |nan|
+            nan
+        else if (infTimesZero(F, lhs, rhs))
             laneFromFloat(F, if (std.math.signbit(lhs) != std.math.signbit(rhs)) @as(F, -2.0) else @as(F, 2.0))
         else
             laneFromFloat(F, lhs * rhs),
-        .recps => if (infTimesZero(F, lhs, rhs))
+        // FRECPS/FRSQRTS negate the first operand before looking at NaNs.
+        .recps => if (processNaNs(F, &.{ lhs_bits ^ signBit(@bitSizeOf(F)), rhs_bits })) |nan|
+            nan
+        else if (infTimesZero(F, lhs, rhs))
             laneFromFloat(F, 2.0)
         else
             laneFromFloat(F, @mulAdd(F, -lhs, rhs, 2.0)),
-        .rsqrts => if (infTimesZero(F, lhs, rhs))
+        .rsqrts => if (processNaNs(F, &.{ lhs_bits ^ signBit(@bitSizeOf(F)), rhs_bits })) |nan|
+            nan
+        else if (infTimesZero(F, lhs, rhs))
             laneFromFloat(F, 1.5)
         else
             laneFromFloat(F, reciprocalSqrtStep(F, lhs, rhs)),
@@ -12310,7 +12359,7 @@ fn reciprocalSqrtStep(comptime F: type, lhs: F, rhs: F) F {
 
 fn floatPairwise(comptime F: type, op: Cpu.FloatPairwiseOp, a: u64, b: u64) u64 {
     return switch (op) {
-        .add => laneFromFloat(F, floatFromLane(F, a) + floatFromLane(F, b)),
+        .add => laneFromFloat(F, Cpu.VectorFloatBinaryOp.add.apply(F, floatFromLane(F, a), floatFromLane(F, b))),
         .max => floatMinMaxLane(F, a, b, .max, false),
         .min => floatMinMaxLane(F, a, b, .min, false),
         .maxnm => floatMinMaxLane(F, a, b, .max, true),
