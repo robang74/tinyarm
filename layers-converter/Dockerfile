@@ -11,6 +11,9 @@ ARG VM_CONFIG_EXTRA=
 ARG NO_VMTOUCH=
 ARG NO_BINFMT=
 ARG EXTERNAL_BUNDLE=
+# true: the init ISO ships no runc; init runs the command directly (pivot_root
+# with the spec's mounts) on every boot.
+ARG NO_RUNC=
 
 FROM scratch AS oci-image-src
 COPY . .
@@ -21,6 +24,7 @@ ARG INIT_DEBUG
 ARG NO_VMTOUCH
 ARG NO_BINFMT
 ARG EXTERNAL_BUNDLE
+ARG NO_RUNC
 COPY --link --from=assets / /work
 WORKDIR /work
 RUN go build -o /bin/create-spec ./cmd/create-spec
@@ -32,7 +36,9 @@ RUN mkdir -p /out/oci/rootfs /out/oci/bundle && \
     if test "${NO_BINFMT}" != "" ; then NO_BINFMT_F="${NO_BINFMT}" ; fi && \
     EXTERNAL_BUNDLE_F=false && \
     if test "${EXTERNAL_BUNDLE}" = "true" ; then EXTERNAL_BUNDLE_F=true ; fi && \
-    create-spec --debug=${INIT_DEBUG} --debug-init=false --no-vmtouch=${NO_VMTOUCH_F} --external-bundle=${EXTERNAL_BUNDLE_F} --no-binfmt=${NO_BINFMT_F} \
+    NO_RUNC_F=false && \
+    if test "${NO_RUNC}" = "true" ; then NO_RUNC_F=true ; fi && \
+    create-spec --debug=${INIT_DEBUG} --debug-init=false --no-vmtouch=${NO_VMTOUCH_F} --external-bundle=${EXTERNAL_BUNDLE_F} --no-binfmt=${NO_BINFMT_F} --no-runc=${NO_RUNC_F} \
     --image-config-path=/oci/image.json \
     --runtime-config-path=/oci/spec.json \
     --rootfs-path=/oci/rootfs \
@@ -81,21 +87,27 @@ ARG INIT_CACHEBUST=0
 RUN echo "init cachebust ${INIT_CACHEBUST}" >/dev/null
 RUN GOARCH=arm64 go build -ldflags "-s -w -extldflags '-static'" -tags "osusergo netgo static_build" -o /out/init ./cmd/init
 
+# With NO_RUNC=true the stage leaves /out empty and the ISO has no runc.
 FROM golang:1.26-trixie AS runc-aarch64-dev
 ARG RUNC_VERSION
-RUN apt-get update -y && \
-    if [ "$(dpkg --print-architecture)" = arm64 ]; then \
-        apt-get install -y gcc libc6-dev git make gperf; \
-    else \
-        apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross git make gperf; \
+ARG NO_RUNC
+# Not under /tmp: a --link copy there would leave /tmp unwritable for apt.
+COPY --link --from=assets /patches/runc-tinyarm-device-rules.patch /patches/runc-tinyarm-device-rules.patch
+RUN mkdir -p /out && \
+    if test "${NO_RUNC}" != "true" ; then \
+        apt-get update -y && \
+        if [ "$(dpkg --print-architecture)" = arm64 ]; then \
+            apt-get install -y gcc libc6-dev git make gperf; \
+        else \
+            apt-get install -y gcc-aarch64-linux-gnu libc-dev-arm64-cross git make gperf; \
+        fi && \
+        git clone https://github.com/opencontainers/runc.git /go/src/github.com/opencontainers/runc && \
+        cd /go/src/github.com/opencontainers/runc && \
+        git checkout "${RUNC_VERSION}" && \
+        git apply /patches/runc-tinyarm-device-rules.patch && \
+        make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc GO_BUILDMODE_STATIC= LDFLAGS_STATIC='-linkmode external -extldflags -static' EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
+        mv runc /out/runc ; \
     fi
-COPY --link --from=assets /patches/runc-tinyarm-device-rules.patch /tmp/runc-tinyarm-device-rules.patch
-RUN git clone https://github.com/opencontainers/runc.git /go/src/github.com/opencontainers/runc && \
-    cd /go/src/github.com/opencontainers/runc && \
-    git checkout "${RUNC_VERSION}" && \
-    git apply /tmp/runc-tinyarm-device-rules.patch && \
-    make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc GO_BUILDMODE_STATIC= LDFLAGS_STATIC='-linkmode external -extldflags -static' EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
-    mkdir -p /out/ && mv runc /out/runc
 
 # vmtouch preloads runc and init into the page cache at boot. Packs built
 # with NO_VMTOUCH=true (create-images.sh's default) never run it, so the
@@ -165,7 +177,7 @@ ARG ROOTFS_CACHEBUST=0
 RUN echo "rootfs cachebust ${ROOTFS_CACHEBUST}" >/dev/null
 RUN apt-get update -y && apt-get install -y mkisofs
 COPY --link --from=busybox-aarch64-dev /out/ /rootfs/
-COPY --link --from=runc-aarch64-dev /out/runc /rootfs/sbin/runc
+COPY --link --from=runc-aarch64-dev /out/ /rootfs/sbin/
 COPY --link --from=bundle-dev /out/ /rootfs/
 COPY --link --from=init-aarch64-dev /out/init /rootfs/sbin/init
 COPY --link --from=vmtouch-aarch64-dev /out/ /rootfs/bin/

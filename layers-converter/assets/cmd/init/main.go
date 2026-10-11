@@ -380,11 +380,11 @@ func runCommands(cfg inittype.BootConfig, s runtimespec.Spec, info runtimeFlags,
 		}
 	}
 
-	if info.direct {
+	if useDirect(cfg, info) {
 		// No container runtime: pivot_root into the image rootfs with the
 		// spec's mounts (direct.go). The VM is the isolation boundary; this
 		// skips runc's namespace and cgroup setup, the bulk of a short
-		// command's run.
+		// command's run. Packs built without runc always take this path.
 		log.Printf("executing directly: %+v\n", s.Process.Args)
 		err := runDirectSpec(s)
 		if err == nil && info.again {

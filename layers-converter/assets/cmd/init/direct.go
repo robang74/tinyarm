@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
+	inittype "github.com/xlabos/layers-converter/assets/cmd/init/types"
 )
 
 // The direct path runs the spec's process without a container runtime. The VM
@@ -46,6 +47,12 @@ import (
 // itself again as a helper (argv[0] directExecName) in a new mount namespace.
 // The helper builds the root, switches to it, drops to the spec's user and
 // execs the command; it reads the spec from fd 3.
+
+// useDirect reports whether the command runs without runc: on request ("d: 1"),
+// or always when the init ISO ships no runc.
+func useDirect(cfg inittype.BootConfig, info runtimeFlags) bool {
+	return info.direct || cfg.Direct
+}
 
 const (
 	// directExecName is argv[0] of init started as the direct-path helper.
