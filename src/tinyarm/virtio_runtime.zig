@@ -17,6 +17,15 @@ const sector_size = 512;
 const virtio_blk_t_in = 0;
 const virtio_blk_t_out = 1;
 const virtio_blk_t_flush = 4;
+const virtio_blk_t_discard = 11;
+const virtio_blk_t_write_zeroes = 13;
+/// struct virtio_blk_discard_write_zeroes: le64 sector, le32 num_sectors,
+/// le32 flags.
+const discard_segment_size = 16;
+const virtio_blk_wz_flag_unmap = 1;
+/// Holes are punched in whole host file system blocks (4 KiB on APFS and
+/// ext4); the guest is told the same granularity.
+const punch_alignment = devices.VirtioDevice.blk_discard_sector_alignment * sector_size;
 const virtio_blk_s_ok = 0;
 const virtio_blk_s_ioerr = 1;
 const virtio_blk_s_unsupp = 2;
@@ -46,6 +55,8 @@ const BlockBackend = struct {
     file: ?std.Io.File = null,
     data: ?[]const u8 = null,
     size: u64,
+    /// Opened read-write: discard and write-zeroes are served.
+    writable: bool = false,
 
     fn close(self: *BlockBackend, io: std.Io) void {
         if (self.file) |file| file.close(io);
@@ -71,6 +82,34 @@ const BlockBackend = struct {
         if (self.data != null) return false;
         try self.file.?.writePositionalAll(io, src, offset);
         return true;
+    }
+
+    /// Gives the whole host file system blocks inside the range back to the
+    /// host. Discarded data is undefined to the guest (virtio does not promise
+    /// zeroes), so the unaligned edges are left alone, and a host that cannot
+    /// punch holes does nothing: writing zeros would allocate, the opposite
+    /// of what a discard asks for.
+    fn discard(self: *BlockBackend, offset: u64, len: u64) void {
+        const file = self.file orelse return;
+        const inner = alignInward(offset, len) orelse return;
+        _ = punchHole(file, inner.offset, inner.len);
+    }
+
+    /// Makes the range read back as zeros: unmapped (a hole) where the guest
+    /// allows it and the host can, written zeros elsewhere.
+    fn writeZeroes(self: *BlockBackend, io: std.Io, offset: u64, len: u64, unmap: bool) !void {
+        const file = self.file orelse return error.ReadOnly;
+        if (unmap) {
+            if (alignInward(offset, len)) |inner| {
+                if (punchHole(file, inner.offset, inner.len)) {
+                    try writeZeroBytes(io, file, offset, inner.offset - offset);
+                    const inner_end = inner.offset + inner.len;
+                    try writeZeroBytes(io, file, inner_end, offset + len - inner_end);
+                    return;
+                }
+            }
+        }
+        try writeZeroBytes(io, file, offset, len);
     }
 
     fn readAt(self: *BlockBackend, io: std.Io, dest: []u8, offset: u64) !usize {
@@ -150,6 +189,7 @@ pub const Runtime = struct {
                         .allow_directory = false,
                     }),
                     .size = spec.size,
+                    .writable = spec.writable,
                 };
             }
             initialized += 1;
@@ -508,9 +548,51 @@ pub const Runtime = struct {
                 try completeBlockStatus(mem, queue, desc_index, if (ok) virtio_blk_s_ok else virtio_blk_s_ioerr, 1);
             },
             virtio_blk_t_flush => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ok, 1),
+            virtio_blk_t_discard, virtio_blk_t_write_zeroes => {
+                const status = try self.serviceBlockDiscard(mem, queue, desc_index, &self.blocks[block_index], req_type, stats);
+                try completeBlockStatus(mem, queue, desc_index, status, 1);
+            },
             else => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_unsupp, 1),
         }
         bus.raiseVirtioUsedBufferInterrupt(dev);
+    }
+
+    /// Serves a discard or write-zeroes request: validates every segment
+    /// first (a bad request changes nothing), then applies them.
+    fn serviceBlockDiscard(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        block: *BlockBackend,
+        req_type: u32,
+        stats: virtq.ChainStats,
+    ) !u8 {
+        if (!block.writable or block.file == null) return virtio_blk_s_unsupp;
+        const data_len = stats.read_size - 16;
+        if (data_len == 0 or data_len % discard_segment_size != 0) return virtio_blk_s_ioerr;
+        if (data_len / discard_segment_size > devices.VirtioDevice.blk_max_discard_seg) return virtio_blk_s_ioerr;
+        try self.block_scratch.resize(self.allocator, @intCast(data_len));
+        const data = self.block_scratch.items[0..@intCast(data_len)];
+        try virtq.copyFromChain(mem, queue, desc_index, 16, data);
+        const kind: DiscardKind = if (req_type == virtio_blk_t_discard) .discard else .write_zeroes;
+
+        var segments = std.mem.window(u8, data, discard_segment_size, discard_segment_size);
+        while (segments.next()) |segment| {
+            _ = parseDiscardSegment(segment[0..discard_segment_size], kind, block.size) catch |err| return discardStatus(err);
+        }
+        segments.reset();
+        while (segments.next()) |segment| {
+            const range = parseDiscardSegment(segment[0..discard_segment_size], kind, block.size) catch unreachable;
+            if (cpu_profile_options.runtime_profile_enabled) {
+                if (self.profile) |counters| counters.virtio_block_bytes +|= range.len;
+            }
+            switch (kind) {
+                .discard => block.discard(range.offset, range.len),
+                .write_zeroes => block.writeZeroes(self.io, range.offset, range.len, range.unmap) catch return virtio_blk_s_ioerr,
+            }
+        }
+        return virtio_blk_s_ok;
     }
 
     fn copyBlockReadToChain(
@@ -993,6 +1075,92 @@ fn hostPath(path: []const u8) []const u8 {
     if (path[0] != '/') return path;
     const relative = path[1..];
     return if (relative.len == 0) "." else relative;
+}
+
+const DiscardKind = enum { discard, write_zeroes };
+
+const DiscardRange = struct {
+    offset: u64,
+    len: u64,
+    /// Write-zeroes may leave a hole instead of written zeros.
+    unmap: bool,
+};
+
+const DiscardError = error{
+    /// Reserved flags, or unmap on a discard: VIRTIO_BLK_S_UNSUPP.
+    Unsupported,
+    /// Empty, too long or past the end of the disk: VIRTIO_BLK_S_IOERR.
+    BadRange,
+};
+
+fn discardStatus(err: DiscardError) u8 {
+    return switch (err) {
+        error.Unsupported => virtio_blk_s_unsupp,
+        error.BadRange => virtio_blk_s_ioerr,
+    };
+}
+
+/// Decodes one struct virtio_blk_discard_write_zeroes segment into a byte
+/// range of a disk of `disk_size` bytes.
+fn parseDiscardSegment(segment: *const [discard_segment_size]u8, kind: DiscardKind, disk_size: u64) DiscardError!DiscardRange {
+    const sector = std.mem.readInt(u64, segment[0..8], .little);
+    const num_sectors = std.mem.readInt(u32, segment[8..12], .little);
+    const flags = std.mem.readInt(u32, segment[12..16], .little);
+    if (flags & ~@as(u32, virtio_blk_wz_flag_unmap) != 0) return error.Unsupported;
+    if (kind == .discard and flags != 0) return error.Unsupported;
+    if (num_sectors == 0 or num_sectors > devices.VirtioDevice.blk_max_discard_sectors) return error.BadRange;
+    const offset = std.math.mul(u64, sector, sector_size) catch return error.BadRange;
+    const len = @as(u64, num_sectors) * sector_size;
+    if (offset > disk_size or len > disk_size - offset) return error.BadRange;
+    return .{ .offset = offset, .len = len, .unmap = flags & virtio_blk_wz_flag_unmap != 0 };
+}
+
+const AlignedRange = struct { offset: u64, len: u64 };
+
+/// The whole `punch_alignment` blocks inside [offset, offset + len), if any.
+fn alignInward(offset: u64, len: u64) ?AlignedRange {
+    const start = std.mem.alignForward(u64, offset, punch_alignment);
+    const end = std.mem.alignBackward(u64, offset + len, punch_alignment);
+    if (end <= start) return null;
+    return .{ .offset = start, .len = end - start };
+}
+
+/// struct fpunchhole for fcntl(F_PUNCHHOLE) on Darwin.
+const FPunchhole = extern struct {
+    fp_flags: u32 = 0,
+    reserved: u32 = 0,
+    fp_offset: i64,
+    fp_length: i64,
+};
+
+/// Deallocates [offset, offset + len) of the file, keeping its size; the
+/// range reads back as zeros. False when the host cannot (no such call,
+/// unsupported file system or alignment).
+fn punchHole(file: std.Io.File, offset: u64, len: u64) bool {
+    if (len == 0) return true;
+    const off = std.math.cast(i64, offset) orelse return false;
+    const length = std.math.cast(i64, len) orelse return false;
+    if (comptime builtin.os.tag.isDarwin()) {
+        var arg: FPunchhole = .{ .fp_offset = off, .fp_length = length };
+        return std.c.fcntl(file.handle, std.c.F.PUNCHHOLE, &arg) == 0;
+    } else if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const rc = linux.fallocate(file.handle, linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE, off, length);
+        return linux.errno(rc) == .SUCCESS;
+    } else {
+        return false;
+    }
+}
+
+const zero_chunk: [64 * 1024]u8 = @splat(0);
+
+fn writeZeroBytes(io: std.Io, file: std.Io.File, offset: u64, len: u64) !void {
+    var done: u64 = 0;
+    while (done < len) {
+        const take: usize = @intCast(@min(len - done, zero_chunk.len));
+        try file.writePositionalAll(io, zero_chunk[0..take], offset + done);
+        done += take;
+    }
 }
 
 fn completeBlockStatus(
