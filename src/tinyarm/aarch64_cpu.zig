@@ -351,6 +351,8 @@ const DecodedBlock = struct {
     tag: u64 = tlb_invalid_tag,
     cache_epoch: u64 = 0,
     decoded_epoch: u64 = 0,
+    /// Cpu.block_validity when the block was filled or last revalidated.
+    validity: u64 = 0,
     current_el: u2 = 0,
     len: u8 = 0,
     trace_kind: DecodedTraceKind = .none,
@@ -421,7 +423,7 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
                 cpu.threaded_error = err;
                 return .{ .index = index, .status = .fault };
             };
-            if (terminates) return threadedNextBlock(cpu, mem, &block.links, index + 1);
+            if (terminates) return threadedNextBlock(cpu, mem, &block.links, index + 1, true);
             if (may_invalidate and
                 (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
@@ -455,7 +457,7 @@ fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
                 cpu.threaded_error = err;
                 return .{ .index = index, .status = .fault };
             };
-            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1);
+            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, false);
             if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
                 return .{ .index = index + 1, .status = .done };
             }
@@ -678,7 +680,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                     // DecodedBlock with its own links; the others use their
                     // per-CPU region link slots.
                     const links = if (ord == entry_ordinal) &entry.links else &cpu.decoded_cache.aot_links[first_index + ord];
-                    return threadedNextBlock(cpu, mem, links, len);
+                    return threadedNextBlock(cpu, mem, links, len, user);
                 },
                 else => unreachable,
             }
@@ -851,13 +853,15 @@ inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
 /// Block-end handler: the block ran off its end without a branch.
 fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
-    return threadedNextBlock(cpu, mem, &block.links, index);
+    return threadedNextBlock(cpu, mem, &block.links, index, false);
 }
 
 /// After `block` completed `completed` instructions and set cpu.pc, continue
 /// straight into the successor block's threaded code when its link is valid
 /// and it fits in the remaining budget; otherwise return to the run loop.
-inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const BlockLinks, completed: u8) ThreadedExit {
+/// `from_user`: the finished block was user-scalar code, which cannot power
+/// down or wait for interrupts, so those checks are skipped.
+inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const BlockLinks, completed: u8, comptime from_user: bool) ThreadedExit {
     const retired = cpu.threaded_retired + completed;
     const pc = cpu.pc;
     // The run loop links from here if we return.
@@ -866,7 +870,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const
     const next = links.block[slot];
     if ((next.dispatch != .user_scalar and next.dispatch != .general) or
         retired + next.len > cpu.threaded_budget or
-        cpu.power_down or cpu.wfi_wait or
+        (!from_user and (cpu.power_down or cpu.wfi_wait)) or
         !cpu.decodedBlockValid(next, pc))
     {
         return .{ .index = completed, .status = .done };
@@ -1056,6 +1060,10 @@ pub const Cpu = struct {
     read_fast_cache: [page_fast_slots]PageCacheEntry = @splat(.{}),
     write_fast_cache: [page_fast_slots]PageCacheEntry = @splat(.{}),
     decoded_epoch: u64 = 1,
+    /// Bumped with either epoch; combined with the EL into block_validity so a
+    /// block's validity is checked with one compare.
+    block_generation: u64 = 1,
+    block_validity: u64 = 1 << 2,
     decoded_last_non_code_store_page: u64 = tlb_invalid_tag,
     decoded_cache: *DecodedCacheStorage = &fallback_decoded_cache_storage,
     decoded_cache_allocator: ?std.mem.Allocator = null,
@@ -1152,6 +1160,7 @@ pub const Cpu = struct {
     }
 
     pub fn runForWithHooks(self: *Cpu, mem: *memory.MachineMemory, max_steps: u64, hooks: ?StepHooks) !void {
+        self.refreshBlockValidity();
         var steps: u64 = 0;
         var next_hook_step: u64 = if (hooks) |step_hooks|
             if (step_hooks.interval <= 1) 1 else step_hooks.interval
@@ -3163,9 +3172,9 @@ pub const Cpu = struct {
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
             if (entry.tag == pc and
-                entry.decoded_epoch == self.decoded_epoch and
-                entry.current_el == self.current_el and
-                (entry.cache_epoch == self.cache_epoch or self.revalidateDecodedBlock(mem, entry, pc)))
+                (entry.validity == self.block_validity or
+                    (entry.decoded_epoch == self.decoded_epoch and entry.current_el == self.current_el and
+                        self.revalidateDecodedBlock(mem, entry, pc))))
             {
                 if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
                 return entry;
@@ -3217,6 +3226,7 @@ pub const Cpu = struct {
         block.tag = pc;
         block.cache_epoch = self.cache_epoch;
         block.decoded_epoch = self.decoded_epoch;
+        block.validity = self.block_validity;
         block.current_el = self.current_el;
         block.len = @intCast(len);
         block.trace_kind = if (cpu_profile_options.trace_fusion_enabled) classifyDecodedTrace(self.current_el, block) else .none;
@@ -3266,10 +3276,7 @@ pub const Cpu = struct {
     }
 
     inline fn decodedBlockValid(self: *const Cpu, block: *const DecodedBlock, pc: u64) bool {
-        return block.tag == pc and
-            block.cache_epoch == self.cache_epoch and
-            block.decoded_epoch == self.decoded_epoch and
-            block.current_el == self.current_el;
+        return block.tag == pc and block.validity == self.block_validity;
     }
 
     /// Follows `prev`'s successor hints to the block for `pc`, if still valid.
@@ -5621,6 +5628,13 @@ pub const Cpu = struct {
     /// exception level, so switching EL keeps every cached translation.
     inline fn setCurrentEl(self: *Cpu, new_el: u2) void {
         self.current_el = new_el;
+        self.refreshBlockValidity();
+    }
+
+    /// block_validity = generation and EL. Call after either changes (and on
+    /// run entry, since tests and loaders may set current_el directly).
+    inline fn refreshBlockValidity(self: *Cpu) void {
+        self.block_validity = (self.block_generation << 2) | self.current_el;
     }
 
     /// Page-cache tag: the virtual page with the exception level in its low
@@ -9849,6 +9863,8 @@ pub const Cpu = struct {
         self.cache_epoch +%= 1;
         if (self.cache_epoch == 0) self.cache_epoch = 1;
         self.invalidateCodeCache();
+        self.block_generation +%= 1;
+        self.refreshBlockValidity();
     }
 
     /// A block decoded under an older translation epoch is still correct if
@@ -9860,6 +9876,7 @@ pub const Cpu = struct {
         if (word != block.insns[0].insn) return false;
         if ((self.code_cache_paddr_base | (pc & min_page_mask)) != block.paddr) return false;
         block.cache_epoch = self.cache_epoch;
+        block.validity = self.block_validity;
         self.decoded_revalidations +%= 1;
         return true;
     }
@@ -9898,6 +9915,8 @@ pub const Cpu = struct {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
         self.decoded_epoch +%= 1;
         if (self.decoded_epoch == 0) self.decoded_epoch = 1;
+        self.block_generation +%= 1;
+        self.refreshBlockValidity();
     }
 
     fn translationParams(self: *const Cpu, vaddr: u64, access: memory.Access) ?TranslationParams {
@@ -14141,6 +14160,35 @@ test "aarch64 fast SIMD executors match the per-lane reference" {
             return error.SimdMismatch;
         }
     }
+}
+
+test "aarch64 code decoded at EL1 is not reused at EL0" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const table = boot.ram_base_addr + 0x1000;
+    // Kernel-only mapping (no AP[1]): EL0 may not fetch from it.
+    try fixture.mem.writeInt(u64, table, boot.ram_base_addr | pte_valid | pte_af);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x200, 0xd280_0020); // movz x0, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x204, 0x1400_0000); // b .
+    writeInsn(fixture.ram, boot.ram_base_addr + 0xc00, 0x1400_0000); // lower-EL sync vector: b .
+
+    var cpu = Cpu.init(0x200, 0);
+    defer cpu.deinit();
+    cpu.vbar_el1 = 0x800;
+    cpu.ttbr0_el1 = table;
+    cpu.tcr_el1 = 0;
+    cpu.sctlr_el1 = sctlr_m;
+    try cpu.runFor(&fixture.mem, 2); // decoded and run at EL1
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[0]);
+
+    cpu.current_el = 0;
+    cpu.pc = 0x200;
+    cpu.regs[0] = 0;
+    try cpu.runFor(&fixture.mem, 1);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u64, 0xc00), cpu.pc);
+    try std.testing.expectEqual(@as(u64, esr_ec_iabort_lower_el), cpu.esr_el1 >> 26);
 }
 
 test "aarch64 stage1 ttbr0 block translation for fetch load and store" {
