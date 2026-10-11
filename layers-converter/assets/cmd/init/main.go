@@ -34,6 +34,12 @@ const (
 )
 
 func main() {
+	if filepath.Base(os.Args[0]) == directExecName && os.Getpid() != 1 {
+		// init started again to run a command directly (direct.go).
+		err := directExecMain()
+		fmt.Fprintf(os.Stderr, "init: direct: %v\n", err)
+		os.Exit(127)
+	}
 	if err := doInit(); err != nil {
 		panic(err)
 	}
@@ -374,10 +380,11 @@ func runCommands(cfg inittype.BootConfig, s runtimespec.Spec, info runtimeFlags,
 		}
 	}
 
-	if info.direct {
-		// No container runtime: chroot into the image rootfs with the spec's
-		// bind mounts. The VM is the isolation boundary; this skips runc's
-		// namespace and cgroup setup, the bulk of a short command's run.
+	if useDirect(cfg, info) {
+		// No container runtime: pivot_root into the image rootfs with the
+		// spec's mounts (direct.go). The VM is the isolation boundary; this
+		// skips runc's namespace and cgroup setup, the bulk of a short
+		// command's run. Packs built without runc always take this path.
 		log.Printf("executing directly: %+v\n", s.Process.Args)
 		err := runDirectSpec(s)
 		if err == nil && info.again {
@@ -398,9 +405,9 @@ func runCommands(cfg inittype.BootConfig, s runtimespec.Spec, info runtimeFlags,
 			lastErr = fmt.Errorf("failed to run %v: %w", cmd, err)
 			log.Printf("%v\n", lastErr)
 			if isRuncCommand(cmd) {
-				log.Printf("falling back to direct chroot execution\n")
+				log.Printf("falling back to direct execution\n")
 				if directErr := runDirectSpec(s); directErr != nil {
-					log.Printf("direct chroot execution failed: %v\n", directErr)
+					log.Printf("direct execution failed: %v\n", directErr)
 				} else {
 					lastErr = nil
 				}
@@ -453,61 +460,6 @@ func runStty(args ...string) error {
 
 func isRuncCommand(cmd []string) bool {
 	return len(cmd) > 0 && filepath.Base(cmd[0]) == "runc"
-}
-
-func runDirectSpec(s runtimespec.Spec) error {
-	if s.Root == nil || s.Root.Path == "" {
-		return fmt.Errorf("spec root path is empty")
-	}
-	if s.Process == nil || len(s.Process.Args) == 0 {
-		return fmt.Errorf("spec process args are empty")
-	}
-	if err := prepareDirectChrootMounts(s.Root.Path, s.Mounts); err != nil {
-		return err
-	}
-	c := exec.Command(s.Process.Args[0], s.Process.Args[1:]...)
-	c.Stdin = os.Stdin
-	c.Stdout = os.Stdout
-	c.Stderr = os.Stderr
-	c.Env = s.Process.Env
-	c.Dir = s.Process.Cwd
-	if c.Dir == "" {
-		c.Dir = "/"
-	}
-	c.SysProcAttr = &syscall.SysProcAttr{Chroot: s.Root.Path}
-	return c.Run()
-}
-
-func prepareDirectChrootMounts(root string, mounts []runtimespec.Mount) error {
-	for _, mount := range []struct {
-		src string
-		dst string
-	}{
-		{src: "/dev", dst: "dev"},
-		{src: "/proc", dst: "proc"},
-		{src: "/sys", dst: "sys"},
-	} {
-		dst := filepath.Join(root, mount.dst)
-		if err := os.MkdirAll(dst, 0755); err != nil {
-			return fmt.Errorf("failed creating direct chroot mount %q: %w", dst, err)
-		}
-		if err := syscall.Mount(mount.src, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil && err != syscall.EBUSY {
-			return fmt.Errorf("failed bind mounting %q to %q: %w", mount.src, dst, err)
-		}
-	}
-	for _, mount := range mounts {
-		if mount.Type != "bind" || mount.Source == "" || mount.Destination == "" {
-			continue
-		}
-		dst := filepath.Join(root, strings.TrimPrefix(mount.Destination, "/"))
-		if err := os.MkdirAll(dst, 0755); err != nil {
-			return fmt.Errorf("failed creating direct chroot spec mount %q: %w", dst, err)
-		}
-		if err := syscall.Mount(mount.Source, dst, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil && err != syscall.EBUSY {
-			return fmt.Errorf("failed bind mounting spec source %q to %q: %w", mount.Source, dst, err)
-		}
-	}
-	return nil
 }
 
 func waitForResumeSignal() error {
@@ -662,7 +614,7 @@ type runtimeFlags struct {
 	bundle  string
 	// again: return to the handshake after the command ("r: 1").
 	again bool
-	// direct: run the command in a chroot without runc ("d: 1").
+	// direct: run the command without runc ("d: 1", direct.go).
 	direct bool
 }
 
