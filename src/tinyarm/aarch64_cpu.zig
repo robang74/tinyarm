@@ -656,10 +656,6 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                     const end = offset + len;
                     const last_terminates = comptime Cpu.decodedKindTerminates(Cpu.decodeInsnPayload(words[end - 1]).kind());
                     if (!last_terminates) cpu.pc = base +% @as(u64, end) * 4;
-                    // The entry block is a real DecodedBlock with its own links;
-                    // the others use their per-CPU region link slots.
-                    const links = if (ord == entry_ordinal) &entry.links else &cpu.decoded_cache.aot_links[first_index + ord];
-                    if (standalone) return threadedNextBlock(cpu, mem, links, len);
                     // Successors inside the region: the fall-through and the
                     // direct branch target, when they are block starts.
                     const successors = comptime [2]?u8{
@@ -667,7 +663,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                         if (aotBranchTarget(words, offset)) |target| layout.ordinalOf(target) else null,
                     };
                     inline for (successors) |maybe_next| if (maybe_next) |next| {
-                        if (cpu.pc == base +% @as(u64, layout.offsets[next]) * 4) {
+                        if (!standalone and cpu.pc == base +% @as(u64, layout.offsets[next]) * 4) {
                             const retired = cpu.threaded_retired + len;
                             if (retired + layout.lens[next] <= cpu.threaded_budget and
                                 cpu.decoded_epoch == entry.decoded_epoch and
@@ -678,6 +674,10 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             }
                         }
                     };
+                    // Leaving the region (or standalone). The entry block is a real
+                    // DecodedBlock with its own links; the others use their
+                    // per-CPU region link slots.
+                    const links = if (ord == entry_ordinal) &entry.links else &cpu.decoded_cache.aot_links[first_index + ord];
                     return threadedNextBlock(cpu, mem, links, len);
                 },
                 else => unreachable,
