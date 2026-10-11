@@ -28,7 +28,6 @@ jobs:
           - runner: ubuntu-latest
             arch: x86_64
             test_flags: -Dtarget=x86_64-linux -Dcpu=baseline -Dtest-optimize=safe
-            tests_only: true
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -38,10 +37,8 @@ jobs:
           echo "$RUNNER_TEMP/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
       - run: zig version
       - name: Build
-        if: ${{ !matrix.tests_only }}
         run: zig build
       - name: Build the embeddable library
-        if: ${{ !matrix.tests_only }}
         run: zig build lib
       - name: Unit, golden instruction and differential tests
         run: zig build test ${{ matrix.test_flags }}
