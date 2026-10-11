@@ -7520,31 +7520,13 @@ pub const Cpu = struct {
         const src_type = (insn >> 22) & 0x3;
         const dst_type = (insn >> 15) & 0x3;
         switch ((src_type << 2) | dst_type) {
-            0x1 => {
-                const src: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u64, @bitCast(@as(f64, src)));
-            },
-            0x4 => {
-                const src: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u32, @bitCast(@as(f32, @floatCast(src))));
-            },
+            0x1 => self.vregs[rd] = convertFloatBits(f32, f64, @truncate(self.vregs[rn])),
+            0x4 => self.vregs[rd] = convertFloatBits(f64, f32, @truncate(self.vregs[rn])),
             // Half-precision conversions (base FP, not FEAT_FP16).
-            0x3 => {
-                const src: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u16, @bitCast(@as(f16, @floatCast(src))));
-            },
-            0x7 => {
-                const src: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u16, @bitCast(@as(f16, @floatCast(src))));
-            },
-            0xc => {
-                const src: f16 = @bitCast(@as(u16, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u32, @bitCast(@as(f32, src)));
-            },
-            0xd => {
-                const src: f16 = @bitCast(@as(u16, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u64, @bitCast(@as(f64, src)));
-            },
+            0x3 => self.vregs[rd] = convertFloatBits(f32, f16, @truncate(self.vregs[rn])),
+            0x7 => self.vregs[rd] = convertFloatBits(f64, f16, @truncate(self.vregs[rn])),
+            0xc => self.vregs[rd] = convertFloatBits(f16, f32, @truncate(self.vregs[rn])),
+            0xd => self.vregs[rd] = convertFloatBits(f16, f64, @truncate(self.vregs[rn])),
             else => return error.UnsupportedInstruction,
         }
     }
@@ -9571,13 +9553,11 @@ pub const Cpu = struct {
         var result: u128 = 0;
         if (to_double) {
             for (0..2) |index| {
-                const value: f32 = @bitCast(@as(u32, @truncate(vectorElement(src, index, 32))));
-                setVectorElement(&result, index, 64, @as(u64, @bitCast(@as(f64, value))));
+                setVectorElement(&result, index, 64, convertFloatBits(f32, f64, vectorElement(src, index, 32)));
             }
         } else {
             for (0..4) |index| {
-                const value: f16 = @bitCast(@as(u16, @truncate(vectorElement(src, index, 16))));
-                setVectorElement(&result, index, 32, @as(u32, @bitCast(@as(f32, value))));
+                setVectorElement(&result, index, 32, convertFloatBits(f16, f32, vectorElement(src, index, 16)));
             }
         }
         self.vregs[rd] = result;
@@ -9592,13 +9572,11 @@ pub const Cpu = struct {
         var narrowed: u64 = 0;
         if (from_double) {
             for (0..2) |index| {
-                const value: f64 = @bitCast(vectorElement(self.vregs[rn], index, 64));
-                narrowed |= @as(u64, @as(u32, @bitCast(@as(f32, @floatCast(value))))) << @intCast(index * 32);
+                narrowed |= convertFloatBits(f64, f32, vectorElement(self.vregs[rn], index, 64)) << @intCast(index * 32);
             }
         } else {
             for (0..4) |index| {
-                const value: f32 = @bitCast(@as(u32, @truncate(vectorElement(self.vregs[rn], index, 32))));
-                narrowed |= @as(u64, @as(u16, @bitCast(@as(f16, @floatCast(value))))) << @intCast(index * 16);
+                narrowed |= convertFloatBits(f32, f16, vectorElement(self.vregs[rn], index, 32)) << @intCast(index * 16);
             }
         }
         self.vregs[rd] = if (top)
@@ -12184,10 +12162,28 @@ fn floatEstimate(comptime F: type, kind: Cpu.FloatEstimate, raw: u64, mode: Floa
     }
 }
 
+/// FCVT/FCVTL/FCVTN between half, single and double precision (FPCR.DN
+/// clear). A NaN is FPConvertNaN'ed: sign and the top fraction bits kept,
+/// quietened. The host does not do that everywhere: x86_64 without F16C
+/// converts half precision in compiler_rt, which keeps a NaN signalling.
+fn convertFloatBits(comptime Src: type, comptime Dst: type, bits: u64) u64 {
+    const src_bits = @bitSizeOf(Src);
+    const raw = bits & maskForBits(src_bits);
+    const value = floatFromLane(Src, raw);
+    if (!std.math.isNan(value)) return laneFromFloat(Dst, @floatCast(value));
+    const src_mantissa = std.math.floatMantissaBits(Src);
+    const dst_mantissa = std.math.floatMantissaBits(Dst);
+    const frac = raw & ((@as(u64, 1) << src_mantissa) - 1);
+    const dst_frac = if (dst_mantissa >= src_mantissa) frac << (dst_mantissa - src_mantissa) else frac >> (src_mantissa - dst_mantissa);
+    const sign = (raw >> (src_bits - 1)) << (@bitSizeOf(Dst) - 1);
+    const exponent = ((@as(u64, 1) << std.math.floatExponentBits(Dst)) - 1) << dst_mantissa;
+    return sign | exponent | dst_frac | (@as(u64, 1) << (dst_mantissa - 1));
+}
+
 /// Double to single precision rounded to odd (FCVTXN): truncate, then set
 /// the lowest bit if the conversion was inexact.
 fn convertToSingleRoundOdd(value: f64) u32 {
-    if (std.math.isNan(value) or std.math.isInf(value)) return @bitCast(@as(f32, @floatCast(value)));
+    if (std.math.isNan(value) or std.math.isInf(value)) return @intCast(convertFloatBits(f64, f32, @bitCast(value)));
     var single: f32 = @floatCast(value);
     if (@abs(@as(f64, single)) > @abs(value)) {
         // Rounded away from zero: step one unit towards zero (inf -> max).
