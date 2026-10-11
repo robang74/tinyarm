@@ -356,11 +356,8 @@ const DecodedBlock = struct {
     trace_kind: DecodedTraceKind = .none,
     exec_kind: DecodedExecKind = .general,
     dispatch: DecodedBlockDispatch = .empty,
-    /// Successor hints: the blocks that followed this one last time, keyed by
-    /// guest pc. Always re-validated before use, so a stale link only costs a
-    /// regular lookup.
-    next_pc: [2]u64 = @splat(tlb_invalid_tag),
-    next: [2]*DecodedBlock = undefined,
+    /// Successor hints (see BlockLinks).
+    links: BlockLinks = .{},
     /// AotProfile slot when profiling (-Daot-profile).
     profile_slot: u32 = 0,
     /// Physical address the block was decoded from (see revalidateDecodedBlock).
@@ -392,7 +389,10 @@ const ThreadedExit = packed struct(u32) {
     status: Status,
     _pad: u16 = 0,
 
-    const Status = enum(u8) { done, fault };
+    /// fault: the fault is at index `index` of cpu.threaded_block.
+    /// fault_at: at cpu.threaded_fault_pc (AOT regions), after `index`
+    /// instructions of the current region block.
+    const Status = enum(u8) { done, fault, fault_at };
 };
 
 const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit;
@@ -421,7 +421,7 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
                 cpu.threaded_error = err;
                 return .{ .index = index, .status = .fault };
             };
-            if (terminates) return threadedNextBlock(cpu, mem, block, index + 1);
+            if (terminates) return threadedNextBlock(cpu, mem, &block.links, index + 1);
             if (may_invalidate and
                 (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
@@ -455,7 +455,7 @@ fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
                 cpu.threaded_error = err;
                 return .{ .index = index, .status = .fault };
             };
-            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, block, index + 1);
+            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1);
             if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
                 return .{ .index = index + 1, .status = .done };
             }
@@ -465,39 +465,45 @@ fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
 }
 
 // ---------------------------------------------------------------------------
-// Ahead-of-time (AOT) blocks.
+// Ahead-of-time (AOT) regions.
 //
-// Hot guest code listed in the aot_blocks module is split into blocks at
-// compile time, exactly as the decoder would split it at run time, and each
-// block is compiled into one native handler. The handler runs the same
-// per-instruction executors as threaded code, but with every kind and operand
-// a compile-time constant, so register numbers and immediates fold away and
-// the compiler optimizes across the whole block (guest registers and flags
-// stay in host registers between instructions). A block whose last
-// instruction branches back to its own start loops natively, within the step
-// budget. At run time a decoded block whose words match a compiled block uses
-// it as its first handler; faults, exits and linking behave as in threaded
-// code, so an AOT miss or mismatch only costs speed.
+// Hot guest code listed in the aot_blocks module is compiled into the binary.
+// Each region is a run of contiguous guest instructions; at compile time it is
+// split into blocks exactly as the decoder splits code at run time (up to a
+// terminator or 16 instructions), starting from its entries and following
+// fall-throughs and direct branch targets. Each region becomes one native
+// function that runs the same per-instruction executors as threaded code, but
+// with every kind and operand a compile-time constant. Moving between blocks
+// inside the region is a plain conditional jump with a known target, so loops
+// and small CFGs run without dispatch, link validation or indirect branches.
+//
+// At run time a decoded block whose words and execution class match a block
+// of a region gets that region (entered at that block) as its first handler,
+// but only after the whole region's words were checked in guest memory, so a
+// jump inside the region can never land in different code. Faults report
+// their exact pc and instruction; leaving the region falls back to threaded
+// linking. A miss or mismatch only costs speed.
 // ---------------------------------------------------------------------------
 
 const aot_source = @import("aot_blocks");
 
 const AotBlock = struct {
     hash: u64,
+    /// This block's words: the lookup key.
     words: []const u32,
     /// Compiled for the user-scalar class; otherwise for the general class.
     user: bool,
+    /// Enters the region at this block.
     handler: ThreadedHandler,
+    /// Runs only this block (used when the region around it does not match).
+    standalone_handler: ThreadedHandler,
+    /// The whole region, and this block's offset in it (in instructions).
+    region_words: []const u32,
+    offset: u16,
 };
 
 fn aotHash(words: []const u32) u64 {
     return std.hash.Wyhash.hash(0x7a1c_aa07, std.mem.sliceAsBytes(words));
-}
-
-fn aotDecode(comptime words: []const u32) [words.len]DecodedInsn {
-    var out: [words.len]DecodedInsn = undefined;
-    for (words, 0..) |word, i| out[i] = Cpu.decodeInsnPayload(word);
-    return out;
 }
 
 fn aotIsDirectBranch(kind: DecodedKind) bool {
@@ -533,23 +539,27 @@ fn aotBlockLen(comptime words: []const u32, start: usize) usize {
     return i - start;
 }
 
-/// Block entry points in a region: its start, every fall-through after a
-/// block, and every direct branch target inside the region (to a fixpoint).
-fn aotBlockStarts(comptime words: []const u32) [words.len]bool {
+/// Offset (in instructions) of a block's direct branch target, if inside.
+fn aotBranchTarget(comptime words: []const u32, start: usize) ?usize {
+    const end = start + aotBlockLen(words, start);
+    const last = Cpu.decodeInsnPayload(words[end - 1]);
+    if (!aotIsDirectBranch(last.kind())) return null;
+    const target = @as(i64, @intCast(end - 1)) + @divExact(@as(i64, @bitCast(last.op0)), 4);
+    return if (target >= 0 and target < words.len) @intCast(target) else null;
+}
+
+/// Block starts in a region: its entries, every fall-through after a block,
+/// and every direct branch target inside the region (to a fixpoint).
+fn aotBlockStarts(comptime words: []const u32, comptime entries: []const u16) [words.len]bool {
     var is_start: [words.len]bool = @splat(false);
-    is_start[0] = true;
+    for (entries) |entry| is_start[entry] = true;
     var changed = true;
     while (changed) {
         changed = false;
         for (0..words.len) |start| {
             if (!is_start[start]) continue;
             const end = start + aotBlockLen(words, start);
-            var next: [2]?usize = .{ if (end < words.len) end else null, null };
-            const last = Cpu.decodeInsnPayload(words[end - 1]);
-            if (aotIsDirectBranch(last.kind())) {
-                const target = @as(i64, @intCast(end - 1)) + @divExact(@as(i64, @bitCast(last.op0)), 4);
-                if (target >= 0 and target < words.len) next[1] = @intCast(target);
-            }
+            const next = [2]?usize{ if (end < words.len) end else null, aotBranchTarget(words, start) };
             for (next) |maybe| if (maybe) |n| if (!is_start[n]) {
                 is_start[n] = true;
                 changed = true;
@@ -559,106 +569,178 @@ fn aotBlockStarts(comptime words: []const u32) [words.len]bool {
     return is_start;
 }
 
-fn aotRegionBlockCount(comptime el: u2, comptime words: []const u32) usize {
-    _ = el;
+/// A region's blocks, by ordinal: offset, length and class.
+fn AotLayout(comptime count: usize) type {
+    return struct {
+        offsets: [count]u16,
+        lens: [count]u8,
+        user: [count]bool,
+
+        fn ordinalOf(self: @This(), offset: usize) ?u8 {
+            for (self.offsets, 0..) |o, ord| if (o == offset) return @intCast(ord);
+            return null;
+        }
+    };
+}
+
+fn aotBlockCount(comptime words: []const u32, comptime entries: []const u16) usize {
     var count: usize = 0;
-    for (aotBlockStarts(words)) |is_start| count += @intFromBool(is_start);
+    for (aotBlockStarts(words, entries)) |is_start| count += @intFromBool(is_start);
     return count;
 }
 
-fn aotUserHandler(comptime words: []const u32) ThreadedHandler {
-    const decoded = comptime aotDecode(words);
-    const len: u8 = words.len;
-    const last = decoded[len - 1];
-    const ends_with_branch = comptime Cpu.decodedKindTerminates(last.kind());
-    const self_loop = comptime ends_with_branch and aotIsDirectBranch(last.kind()) and
-        last.op0 == 0 -% @as(u64, len - 1) * 4;
-    return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
-            _ = index;
-            while (true) {
-                inline for (decoded, 0..) |decoded_insn, i| {
-                    const kind = comptime decoded_insn.kind();
-                    const terminates = comptime Cpu.decodedKindTerminates(kind);
-                    const pc_before = block.tag +% @as(u64, i) * 4;
-                    if (terminates) cpu.pc = pc_before +% 4;
-                    const may_invalidate = cpu.executeDecodedUserScalar(mem, kind, decoded_insn, pc_before) catch |err| {
-                        cpu.threaded_error = err;
-                        return .{ .index = i, .status = .fault };
-                    };
-                    if (!terminates and may_invalidate and
-                        (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
-                    {
-                        cpu.pc = pc_before +% 4;
-                        return .{ .index = i + 1, .status = .done };
-                    }
-                }
-                if (!ends_with_branch) {
-                    cpu.pc = block.tag +% @as(u64, len) * 4;
-                    return threadedNextBlock(cpu, mem, block, len);
-                }
-                if (self_loop and cpu.pc == block.tag) {
-                    const retired = cpu.threaded_retired + len;
-                    if (retired + len <= cpu.threaded_budget) {
-                        cpu.threaded_retired = retired;
-                        continue;
-                    }
-                }
-                return threadedNextBlock(cpu, mem, block, len);
-            }
-        }
-    }.run;
-}
-
-fn aotGeneralHandler(comptime words: []const u32) ThreadedHandler {
-    const decoded = comptime aotDecode(words);
-    const len: u8 = words.len;
-    return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
-            _ = index;
-            inline for (decoded, 0..) |decoded_insn, i| {
-                const kind = comptime decoded_insn.kind();
-                const pc_before = block.tag +% @as(u64, i) * 4;
-                cpu.pc = pc_before +% 4;
-                cpu.executeDecoded(mem, kind, decoded_insn, pc_before) catch |err| {
-                    cpu.threaded_error = err;
-                    return .{ .index = i, .status = .fault };
-                };
-                if (comptime !Cpu.decodedKindTerminates(kind)) {
-                    if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
-                        return .{ .index = i + 1, .status = .done };
-                    }
-                }
-            }
-            return threadedNextBlock(cpu, mem, block, len);
-        }
-    }.run;
-}
-
-fn aotRegionBlocks(comptime el: u2, comptime words: []const u32) [aotRegionBlockCount(el, words)]AotBlock {
-    var out: [aotRegionBlockCount(el, words)]AotBlock = undefined;
+fn aotLayout(comptime el: u2, comptime words: []const u32, comptime entries: []const u16) AotLayout(aotBlockCount(words, entries)) {
+    var layout: AotLayout(aotBlockCount(words, entries)) = undefined;
     var n: usize = 0;
-    for (aotBlockStarts(words), 0..) |is_start, start| {
+    for (aotBlockStarts(words, entries), 0..) |is_start, start| {
         if (!is_start) continue;
-        const block_words = words[start..][0..aotBlockLen(words, start)];
+        const len = aotBlockLen(words, start);
         var user = el == 0;
-        for (block_words) |word| user = user and Cpu.decodedKindIsUserScalarHot(Cpu.decodeInsnPayload(word).kind());
-        out[n] = .{
+        for (words[start..][0..len]) |word| user = user and Cpu.decodedKindIsUserScalarHot(Cpu.decodeInsnPayload(word).kind());
+        layout.offsets[n] = start;
+        layout.lens[n] = len;
+        layout.user[n] = user;
+        n += 1;
+    }
+    return layout;
+}
+
+/// The region function. Entered with the matched block's DecodedBlock and the
+/// block's ordinal in the region; runs blocks until it leaves the region.
+/// Entry argument flag: the region around the entry block was not verified,
+/// so run only the entry block and leave (standalone, like per-block AOT).
+const aot_standalone: u8 = 0x80;
+
+fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries: []const u16, comptime first_index: usize) ThreadedHandler {
+    const layout = comptime aotLayout(el, words, entries);
+    if (layout.offsets.len > aot_standalone) @compileError("AOT region has too many blocks");
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, entry: *const DecodedBlock, entry_arg: u8) ThreadedExit {
+            const entry_ordinal = entry_arg & ~aot_standalone;
+            const standalone = entry_arg & aot_standalone != 0;
+            const base = entry.tag -% @as(u64, layout.offsets[entry_ordinal]) * 4;
+            blocks: switch (entry_ordinal) {
+                inline 0...layout.offsets.len - 1 => |ord| {
+                    const offset = comptime layout.offsets[ord];
+                    const len = comptime layout.lens[ord];
+                    const user = comptime layout.user[ord];
+                    inline for (0..len) |i| {
+                        const decoded = comptime Cpu.decodeInsnPayload(words[offset + i]);
+                        const kind = comptime decoded.kind();
+                        const terminates = comptime Cpu.decodedKindTerminates(kind);
+                        const pc_before = base +% @as(u64, offset + i) * 4;
+                        if (user) {
+                            // Branches read the fall-through pc (BL) or overwrite it.
+                            if (terminates) cpu.pc = pc_before +% 4;
+                            const may_invalidate = cpu.executeDecodedUserScalar(mem, kind, decoded, pc_before) catch |err| {
+                                return aotFault(cpu, err, pc_before, decoded.insn, i);
+                            };
+                            if (!terminates and may_invalidate and
+                                (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
+                            {
+                                cpu.pc = pc_before +% 4;
+                                return .{ .index = i + 1, .status = .done };
+                            }
+                        } else {
+                            cpu.pc = pc_before +% 4;
+                            cpu.executeDecoded(mem, kind, decoded, pc_before) catch |err| {
+                                return aotFault(cpu, err, pc_before, decoded.insn, i);
+                            };
+                            if (!terminates and
+                                (cpu.power_down or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
+                            {
+                                return .{ .index = i + 1, .status = .done };
+                            }
+                        }
+                    }
+                    const end = offset + len;
+                    const last_terminates = comptime Cpu.decodedKindTerminates(Cpu.decodeInsnPayload(words[end - 1]).kind());
+                    if (!last_terminates) cpu.pc = base +% @as(u64, end) * 4;
+                    // The entry block is a real DecodedBlock with its own links;
+                    // the others use their per-CPU region link slots.
+                    const links = if (ord == entry_ordinal) &entry.links else &cpu.decoded_cache.aot_links[first_index + ord];
+                    if (standalone) return threadedNextBlock(cpu, mem, links, len);
+                    // Successors inside the region: the fall-through and the
+                    // direct branch target, when they are block starts.
+                    const successors = comptime [2]?u8{
+                        if (end < words.len) layout.ordinalOf(end) else null,
+                        if (aotBranchTarget(words, offset)) |target| layout.ordinalOf(target) else null,
+                    };
+                    inline for (successors) |maybe_next| if (maybe_next) |next| {
+                        if (cpu.pc == base +% @as(u64, layout.offsets[next]) * 4) {
+                            const retired = cpu.threaded_retired + len;
+                            if (retired + layout.lens[next] <= cpu.threaded_budget and
+                                cpu.decoded_epoch == entry.decoded_epoch and
+                                (user or (!cpu.power_down and !cpu.wfi_wait and cpu.cache_epoch == entry.cache_epoch)))
+                            {
+                                cpu.threaded_retired = retired;
+                                continue :blocks next;
+                            }
+                        }
+                    };
+                    return threadedNextBlock(cpu, mem, links, len);
+                },
+                else => unreachable,
+            }
+        }
+    }.run;
+}
+
+/// Reports a fault at an exact pc: blocks inside a region have no
+/// DecodedBlock of their own to recover it from.
+inline fn aotFault(cpu: *Cpu, err: anyerror, pc_before: u64, insn: u32, completed: usize) ThreadedExit {
+    cpu.threaded_error = err;
+    cpu.threaded_fault_pc = pc_before;
+    cpu.threaded_fault_insn = insn;
+    return .{ .index = @intCast(completed), .status = .fault_at };
+}
+
+fn aotEntryHandler(comptime body: ThreadedHandler, comptime ordinal: u8) ThreadedHandler {
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+            _ = index;
+            return @call(.always_tail, body, .{ cpu, mem, block, ordinal });
+        }
+    }.run;
+}
+
+fn aotRegionEntries(comptime region: anytype) []const u16 {
+    return if (@hasField(@TypeOf(region), "entries")) region.entries else &.{0};
+}
+
+fn aotRegionBlocks(comptime el: u2, comptime words: []const u32, comptime entries: []const u16, comptime first_index: usize) [aotBlockCount(words, entries)]AotBlock {
+    const layout = aotLayout(el, words, entries);
+    const body = aotRegionBody(el, words, entries, first_index);
+    var out: [layout.offsets.len]AotBlock = undefined;
+    for (&out, 0..) |*block, ord| {
+        const block_words = words[layout.offsets[ord]..][0..layout.lens[ord]];
+        block.* = .{
             .hash = aotHash(block_words),
             .words = block_words,
-            .user = user,
-            .handler = if (user) aotUserHandler(block_words) else aotGeneralHandler(block_words),
+            .user = layout.user[ord],
+            .handler = aotEntryHandler(body, ord),
+            .standalone_handler = aotEntryHandler(body, ord | aot_standalone),
+            .region_words = words,
+            .offset = layout.offsets[ord],
         };
-        n += 1;
     }
     return out;
 }
+
+/// Number of AOT blocks, computed without compiling them (sizes per-CPU state).
+const aot_block_count: usize = if (!threaded_dispatch) 0 else blk: {
+    @setEvalBranchQuota(100_000_000);
+    var count: usize = 0;
+    for (aot_source.regions) |region| count += aotBlockCount(region.words, aotRegionEntries(region));
+    break :blk count;
+};
 
 const aot_blocks: []const AotBlock = if (!threaded_dispatch) &.{} else blk: {
     @setEvalBranchQuota(100_000_000);
     var out: []const AotBlock = &.{};
     for (aot_source.regions) |region| {
-        const blocks = aotRegionBlocks(region.el, region.words);
+        if (region.words.len > min_page_size / 4) @compileError("AOT region larger than a page");
+        const blocks = aotRegionBlocks(region.el, region.words, aotRegionEntries(region), out.len);
         out = out ++ &blocks;
     }
     break :blk out;
@@ -677,19 +759,32 @@ const aot_lookup: [aot_lookup_size]u32 = blk: {
     break :blk table;
 };
 
-/// The compiled block with exactly `block`'s words and execution class.
-fn findAotBlock(block: *const DecodedBlock) ?*const AotBlock {
+/// The handler for a compiled block with exactly `block`'s words and
+/// execution class: its region when the whole region matches the guest code
+/// around it (`page` is the block's code page), otherwise the block alone.
+fn findAotHandler(block: *const DecodedBlock, page: [*]const u8) ?ThreadedHandler {
     if (aot_blocks.len == 0) return null;
     var words: [decoded_block_max_insns]u32 = undefined;
     for (block.insns[0..block.len], 0..) |decoded, i| words[i] = decoded.insn;
     const key = words[0..block.len];
     const hash = aotHash(key);
+    const page_offset: usize = @intCast(block.tag & min_page_mask);
+    var standalone: ?ThreadedHandler = null;
     var slot: usize = @intCast(hash & (aot_lookup_size - 1));
     while (aot_lookup[slot] != 0) : (slot = (slot + 1) & (aot_lookup_size - 1)) {
         const entry = &aot_blocks[aot_lookup[slot] - 1];
-        if (entry.hash == hash and entry.user == (block.dispatch == .user_scalar) and std.mem.eql(u32, entry.words, key)) return entry;
+        if (entry.hash != hash or entry.user != (block.dispatch == .user_scalar) or !std.mem.eql(u32, entry.words, key)) continue;
+        if (standalone == null) standalone = entry.standalone_handler;
+        // The region must sit inside this page around the block, word for word.
+        const before = @as(usize, entry.offset) * 4;
+        if (before > page_offset or page_offset - before + entry.region_words.len * 4 > min_page_size) continue;
+        const region_start = page_offset - before;
+        const matches = for (entry.region_words, 0..) |word, i| {
+            if (std.mem.readInt(u32, page[region_start + i * 4 ..][0..4], .little) != word) break false;
+        } else true;
+        if (matches) return entry.handler;
     }
-    return null;
+    return standalone;
 }
 
 /// Block execution counts by content, for choosing AOT blocks. Compiled in
@@ -704,6 +799,8 @@ pub const AotProfile = struct {
     pub const Entry = struct {
         hash: u64 = 0,
         count: u64 = 0,
+        /// Guest pc where the block was first seen (for grouping into regions).
+        pc: u64 = 0,
         len: u8 = 0,
         el: u2 = 0,
         user: bool = false,
@@ -724,7 +821,7 @@ pub const AotProfile = struct {
             if (slot == 0) slot = 1;
             const entry = &self.entries[slot];
             if (entry.len == 0) {
-                entry.* = .{ .hash = hash, .len = block.len, .el = block.current_el, .user = user, .words = words };
+                entry.* = .{ .hash = hash, .pc = block.tag, .len = block.len, .el = block.current_el, .user = user, .words = words };
                 return @intCast(slot);
             }
             if (entry.hash == hash and entry.len == block.len and entry.el == block.current_el and entry.user == user and
@@ -734,11 +831,11 @@ pub const AotProfile = struct {
         return 0;
     }
 
-    /// One line per block: `count el class len word...` (class u = user, g = general).
+    /// One line per block: `count el class len pc word...` (class u = user, g = general).
     pub fn write(self: *const AotProfile, writer: *std.Io.Writer) !void {
         for (self.entries[1..]) |entry| {
             if (entry.len == 0 or entry.count == 0) continue;
-            try writer.print("{d} {d} {c} {d}", .{ entry.count, entry.el, @as(u8, if (entry.user) 'u' else 'g'), entry.len });
+            try writer.print("{d} {d} {c} {d} {x}", .{ entry.count, entry.el, @as(u8, if (entry.user) 'u' else 'g'), entry.len, entry.pc });
             for (entry.words[0..entry.len]) |word| try writer.print(" {x:0>8}", .{word});
             try writer.writeByte('\n');
         }
@@ -754,17 +851,19 @@ inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
 /// Block-end handler: the block ran off its end without a branch.
 fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
-    return threadedNextBlock(cpu, mem, block, index);
+    return threadedNextBlock(cpu, mem, &block.links, index);
 }
 
 /// After `block` completed `completed` instructions and set cpu.pc, continue
 /// straight into the successor block's threaded code when its link is valid
 /// and it fits in the remaining budget; otherwise return to the run loop.
-inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, completed: u8) ThreadedExit {
+inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const BlockLinks, completed: u8) ThreadedExit {
     const retired = cpu.threaded_retired + completed;
     const pc = cpu.pc;
-    const slot: usize = if (block.next_pc[0] == pc) 0 else if (block.next_pc[1] == pc) 1 else return .{ .index = completed, .status = .done };
-    const next = block.next[slot];
+    // The run loop links from here if we return.
+    cpu.threaded_links = @constCast(links);
+    const slot: usize = if (links.pc[0] == pc) 0 else if (links.pc[1] == pc) 1 else return .{ .index = completed, .status = .done };
+    const next = links.block[slot];
     if ((next.dispatch != .user_scalar and next.dispatch != .general) or
         retired + next.len > cpu.threaded_budget or
         cpu.power_down or cpu.wfi_wait or
@@ -774,6 +873,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, block: *const
     }
     cpu.threaded_retired = retired;
     cpu.threaded_block = next;
+    cpu.threaded_links = &next.links;
     countAotProfile(cpu, next);
     return @call(.always_tail, next.handlers[0], .{ cpu, mem, next, 0 });
 }
@@ -784,18 +884,29 @@ fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const Deco
     unreachable;
 }
 
+/// Successor hints: the blocks that followed a block last time, keyed by guest
+/// pc. Always re-validated before use, so a stale link only costs a regular
+/// lookup. Owned by a DecodedBlock, or by a block inside an AOT region.
+const BlockLinks = struct {
+    pc: [2]u64 = @splat(tlb_invalid_tag),
+    block: [2]*DecodedBlock = undefined,
+};
+
 const DecodedCacheStorage = struct {
     blocks: [decoded_block_cache_size]DecodedBlock = @splat(.{}),
     /// Bit per physical page that has decoded blocks; a store to such a page
     /// invalidates them. Exact, so tracking never forces a spurious flush.
     code_page_bits: [decoded_code_page_limit / 64]u64 = @splat(0),
     replacement: [decoded_block_cache_sets]u8 = @splat(0),
+    /// Links of the blocks inside AOT regions, which have no DecodedBlock.
+    aot_links: [aot_block_count]BlockLinks = @splat(.{}),
 
     /// Resets in place; assigning `.{}` would build a multi-megabyte temporary
     /// on the stack in unoptimized builds.
     fn reset(self: *DecodedCacheStorage) void {
         @memset(&self.blocks, .{});
         @memset(&self.code_page_bits, 0);
+        @memset(&self.aot_links, .{});
         @memset(&self.replacement, 0);
     }
 };
@@ -813,10 +924,15 @@ pub const Cpu = struct {
     insn_counter: u64 = 0,
     /// Error raised inside threaded code, handed back with ThreadedExit.fault.
     threaded_error: anyerror = error.Unexpected,
+    /// Faulting pc and instruction for ThreadedExit.fault_at.
+    threaded_fault_pc: u64 = 0,
+    threaded_fault_insn: u32 = 0,
     /// Threaded run state: instructions retired by blocks that already
     /// finished in this run, the block now executing, and the step budget.
     threaded_retired: u32 = 0,
     threaded_block: *DecodedBlock = undefined,
+    /// Link owner of the current position: where the run loop links from.
+    threaded_links: *BlockLinks = undefined,
     threaded_budget: u32 = 0,
     /// Run-time engine switches, so tests (and embedders) can compare engines
     /// in one build. Compile-time support still decides what is available.
@@ -1154,7 +1270,7 @@ pub const Cpu = struct {
         if (cpu_profile_options.runtime_debug_trace_enabled and self.debug_user_trace_enabled) return 0;
 
         var total_steps: u32 = 0;
-        var prev: ?*DecodedBlock = null;
+        var prev: ?*BlockLinks = null;
         while (total_steps < max_steps and !self.power_down and !self.wfi_wait) {
             const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev);
             if (block_steps == 0) break;
@@ -1163,7 +1279,7 @@ pub const Cpu = struct {
         return total_steps;
     }
 
-    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*DecodedBlock) !u64 {
+    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks) !u64 {
         @setEvalBranchQuota(10000);
         const start_pc = self.pc;
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
@@ -1174,7 +1290,7 @@ pub const Cpu = struct {
             linkDecodedBlock(prev.*, start_pc, found);
             break :blk found;
         };
-        prev.* = block;
+        prev.* = &block.links;
         countAotProfile(self, block);
         const kernel_fast_ok = !cpu_profile_options.runtime_profile_enabled or mem.profile == null;
         switch (block.dispatch) {
@@ -1248,13 +1364,14 @@ pub const Cpu = struct {
 
     /// Runs `block` and any linked successors as threaded code, within
     /// `max_steps`. Leaves `prev` at the last block executed for chaining.
-    inline fn runThreadedBlocks(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, max_steps: u32, prev: *?*DecodedBlock) !u64 {
+    inline fn runThreadedBlocks(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, max_steps: u32, prev: *?*BlockLinks) !u64 {
         self.threaded_retired = 0;
         self.threaded_block = block;
+        self.threaded_links = &block.links;
         self.threaded_budget = max_steps;
         const exit = block.handlers[0](self, mem, block, 0);
         const last = self.threaded_block;
-        prev.* = last;
+        prev.* = self.threaded_links;
         const retired = @as(u64, self.threaded_retired) + exit.index;
         self.insn_counter +%= retired;
         switch (exit.status) {
@@ -1264,6 +1381,12 @@ pub const Cpu = struct {
                 const pc_before = last.tag +% @as(u64, exit.index) * 4;
                 self.pc = pc_before +% 4;
                 return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index], pc_before, self.threaded_error, retired);
+            },
+            .fault_at => {
+                @branchHint(.unlikely);
+                const pc_before = self.threaded_fault_pc;
+                self.pc = pc_before +% 4;
+                return self.handleDecodedBlockExecutionError(mem, .{ .insn = self.threaded_fault_insn }, pc_before, self.threaded_error, retired);
             },
         }
     }
@@ -3099,7 +3222,7 @@ pub const Cpu = struct {
         block.trace_kind = if (cpu_profile_options.trace_fusion_enabled) classifyDecodedTrace(self.current_el, block) else .none;
         block.exec_kind = classifyDecodedExec(self.current_el, block);
         block.dispatch = classifyDecodedDispatch(pc, block);
-        block.next_pc = @splat(tlb_invalid_tag);
+        block.links = .{};
         if (threaded_dispatch and (block.dispatch == .user_scalar or block.dispatch == .general)) {
             const table = if (block.dispatch == .user_scalar) &threaded_handler_table else &threaded_general_handler_table;
             for (block.insns[0..block.len], block.handlers[0..block.len]) |decoded, *handler| {
@@ -3109,9 +3232,11 @@ pub const Cpu = struct {
             if (aot_profile_enabled) if (self.aot_profile) |counts| {
                 block.profile_slot = counts.slotFor(block);
             };
-            if (aot_blocks.len > 0 and self.aot_enabled) {
-                if (findAotBlock(block)) |aot| {
-                    block.handlers[0] = aot.handler;
+            // The region check reads the block's code page, so the code cache
+            // must still point at it.
+            if (aot_blocks.len > 0 and self.aot_enabled and self.code_cache_vtag == vtag) {
+                if (findAotHandler(block, self.code_cache_page_ptr)) |handler| {
+                    block.handlers[0] = handler;
                     self.aot_blocks_installed +%= 1;
                 }
             }
@@ -3148,11 +3273,11 @@ pub const Cpu = struct {
     }
 
     /// Follows `prev`'s successor hints to the block for `pc`, if still valid.
-    inline fn chainedDecodedBlock(self: *const Cpu, prev: ?*DecodedBlock, pc: u64) ?*DecodedBlock {
+    inline fn chainedDecodedBlock(self: *const Cpu, prev: ?*BlockLinks, pc: u64) ?*DecodedBlock {
         const from = prev orelse return null;
         inline for (0..2) |slot| {
-            if (from.next_pc[slot] == pc) {
-                const candidate = from.next[slot];
+            if (from.pc[slot] == pc) {
+                const candidate = from.block[slot];
                 if (self.decodedBlockValid(candidate, pc)) return candidate;
                 return null;
             }
@@ -3160,12 +3285,12 @@ pub const Cpu = struct {
         return null;
     }
 
-    inline fn linkDecodedBlock(prev: ?*DecodedBlock, pc: u64, next: *DecodedBlock) void {
+    inline fn linkDecodedBlock(prev: ?*BlockLinks, pc: u64, next: *DecodedBlock) void {
         const from = prev orelse return;
-        from.next_pc[1] = from.next_pc[0];
-        from.next[1] = from.next[0];
-        from.next_pc[0] = pc;
-        from.next[0] = next;
+        from.pc[1] = from.pc[0];
+        from.block[1] = from.block[0];
+        from.pc[0] = pc;
+        from.block[0] = next;
     }
 
     inline fn decodedBlockSetIndex(pc: u64) usize {
@@ -13762,6 +13887,7 @@ test "aarch64 fault inside a user block stops at the faulting instruction" {
 
     try std.testing.expectEqual(@as(u64, 1), cpu.regs[2]);
     try std.testing.expectEqual(@as(u64, 0x204), cpu.elr_el1);
+    try expectAotUsed(&cpu);
     try std.testing.expectEqual(@as(u64, 0x300), cpu.far_el1);
     try std.testing.expectEqual(@as(u64, esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
     try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
@@ -13790,6 +13916,7 @@ test "aarch64 fault on the second of two loads in a user block is precise" {
 
     try std.testing.expectEqual(@as(u64, 0xabcd), cpu.regs[1]);
     try std.testing.expectEqual(@as(u64, 0), cpu.regs[3]);
+    try expectAotUsed(&cpu);
     try std.testing.expectEqual(boot.ram_base_addr + 4, cpu.elr_el1);
     try std.testing.expectEqual(boot.ram_base_addr - 8, cpu.far_el1);
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
@@ -13814,6 +13941,37 @@ test "aarch64 user compare and branch loop runs exactly" {
     try std.testing.expectEqual(boot.ram_base_addr + 8, cpu.pc);
     try std.testing.expectEqual(@as(u32, 0x6000_0000), cpu.nzcv); // Z and C set by the last subs
     try std.testing.expectEqual(@as(u64, 11), cpu.insn_counter);
+    try expectAotUsed(&cpu);
+}
+
+/// Tests whose code is listed in aot_blocks_difftest.zig also check that the
+/// AOT region was used (when the build has threaded dispatch and AOT).
+fn expectAotUsed(cpu: *const Cpu) !void {
+    if (aot_blocks.len == 0) return;
+    try std.testing.expect(cpu.aot_blocks_installed > 0);
+}
+
+test "aarch64 AOT region is not entered when the code around the block differs" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    // The first block matches a compiled region (movz x0, #1; b +2), but the
+    // branch target holds different code than the region: movz x1, #5.
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0xd280_0020); // movz x0, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0x1400_0002); // b +8
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x8, 0xd280_0040); // movz x0, #2
+    writeInsn(fixture.ram, boot.ram_base_addr + 0xc, 0xd280_00a1); // movz x1, #5 (region: #3)
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x10, 0x1400_0000); // b .
+
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    try cpu.runFor(&fixture.mem, 20);
+    // The matching block runs its compiled code on its own (standalone), but
+    // the region's jump to its own copy of the branch target must not happen.
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u64, 5), cpu.regs[1]);
+    try expectAotUsed(&cpu);
 }
 
 test "aarch64 stage1 ttbr0 block translation for fetch load and store" {
