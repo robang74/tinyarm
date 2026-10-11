@@ -410,8 +410,26 @@ const threaded_handler_table = blk: {
     break :blk table;
 };
 
+/// The .full variants of the user-scalar handlers (see threadedUserHandler).
+/// A var, read with a volatile load, so neither Zig nor LLVM resolves (and
+/// then inlines) the handler at the call site.
+var threaded_full_handler_table = blk: {
+    @setEvalBranchQuota(100_000);
+    const kinds = std.enums.values(DecodedKind);
+    var table: [kinds.len]ThreadedHandler = undefined;
+    for (kinds) |kind| table[@backingInt(kind)] = if (Cpu.decodedKindIsUserScalarHot(kind)) threadedUserHandler(kind, .full) else &threadedUnreachable;
+    break :blk table;
+};
+
 fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
     if (!Cpu.decodedKindIsUserScalarHot(kind)) return &threadedUnreachable;
+    return threadedUserHandler(kind, .fast);
+}
+
+/// `path` .fast: memory accesses that miss the page caches (or cross a page)
+/// hand over to the .full handler, which re-runs the instruction. The common
+/// path then makes no calls, so it needs no stack frame or register spills.
+fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) ThreadedHandler {
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
             const decoded = block.insns[index];
@@ -419,7 +437,15 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
             const terminates = comptime Cpu.decodedKindTerminates(kind);
             // Branches read the fall-through pc (BL) or overwrite it.
             if (terminates) cpu.pc = pc_before +% 4;
-            const may_invalidate = cpu.executeDecodedUserScalar(mem, kind, decoded, pc_before) catch |err| {
+            const may_invalidate = cpu.executeDecodedUserScalar(path, mem, kind, decoded, pc_before) catch |err| {
+                if (comptime path == .fast) {
+                    if (err == error.ThreadedSlowPath) {
+                        // A direct call would be inlined, bringing the calls
+                        // (and their spills) back into this handler.
+                        const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(kind)]).*;
+                        return @call(.always_tail, full, .{ cpu, mem, block, index });
+                    }
+                }
                 cpu.threaded_error = err;
                 return .{ .index = index, .status = .fault };
             };
@@ -634,7 +660,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                         if (user) {
                             // Branches read the fall-through pc (BL) or overwrite it.
                             if (terminates) cpu.pc = pc_before +% 4;
-                            const may_invalidate = cpu.executeDecodedUserScalar(mem, kind, decoded, pc_before) catch |err| {
+                            const may_invalidate = cpu.executeDecodedUserScalar(.full, mem, kind, decoded, pc_before) catch |err| {
                                 return aotFault(cpu, err, pc_before, decoded.insn, i);
                             };
                             if (!terminates and may_invalidate and
@@ -1463,7 +1489,7 @@ pub const Cpu = struct {
             pc +%= 4;
             self.pc = pc;
             self.recordDecodedProfile(pc_before, decoded);
-            const may_invalidate_decoded = self.executeDecodedUserScalar(mem, decoded.kind(), decoded, pc_before) catch |err| {
+            const may_invalidate_decoded = self.executeDecodedUserScalar(.full, mem, decoded.kind(), decoded, pc_before) catch |err| {
                 return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
             };
             steps += 1;
@@ -2080,56 +2106,56 @@ pub const Cpu = struct {
     fn execDecodedTraceStorePair(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execStorePairDecoded(mem, u64, decoded);
+        try self.execStorePairDecoded(.full, mem, u64, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceLoadPair(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execLoadPairDecoded(mem, u64, decoded);
+        try self.execLoadPairDecoded(.full, mem, u64, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceStoreUnsignedU64(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execStoreUnsignedDecoded(mem, u64, decoded);
+        try self.execStoreUnsignedDecoded(.full, mem, u64, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceLoadUnsignedU32(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execLoadUnsignedDecoded(mem, u32, decoded);
+        try self.execLoadUnsignedDecoded(.full, mem, u32, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceLoadUnsignedU8(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execLoadUnsignedDecoded(mem, u8, decoded);
+        try self.execLoadUnsignedDecoded(.full, mem, u8, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceLoadUnsigned(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execLoadUnsignedDecoded(mem, u64, decoded);
+        try self.execLoadUnsignedDecoded(.full, mem, u64, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceLoadRegisterOffsetU32(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execLoadRegisterOffsetDecoded(mem, u32, decoded);
+        try self.execLoadRegisterOffsetDecoded(.full, mem, u32, decoded);
         self.insn_counter +%= 1;
     }
 
     fn execDecodedTraceLoadRegisterOffsetU8(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execLoadRegisterOffsetDecoded(mem, u8, decoded);
+        try self.execLoadRegisterOffsetDecoded(.full, mem, u8, decoded);
         self.insn_counter +%= 1;
     }
 
@@ -4279,33 +4305,33 @@ pub const Cpu = struct {
             .add_lsl_reg32 => self.execAddLslReg32Decoded(decoded),
             .data_processing_register => try self.execDataProcessingRegisterDecoded(decoded),
             .load_store_unsigned => try self.execLoadStoreUnsigned(mem, insn),
-            .str_u8_unsigned => try self.execStoreUnsignedDecoded(mem, u8, decoded),
-            .str_u16_unsigned => try self.execStoreUnsignedDecoded(mem, u16, decoded),
-            .str_u32_unsigned => try self.execStoreUnsignedDecoded(mem, u32, decoded),
-            .str_u64_unsigned => try self.execStoreUnsignedDecoded(mem, u64, decoded),
-            .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(mem, u8, decoded),
-            .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(mem, u16, decoded),
-            .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(mem, u32, decoded),
-            .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(mem, u64, decoded),
+            .str_u8_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u8, decoded),
+            .str_u16_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u16, decoded),
+            .str_u32_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u32, decoded),
+            .str_u64_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u64, decoded),
+            .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u8, decoded),
+            .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u16, decoded),
+            .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u32, decoded),
+            .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u64, decoded),
             .load_store_indexed => try self.execLoadStoreIndexedDecoded(mem, decoded),
-            .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(mem, decoded),
-            .str_u64_indexed => try self.execStoreIndexedU64Decoded(mem, decoded),
-            .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(mem, decoded),
-            .ldrsw_indexed => try self.execLoadIndexedS32Decoded(mem, decoded),
+            .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(.full, mem, decoded),
+            .str_u64_indexed => try self.execStoreIndexedU64Decoded(.full, mem, decoded),
+            .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(.full, mem, decoded),
+            .ldrsw_indexed => try self.execLoadIndexedS32Decoded(.full, mem, decoded),
             .load_store_register_offset => try self.execLoadStoreRegisterOffset(mem, insn),
-            .str_u8_register_offset => try self.execStoreRegisterOffsetDecoded(mem, u8, decoded),
-            .str_u16_register_offset => try self.execStoreRegisterOffsetDecoded(mem, u16, decoded),
-            .str_u32_register_offset => try self.execStoreRegisterOffsetDecoded(mem, u32, decoded),
-            .str_u64_register_offset => try self.execStoreRegisterOffsetDecoded(mem, u64, decoded),
-            .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u8, decoded),
-            .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u16, decoded),
-            .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u32, decoded),
-            .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u64, decoded),
+            .str_u8_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u8, decoded),
+            .str_u16_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u16, decoded),
+            .str_u32_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u32, decoded),
+            .str_u64_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u64, decoded),
+            .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u8, decoded),
+            .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u16, decoded),
+            .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u32, decoded),
+            .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u64, decoded),
             .load_store_pair => try self.execLoadStorePair(mem, insn),
-            .stp_u32 => try self.execStorePairDecoded(mem, u32, decoded),
-            .stp_u64 => try self.execStorePairDecoded(mem, u64, decoded),
-            .ldp_u32 => try self.execLoadPairDecoded(mem, u32, decoded),
-            .ldp_u64 => try self.execLoadPairDecoded(mem, u64, decoded),
+            .stp_u32 => try self.execStorePairDecoded(.full, mem, u32, decoded),
+            .stp_u64 => try self.execStorePairDecoded(.full, mem, u64, decoded),
+            .ldp_u32 => try self.execLoadPairDecoded(.full, mem, u32, decoded),
+            .ldp_u64 => try self.execLoadPairDecoded(.full, mem, u64, decoded),
             .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
             .load_store_exclusive => try self.execLoadStoreExclusive(mem, insn),
             .atomic_memory => try self.execAtomicMemory(mem, insn),
@@ -4401,7 +4427,7 @@ pub const Cpu = struct {
     /// Executes one user-scalar instruction. `kind` is `decoded.kind()`; when
     /// the caller passes it as a compile-time constant (threaded handlers),
     /// the switch reduces to that single arm.
-    inline fn executeDecodedUserScalar(self: *Cpu, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !bool {
+    inline fn executeDecodedUserScalar(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !bool {
         @setEvalBranchQuota(20000);
         const insn = decoded.insn;
         switch (kind) {
@@ -4445,41 +4471,41 @@ pub const Cpu = struct {
             },
             .str_u8_unsigned => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(mem, u8, decoded);
+                try self.execStoreUnsignedDecoded(path, mem, u8, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .str_u16_unsigned => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(mem, u16, decoded);
+                try self.execStoreUnsignedDecoded(path, mem, u16, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .str_u32_unsigned => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(mem, u32, decoded);
+                try self.execStoreUnsignedDecoded(path, mem, u32, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .str_u64_unsigned => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(mem, u64, decoded);
+                try self.execStoreUnsignedDecoded(path, mem, u64, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
-            .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(mem, u8, decoded),
-            .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(mem, u16, decoded),
-            .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(mem, u32, decoded),
-            .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(mem, u64, decoded),
+            .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(path, mem, u8, decoded),
+            .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(path, mem, u16, decoded),
+            .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(path, mem, u32, decoded),
+            .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(path, mem, u64, decoded),
             .load_store_indexed => {
                 const decoded_epoch_before = self.decoded_epoch;
                 try self.execLoadStoreIndexedDecoded(mem, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
-            .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(mem, decoded),
+            .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(path, mem, decoded),
             .str_u64_indexed => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreIndexedU64Decoded(mem, decoded);
+                try self.execStoreIndexedU64Decoded(path, mem, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
-            .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(mem, decoded),
-            .ldrsw_indexed => try self.execLoadIndexedS32Decoded(mem, decoded),
+            .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(path, mem, decoded),
+            .ldrsw_indexed => try self.execLoadIndexedS32Decoded(path, mem, decoded),
             .load_store_register_offset => {
                 const decoded_epoch_before = self.decoded_epoch;
                 try self.execLoadStoreRegisterOffset(mem, insn);
@@ -4487,28 +4513,28 @@ pub const Cpu = struct {
             },
             .str_u8_register_offset => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(mem, u8, decoded);
+                try self.execStoreRegisterOffsetDecoded(path, mem, u8, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .str_u16_register_offset => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(mem, u16, decoded);
+                try self.execStoreRegisterOffsetDecoded(path, mem, u16, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .str_u32_register_offset => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(mem, u32, decoded);
+                try self.execStoreRegisterOffsetDecoded(path, mem, u32, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .str_u64_register_offset => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(mem, u64, decoded);
+                try self.execStoreRegisterOffsetDecoded(path, mem, u64, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
-            .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u8, decoded),
-            .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u16, decoded),
-            .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u32, decoded),
-            .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(mem, u64, decoded),
+            .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u8, decoded),
+            .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u16, decoded),
+            .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u32, decoded),
+            .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u64, decoded),
             .load_store_pair => {
                 const decoded_epoch_before = self.decoded_epoch;
                 try self.execLoadStorePair(mem, insn);
@@ -4516,16 +4542,16 @@ pub const Cpu = struct {
             },
             .stp_u32 => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStorePairDecoded(mem, u32, decoded);
+                try self.execStorePairDecoded(path, mem, u32, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             .stp_u64 => {
                 const decoded_epoch_before = self.decoded_epoch;
-                try self.execStorePairDecoded(mem, u64, decoded);
+                try self.execStorePairDecoded(path, mem, u64, decoded);
                 return self.decoded_epoch != decoded_epoch_before;
             },
-            .ldp_u32 => try self.execLoadPairDecoded(mem, u32, decoded),
-            .ldp_u64 => try self.execLoadPairDecoded(mem, u64, decoded),
+            .ldp_u32 => try self.execLoadPairDecoded(path, mem, u32, decoded),
+            .ldp_u64 => try self.execLoadPairDecoded(path, mem, u64, decoded),
             .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
             .load_store_exclusive => {
                 const decoded_epoch_before = self.decoded_epoch;
@@ -4817,7 +4843,7 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn execStoreUnsignedDecoded(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execStoreUnsignedDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
         const size: u6 = comptime switch (T) {
             u8 => 0,
             u16 => 1,
@@ -4830,10 +4856,10 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const addr = self.readRegOrSp(rn, 64) +% decoded.op0;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
-        try self.store(mem, T, addr, value);
+        try self.storeVia(path, mem, T, addr, value);
     }
 
-    inline fn execLoadUnsignedDecoded(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execLoadUnsignedDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
         const size: u6 = comptime switch (T) {
             u8 => 0,
             u16 => 1,
@@ -4845,11 +4871,11 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const addr = self.readRegOrSp(rn, 64) +% decoded.op0;
-        const value = try self.load(mem, T, addr, .read);
+        const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
 
-    inline fn execStoreRegisterOffsetDecoded(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execStoreRegisterOffsetDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
         const size: u3 = comptime switch (T) {
             u8 => 0,
             u16 => 1,
@@ -4865,10 +4891,10 @@ pub const Cpu = struct {
         const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
         const addr = self.readRegOrSp(rn, 64) +% offset;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
-        try self.store(mem, T, addr, value);
+        try self.storeVia(path, mem, T, addr, value);
     }
 
-    inline fn execLoadRegisterOffsetDecoded(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execLoadRegisterOffsetDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
         const size: u3 = comptime switch (T) {
             u8 => 0,
             u16 => 1,
@@ -4883,11 +4909,11 @@ pub const Cpu = struct {
         const scaled = (decoded.op1 & (1 << 18)) != 0;
         const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
         const addr = self.readRegOrSp(rn, 64) +% offset;
-        const value = try self.load(mem, T, addr, .read);
+        const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
 
-    inline fn execStorePairDecoded(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execStorePairDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
         const width: u8 = if (T == u64) 64 else 32;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
@@ -4897,14 +4923,14 @@ pub const Cpu = struct {
         const addr = if (mode == 1) base else base +% decoded.op0;
         const a = self.readReg(rt, width);
         const b = self.readReg(rt2, width);
-        if (!try self.storePairFast(mem, T, addr, a, b)) {
-            try self.store(mem, T, addr, a);
-            try self.store(mem, T, addr +% @sizeOf(T), b);
+        if (!try self.storePairFast(path, mem, T, addr, a, b)) {
+            try self.storeVia(path, mem, T, addr, a);
+            try self.storeVia(path, mem, T, addr +% @sizeOf(T), b);
         }
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
 
-    inline fn execLoadPairDecoded(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execLoadPairDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
         const width: u8 = if (T == u64) 64 else 32;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
@@ -4912,9 +4938,9 @@ pub const Cpu = struct {
         const mode = (decoded.op1 >> 15) & 0x3;
         const base = self.readRegOrSp(rn, 64);
         const addr = if (mode == 1) base else base +% decoded.op0;
-        const pair = (try self.loadPairFast(mem, T, addr)) orelse .{
-            try self.load(mem, T, addr, .read),
-            try self.load(mem, T, addr +% @sizeOf(T), .read),
+        const pair = (try self.loadPairFast(path, mem, T, addr)) orelse .{
+            try self.loadVia(path, mem, T, addr),
+            try self.loadVia(path, mem, T, addr +% @sizeOf(T)),
         };
         self.writeReg(rt, width, pair[0]);
         self.writeReg(rt2, width, pair[1]);
@@ -6214,43 +6240,43 @@ pub const Cpu = struct {
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
 
-    inline fn execLoadIndexedU64Decoded(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
+    inline fn execLoadIndexedU64Decoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
         const base = self.readRegOrSp(rn, 64);
         const addr = if (mode == 1) base else base +% decoded.op0;
-        self.writeReg(rt, 64, try self.load(mem, u64, addr, .read));
+        self.writeReg(rt, 64, try self.loadVia(path, mem, u64, addr));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
 
-    inline fn execStoreIndexedU64Decoded(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
+    inline fn execStoreIndexedU64Decoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
         const base = self.readRegOrSp(rn, 64);
         const addr = if (mode == 1) base else base +% decoded.op0;
-        try self.store(mem, u64, addr, self.readReg(rt, 64));
+        try self.storeVia(path, mem, u64, addr, self.readReg(rt, 64));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
 
-    inline fn execLoadIndexedU8Decoded(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
+    inline fn execLoadIndexedU8Decoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
         const base = self.readRegOrSp(rn, 64);
         const addr = if (mode == 1) base else base +% decoded.op0;
-        self.writeReg(rt, 32, try self.load(mem, u8, addr, .read));
+        self.writeReg(rt, 32, try self.loadVia(path, mem, u8, addr));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
 
-    inline fn execLoadIndexedS32Decoded(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
+    inline fn execLoadIndexedS32Decoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
         const base = self.readRegOrSp(rn, 64);
         const addr = if (mode == 1) base else base +% decoded.op0;
-        const value = try self.load(mem, u32, addr, .read);
+        const value = try self.loadVia(path, mem, u32, addr);
         self.writeReg(rt, 64, signExtend(value, 32));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
@@ -6285,7 +6311,7 @@ pub const Cpu = struct {
         const addr = if (mode == 1) base else base +% imm;
         if (is_load) {
             if (opc == 1) {
-                const pair = (try self.loadPairFast(mem, u32, addr)) orelse .{
+                const pair = (try self.loadPairFast(.full, mem, u32, addr)) orelse .{
                     try self.load(mem, u32, addr, .read),
                     try self.load(mem, u32, addr +% 4, .read),
                 };
@@ -6295,12 +6321,12 @@ pub const Cpu = struct {
                 self.writeReg(rt2, 64, b);
             } else {
                 const pair = if (width == 64)
-                    (try self.loadPairFast(mem, u64, addr)) orelse .{
+                    (try self.loadPairFast(.full, mem, u64, addr)) orelse .{
                         try self.load(mem, u64, addr, .read),
                         try self.load(mem, u64, addr +% 8, .read),
                     }
                 else
-                    (try self.loadPairFast(mem, u32, addr)) orelse .{
+                    (try self.loadPairFast(.full, mem, u32, addr)) orelse .{
                         try self.load(mem, u32, addr, .read),
                         try self.load(mem, u32, addr +% 4, .read),
                     };
@@ -6313,14 +6339,14 @@ pub const Cpu = struct {
             if (width == 64) {
                 const a = self.readReg(rt, width);
                 const b = self.readReg(rt2, width);
-                if (!try self.storePairFast(mem, u64, addr, a, b)) {
+                if (!try self.storePairFast(.full, mem, u64, addr, a, b)) {
                     try self.store(mem, u64, addr, a);
                     try self.store(mem, u64, addr +% 8, b);
                 }
             } else {
                 const a = self.readReg(rt, width);
                 const b = self.readReg(rt2, width);
-                if (!try self.storePairFast(mem, u32, addr, a, b)) {
+                if (!try self.storePairFast(.full, mem, u32, addr, a, b)) {
                     try self.store(mem, u32, addr, a);
                     try self.store(mem, u32, addr +% 4, b);
                 }
@@ -9438,6 +9464,26 @@ pub const Cpu = struct {
         return &self.code_cache[index];
     }
 
+    /// .full: any access, translating and filling the page caches as needed.
+    /// .fast: page-cache hits only. Anything else fails with ThreadedSlowPath
+    /// before changing guest state, so the instruction can be re-run on the
+    /// .full path. Threaded handlers use .fast to keep calls (and the register
+    /// spills they force) off their common path.
+    const MemPath = enum { full, fast };
+
+    inline fn loadVia(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64) !u64 {
+        if (path == .full) return self.load(mem, T, addr, .read);
+        if (accessCrossesMinPage(addr, @sizeOf(T))) return error.ThreadedSlowPath;
+        return self.readCachedInt(mem, T, addr) orelse error.ThreadedSlowPath;
+    }
+
+    inline fn storeVia(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) !void {
+        if (path == .full) return self.store(mem, T, addr, value);
+        if (accessCrossesMinPage(addr, @sizeOf(T))) return error.ThreadedSlowPath;
+        if (!self.writeCachedInt(mem, T, addr, @truncate(value))) return error.ThreadedSlowPath;
+        self.recordWatchedStore(T, addr, 0, value);
+    }
+
     inline fn load(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, access: memory.Access) !u64 {
         if (accessCrossesMinPage(addr, @sizeOf(T))) {
             @branchHint(.unlikely);
@@ -9562,7 +9608,7 @@ pub const Cpu = struct {
         self.recordWatchedStore(T, addr, paddrs[0], value);
     }
 
-    inline fn loadPairFast(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) !?[2]u64 {
+    inline fn loadPairFast(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64) !?[2]u64 {
         const stride = @sizeOf(T);
         if (accessCrossesMinPage(addr, stride * 2)) return null;
 
@@ -9596,6 +9642,7 @@ pub const Cpu = struct {
             };
         }
 
+        if (path == .fast) return error.ThreadedSlowPath;
         const paddr = self.translateAddress(mem, addr, .read) catch |err| {
             self.debug_fault_addr = addr;
             self.debug_fault_access = .read;
@@ -9622,7 +9669,7 @@ pub const Cpu = struct {
         };
     }
 
-    inline fn storePairFast(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, a: u64, b: u64) !bool {
+    inline fn storePairFast(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64, a: u64, b: u64) !bool {
         const stride = @sizeOf(T);
         if (accessCrossesMinPage(addr, stride * 2)) return false;
 
@@ -9660,6 +9707,7 @@ pub const Cpu = struct {
             return true;
         }
 
+        if (path == .fast) return error.ThreadedSlowPath;
         const paddr = self.translateAddress(mem, addr, .write) catch |err| {
             self.debug_fault_addr = addr;
             self.debug_fault_access = .write;
