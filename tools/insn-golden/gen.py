@@ -99,11 +99,45 @@ POOL_INDEX = {}
 GPR_EDGES = INT_EDGES[64] + [f64(2.5), f32(-1.5), 0x00000000FFFFFFFF, 0x123456789ABCDEF0, 3, 5, 0x40]
 
 
+# Targeted lane values (kinds "<float>-nan" and "<float>-fma"): every lane of
+# every register is drawn from these, so each lane of a form meets them.
+# "-nan": signalling and quiet NaNs with payloads in the top and bottom
+# fraction bits, which conversions and FRINT* must quieten and keep.
+# "-fma": operands whose products underflow far below the addend or into the
+# subnormal range, and addends next to rounding ties.
+TARGETED = {
+    "f16-nan": (16, [0x7C01, 0xFD00, 0x7D55, 0xFE01, 0x7E00, 0x3C00, 0xFC01, 0x7DFF, 0xFC80, 0x0001]),
+    "f32-nan": (32, [0x7F800001, 0xFFA00000, 0x7FA12345, 0xFF812345, 0x7FC00001, f32(1.5), 0xFFBFFFFF,
+                     0x7F800400, 0x7F802000, f32(-2.5)]),
+    "f64-nan": (64, [0x7FF0000000000001, 0xFFF4000000000000, 0x7FF0040000000000, 0xFFF7FFFFFFFFFFFF,
+                     0x7FF0000020000000, f64(1.5), 0xFFF8123456789ABC, 0x7FF0000000002000, 0x7FF00000E0000000,
+                     f64(-2.5)]),
+    "f32-fma": (32, [f32(1.0), 0x3F800001, 0x39800001, 0x397FFFFE, 0x0B800000, 0x00000001, 0x007FFFFF,
+                     0x80000001, 0x1E800000, 0xA0000000, f32(-1.5), 0x33800001, f32(3.0), 0x00800000]),
+    "f64-fma": (64, [f64(1.0), 0x3FF0000000000001, 0x1430000000000000, 0x1A70000000000000, 0x2250000000000000,
+                     0x0000000000000001, 0x000FFFFFFFFFFFFF, 0x36A0000000000000, 0x8000000000000001,
+                     0x2000000000000000, f64(-1.5), 0x3CA0000000000001, f64(3.0), 0x0010000000000000]),
+}
+
+
 def make_input(kind, s, xkind):
     """Input set `s` for lanes of `kind`; deterministic."""
     key = (kind, s, xkind)
     if key in POOL_INDEX:
         return POOL_INDEX[key]
+    if kind in TARGETED:
+        bits, edges = TARGETED[kind]
+        rng = random.Random(f"{kind}/{s}/{xkind}")
+        vs = []
+        for r in range(8):
+            value = 0
+            for lane in range(128 // bits):
+                value |= edges[rng.randrange(len(edges))] << (lane * bits)
+            vs.append(value)
+        xs = [rng.getrandbits(64) for _ in range(3)]
+        POOL.append((vs, xs, s % 16))
+        POOL_INDEX[key] = len(POOL) - 1
+        return len(POOL) - 1
     bits, edges = lane_edges(kind)
     rng = random.Random(f"{kind}/{s}/{xkind}")
     lanes = 128 // bits
@@ -485,6 +519,38 @@ for n in range(1, 5):
         add(f"ld{n}r {reglist(n, t)}, [x1]", "b", sets=1, xkind="mem", mem=True, group="ldst-single")
         add(f"ld{n}r {reglist(n, t)}, [x1], #{n * size}", "b", sets=1, xkind="mem", mem=True, group="ldst-single")
         add(f"ld{n}r {reglist(n, t)}, [x1], x2", "b", sets=2, xkind="mem", mem=True, group="ldst-single")
+
+# Targeted inputs (added after the tables above, so their input sets come
+# last in the pool). NaN quieting and payloads in every FRINT* variant and
+# precision conversion, scalar and vector:
+for m in ["frintn", "frintm", "frintp", "frintz", "frinta", "frintx", "frinti"]:
+    for t in FS:
+        add(f"{m} v0.{t}, v1.{t}", fkind(t) + "-nan", sets=4, group="fp-nan")
+    for r in ["s", "d"]:
+        add(f"{m} {r}0, {r}1", ("f32" if r == "s" else "f64") + "-nan", sets=4, group="fp-nan")
+for wide, narrow, two in [("4s", "4h", ""), ("4s", "8h", "2"), ("2d", "2s", ""), ("2d", "4s", "2")]:
+    add(f"fcvtl{two} v0.{wide}, v1.{narrow}", fkind(narrow) + "-nan", sets=4, group="fp-nan")
+    add(f"fcvtn{two} v0.{narrow}, v1.{wide}", fkind(wide) + "-nan", sets=4, group="fp-nan")
+for two, narrow in [("", "2s"), ("2", "4s")]:
+    add(f"fcvtxn{two} v0.{narrow}, v1.2d", "f64-nan", sets=4, group="fp-nan")
+add("fcvtxn s0, d1", "f64-nan", sets=4, group="fp-nan")
+for dst, src in [("h", "s"), ("h", "d"), ("s", "h"), ("d", "h"), ("s", "d"), ("d", "s")]:
+    add(f"fcvt {dst}0, {src}1", fkind(src) + "-nan", sets=4, group="fp-nan")
+# Fused multiply-adds whose product underflows (also into subnormals), and
+# FRECPS/FRSQRTS, which are fused too:
+for t in FS:
+    for m in ["fmla", "fmls", "frecps", "frsqrts"]:
+        add(f"{m} v0.{t}, v1.{t}, v2.{t}", fkind(t) + "-fma", sets=6, group="fp-fma")
+    for m in ["fmla", "fmls"]:
+        add(f"{m} v0.{t}, v1.{t}, v2.{t[-1]}[1]", fkind(t) + "-fma", sets=4, group="fp-fma")
+for r in ["s", "d"]:
+    k = ("f32" if r == "s" else "f64") + "-fma"
+    for m in ["fmadd", "fmsub", "fnmadd", "fnmsub"]:
+        add(f"{m} {r}0, {r}1, {r}2, {r}3", k, sets=6, group="fp-fma")
+    for m in ["fmla", "fmls"]:
+        add(f"{m} {r}0, {r}1, v2.{r}[1]", k, sets=4, group="fp-fma")
+    for m in ["frecps", "frsqrts"]:
+        add(f"{m} {r}0, {r}1, {r}2", k, sets=6, group="fp-fma")
 
 # Encodings tinyarm must reject (undefined instruction), from two sources:
 # (1) unallocated encodings, confirmed by SIGILL on the hardware;

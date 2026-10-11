@@ -97,11 +97,18 @@ RUN git clone https://github.com/opencontainers/runc.git /go/src/github.com/open
     make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc GO_BUILDMODE_STATIC= LDFLAGS_STATIC='-linkmode external -extldflags -static' EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
     mkdir -p /out/ && mv runc /out/runc
 
+# vmtouch preloads runc and init into the page cache at boot. Packs built
+# with NO_VMTOUCH=true (create-images.sh's default) never run it, so the
+# stage then leaves /out empty and the ISO does not ship it.
 FROM gcc-aarch64-linux-gnu-base AS vmtouch-aarch64-dev
-RUN git clone https://github.com/hoytech/vmtouch.git && \
-    cd vmtouch && \
-    CC="aarch64-linux-gnu-gcc -static" make && \
-    mkdir /out && mv vmtouch /out/
+ARG NO_VMTOUCH
+RUN mkdir /out && \
+    if test "${NO_VMTOUCH}" != "true" ; then \
+        git clone https://github.com/hoytech/vmtouch.git && \
+        cd vmtouch && \
+        CC="aarch64-linux-gnu-gcc -static" make && \
+        mv vmtouch /out/ ; \
+    fi
 
 FROM gcc-aarch64-linux-gnu-base AS busybox-aarch64-dev
 ARG BUSYBOX_VERSION
@@ -161,7 +168,7 @@ COPY --link --from=busybox-aarch64-dev /out/ /rootfs/
 COPY --link --from=runc-aarch64-dev /out/runc /rootfs/sbin/runc
 COPY --link --from=bundle-dev /out/ /rootfs/
 COPY --link --from=init-aarch64-dev /out/init /rootfs/sbin/init
-COPY --link --from=vmtouch-aarch64-dev /out/vmtouch /rootfs/bin/
+COPY --link --from=vmtouch-aarch64-dev /out/ /rootfs/bin/
 COPY --link --from=tini-aarch64-dev /out/tini /rootfs/sbin/tini
 COPY --link --from=e2fsprogs-aarch64-dev /out/sbin/ /rootfs/sbin/
 RUN mkdir -p /rootfs/proc /rootfs/sys /rootfs/mnt /rootfs/run /rootfs/tmp /rootfs/dev /rootfs/var /rootfs/etc && \

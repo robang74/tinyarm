@@ -76,6 +76,33 @@ pub const VirtioDevice = struct {
         return dev;
     }
 
+    /// virtio-blk feature bits and limits for discard and write-zeroes.
+    pub const blk_f_discard = 13;
+    pub const blk_f_write_zeroes = 14;
+    /// Largest range per discard/write-zeroes segment: 2 GiB.
+    pub const blk_max_discard_sectors: u32 = 1 << 22;
+    pub const blk_max_discard_seg: u32 = 32;
+    /// Discard granularity in sectors: 4 KiB, the block size the host's file
+    /// systems (APFS, ext4) punch holes at.
+    pub const blk_discard_sector_alignment: u32 = 8;
+
+    /// Offers discard and write-zeroes on a block device. Only for writable
+    /// drives: the host serves them by punching holes in the disk file.
+    pub fn enableBlockDiscard(self: *VirtioDevice) void {
+        std.debug.assert(self.kind == .block);
+        self.device_features |= (1 << blk_f_discard) | (1 << blk_f_write_zeroes);
+        // struct virtio_blk_config: max_discard_sectors at 36,
+        // max_discard_seg 40, discard_sector_alignment 44,
+        // max_write_zeroes_sectors 48, max_write_zeroes_seg 52,
+        // write_zeroes_may_unmap 56.
+        std.mem.writeInt(u32, self.config_space[36..40], blk_max_discard_sectors, .little);
+        std.mem.writeInt(u32, self.config_space[40..44], blk_max_discard_seg, .little);
+        std.mem.writeInt(u32, self.config_space[44..48], blk_discard_sector_alignment, .little);
+        std.mem.writeInt(u32, self.config_space[48..52], blk_max_discard_sectors, .little);
+        std.mem.writeInt(u32, self.config_space[52..56], blk_max_discard_seg, .little);
+        self.config_space[56] = 1;
+    }
+
     pub fn nineP(irq_num: u32, tag: []const u8) VirtioDevice {
         var dev = VirtioDevice.init(.@"9p", irq_num, 9);
         const len: u16 = @intCast(@min(tag.len, config_space_size - 2));
@@ -792,6 +819,16 @@ pub const DeviceBus = struct {
         }
     }
 
+    /// Offers discard/write-zeroes on the `block_index`th block device.
+    pub fn enableBlockDiscard(self: *DeviceBus, block_index: usize) void {
+        var index: usize = 0;
+        for (self.virtio) |*dev| {
+            if (dev.kind != .block) continue;
+            if (index == block_index) return dev.enableBlockDiscard();
+            index += 1;
+        }
+    }
+
     pub fn raiseVirtioUsedBufferInterrupt(self: *DeviceBus, dev: *VirtioDevice) void {
         dev.raiseUsedBufferInterrupt(&self.plic);
         self.syncVirtioGicIrq(dev);
@@ -918,6 +955,32 @@ test "virtio mmio queue and block config" {
     _ = dev.write(0x084, 0x9abcdef0, .u32, &plic);
     try std.testing.expectEqual(@as(u64, 8), dev.queues[1].num);
     try std.testing.expectEqual(@as(u64, 0x9abcdef012345678), dev.queues[1].desc_addr);
+}
+
+test "virtio block discard is offered only on enabled drives" {
+    const allocator = std.testing.allocator;
+    var bus = try DeviceBus.init(allocator, &.{ 4096, 8192 }, &.{});
+    defer bus.deinit(allocator);
+    bus.enableBlockDiscard(1);
+    const ro = &bus.virtio[config.max_console_devices];
+    const rw = &bus.virtio[config.max_console_devices + 1];
+    try std.testing.expectEqual(@as(u64, 0), ro.read(0x010, .u32) & (1 << VirtioDevice.blk_f_discard));
+    try std.testing.expectEqual(@as(u64, 0), ro.read(0x100 + 36, .u32));
+    const features = rw.read(0x010, .u32);
+    try std.testing.expect(features & (1 << VirtioDevice.blk_f_discard) != 0);
+    try std.testing.expect(features & (1 << VirtioDevice.blk_f_write_zeroes) != 0);
+    // Capacity stays in place; the discard limits follow struct virtio_blk_config.
+    try std.testing.expectEqual(@as(u64, 16), rw.read(0x100, .u64));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_sectors), rw.read(0x100 + 36, .u32));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_seg), rw.read(0x100 + 40, .u32));
+    try std.testing.expectEqual(@as(u64, 8), rw.read(0x100 + 44, .u32));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_sectors), rw.read(0x100 + 48, .u32));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_seg), rw.read(0x100 + 52, .u32));
+    try std.testing.expectEqual(@as(u64, 1), rw.read(0x100 + 56, .u8));
+    // A device reset (driver re-probe) keeps the offer.
+    var plic: Plic = .{};
+    _ = rw.write(0x070, 0, .u32, &plic);
+    try std.testing.expect(rw.read(0x010, .u32) & (1 << VirtioDevice.blk_f_discard) != 0);
 }
 
 test "device bus exposes virtio topology config and notify routing" {

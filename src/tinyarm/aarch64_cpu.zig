@@ -7520,31 +7520,13 @@ pub const Cpu = struct {
         const src_type = (insn >> 22) & 0x3;
         const dst_type = (insn >> 15) & 0x3;
         switch ((src_type << 2) | dst_type) {
-            0x1 => {
-                const src: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u64, @bitCast(@as(f64, src)));
-            },
-            0x4 => {
-                const src: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u32, @bitCast(@as(f32, @floatCast(src))));
-            },
+            0x1 => self.vregs[rd] = convertFloatBits(f32, f64, @truncate(self.vregs[rn])),
+            0x4 => self.vregs[rd] = convertFloatBits(f64, f32, @truncate(self.vregs[rn])),
             // Half-precision conversions (base FP, not FEAT_FP16).
-            0x3 => {
-                const src: f32 = @bitCast(@as(u32, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u16, @bitCast(@as(f16, @floatCast(src))));
-            },
-            0x7 => {
-                const src: f64 = @bitCast(@as(u64, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u16, @bitCast(@as(f16, @floatCast(src))));
-            },
-            0xc => {
-                const src: f16 = @bitCast(@as(u16, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u32, @bitCast(@as(f32, src)));
-            },
-            0xd => {
-                const src: f16 = @bitCast(@as(u16, @truncate(self.vregs[rn])));
-                self.vregs[rd] = @as(u64, @bitCast(@as(f64, src)));
-            },
+            0x3 => self.vregs[rd] = convertFloatBits(f32, f16, @truncate(self.vregs[rn])),
+            0x7 => self.vregs[rd] = convertFloatBits(f64, f16, @truncate(self.vregs[rn])),
+            0xc => self.vregs[rd] = convertFloatBits(f16, f32, @truncate(self.vregs[rn])),
+            0xd => self.vregs[rd] = convertFloatBits(f16, f64, @truncate(self.vregs[rn])),
             else => return error.UnsupportedInstruction,
         }
     }
@@ -9571,13 +9553,11 @@ pub const Cpu = struct {
         var result: u128 = 0;
         if (to_double) {
             for (0..2) |index| {
-                const value: f32 = @bitCast(@as(u32, @truncate(vectorElement(src, index, 32))));
-                setVectorElement(&result, index, 64, @as(u64, @bitCast(@as(f64, value))));
+                setVectorElement(&result, index, 64, convertFloatBits(f32, f64, vectorElement(src, index, 32)));
             }
         } else {
             for (0..4) |index| {
-                const value: f16 = @bitCast(@as(u16, @truncate(vectorElement(src, index, 16))));
-                setVectorElement(&result, index, 32, @as(u32, @bitCast(@as(f32, value))));
+                setVectorElement(&result, index, 32, convertFloatBits(f16, f32, vectorElement(src, index, 16)));
             }
         }
         self.vregs[rd] = result;
@@ -9592,13 +9572,11 @@ pub const Cpu = struct {
         var narrowed: u64 = 0;
         if (from_double) {
             for (0..2) |index| {
-                const value: f64 = @bitCast(vectorElement(self.vregs[rn], index, 64));
-                narrowed |= @as(u64, @as(u32, @bitCast(@as(f32, @floatCast(value))))) << @intCast(index * 32);
+                narrowed |= convertFloatBits(f64, f32, vectorElement(self.vregs[rn], index, 64)) << @intCast(index * 32);
             }
         } else {
             for (0..4) |index| {
-                const value: f32 = @bitCast(@as(u32, @truncate(vectorElement(self.vregs[rn], index, 32))));
-                narrowed |= @as(u64, @as(u16, @bitCast(@as(f16, @floatCast(value))))) << @intCast(index * 16);
+                narrowed |= convertFloatBits(f32, f16, vectorElement(self.vregs[rn], index, 32)) << @intCast(index * 16);
             }
         }
         self.vregs[rd] = if (top)
@@ -12184,10 +12162,28 @@ fn floatEstimate(comptime F: type, kind: Cpu.FloatEstimate, raw: u64, mode: Floa
     }
 }
 
+/// FCVT/FCVTL/FCVTN between half, single and double precision (FPCR.DN
+/// clear). A NaN is FPConvertNaN'ed: sign and the top fraction bits kept,
+/// quietened. The host does not do that everywhere: x86_64 without F16C
+/// converts half precision in compiler_rt, which keeps a NaN signalling.
+fn convertFloatBits(comptime Src: type, comptime Dst: type, bits: u64) u64 {
+    const src_bits = @bitSizeOf(Src);
+    const raw = bits & maskForBits(src_bits);
+    const value = floatFromLane(Src, raw);
+    if (!std.math.isNan(value)) return laneFromFloat(Dst, @floatCast(value));
+    const src_mantissa = std.math.floatMantissaBits(Src);
+    const dst_mantissa = std.math.floatMantissaBits(Dst);
+    const frac = raw & ((@as(u64, 1) << src_mantissa) - 1);
+    const dst_frac = if (dst_mantissa >= src_mantissa) frac << (dst_mantissa - src_mantissa) else frac >> (src_mantissa - dst_mantissa);
+    const sign = (raw >> (src_bits - 1)) << (@bitSizeOf(Dst) - 1);
+    const exponent = ((@as(u64, 1) << std.math.floatExponentBits(Dst)) - 1) << dst_mantissa;
+    return sign | exponent | dst_frac | (@as(u64, 1) << (dst_mantissa - 1));
+}
+
 /// Double to single precision rounded to odd (FCVTXN): truncate, then set
 /// the lowest bit if the conversion was inexact.
 fn convertToSingleRoundOdd(value: f64) u32 {
-    if (std.math.isNan(value) or std.math.isInf(value)) return @bitCast(@as(f32, @floatCast(value)));
+    if (std.math.isNan(value) or std.math.isInf(value)) return @intCast(convertFloatBits(f64, f32, @bitCast(value)));
     var single: f32 = @floatCast(value);
     if (@abs(@as(f64, single)) > @abs(value)) {
         // Rounded away from zero: step one unit towards zero (inf -> max).
@@ -12276,7 +12272,128 @@ fn fusedMulAdd(comptime F: type, addend_bits: u64, op1_bits: u64, op2_bits: u64)
         if (addend_quiet_nan and infTimesZero(F, op1, op2)) return defaultNaN(F);
         return nan;
     }
-    return laneFromFloat(F, armResult(F, @mulAdd(F, op1, op2, addend)));
+    return laneFromFloat(F, armResult(F, mulAddExact(F, op1, op2, addend)));
+}
+
+/// Whether @mulAdd compiles to a fused multiply-add instruction. Without
+/// one it calls compiler_rt's software fma, which is not exact: Zig 0.17's
+/// f64 fma returns NaN when the product is far below the addend (it scales
+/// the addend by the exponent gap, overflowing it to inf), and its f32 fma
+/// rounds twice (through f64).
+const host_has_fma = switch (builtin.target.cpu.arch) {
+    .aarch64, .aarch64_be => true,
+    .x86_64, .x86 => std.Target.x86.featureSetHas(builtin.target.cpu.features, .fma),
+    else => false,
+};
+
+/// x*y + z rounded once to nearest even (FPCR.RMode is not modelled for
+/// arithmetic), on every host. NaN operands are the caller's business.
+inline fn mulAddExact(comptime F: type, x: F, y: F, z: F) F {
+    if (host_has_fma) return @mulAdd(F, x, y, z);
+    return softMulAdd(F, x, y, z);
+}
+
+/// FMA in integer arithmetic: the exact product and sum in a 200-bit window
+/// below the larger operand's top bit, anything further down folded into a
+/// sticky bit, then rounded once.
+fn softMulAdd(comptime F: type, x: F, y: F, z: F) F {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return x * y + z;
+    // A finite product cannot change an infinite addend (x * y may overflow).
+    if (std.math.isInf(z) or std.math.isNan(z)) return z;
+    // The product is an exact zero: +-0 + z follows the IEEE sign rules.
+    if (x == 0 or y == 0) return x * y + z;
+
+    const window = 200;
+    const product_sig = @as(u256, softFloatSig(F, x)) * softFloatSig(F, y);
+    const product_exp = softFloatExp(F, x) + softFloatExp(F, y);
+    const product_neg = std.math.signbit(x) != std.math.signbit(y);
+    if (z == 0) return softRound(F, product_neg, product_sig, product_exp);
+
+    const addend_sig: u256 = softFloatSig(F, z);
+    const addend_exp = softFloatExp(F, z);
+    const addend_neg = std.math.signbit(z);
+    const top = @max(product_exp + softBitLen(product_sig), addend_exp + softBitLen(addend_sig));
+    const base = top - window;
+    const product = softAlign(product_sig, product_exp - base);
+    const addend = softAlign(addend_sig, addend_exp - base);
+    if (product_neg == addend_neg) return softRound(F, product_neg, product + addend, base);
+    if (product == addend) return 0.0;
+    if (product > addend) return softRound(F, product_neg, product - addend, base);
+    return softRound(F, addend_neg, addend - product, base);
+}
+
+/// Integer significand of a finite F (value = sig * 2^exp).
+fn softFloatSig(comptime F: type, value: F) u64 {
+    const mantissa_bits = std.math.floatMantissaBits(F);
+    const bits: u64 = laneFromFloat(F, value);
+    const frac = bits & ((@as(u64, 1) << mantissa_bits) - 1);
+    return if (softBiasedExp(F, bits) == 0) frac else frac | (@as(u64, 1) << mantissa_bits);
+}
+
+fn softFloatExp(comptime F: type, value: F) i32 {
+    const biased = softBiasedExp(F, laneFromFloat(F, value));
+    const bias = (1 << (std.math.floatExponentBits(F) - 1)) - 1;
+    return @as(i32, @max(biased, 1)) - bias - std.math.floatMantissaBits(F);
+}
+
+fn softBiasedExp(comptime F: type, bits: u64) i32 {
+    const mask = (@as(u64, 1) << std.math.floatExponentBits(F)) - 1;
+    return @intCast((bits >> std.math.floatMantissaBits(F)) & mask);
+}
+
+fn softBitLen(value: u256) i32 {
+    return 256 - @as(i32, @clz(value));
+}
+
+/// value * 2^shift; a negative shift folds the bits it drops into bit 0
+/// (sticky), which keeps the final rounding exact as long as bit 0 is at
+/// least two bits below the rounding position.
+fn softAlign(value: u256, shift: i32) u256 {
+    if (shift >= 0) return value << @intCast(shift);
+    if (shift <= -256) return @intFromBool(value != 0);
+    const right: u8 = @intCast(-shift);
+    const lost = value & ((@as(u256, 1) << right) - 1);
+    return (value >> right) | @intFromBool(lost != 0);
+}
+
+/// (-1)^neg * mag * 2^exp (mag != 0) rounded to nearest even as an F.
+fn softRound(comptime F: type, neg: bool, mag: u256, exp: i32) F {
+    const mantissa_bits = std.math.floatMantissaBits(F);
+    const exponent_bits = std.math.floatExponentBits(F);
+    const bias = (1 << (exponent_bits - 1)) - 1;
+    const Bits = @Int(.unsigned, @bitSizeOf(F));
+    const sign: Bits = if (neg) @as(Bits, 1) << (@bitSizeOf(F) - 1) else 0;
+    const len = softBitLen(mag);
+    var lead = exp + len - 1;
+    const normal = lead >= 1 - bias;
+    // Bits of `mag` below the result's last significand bit.
+    const shift: i32 = if (normal) len - (mantissa_bits + 1) else (1 - bias - mantissa_bits) - exp;
+    var q: u256 = undefined;
+    if (shift <= 0) {
+        q = mag << @intCast(-shift);
+    } else if (shift > len) {
+        q = 0; // below half the smallest subnormal
+    } else {
+        const s: u8 = @intCast(shift);
+        q = mag >> s;
+        const rem = mag & ((@as(u256, 1) << s) - 1);
+        const half = @as(u256, 1) << (s - 1);
+        if (rem > half or (rem == half and q & 1 == 1)) q += 1;
+    }
+    var bits: Bits = undefined;
+    if (normal) {
+        if (q == @as(u256, 1) << (mantissa_bits + 1)) {
+            q >>= 1;
+            lead += 1;
+        }
+        const biased = lead + bias;
+        if (biased >= (1 << exponent_bits) - 1) return @bitCast(sign | (@as(Bits, (1 << exponent_bits) - 1) << mantissa_bits));
+        bits = (@as(Bits, @intCast(biased)) << mantissa_bits) | @as(Bits, @intCast(q & ((@as(u256, 1) << mantissa_bits) - 1)));
+    } else {
+        // Up to 2^mantissa_bits, which is the smallest normal's encoding.
+        bits = @intCast(q);
+    }
+    return @bitCast(sign | bits);
 }
 
 /// FPProcessNaNs with FPCR.DN clear: the first signalling NaN operand, else
@@ -12346,7 +12463,7 @@ fn floatThreeSame(comptime F: type, op: Cpu.FloatThreeSameOp, lhs_bits: u64, rhs
         else if (infTimesZero(F, lhs, rhs))
             laneFromFloat(F, 2.0)
         else
-            laneFromFloat(F, @mulAdd(F, -lhs, rhs, 2.0)),
+            laneFromFloat(F, mulAddExact(F, -lhs, rhs, 2.0)),
         .rsqrts => if (processNaNs(F, &.{ lhs_bits ^ signBit(@bitSizeOf(F)), rhs_bits })) |nan|
             nan
         else if (infTimesZero(F, lhs, rhs))
@@ -12364,8 +12481,8 @@ fn floatThreeSame(comptime F: type, op: Cpu.FloatThreeSameOp, lhs_bits: u64, rhs
 /// (3 - lhs*rhs) / 2 rounded once. Halving the larger-magnitude operand is
 /// exact (when it is tiny the product cannot affect the rounded result).
 fn reciprocalSqrtStep(comptime F: type, lhs: F, rhs: F) F {
-    if (@abs(lhs) >= @abs(rhs)) return @mulAdd(F, -lhs * 0.5, rhs, 1.5);
-    return @mulAdd(F, -lhs, rhs * 0.5, 1.5);
+    if (@abs(lhs) >= @abs(rhs)) return mulAddExact(F, -lhs * 0.5, rhs, 1.5);
+    return mulAddExact(F, -lhs, rhs * 0.5, 1.5);
 }
 
 fn floatPairwise(comptime F: type, op: Cpu.FloatPairwiseOp, a: u64, b: u64) u64 {
@@ -12601,6 +12718,9 @@ fn unsignedIntFromFloat(comptime Float: type, value: Float, width: u8) u64 {
 }
 
 fn roundedFloat(comptime Float: type, value: Float, mode: FloatToIntRound) Float {
+    // FRINT* quieten a signalling NaN. The host's floor/ceil/trunc do not
+    // when they are compiler_rt calls (x86_64 without SSE4.1).
+    if (std.math.isNan(value)) return floatFromLane(Float, processNaNs(Float, &.{laneFromFloat(Float, value)}).?);
     return switch (mode) {
         .nearest_even => roundNearestEven(Float, value),
         .nearest_away => roundNearestAway(Float, value),
@@ -12611,8 +12731,6 @@ fn roundedFloat(comptime Float: type, value: Float, mode: FloatToIntRound) Float
 }
 
 fn roundNearestEven(comptime Float: type, value: Float) Float {
-    // value + value quiets a signalling NaN, as FRINT* does.
-    if (std.math.isNan(value)) return value + value;
     if (value == std.math.inf(Float) or value == -std.math.inf(Float)) return value;
     const lower = @floor(value);
     const upper = @ceil(value);
@@ -12625,8 +12743,6 @@ fn roundNearestEven(comptime Float: type, value: Float) Float {
 }
 
 fn roundNearestAway(comptime Float: type, value: Float) Float {
-    // value + value quiets a signalling NaN, as FRINT* does.
-    if (std.math.isNan(value)) return value + value;
     if (value == std.math.inf(Float) or value == -std.math.inf(Float)) return value;
     // value - trunc(value) is exact, unlike value + 0.5 near 2^mantissa.
     const truncated = @trunc(value);
@@ -16869,4 +16985,161 @@ test "aarch64 stage1 ttbr1 high-half block translation" {
     cpu.sctlr_el1 = sctlr_m;
     try cpu.runFor(&fixture.mem, 1);
     try std.testing.expectEqual(@as(u64, 42), cpu.regs[0]);
+}
+
+/// Runs one instruction with v1, v2 and v0 preset and returns v0. Each
+/// call uses a fresh Cpu, so the decoded-block cache never serves a stale
+/// instruction.
+fn runFpInsn(insn: u32, v0: u128, v1: u128, v2: u128) !u128 {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.vregs[0] = v0;
+    cpu.vregs[1] = v1;
+    cpu.vregs[2] = v2;
+    cpu.vregs[3] = v0;
+    writeInsn(fixture.ram, boot.ram_base_addr, insn);
+    try cpu.runFor(&fixture.mem, 1);
+    return cpu.vregs[0];
+}
+
+fn lanes64(hi: u64, lo: u64) u128 {
+    return (@as(u128, hi) << 64) | lo;
+}
+
+fn lanes32(l3: u32, l2: u32, l1: u32, l0: u32) u128 {
+    return (@as(u128, l3) << 96) | (@as(u128, l2) << 64) | (@as(u128, l1) << 32) | l0;
+}
+
+// Expected values below were checked on AArch64 hardware (Apple M-series).
+
+test "aarch64 fused multiply-add with an underflowing product is exact on every host" {
+    const one: u64 = 0x3ff0_0000_0000_0000;
+    const p700: u64 = 0x1430_0000_0000_0000; // 2^-700
+    // fmla v0.2d: 1 + 2^-700*2^-700 = 1 (compiler_rt's fma gave NaN);
+    // 2^-1074 + 2^-600*2^-474 = 2^-1073 (a subnormal product, exact).
+    try std.testing.expectEqual(
+        lanes64(0x2, one),
+        try runFpInsn(0x4e62_cc20, lanes64(0x1, one), lanes64(0x1a70_0000_0000_0000, p700), lanes64(0x2250_0000_0000_0000, p700)),
+    );
+    // fmls v0.2d: 1 - 2^-1400 = 1.
+    try std.testing.expectEqual(lanes64(one, one), try runFpInsn(0x4ee2_cc20, lanes64(one, one), lanes64(p700, p700), lanes64(p700, p700)));
+    // fmla d0, d1, v2.d[0] (scalar by element), FMADD d0, d1, d2, d3.
+    try std.testing.expectEqual(@as(u128, one), try runFpInsn(0x5fc2_1020, one, p700, p700));
+    try std.testing.expectEqual(@as(u128, one), try runFpInsn(0x1f42_0c20, one, p700, p700));
+    // FRECPS/FRSQRTS of a subnormal and a tiny operand (golden input 45).
+    const sub: u64 = 0x000f_ffff_ffff_ffff;
+    const tiny: u64 = 0x36a0_0000_0000_0000;
+    const two: u64 = 0x4000_0000_0000_0000;
+    const one_half: u64 = 0x3ff8_0000_0000_0000;
+    try std.testing.expectEqual(lanes64(two, two), try runFpInsn(0x4e62_fc20, 0, lanes64(tiny, sub), lanes64(sub, tiny)));
+    try std.testing.expectEqual(@as(u128, two), try runFpInsn(0x5e62_fc20, 0, sub, tiny));
+    try std.testing.expectEqual(lanes64(one_half, one_half), try runFpInsn(0x4ee2_fc20, 0, lanes64(tiny, sub), lanes64(sub, tiny)));
+    try std.testing.expectEqual(@as(u128, one_half), try runFpInsn(0x5ee2_fc20, 0, sub, tiny));
+    // fmla v0.4s where rounding through f64 first (compiler_rt's fmaf) is
+    // wrong: 1+2^-23 + (2^-24 - 2^-70) is just below the halfway point.
+    try std.testing.expectEqual(
+        lanes32(0x3f80_0001, 0, 0, 0x3f80_0001),
+        try runFpInsn(0x4e22_cc20, lanes32(0x3f80_0001, 0, 0, 0x3f80_0001), lanes32(0x3980_0001, 0, 0, 0x3980_0001), lanes32(0x397f_fffe, 0, 0, 0x397f_fffe)),
+    );
+}
+
+test "aarch64 software fma matches a fused multiply-add instruction" {
+    // The exact cases hold everywhere; the random comparison needs a host
+    // whose @mulAdd is an instruction.
+    try std.testing.expectEqual(@as(f64, 1.0), softMulAdd(f64, 0x1p-700, 0x1p-700, 1.0));
+    try std.testing.expectEqual(@as(u64, 2), laneFromFloat(f64, softMulAdd(f64, 0x1p-600, 0x1p-474, floatFromLane(f64, 1))));
+    try std.testing.expectEqual(@as(u32, 0x3f80_0001), @as(u32, @bitCast(softMulAdd(f32, @bitCast(@as(u32, 0x3980_0001)), @bitCast(@as(u32, 0x397f_fffe)), @bitCast(@as(u32, 0x3f80_0001))))));
+    try std.testing.expectEqual(@as(f64, 0.0), softMulAdd(f64, 3.0, -2.0, 6.0));
+    try std.testing.expect(!std.math.signbit(softMulAdd(f64, 3.0, -2.0, 6.0)));
+    try std.testing.expectEqual(std.math.inf(f64), softMulAdd(f64, 0x1p600, 0x1p600, -1.0));
+    try std.testing.expectEqual(-std.math.inf(f64), softMulAdd(f64, 0x1p600, 0x1p600, -std.math.inf(f64)));
+    if (!host_has_fma) return;
+
+    var prng = std.Random.DefaultPrng.init(0x7417_a4f0);
+    const random = prng.random();
+    inline for (.{ f32, f64 }) |F| {
+        const Bits = @Int(.unsigned, @bitSizeOf(F));
+        const mantissa_bits = std.math.floatMantissaBits(F);
+        const exp_max = (1 << std.math.floatExponentBits(F)) - 2;
+        const bias = exp_max / 2;
+        const Gen = struct {
+            fn float(r: std.Random, biased: i32) F {
+                const e: Bits = @intCast(std.math.clamp(biased, 0, exp_max));
+                var frac = r.int(Bits) & ((@as(Bits, 1) << mantissa_bits) - 1);
+                // Short significands make exact ties and cancellations likely.
+                if (r.boolean()) frac &= ~((@as(Bits, 1) << @intCast(r.uintLessThan(u32, mantissa_bits))) - 1);
+                const sign: Bits = if (r.boolean()) @as(Bits, 1) << (@bitSizeOf(F) - 1) else 0;
+                return @bitCast(sign | (e << mantissa_bits) | frac);
+            }
+            fn exponent(r: std.Random) i32 {
+                return switch (r.uintLessThan(u8, 4)) {
+                    0 => r.intRangeAtMost(i32, 0, exp_max),
+                    1 => r.intRangeAtMost(i32, 0, 4),
+                    2 => r.intRangeAtMost(i32, exp_max - 4, exp_max),
+                    else => r.intRangeAtMost(i32, bias - 8, bias + 8),
+                };
+            }
+        };
+        for (0..200_000) |_| {
+            const ex = Gen.exponent(random);
+            const ey = Gen.exponent(random);
+            const x = Gen.float(random, ex);
+            const y = Gen.float(random, ey);
+            // The addend near the product's magnitude half of the time.
+            const ez = if (random.boolean()) ex + ey - bias + random.intRangeAtMost(i32, -60, 60) else Gen.exponent(random);
+            const z = Gen.float(random, ez);
+            const want: Bits = @bitCast(@mulAdd(F, x, y, z));
+            const got: Bits = @bitCast(softMulAdd(F, x, y, z));
+            if (want != got) {
+                std.debug.print("{s} fma(0x{x}, 0x{x}, 0x{x}) = 0x{x}, expected 0x{x}\n", .{ @typeName(F), @as(Bits, @bitCast(x)), @as(Bits, @bitCast(y)), @as(Bits, @bitCast(z)), got, want });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "aarch64 FRINT quietens a signalling NaN in every rounding variant" {
+    const nans_in = lanes32(0xff81_2345, 0x7fc1_2345, 0xffa0_0000, 0x7f80_0001);
+    const nans_out = lanes32(0xffc1_2345, 0x7fc1_2345, 0xffe0_0000, 0x7fc0_0001);
+    // FRINTN/M/P/Z/A/X/I, vector single precision.
+    for ([_]u32{ 0x4e21_8820, 0x4e21_9820, 0x4ea1_8820, 0x4ea1_9820, 0x6e21_8820, 0x6e21_9820, 0x6ea1_9820 }) |insn| {
+        try std.testing.expectEqual(nans_out, try runFpInsn(insn, 0, nans_in, 0));
+        // The double-precision vector form (sz = 1).
+        try std.testing.expectEqual(
+            lanes64(0xfffc_0000_0000_0000, 0x7ff8_0000_0000_0001),
+            try runFpInsn(insn | 0x0040_0000, 0, lanes64(0xfff4_0000_0000_0000, 0x7ff0_0000_0000_0001), 0),
+        );
+    }
+    // FRINTN/M/P/Z/A/X/I, scalar double and single precision.
+    for ([_]u32{ 0x1e64_4020, 0x1e65_4020, 0x1e64_c020, 0x1e65_c020, 0x1e66_4020, 0x1e67_4020, 0x1e67_c020 }) |insn| {
+        try std.testing.expectEqual(@as(u128, 0x7ff8_0000_0000_0001), try runFpInsn(insn, 0, 0x7ff0_0000_0000_0001, 0));
+        try std.testing.expectEqual(@as(u128, 0xfffc_0000_0000_0000), try runFpInsn(insn, 0, 0xfff4_0000_0000_0000, 0));
+        try std.testing.expectEqual(@as(u128, 0xffe0_0000), try runFpInsn(insn & ~@as(u32, 0x0040_0000), 0, 0xffa0_0000, 0));
+    }
+}
+
+test "aarch64 precision conversions quieten a signalling NaN and keep its payload" {
+    // fcvtl v0.4s, v1.4h
+    try std.testing.expectEqual(lanes32(0x7fc1_2000, 0x7fc0_0000, 0xffe0_0000, 0x7fc0_2000), try runFpInsn(0x0e21_7820, 0, 0x7e09_7e00_fd00_7c01, 0));
+    // fcvtl2 v0.4s, v1.8h reads the high half.
+    try std.testing.expectEqual(lanes32(0, 0, 0xffe0_0000, 0x7fc0_2000), try runFpInsn(0x4e21_7820, 0, lanes64(0xfd00_7c01, 0), 0));
+    // fcvtl v0.2d, v1.2s
+    try std.testing.expectEqual(lanes64(0xfffc_0400_0000_0000, 0x7ff8_0000_2000_0000), try runFpInsn(0x0e61_7820, 0, 0xffa0_2000_7f80_0001, 0));
+    // fcvtn v0.4h, v1.4s; fcvtn v0.2s, v1.2d
+    try std.testing.expectEqual(@as(u128, 0xff01_7e00), try runFpInsn(0x0e21_6820, 0, lanes32(0, 0, 0xffa0_2000, 0x7f80_0001), 0));
+    try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x0e61_6820, 0, 0x7ff0_0000_2000_0000, 0));
+    // fcvt s0, h1; fcvt d0, h1; fcvt h0, s1; fcvt h0, d1; fcvt d0, s1; fcvt s0, d1
+    try std.testing.expectEqual(@as(u128, 0x7fc0_2000), try runFpInsn(0x1ee2_4020, 0, 0x7c01, 0));
+    try std.testing.expectEqual(@as(u128, 0xffe0_0000), try runFpInsn(0x1ee2_4020, 0, 0xfd00, 0));
+    try std.testing.expectEqual(@as(u128, 0x7ff8_0400_0000_0000), try runFpInsn(0x1ee2_c020, 0, 0x7c01, 0));
+    try std.testing.expectEqual(@as(u128, 0x7e00), try runFpInsn(0x1e23_c020, 0, 0x7f80_0001, 0));
+    try std.testing.expectEqual(@as(u128, 0xff01), try runFpInsn(0x1e23_c020, 0, 0xffa0_2000, 0));
+    try std.testing.expectEqual(@as(u128, 0x7e01), try runFpInsn(0x1e63_c020, 0, 0x7ff0_0400_0000_0000, 0));
+    try std.testing.expectEqual(@as(u128, 0x7ff8_0000_2000_0000), try runFpInsn(0x1e22_c020, 0, 0x7f80_0001, 0));
+    try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x1e62_4020, 0, 0x7ff0_0000_2000_0000, 0));
+    // fcvtxn s0, d1
+    try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x7e61_6820, 0, 0x7ff0_0000_2000_0000, 0));
 }
