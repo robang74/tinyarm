@@ -46,7 +46,7 @@ import (
 // and power-off), and Go runs no code between clone and exec, so init starts
 // itself again as a helper (argv[0] directExecName) in a new mount namespace.
 // The helper builds the root, switches to it, drops to the spec's user and
-// execs the command; it reads the spec from fd 3.
+// execs the command; it reads what to do (directRun) from fd 3.
 
 // useDirect reports whether the command runs without runc: on request ("d: 1"),
 // or always when the init ISO ships no runc.
@@ -57,8 +57,8 @@ func useDirect(cfg inittype.BootConfig, info runtimeFlags) bool {
 const (
 	// directExecName is argv[0] of init started as the direct-path helper.
 	directExecName = "tinyarm-direct-exec"
-	// directSpecFD carries the spec (JSON) to the helper.
-	directSpecFD = 3
+	// directRunFD carries the run (directRun, JSON) to the helper.
+	directRunFD = 3
 
 	directDevSource = "/dev"
 	// directCgroupName holds the commands' cgroups (under /sys/fs/cgroup) when
@@ -73,15 +73,15 @@ const (
 
 // directMount is one mount(2) call of the direct path's mount plan.
 type directMount struct {
-	source string
-	target string // absolute, under the new root
-	fstype string
-	flags  uintptr
-	data   string
-	// remountRO: a bind that is remounted read-only after it is made.
-	remountRO bool
-	// optional: a failure is reported, not fatal.
-	optional bool
+	Source string  `json:"source"`
+	Target string  `json:"target"` // absolute, under the new root
+	FSType string  `json:"fstype,omitempty"`
+	Flags  uintptr `json:"flags,omitempty"`
+	Data   string  `json:"data,omitempty"`
+	// RemountRO: a bind that is remounted read-only after it is made.
+	RemountRO bool `json:"remount_ro,omitempty"`
+	// Optional: a failure is reported, not fatal.
+	Optional bool `json:"optional,omitempty"`
 }
 
 var mountOptionFlags = map[string]struct {
@@ -135,7 +135,7 @@ func directMountPlan(root string, mounts []runtimespec.Mount) []directMount {
 		target := filepath.Join(root, dst)
 		seen[dst] = true
 		if dst == "/dev" && m.Type == "tmpfs" {
-			out = append(out, directMount{source: directDevSource, target: target, flags: syscall.MS_BIND})
+			out = append(out, directMount{Source: directDevSource, Target: target, Flags: syscall.MS_BIND})
 			devAt = len(out) - 1
 			continue
 		}
@@ -158,16 +158,16 @@ func directMountPlan(root string, mounts []runtimespec.Mount) []directMount {
 		if m.Type == "bind" {
 			flags |= syscall.MS_BIND
 		}
-		dm := directMount{source: m.Source, target: target}
+		dm := directMount{Source: m.Source, Target: target}
 		switch {
 		case flags&syscall.MS_BIND != 0:
 			// A bind ignores the other flags; read-only takes a remount.
-			dm.flags = flags & (syscall.MS_BIND | syscall.MS_REC)
-			dm.remountRO = flags&syscall.MS_RDONLY != 0
+			dm.Flags = flags & (syscall.MS_BIND | syscall.MS_REC)
+			dm.RemountRO = flags&syscall.MS_RDONLY != 0
 		case dst == "/dev/pts" && m.Type == "devpts":
-			dm.fstype, dm.flags, dm.data = "devpts", flags, directDevptsData
+			dm.FSType, dm.Flags, dm.Data = "devpts", flags, directDevptsData
 		default:
-			dm.fstype, dm.flags, dm.data = m.Type, flags, strings.Join(data, ",")
+			dm.FSType, dm.Flags, dm.Data = m.Type, flags, strings.Join(data, ",")
 		}
 		out = append(out, dm)
 		if dst == "/dev/pts" {
@@ -176,7 +176,7 @@ func directMountPlan(root string, mounts []runtimespec.Mount) []directMount {
 	}
 	if devAt < 0 && !seen["/dev"] {
 		// No /dev in the spec: still give the command the VM's devices.
-		out = append([]directMount{{source: directDevSource, target: filepath.Join(root, "dev"), flags: syscall.MS_BIND}}, out...)
+		out = append([]directMount{{Source: directDevSource, Target: filepath.Join(root, "dev"), Flags: syscall.MS_BIND}}, out...)
 		devAt = 0
 	}
 	if devAt >= 0 {
@@ -184,20 +184,20 @@ func directMountPlan(root string, mounts []runtimespec.Mount) []directMount {
 		var extra []directMount
 		if !seen["/dev/pts"] {
 			extra = append(extra, directMount{
-				source: "devpts", target: filepath.Join(root, "dev/pts"), fstype: "devpts",
-				flags: syscall.MS_NOSUID | syscall.MS_NOEXEC, data: directDevptsData,
+				Source: "devpts", Target: filepath.Join(root, "dev/pts"), FSType: "devpts",
+				Flags: syscall.MS_NOSUID | syscall.MS_NOEXEC, Data: directDevptsData,
 			}, directPtmxMount(root))
 		}
 		if !seen["/dev/shm"] {
 			extra = append(extra, directMount{
-				source: "shm", target: filepath.Join(root, "dev/shm"), fstype: "tmpfs",
-				flags: syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, data: "mode=1777",
+				Source: "shm", Target: filepath.Join(root, "dev/shm"), FSType: "tmpfs",
+				Flags: syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, Data: "mode=1777",
 			})
 		}
 		if !seen["/dev/mqueue"] {
 			extra = append(extra, directMount{
-				source: "mqueue", target: filepath.Join(root, "dev/mqueue"), fstype: "mqueue",
-				flags: syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, optional: true,
+				Source: "mqueue", Target: filepath.Join(root, "dev/mqueue"), FSType: "mqueue",
+				Flags: syscall.MS_NOSUID | syscall.MS_NODEV | syscall.MS_NOEXEC, Optional: true,
 			})
 		}
 		rest := append([]directMount(nil), out[devAt+1:]...)
@@ -211,16 +211,16 @@ func directMountPlan(root string, mounts []runtimespec.Mount) []directMount {
 // /dev, so it is covered instead of replaced).
 func directPtmxMount(root string) directMount {
 	return directMount{
-		source: filepath.Join(root, "dev/pts/ptmx"),
-		target: filepath.Join(root, "dev/ptmx"),
-		flags:  syscall.MS_BIND,
+		Source: filepath.Join(root, "dev/pts/ptmx"),
+		Target: filepath.Join(root, "dev/ptmx"),
+		Flags:  syscall.MS_BIND,
 	}
 }
 
 func applyDirectMounts(plan []directMount) error {
 	for _, m := range plan {
 		if err := applyDirectMount(m); err != nil {
-			if m.optional {
+			if m.Optional {
 				fmt.Fprintf(os.Stderr, "init: direct: %v\n", err)
 				continue
 			}
@@ -232,40 +232,40 @@ func applyDirectMounts(plan []directMount) error {
 
 func applyDirectMount(m directMount) error {
 	if err := mkdirMountTarget(m); err != nil {
-		return fmt.Errorf("creating mount point %q: %w", m.target, err)
+		return fmt.Errorf("creating mount point %q: %w", m.Target, err)
 	}
-	if err := syscall.Mount(m.source, m.target, m.fstype, m.flags, m.data); err != nil {
-		return fmt.Errorf("mounting %q (%s) on %q: %w", m.source, m.fstype, m.target, err)
+	if err := syscall.Mount(m.Source, m.Target, m.FSType, m.Flags, m.Data); err != nil {
+		return fmt.Errorf("mounting %q (%s) on %q: %w", m.Source, m.FSType, m.Target, err)
 	}
-	if m.remountRO {
-		if err := syscall.Mount("", m.target, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY|(m.flags&syscall.MS_REC), ""); err != nil {
-			return fmt.Errorf("remounting %q read-only: %w", m.target, err)
+	if m.RemountRO {
+		if err := syscall.Mount("", m.Target, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY|(m.Flags&syscall.MS_REC), ""); err != nil {
+			return fmt.Errorf("remounting %q read-only: %w", m.Target, err)
 		}
 	}
-	if m.source == directDevSource && m.flags&syscall.MS_BIND != 0 {
-		ensureDevSymlinks(m.target)
+	if m.Source == directDevSource && m.Flags&syscall.MS_BIND != 0 {
+		ensureDevSymlinks(m.Target)
 	}
 	return nil
 }
 
 // mkdirMountTarget creates a mount point; a bind of a file gets a file.
 func mkdirMountTarget(m directMount) error {
-	if fi, err := os.Lstat(m.target); err == nil && (fi.IsDir() || m.flags&syscall.MS_BIND != 0) {
+	if fi, err := os.Lstat(m.Target); err == nil && (fi.IsDir() || m.Flags&syscall.MS_BIND != 0) {
 		return nil
 	}
-	if m.flags&syscall.MS_BIND != 0 {
-		if fi, err := os.Stat(m.source); err == nil && !fi.IsDir() {
-			if err := os.MkdirAll(filepath.Dir(m.target), 0755); err != nil {
+	if m.Flags&syscall.MS_BIND != 0 {
+		if fi, err := os.Stat(m.Source); err == nil && !fi.IsDir() {
+			if err := os.MkdirAll(filepath.Dir(m.Target), 0755); err != nil {
 				return err
 			}
-			f, err := os.OpenFile(m.target, os.O_CREATE|os.O_RDONLY, 0644)
+			f, err := os.OpenFile(m.Target, os.O_CREATE|os.O_RDONLY, 0644)
 			if err != nil {
 				return err
 			}
 			return f.Close()
 		}
 	}
-	return os.MkdirAll(m.target, 0755)
+	return os.MkdirAll(m.Target, 0755)
 }
 
 // ensureDevSymlinks adds the /dev symlinks runc creates and devtmpfs lacks.
@@ -426,77 +426,113 @@ func validateDirectSpec(s runtimespec.Spec) error {
 	return nil
 }
 
-// directExecMain is the helper: it runs in a new mount namespace, builds the
-// root from the spec it reads on fd 3, enters it and execs the command. It
-// returns only on failure.
-func directExecMain() error {
-	f := os.NewFile(directSpecFD, "spec")
-	data, err := io.ReadAll(f)
-	f.Close()
-	if err != nil {
-		return fmt.Errorf("reading the spec: %w", err)
-	}
-	var s runtimespec.Spec
-	if err := json.Unmarshal(data, &s); err != nil {
-		return fmt.Errorf("parsing the spec: %w", err)
-	}
+// directRun is what the helper needs from the spec, prepared by init: the
+// helper starts on an emulated CPU, where decoding a whole runtime spec is a
+// noticeable part of a short command's run.
+type directRun struct {
+	Root     string                    `json:"root"`
+	Readonly bool                      `json:"readonly,omitempty"`
+	Mounts   []directMount             `json:"mounts"`
+	Args     []string                  `json:"args"`
+	Env      []string                  `json:"env"`
+	Cwd      string                    `json:"cwd"`
+	UID      uint32                    `json:"uid"`
+	GID      uint32                    `json:"gid"`
+	Groups   []uint32                  `json:"groups,omitempty"`
+	Umask    *uint32                   `json:"umask,omitempty"`
+	Rlimits  []runtimespec.POSIXRlimit `json:"rlimits,omitempty"`
+}
+
+// newDirectRun prepares the run of the spec's process: the mount plan, the
+// environment (HOME from the image's /etc/passwd when unset) and the user.
+func newDirectRun(s runtimespec.Spec) (directRun, error) {
 	if err := validateDirectSpec(s); err != nil {
-		return err
+		return directRun{}, err
 	}
 	root := filepath.Clean(s.Root.Path)
 	p := s.Process
+	cwd := p.Cwd
+	if cwd == "" {
+		cwd = "/"
+	}
+	return directRun{
+		Root:     root,
+		Readonly: s.Root.Readonly,
+		Mounts:   directMountPlan(root, s.Mounts),
+		Args:     append([]string(nil), p.Args...),
+		Env:      directEnv(root, p),
+		Cwd:      cwd,
+		UID:      p.User.UID,
+		GID:      p.User.GID,
+		Groups:   append([]uint32(nil), p.User.AdditionalGids...),
+		Umask:    p.User.Umask,
+		Rlimits:  p.Rlimits,
+	}, nil
+}
 
+// directExecMain is the helper: it runs in a new mount namespace, builds the
+// root from the run it reads on fd 3, enters it and execs the command. It
+// returns only on failure.
+func directExecMain() error {
+	f := os.NewFile(directRunFD, "run")
+	data, err := io.ReadAll(f)
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("reading the run: %w", err)
+	}
+	var r directRun
+	if err := json.Unmarshal(data, &r); err != nil {
+		return fmt.Errorf("parsing the run: %w", err)
+	}
+	if r.Root == "" || len(r.Args) == 0 {
+		return fmt.Errorf("no root or no command")
+	}
 	// Nothing mounted here may reach init's namespace.
 	if err := syscall.Mount("", "/", "", syscall.MS_REC|syscall.MS_PRIVATE, ""); err != nil {
 		return fmt.Errorf("making mounts private: %w", err)
 	}
 	// pivot_root needs the new root to be a mount point.
-	if err := syscall.Mount(root, root, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
-		return fmt.Errorf("binding %q onto itself: %w", root, err)
+	if err := syscall.Mount(r.Root, r.Root, "", syscall.MS_BIND|syscall.MS_REC, ""); err != nil {
+		return fmt.Errorf("binding %q onto itself: %w", r.Root, err)
 	}
-	if err := applyDirectMounts(directMountPlan(root, s.Mounts)); err != nil {
+	if err := applyDirectMounts(r.Mounts); err != nil {
 		return err
 	}
-	if s.Root.Readonly {
-		if err := syscall.Mount("", root, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, ""); err != nil {
+	if r.Readonly {
+		if err := syscall.Mount("", r.Root, "", syscall.MS_REMOUNT|syscall.MS_BIND|syscall.MS_RDONLY, ""); err != nil {
 			return fmt.Errorf("remounting the root read-only: %w", err)
 		}
 	}
-	env := directEnv(root, p)
-	if err := pivotRoot(root); err != nil {
+	if err := pivotRoot(r.Root); err != nil {
 		return err
 	}
-	path, err := lookPathIn("/", p.Args[0], env)
+	path, err := lookPathIn("/", r.Args[0], r.Env)
 	if err != nil {
 		return err
 	}
-	if err := setRlimits(p.Rlimits); err != nil {
+	if err := setRlimits(r.Rlimits); err != nil {
 		return err
 	}
-	if p.User.Umask != nil {
-		syscall.Umask(int(*p.User.Umask))
+	if r.Umask != nil {
+		syscall.Umask(int(*r.Umask))
 	}
-	dir := p.Cwd
-	if dir == "" {
-		dir = "/"
+	if err := syscall.Chdir(r.Cwd); err != nil {
+		return fmt.Errorf("cwd %q: %w", r.Cwd, err)
 	}
-	if err := syscall.Chdir(dir); err != nil {
-		return fmt.Errorf("cwd %q: %w", dir, err)
-	}
-	groups := make([]int, len(p.User.AdditionalGids))
-	for i, g := range p.User.AdditionalGids {
+	groups := make([]int, len(r.Groups))
+	for i, g := range r.Groups {
 		groups[i] = int(g)
 	}
 	if err := syscall.Setgroups(groups); err != nil {
 		return fmt.Errorf("setgroups: %w", err)
 	}
-	if err := syscall.Setgid(int(p.User.GID)); err != nil {
-		return fmt.Errorf("setgid %d: %w", p.User.GID, err)
+	if err := syscall.Setgid(int(r.GID)); err != nil {
+		return fmt.Errorf("setgid %d: %w", r.GID, err)
 	}
-	if err := syscall.Setuid(int(p.User.UID)); err != nil {
-		return fmt.Errorf("setuid %d: %w", p.User.UID, err)
+	if err := syscall.Setuid(int(r.UID)); err != nil {
+		return fmt.Errorf("setuid %d: %w", r.UID, err)
 	}
-	return syscall.Exec(path, p.Args, env)
+	return syscall.Exec(path, r.Args, r.Env)
 }
 
 func isTerminal(f *os.File) bool {
@@ -545,6 +581,13 @@ func directCgroup(s runtimespec.Spec) (string, *os.File) {
 // killCgroup kills every process left in the cgroup and waits until it is
 // empty.
 func killCgroup(dir string) {
+	empty := func() bool {
+		events, err := os.ReadFile(filepath.Join(dir, "cgroup.events"))
+		return err != nil || strings.Contains(string(events), "populated 0")
+	}
+	if empty() {
+		return
+	}
 	if err := os.WriteFile(filepath.Join(dir, "cgroup.kill"), []byte("1"), 0); err != nil {
 		log.Printf("direct: cgroup.kill: %v", err)
 		return
@@ -552,11 +595,10 @@ func killCgroup(dir string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		reapZombies()
-		events, err := os.ReadFile(filepath.Join(dir, "cgroup.events"))
-		if err != nil || strings.Contains(string(events), "populated 0") {
+		if empty() {
 			return
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(2 * time.Millisecond)
 	}
 	log.Printf("direct: processes left in %s", dir)
 }
@@ -595,9 +637,11 @@ func (e *directExitError) Error() string {
 // controlling terminal.
 func directHelperCommand(spec *os.File, terminal bool) *exec.Cmd {
 	return &exec.Cmd{
-		Path:       "/proc/self/exe",
-		Args:       []string{directExecName},
-		Env:        []string{},
+		Path: "/proc/self/exe",
+		Args: []string{directExecName},
+		// The helper is short-lived and single-threaded work: one P and no
+		// GC keep the Go runtime's start-up small on an emulated CPU.
+		Env:        []string{"GOMAXPROCS=1", "GOGC=off"},
 		Stdin:      os.Stdin,
 		Stdout:     os.Stdout,
 		Stderr:     os.Stderr,
@@ -615,10 +659,11 @@ func directHelperCommand(spec *os.File, terminal bool) *exec.Cmd {
 // and waits for it. No other child of init may be waited for meanwhile: the
 // wait reaps every child, orphans included.
 func runDirectSpec(s runtimespec.Spec) error {
-	if err := validateDirectSpec(s); err != nil {
+	run, err := newDirectRun(s)
+	if err != nil {
 		return err
 	}
-	specJSON, err := json.Marshal(s)
+	runJSON, err := json.Marshal(run)
 	if err != nil {
 		return err
 	}
@@ -661,8 +706,8 @@ func runDirectSpec(s runtimespec.Spec) error {
 	if err != nil {
 		return fmt.Errorf("direct: starting: %w", err)
 	}
-	if _, err := w.Write(specJSON); err != nil {
-		log.Printf("direct: passing the spec: %v", err)
+	if _, err := w.Write(runJSON); err != nil {
+		log.Printf("direct: passing the run: %v", err)
 	}
 	w.Close()
 
