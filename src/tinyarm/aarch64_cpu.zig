@@ -12722,6 +12722,9 @@ fn unsignedIntFromFloat(comptime Float: type, value: Float, width: u8) u64 {
 }
 
 fn roundedFloat(comptime Float: type, value: Float, mode: FloatToIntRound) Float {
+    // FRINT* quieten a signalling NaN. The host's floor/ceil/trunc do not
+    // when they are compiler_rt calls (x86_64 without SSE4.1).
+    if (std.math.isNan(value)) return floatFromLane(Float, processNaNs(Float, &.{laneFromFloat(Float, value)}).?);
     return switch (mode) {
         .nearest_even => roundNearestEven(Float, value),
         .nearest_away => roundNearestAway(Float, value),
@@ -12732,8 +12735,6 @@ fn roundedFloat(comptime Float: type, value: Float, mode: FloatToIntRound) Float
 }
 
 fn roundNearestEven(comptime Float: type, value: Float) Float {
-    // value + value quiets a signalling NaN, as FRINT* does.
-    if (std.math.isNan(value)) return value + value;
     if (value == std.math.inf(Float) or value == -std.math.inf(Float)) return value;
     const lower = @floor(value);
     const upper = @ceil(value);
@@ -12746,8 +12747,6 @@ fn roundNearestEven(comptime Float: type, value: Float) Float {
 }
 
 fn roundNearestAway(comptime Float: type, value: Float) Float {
-    // value + value quiets a signalling NaN, as FRINT* does.
-    if (std.math.isNan(value)) return value + value;
     if (value == std.math.inf(Float) or value == -std.math.inf(Float)) return value;
     // value - trunc(value) is exact, unlike value + 0.5 near 2^mantissa.
     const truncated = @trunc(value);
