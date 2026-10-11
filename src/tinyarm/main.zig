@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const cfgmod = @import("config.zig");
+const embed = @import("embed.zig");
 const embedded_pack = @import("embedded_pack");
 const cpu_profile_options = @import("cpu_profile_options");
 const devmod = @import("devices.zig");
@@ -436,11 +437,30 @@ pub fn run(init: std.process.Init) !u8 {
         return 0;
     }
     const bios_start_counter = cpu.insn_counter;
-    const bios_result = cpu.runForWithHooks(&mem, max_steps, .{
+    var bios_result = cpu.runForWithHooks(&mem, max_steps, .{
         .context = &runtime,
         .after_step = virtio_runtime.Runtime.stepHook,
         .interval = runtime_hook_interval,
     });
+    // Live snapshots (tinyarm_snapshot_request): the step hook paused the
+    // machine between two steps; save it, then go on or stop.
+    while (runtime.snapshot_pending and !runtime.stopped) {
+        runtime.snapshot_pending = false;
+        const request = embed.takeSnapshotRequest() orelse break;
+        const status: c_int = if (saveLive(allocator, io, request.path(), machine, loaded.identity)) 0 else |err| blk: {
+            std.log.err("tinyarm: live snapshot to {s} failed: {t}", .{ request.path(), err });
+            break :blk -1;
+        };
+        // The host may copy the writable drives while the machine is paused.
+        request.finish(status);
+        if (request.stop and status == 0) return 0;
+        cpu.power_down = false;
+        bios_result = cpu.runForWithHooks(&mem, max_steps, .{
+            .context = &runtime,
+            .after_step = virtio_runtime.Runtime.stepHook,
+            .interval = runtime_hook_interval,
+        });
+    }
 
     // Stopped on the host's request (tinyarm_request_stop): not a fault.
     if (runtime.stopped) return exit_vm_stopped;
@@ -540,6 +560,15 @@ pub fn run(init: std.process.Init) !u8 {
     }
     try stderr.end();
     return exit_vm_stopped;
+}
+
+/// Saves a running machine and flushes the file, so it survives the host
+/// process being killed right after.
+fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64) !void {
+    try snapshot.save(allocator, io, path, machine, identity);
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+    try file.sync(io);
 }
 
 fn writeAotProfile(io: std.Io, path: []const u8, aot_profile: *const aarch64_cpu.AotProfile) !void {

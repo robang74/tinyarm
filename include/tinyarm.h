@@ -102,6 +102,29 @@ size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
  */
 void tinyarm_request_stop(void);
 
+/*
+ * Live snapshots: thread-safe. Ask the running VM to save its whole state
+ * (CPU, devices, guest RAM) to `path` at its next safe point, between two
+ * guest instructions with every queued device request serviced, so the
+ * snapshot agrees with the writable drives' files at that instant.
+ *
+ * With stop = 0 the VM continues after the save; otherwise tinyarm_main
+ * returns 0 right after a successful save (and keeps running if it failed).
+ * `done` (may be NULL) is called on the VM thread with status 0 once the file
+ * is written and flushed (fsync), or < 0 if the save failed or the VM ended
+ * first. The machine stays paused until `done` returns: copy or clone the
+ * writable drives there to capture them consistently with the snapshot.
+ *
+ * Resume the file like any snapshot (`-snapshot <path>`, the same config,
+ * the same -net mode). Write to a temporary path and rename it once `done`
+ * reports success: a file cut short is rejected on open.
+ *
+ * Returns 0 when queued, -1 when no VM runs, -2 when a request is already
+ * pending, -3 for a NULL, empty or too long path.
+ */
+typedef void (*tinyarm_snapshot_done_fn)(void *ctx, int status);
+int tinyarm_snapshot_request(const char *path, int stop, tinyarm_snapshot_done_fn done, void *ctx);
+
 #ifdef __cplusplus
 }
 #endif
