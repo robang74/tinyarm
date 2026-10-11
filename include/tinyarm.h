@@ -25,6 +25,33 @@ extern "C" {
  */
 int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
 
+/*
+ * Snapshots skip the boot: a snapshot holds the whole machine (CPU, devices,
+ * guest RAM) stopped where init asks the host for its command, so resuming
+ * it runs only the command.
+ *
+ *   tinyarm_snapshot_save("/path/to/pack/config", "/path/to/vm.snap", NULL);
+ *
+ *   const char *argv[] = { "tinyarm", "-config", "/path/to/pack/config",
+ *                          "-snapshot", "/path/to/vm.snap", "-no-stdin",
+ *                          "-entrypoint", "/bin/sh", "--", "-c", "uname -a",
+ *                          NULL };
+ *   int status = tinyarm_main(11, argv, NULL);
+ *
+ * Equivalent to `tinyarm -config <config> -snapshot-save <file>`. Returns 0
+ * once the snapshot is written, like tinyarm_main otherwise.
+ *
+ * Guest RAM is stored sparsely (only pages the guest used) and mapped
+ * copy-on-write on resume, so one snapshot can be resumed any number of
+ * times, also by concurrent processes. A snapshot only loads into the same
+ * tinyarm build and the same pack (config text and file sizes and mtimes);
+ * otherwise resuming fails with an error. Paths the guest has open over 9p
+ * are reopened relative to the working directory, so take and resume a
+ * snapshot from the same directory layout, with or without ./workspace
+ * alike. Networking is not supported with snapshots.
+ */
+int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *const *envp);
+
 #ifdef __cplusplus
 }
 #endif

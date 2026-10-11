@@ -10,6 +10,7 @@ const netmod = @import("network.zig");
 const profile = @import("profile.zig");
 const aarch64_cpu = @import("aarch64_cpu.zig");
 const runtime_info = @import("info.zig");
+const snapshot = @import("snapshot.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
 
 const default_config_path = "/pack/config";
@@ -33,6 +34,10 @@ const CliOptions = struct {
     external_bundle: ?[]const u8 = null,
     mounts: []const []const u8 = &.{},
     command_args: []const []const u8 = &.{},
+    /// Boot to init's console handshake, save the machine here and exit.
+    snapshot_save: ?[]const u8 = null,
+    /// Resume the machine saved here instead of booting.
+    snapshot: ?[]const u8 = null,
 };
 
 const DriveRuntime = struct {
@@ -72,7 +77,7 @@ const SnapshotState = struct {
         state.io = io;
         state.info_text = &.{};
 
-        state.loaded = try loadVm(allocator, io, default_config_path);
+        state.loaded = try loadVm(allocator, io, default_config_path, true);
 
         const network_config = try netmod.buildRuntimeConfig(allocator, state.loaded.config.eths, null, null);
         defer network_config.deinit(allocator);
@@ -255,7 +260,8 @@ pub fn run(init: std.process.Init) !u8 {
 
     configureWasiCwd(options.net);
 
-    var loaded = try loadVm(allocator, io, options.config_path);
+    // A snapshot already holds the kernel and initrd in guest RAM.
+    var loaded = try loadVm(allocator, io, options.config_path, options.snapshot == null);
     defer loaded.deinit(allocator);
 
     const network_config = try netmod.buildRuntimeConfig(allocator, loaded.config.eths, options.net, options.mac);
@@ -287,10 +293,17 @@ pub fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
+    if ((options.snapshot != null or options.snapshot_save != null) and effective_network_enabled) return error.SnapshotNetworkUnsupported;
+    var snapshot_file: ?snapshot.Snapshot = if (options.snapshot) |path|
+        try snapshot.Snapshot.open(allocator, io, path, loaded.identity)
+    else
+        null;
+    defer if (snapshot_file) |*file| file.close(allocator, io);
+
     const boot_cmdline = try loaded.config.getBootCmdline(allocator);
     defer allocator.free(boot_cmdline);
 
-    const image = try boot.loadRawImages(
+    const image = if (snapshot_file) |*file| try file.loadImage(allocator, io) else try boot.loadRawImages(
         allocator,
         loaded.config.ram_size,
         loaded.config.bios.data orelse &.{},
@@ -358,9 +371,26 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_execve = trace_execve_enabled;
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
+    const machine: snapshot.Machine = .{ .cpu = &cpu, .image = image, .devices = &device_bus, .runtime = &runtime };
+    if (snapshot_file) |*file| try file.restore(io, machine);
     cpu.updateTimer(io);
 
     const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
+    if (options.snapshot_save) |path| {
+        // Boot until init asks the host for its command, the point every run
+        // shares, and save the machine there.
+        const preboot_result = cpu.runForWithHooks(&mem, max_steps, .{
+            .context = &runtime,
+            .after_step = virtio_runtime.Runtime.prebootStepHook,
+            .interval = runtime_hook_interval,
+        });
+        if (!runtime.initHandshakeStarted()) {
+            try preboot_result;
+            return error.SnapshotHandshakeNotReached;
+        }
+        try snapshot.save(allocator, io, path, machine, loaded.identity);
+        return 0;
+    }
     const bios_start_counter = cpu.insn_counter;
     const bios_result = cpu.runForWithHooks(&mem, max_steps, .{
         .context = &runtime,
@@ -478,6 +508,9 @@ const LoadedVm = struct {
     config: cfgmod.Config,
     devices: boot.RuntimeDevices,
     drives: []DriveRuntime,
+    /// Identifies the pack (config text, sizes and mtimes of the files it
+    /// names), so a snapshot is only resumed with the pack it was taken from.
+    identity: u64,
 
     fn deinit(self: *LoadedVm, allocator: std.mem.Allocator) void {
         for (self.drives) |drive| drive.deinit(allocator);
@@ -486,9 +519,11 @@ const LoadedVm = struct {
     }
 };
 
-fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !LoadedVm {
+fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, load_images: bool) !LoadedVm {
     const source = try readEntireFile(allocator, io, config_path);
     defer allocator.free(source);
+    var identity = std.hash.Wyhash.init(0);
+    identity.update(source);
 
     var cfg = try cfgmod.Config.parse(allocator, config_path, source);
     errdefer cfg.deinit(allocator);
@@ -497,10 +532,13 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !Lo
         return error.UnsupportedMachine;
     }
 
-    try loadFileEntry(allocator, io, cfg.cfg_filename, &cfg.bios);
-    try loadFileEntry(allocator, io, cfg.cfg_filename, &cfg.kernel);
-    if (cfg.kernel.data == null) return error.MissingKernel;
-    try loadFileEntry(allocator, io, cfg.cfg_filename, &cfg.initrd);
+    if (cfg.kernel.filename == null) return error.MissingKernel;
+    for ([_]*cfgmod.FileEntry{ &cfg.bios, &cfg.kernel, &cfg.initrd }) |entry| {
+        const resolved = try cfgmod.resolvePath(allocator, cfg.cfg_filename, entry.filename orelse continue);
+        defer allocator.free(resolved);
+        try identifyFile(&identity, io, resolved);
+        if (load_images) entry.data = try readEntireFile(allocator, io, resolved);
+    }
 
     var drives: std.ArrayList(DriveRuntime) = .empty;
     errdefer {
@@ -516,6 +554,7 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !Lo
             const stat = try std.Io.Dir.cwd().statFile(io, hostPath(resolved), .{});
             break :blk stat.size;
         };
+        try identifyFile(&identity, io, resolved);
         try drives.append(allocator, .{
             .path = resolved,
             .size = size,
@@ -527,19 +566,19 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8) !Lo
         .config = cfg,
         .devices = devices,
         .drives = try drives.toOwnedSlice(allocator),
+        .identity = identity.final(),
     };
 }
 
-fn loadFileEntry(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    cfg_filename: []const u8,
-    entry: *cfgmod.FileEntry,
-) !void {
-    if (entry.filename == null) return;
-    const resolved = try cfgmod.resolvePath(allocator, cfg_filename, entry.filename.?);
-    defer allocator.free(resolved);
-    entry.data = try readEntireFile(allocator, io, resolved);
+fn identifyFile(identity: *std.hash.Wyhash, io: std.Io, path: []const u8) !void {
+    identity.update(path);
+    if (embedded_pack.file(path)) |data| {
+        identity.update(std.mem.asBytes(&@as(u64, data.len)));
+        return;
+    }
+    const stat = try std.Io.Dir.cwd().statFile(io, hostPath(path), .{});
+    identity.update(std.mem.asBytes(&stat.size));
+    identity.update(std.mem.asBytes(&stat.mtime.toNanoseconds()));
 }
 
 fn readEntireFile(allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]u8 {
@@ -929,6 +968,18 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.external_bundle = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--snapshot-save") or std.mem.eql(u8, arg, "-snapshot-save")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.snapshot_save = args[i];
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--snapshot") or std.mem.eql(u8, arg, "-snapshot")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.snapshot = args[i];
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--mount") or std.mem.eql(u8, arg, "-mount")) {
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
@@ -961,6 +1012,8 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -mac <mac address>         VM MAC address (default: 02:00:00:00:00:01)
         \\  -external-bundle <address> external bundle mount passed to the guest
         \\  -mount <path>              bind host path from wasi0 into the guest container
+        \\  -snapshot-save <file>      boot to init, save the machine to <file> and exit
+        \\  -snapshot <file>           resume the machine saved in <file> instead of booting
         \\
     ;
     switch (target) {

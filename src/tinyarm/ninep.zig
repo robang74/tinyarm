@@ -112,6 +112,66 @@ pub const Backend = struct {
         if (self.workspace_mode_db_path) |path| allocator.free(path);
     }
 
+    /// Snapshot support: the negotiated msize and the fid table. Paths are
+    /// host paths relative to the working directory, so a snapshot restores
+    /// from the same directory layout it was taken in.
+    pub fn writeSnapshot(self: *const Backend, w: *std.Io.Writer) !void {
+        try w.writeInt(u32, @intCast(self.root_path.len), .little);
+        try w.writeAll(self.root_path);
+        try w.writeInt(u32, self.msize, .little);
+        try w.writeInt(u32, @intCast(self.fids.items.len), .little);
+        for (self.fids.items) |fid| {
+            try w.writeInt(u32, fid.fid, .little);
+            try w.writeInt(u32, fid.uid, .little);
+            const flags: u8 = @as(u8, @intFromBool(fid.opened)) |
+                @as(u8, @intFromBool(fid.is_dir)) << 1 |
+                @as(u8, @intFromBool(fid.readable)) << 2 |
+                @as(u8, @intFromBool(fid.writable)) << 3 |
+                @as(u8, @intFromBool(fid.append)) << 4;
+            try w.writeByte(flags);
+            try w.writeInt(u32, @intCast(fid.path.len), .little);
+            try w.writeAll(fid.path);
+        }
+    }
+
+    /// Replaces the fid table with one from writeSnapshot. Files that were
+    /// open are reopened by path with the same access.
+    pub fn readSnapshot(self: *Backend, allocator: std.mem.Allocator, io: std.Io, r: *std.Io.Reader) !void {
+        for (self.fids.items) |*fid| {
+            fid.closeHostFile(io);
+            allocator.free(fid.path);
+        }
+        self.fids.clearRetainingCapacity();
+        // The guest mounted this root; a different one (say, a workspace
+        // directory that is now missing) would leave its fids dangling.
+        const root_path = try r.take(try r.takeInt(u32, .little));
+        if (!std.mem.eql(u8, root_path, self.root_path)) return error.SnapshotNinePRootMismatch;
+        self.msize = try r.takeInt(u32, .little);
+        const count = try r.takeInt(u32, .little);
+        for (0..count) |_| {
+            const fid_number = try r.takeInt(u32, .little);
+            const uid = try r.takeInt(u32, .little);
+            const flags = try r.takeByte();
+            const path = try allocator.dupe(u8, try r.take(try r.takeInt(u32, .little)));
+            errdefer allocator.free(path);
+            var fid: Fid = .{
+                .fid = fid_number,
+                .path = path,
+                .uid = uid,
+                .opened = flags & 1 != 0,
+                .is_dir = flags & 2 != 0,
+                .readable = flags & 4 != 0,
+                .writable = flags & 8 != 0,
+                .append = flags & 16 != 0,
+            };
+            if (fid.opened and !fid.is_dir and !self.isInfoPath(path)) {
+                const mode: std.Io.Dir.OpenFileOptions.Mode = if (fid.readable and fid.writable) .read_write else if (fid.writable) .write_only else .read_only;
+                fid.host_file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = mode });
+            }
+            try self.fids.append(allocator, fid);
+        }
+    }
+
     fn findIndex(self: Backend, fid: u32) ?usize {
         for (self.fids.items, 0..) |entry, index| {
             if (entry.fid == fid) return index;

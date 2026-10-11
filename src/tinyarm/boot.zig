@@ -105,8 +105,16 @@ pub const LoadedImage = struct {
     low_ram: []u8,
     layout: Layout,
 
+    /// Guest RAM mapped from a snapshot file rather than allocated.
+    ram_mapped: bool = false,
+
     pub fn deinit(self: LoadedImage, allocator: std.mem.Allocator) void {
-        guest_ram_allocator.free(self.ram);
+        if (self.ram_mapped) {
+            if (comptime @import("builtin").target.os.tag == .wasi) unreachable;
+            std.posix.munmap(@alignCast(self.ram));
+        } else {
+            guest_ram_allocator.free(self.ram);
+        }
         allocator.free(self.low_ram);
     }
 };

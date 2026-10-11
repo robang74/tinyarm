@@ -180,6 +180,34 @@ pub const Runtime = struct {
         self.guest_output.deinit(self.allocator);
     }
 
+    /// Snapshot support: the console handshake, acceptance markers and the 9p
+    /// fid tables. Other runtime state is either rebuilt from the config
+    /// (block devices) or transient (scratch buffers, captured output).
+    pub fn writeSnapshot(self: *const Runtime, w: *std.Io.Writer) !void {
+        try w.writeByte(@intFromBool(self.console.init_start));
+        try w.writeByte(@intFromBool(self.console.init_done));
+        try w.writeByte(self.console.init_str_pos);
+        try w.writeByte(self.console.init_done_pos);
+        try w.writeAll(&self.console.pending_equals);
+        try w.writeByte(@as(u8, @intFromBool(self.acceptance_seen_boot)) |
+            @as(u8, @intFromBool(self.acceptance_seen_arch)) << 1 |
+            @as(u8, @intFromBool(self.acceptance_seen_alpine)) << 2);
+        for (&self.ninep_backends) |*backend| try backend.writeSnapshot(w);
+    }
+
+    pub fn readSnapshot(self: *Runtime, r: *std.Io.Reader) !void {
+        self.console.init_start = try r.takeByte() != 0;
+        self.console.init_done = try r.takeByte() != 0;
+        self.console.init_str_pos = try r.takeByte();
+        self.console.init_done_pos = try r.takeByte();
+        @memcpy(&self.console.pending_equals, try r.take(self.console.pending_equals.len));
+        const seen = try r.takeByte();
+        self.acceptance_seen_boot = seen & 1 != 0;
+        self.acceptance_seen_arch = seen & 2 != 0;
+        self.acceptance_seen_alpine = seen & 4 != 0;
+        for (&self.ninep_backends) |*backend| try backend.readSnapshot(self.allocator, self.io, r);
+    }
+
     pub fn setIo(self: *Runtime, io: std.Io) void {
         self.io = io;
     }

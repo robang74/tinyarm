@@ -1110,6 +1110,52 @@ pub const Cpu = struct {
         return cpu;
     }
 
+    /// Snapshot support: the Cpu is saved as raw bytes (snapshot.zig checks
+    /// the layout matches). Restoring keeps this Cpu's host-side pointers,
+    /// starts its translation and decoded-block caches empty, and leaves the
+    /// guest clock to rebaseTimer.
+    pub fn restoreSnapshotBytes(self: *Cpu, bytes: []const u8) !void {
+        if (bytes.len != @sizeOf(Cpu)) return error.SnapshotLayoutMismatch;
+        const decoded_cache = self.decoded_cache;
+        const decoded_cache_allocator = self.decoded_cache_allocator;
+        const insn_profile = self.insn_profile;
+        const aot_profile = self.aot_profile;
+        const threaded_enabled = self.threaded_enabled;
+        const aot_enabled = self.aot_enabled;
+        @memcpy(std.mem.asBytes(self), bytes);
+        self.decoded_cache = decoded_cache;
+        self.decoded_cache_allocator = decoded_cache_allocator;
+        self.insn_profile = insn_profile;
+        self.aot_profile = aot_profile;
+        self.threaded_enabled = threaded_enabled;
+        self.aot_enabled = aot_enabled;
+        self.threaded_error = error.Unexpected;
+        self.threaded_block = undefined;
+        self.threaded_links = undefined;
+        // Page caches hold host pointers into the old guest RAM.
+        @memset(&self.code_cache, .{});
+        @memset(&self.read_cache, .{});
+        @memset(&self.write_cache, .{});
+        @memset(&self.read_fast_cache, .{});
+        self.code_cache_page_ptr = undefined;
+        self.code_cache_vtag = tlb_invalid_tag;
+        self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        self.decoded_cache.reset();
+        self.flushTlb();
+        self.bumpDecodedEpoch();
+        self.power_down = false;
+        self.wfi_wait = false;
+    }
+
+    /// Continues the guest clock from where the snapshot left it: guest time
+    /// does not jump by however long the snapshot sat on disk.
+    pub fn rebaseTimer(self: *Cpu, now_ns: i96) void {
+        if (!self.timer_started) return;
+        const delta = now_ns - self.timer_last_ns;
+        self.timer_start_ns += delta;
+        self.timer_last_ns = now_ns;
+    }
+
     pub fn deinit(self: *Cpu) void {
         if (self.decoded_cache_allocator) |allocator| {
             allocator.destroy(self.decoded_cache);
@@ -14086,6 +14132,45 @@ test "aarch64 user compare and branch loop runs exactly" {
     try std.testing.expectEqual(@as(u32, 0x6000_0000), cpu.nzcv); // Z and C set by the last subs
     try std.testing.expectEqual(@as(u64, 11), cpu.insn_counter);
     try expectAotUsed(&cpu);
+}
+
+test "aarch64 cpu restored from snapshot bytes continues like the original" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0xf100_0484); // l: subs x4, x4, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0x54ff_ffe1); //    b.ne l
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x8, 0x1400_0000); //    b .
+
+    var original = Cpu.init(boot.ram_base_addr, 0);
+    defer original.deinit();
+    original.current_el = 0;
+    original.regs[4] = 10;
+    try original.runFor(&fixture.mem, 7);
+    const saved = try std.testing.allocator.dupe(u8, std.mem.asBytes(&original));
+    defer std.testing.allocator.free(saved);
+    try original.runFor(&fixture.mem, 14);
+
+    // Resume in another machine: fresh caches, RAM copied to a new place.
+    var copy = try testMemory();
+    defer std.testing.allocator.free(copy.low);
+    defer std.testing.allocator.free(copy.ram);
+    @memcpy(copy.ram, fixture.ram);
+    // Anything still pointing into the old RAM would now run zeros.
+    @memset(fixture.ram, 0);
+    var restored = Cpu.init(0, 0);
+    defer restored.deinit();
+    const own_cache = restored.decoded_cache;
+    try restored.restoreSnapshotBytes(saved);
+    try std.testing.expectEqual(own_cache, restored.decoded_cache);
+    try restored.runFor(&copy.mem, 14);
+
+    try std.testing.expectEqual(original.pc, restored.pc);
+    try std.testing.expectEqual(original.regs, restored.regs);
+    try std.testing.expectEqual(original.nzcv, restored.nzcv);
+    try std.testing.expectEqual(original.insn_counter, restored.insn_counter);
+    try std.testing.expectEqual(@as(u64, 0), restored.regs[4]);
+    try std.testing.expectError(error.SnapshotLayoutMismatch, restored.restoreSnapshotBytes(saved[1..]));
 }
 
 /// Tests whose code is listed in aot_blocks_difftest.zig also check that the

@@ -24,6 +24,17 @@ export fn tinyarm_main(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null
     return status;
 }
 
+/// int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path,
+///                           const char *const *envp);
+///
+/// Boots the pack at `config_path` until init waits for its command, saves the
+/// machine to `snapshot_path` and returns 0. Resume it with tinyarm_main and
+/// `-snapshot <path>` (plus the usual -config and command arguments).
+export fn tinyarm_snapshot_save(config_path: [*:0]const u8, snapshot_path: [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) c_int {
+    const argv = [_][*:0]const u8{ "tinyarm", "-config", config_path, "-no-stdin", "-snapshot-save", snapshot_path };
+    return tinyarm_main(argv.len, &argv, envp);
+}
+
 fn runFromC(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) !u8 {
     const gpa = std.heap.c_allocator;
     const args: std.process.Args.Vector = argv[0..@intCast(argc)];
