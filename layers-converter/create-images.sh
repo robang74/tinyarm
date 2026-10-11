@@ -15,6 +15,9 @@ ASSETS_DIR="${ASSETS_DIR:-${SCRIPT_DIR}/assets}"
 INIT_CACHEBUST="${INIT_CACHEBUST:-$(date +%s)}"
 NO_VMTOUCH="${NO_VMTOUCH:-true}"
 NO_BINFMT="${NO_BINFMT:-true}"
+# NO_RUNC=true: no runc in the init ISO; init always runs the command
+# directly (tinyarm -direct behaviour).
+NO_RUNC="${NO_RUNC:-false}"
 DOCKER_BUILDX_NETWORK="${DOCKER_BUILDX_NETWORK:-}"
 CONVERTER_EXTRA_FLAGS=()
 # VM_MEMORY_SIZE_MB and VM_CONFIG_EXTRA (extra pack config entries) override
@@ -57,6 +60,7 @@ export DOCKER_AUTH_CONFIG='{}'
         --build-arg "ROOTFS_CACHEBUST=${INIT_CACHEBUST}" \
         --build-arg "NO_VMTOUCH=${NO_VMTOUCH}" \
         --build-arg "NO_BINFMT=${NO_BINFMT}" \
+        --build-arg "NO_RUNC=${NO_RUNC}" \
         ${CONVERTER_EXTRA_FLAGS[@]+"${CONVERTER_EXTRA_FLAGS[@]}"} \
         "${IMAGE}" "${OUTPUT_DIR}"
 )

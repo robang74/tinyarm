@@ -9,7 +9,7 @@ PACK_AARCH64_DIR ?= $(LAYERS_OUTPUT_DIR)/aarch64/pack
 MICROTERM_AARCH64_IMAGE ?= docker.direct/aarch64/alpine/microterm
 DOCKER_BUILDX_NETWORK ?= host
 
-.PHONY: all build tinyarm tools microterm-pack-aarch64 wasm wasmtime-wasi web web-serve wasm-serve test simd-bench guest-probes guest-benchmarks microterm-guest-probes acceptance acceptance-aarch64 acceptance-aarch64-wasmtime acceptance-aarch64-userland-tools acceptance-aarch64-bun-host-binary microterm-bench-tinyarm microterm-bench-tinyarm-bun microterm-bench-tinyarm-wasmtime microterm-bench-tinyarm-wasmtime-bun fmt install clean
+.PHONY: all build tinyarm tools microterm-pack-aarch64 wasm wasmtime-wasi web web-serve wasm-serve test simd-bench guest-probes guest-benchmarks microterm-guest-probes acceptance acceptance-aarch64 acceptance-aarch64-wasmtime acceptance-aarch64-userland-tools acceptance-aarch64-bun-host-binary acceptance-aarch64-direct microterm-bench-tinyarm microterm-bench-tinyarm-bun microterm-bench-tinyarm-wasmtime microterm-bench-tinyarm-wasmtime-bun fmt install clean
 
 all: build
 
@@ -70,6 +70,9 @@ acceptance-aarch64-userland-tools:
 
 acceptance-aarch64-bun-host-binary:
 	$(ZIG) build acceptance-aarch64-bun-host-binary -freference-trace
+
+acceptance-aarch64-direct:
+	$(ZIG) build acceptance-aarch64-direct -freference-trace
 
 microterm-bench-tinyarm:
 	$(ZIG) build microterm-bench-tinyarm -freference-trace
