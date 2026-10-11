@@ -43,6 +43,7 @@ func main() {
 		noVmtouch         = flag.Bool("no-vmtouch", false, "do not perform vmtouch")
 		externalBundle    = flag.Bool("external-bundle", false, "provide bundle externally during runtime")
 		noBinfmt          = flag.Bool("no-binfmt", false, "do not install binfmt")
+		noRunc            = flag.Bool("no-runc", false, "the init ISO has no runc: init always runs the command directly")
 	)
 	flag.Parse()
 	args := flag.Args()
@@ -66,11 +67,11 @@ func main() {
 		if err := os.WriteFile("image.json", cfgD, 0600); err != nil {
 			panic(err)
 		}
-		if err := createSpec(bytes.NewReader(cfgD), rootfs, *debug, *debugInit, *imageConfigPath, *runtimeConfigPath, *imageRootfsPath, *noVmtouch, *noBinfmt); err != nil {
+		if err := createSpec(bytes.NewReader(cfgD), rootfs, *debug, *debugInit, *imageConfigPath, *runtimeConfigPath, *imageRootfsPath, *noVmtouch, *noBinfmt, *noRunc); err != nil {
 			panic(err)
 		}
 	} else {
-		bootConfig, err := generateBootConfig(*debug, *debugInit, *imageConfigPath, *runtimeConfigPath, *imageRootfsPath, *noVmtouch, "", true)
+		bootConfig, err := generateBootConfig(*debug, *debugInit, *imageConfigPath, *runtimeConfigPath, *imageRootfsPath, *noVmtouch, "", true, *noRunc)
 		if err != nil {
 			panic(err)
 		}
@@ -277,7 +278,7 @@ func unpackDocker(ctx context.Context, imgDir string, platform *ocispec.Platform
 	return nil, fmt.Errorf("target config not found")
 }
 
-func createSpec(r io.Reader, rootfs string, debug bool, debugInit bool, imageConfigPath, runtimeConfigPath, imageRootfsPath string, noVmtouch bool, noBinfmt bool) error {
+func createSpec(r io.Reader, rootfs string, debug bool, debugInit bool, imageConfigPath, runtimeConfigPath, imageRootfsPath string, noVmtouch bool, noBinfmt bool, noRunc bool) error {
 	if rootfs == "" {
 		return fmt.Errorf("rootfs path must be specified")
 	}
@@ -295,7 +296,7 @@ func createSpec(r io.Reader, rootfs string, debug bool, debugInit bool, imageCon
 			binfmtArch = arch
 		}
 	}
-	bootConfig, err := generateBootConfig(debug, debugInit, imageConfigPath, runtimeConfigPath, imageRootfsPath, noVmtouch, binfmtArch, false)
+	bootConfig, err := generateBootConfig(debug, debugInit, imageConfigPath, runtimeConfigPath, imageRootfsPath, noVmtouch, binfmtArch, false, noRunc)
 	if err != nil {
 		return err
 	}
@@ -388,21 +389,29 @@ func generateSpec(config ocispec.Image, rootfs string) (_ *specs.Spec, err error
 	return s, nil
 }
 
-func generateBootConfig(debug, debugInit bool, imageConfigPath, runtimeConfigPath, imageRootfsPath string, noVmtouch bool, binfmtArch string, externalBundle bool) (*inittype.BootConfig, error) {
-	// Boot debug is intentionally not forwarded to runc; runc --debug floods startup logs.
-	runcArgs := []string{"run", "-b", runtimeBundlePath, "--no-new-keyring", runtimeContainerID}
+// generateBootConfig writes init's configuration. noRunc: the ISO ships no
+// runc, so init runs the command directly (pivot_root with the spec's mounts)
+// whether or not the host asks for it with "d: 1".
+func generateBootConfig(debug, debugInit bool, imageConfigPath, runtimeConfigPath, imageRootfsPath string, noVmtouch bool, binfmtArch string, externalBundle bool, noRunc bool) (*inittype.BootConfig, error) {
+	var cmd [][]string
+	preload := []string{"/sbin/init"}
+	if !noRunc {
+		// Boot debug is intentionally not forwarded to runc; runc --debug floods startup logs.
+		runcArgs := []string{"run", "-b", runtimeBundlePath, "--no-new-keyring", runtimeContainerID}
+		cmd = [][]string{append([]string{"/sbin/runc"}, runcArgs...)}
+		preload = []string{"/sbin/runc", "/sbin/init"}
+	}
 	var cmdPreRun [][]string
 	if !noVmtouch {
 		cmdPreRun = [][]string{
-			{"vmtouch", "-tv", "/sbin/runc", "/sbin/init"},
+			append([]string{"vmtouch", "-tv"}, preload...),
 		}
 	}
 	bootConfig := &inittype.BootConfig{
 		Debug:     debug,
 		DebugInit: debugInit,
-		Cmd: [][]string{
-			append([]string{"/sbin/runc"}, runcArgs...),
-		},
+		Cmd:       cmd,
+		Direct:    noRunc,
 		CmdPreRun: cmdPreRun,
 		Container: inittype.ContainerInfo{
 			BundlePath:        runtimeBundlePath,

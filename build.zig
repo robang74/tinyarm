@@ -320,11 +320,17 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_bun_host_binary_step = b.step("acceptance-aarch64-bun-host-binary", "Run a host-mounted AArch64 Bun binary with tinyarm");
     acceptance_aarch64_bun_host_binary_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
 
+    const acceptance_aarch64_direct = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-direct.sh" });
+    acceptance_aarch64_direct.step.dependOn(b.getInstallStep());
+    const acceptance_aarch64_direct_step = b.step("acceptance-aarch64-direct", "Run the guest command without runc: pivot_root, user namespaces, ptys");
+    acceptance_aarch64_direct_step.dependOn(&acceptance_aarch64_direct.step);
+
     const acceptance_step = b.step("acceptance", "Run TinyARM AArch64 boot gates");
     acceptance_step.dependOn(&acceptance_aarch64.step);
     acceptance_step.dependOn(&acceptance_aarch64_snapshot.step);
     acceptance_step.dependOn(&acceptance_aarch64_userland_tools.step);
     acceptance_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
+    acceptance_step.dependOn(&acceptance_aarch64_direct.step);
 
     const bench_tinyarm = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm.sh" });
     bench_tinyarm.step.dependOn(b.getInstallStep());

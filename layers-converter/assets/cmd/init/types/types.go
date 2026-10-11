@@ -8,6 +8,11 @@ type BootConfig struct {
 	DebugInit  bool          `json:"debug_init,omitempty"`
 	Container  ContainerInfo `json:"container"`
 	PostMounts []MountInfo   `json:"post_mounts"`
+
+	// Direct: the init ISO has no container runtime (built with --no-runc),
+	// so the command always runs directly (pivot_root into the rootfs with
+	// the spec's mounts), with or without the info record "d: 1".
+	Direct bool `json:"direct,omitempty"`
 }
 
 type ContainerInfo struct {
