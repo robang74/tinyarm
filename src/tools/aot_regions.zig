@@ -4,9 +4,10 @@
 //!
 //! Profiles come from a tinyarm built with -Daot-profile=true and run with
 //! TINYARM_AOT_PROFILE=path. Blocks are merged across profiles by exception
-//! level, class and instruction words and ranked by instructions executed
-//! (count x length); the hottest are kept until the coverage share of
-//! profiled instructions or the block limit is reached. Kept blocks that are
+//! level, class and instruction words and ranked by their share of each
+//! profile's instructions (count x length / profile total), so every workload
+//! has an equal say however long it ran (-absolute ranks by raw counts). The
+//! hottest are kept until the coverage share or the block limit is reached. Kept blocks that are
 //! contiguous in guest memory (same profile run, same page) are grouped into
 //! one region, so tinyarm compiles each hot loop or small CFG into a single
 //! native function. Build tinyarm with -Daot-blocks=regions.zig.
@@ -17,16 +18,14 @@ const max_region_blocks = 64;
 
 const Block = struct {
     count: u64,
+    /// Ranking weight: sum over profiles of this block's instruction share.
+    weight: f64 = 0,
     el: u2,
     user: bool,
     words: []const u32,
     /// Where the block was first seen: profile index and guest pc.
     profile: u32,
     pc: u64,
-
-    fn weight(self: Block) u64 {
-        return self.count * self.words.len;
-    }
 
     fn end(self: Block) u64 {
         return self.pc + self.words.len * 4;
@@ -59,6 +58,7 @@ pub fn main(init: std.process.Init) !void {
     var max_blocks: usize = 1500;
     var min_count: u64 = 1000;
     var output: ?[]const u8 = null;
+    var absolute = false;
     var inputs: std.ArrayList([]const u8) = .empty;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -72,6 +72,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "-max-blocks") and i + 1 < args.len) {
             i += 1;
             max_blocks = try std.fmt.parseUnsigned(usize, args[i], 10);
+        } else if (std.mem.eql(u8, arg, "-absolute")) {
+            absolute = true;
         } else if (std.mem.eql(u8, arg, "-min-count") and i + 1 < args.len) {
             i += 1;
             min_count = try std.fmt.parseUnsigned(u64, args[i], 10);
@@ -83,9 +85,21 @@ pub fn main(init: std.process.Init) !void {
     if (inputs.items.len == 0) return usage();
 
     var merged: std.HashMapUnmanaged(Key, Block, KeyContext, 80) = .empty;
-    var total_weight: u64 = 0;
+    var total_weight: f64 = 0;
     for (inputs.items, 0..) |path, profile_index| {
         const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+        // Instructions in this profile, to normalize its blocks' weights.
+        var profile_total: u64 = 0;
+        var scan = std.mem.tokenizeScalar(u8, text, '\n');
+        while (scan.next()) |line| {
+            if (line.len == 0 or line[0] == '#') continue;
+            var fields = std.mem.tokenizeScalar(u8, line, ' ');
+            const count = try std.fmt.parseUnsigned(u64, fields.next() orelse continue, 10);
+            _ = fields.next();
+            _ = fields.next();
+            profile_total += count * try std.fmt.parseUnsigned(u64, fields.next() orelse continue, 10);
+        }
+        const scale: f64 = if (absolute or profile_total == 0) 1 else 1 / @as(f64, @floatFromInt(profile_total));
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
         while (lines.next()) |line| {
             if (line.len == 0 or line[0] == '#') continue;
@@ -101,7 +115,9 @@ pub fn main(init: std.process.Init) !void {
             const gop = try merged.getOrPut(arena, .{ .el = el, .user = user, .words = words });
             if (!gop.found_existing) gop.value_ptr.* = .{ .count = 0, .el = el, .user = user, .words = words, .profile = @intCast(profile_index), .pc = pc };
             gop.value_ptr.count += count;
-            total_weight += count * len;
+            const weight = @as(f64, @floatFromInt(count * len)) * scale;
+            gop.value_ptr.weight += weight;
+            total_weight += weight;
         }
     }
 
@@ -110,20 +126,26 @@ pub fn main(init: std.process.Init) !void {
     while (it.next()) |block| try blocks.append(arena, block.*);
     std.mem.sort(Block, blocks.items, {}, struct {
         fn heavier(_: void, a: Block, b: Block) bool {
-            return a.weight() > b.weight();
+            return a.weight > b.weight;
         }
     }.heavier);
 
     // Keep the hottest blocks.
-    var covered: u64 = 0;
+    var covered: f64 = 0;
     var kept: usize = 0;
     for (blocks.items) |block| {
-        if (kept >= max_blocks or block.count < min_count) break;
-        if (@as(f64, @floatFromInt(covered)) >= coverage * @as(f64, @floatFromInt(total_weight))) break;
-        covered += block.weight();
+        if (kept >= max_blocks or covered >= coverage * total_weight) break;
+        if (block.count < min_count) continue;
+        covered += block.weight;
         kept += 1;
     }
-    const selected = blocks.items[0..kept];
+    // Kept blocks, in rank order (blocks under -min-count were skipped).
+    var kept_blocks: std.ArrayList(Block) = .empty;
+    for (blocks.items) |block| {
+        if (kept_blocks.items.len >= kept) break;
+        if (block.count >= min_count) try kept_blocks.append(arena, block);
+    }
+    const selected = kept_blocks.items;
 
     // Group contiguous blocks (same run, EL and page) into regions.
     std.mem.sort(Block, selected, {}, struct {
@@ -188,8 +210,32 @@ pub fn main(init: std.process.Init) !void {
     try w.writeAll("};\n");
     try w.flush();
 
-    const share = if (total_weight == 0) 0 else @as(f64, @floatFromInt(covered)) * 100 / @as(f64, @floatFromInt(total_weight));
-    std.debug.print("aot-regions: {d} of {d} blocks cover {d:.1}% of {d} profiled instructions; {d} regions ({d} multi-block)\n", .{ kept, blocks.items.len, share, total_weight, regions.items.len, multi_block });
+    // Per-profile coverage: share of each profile's instructions in kept blocks.
+    var kept_set: std.HashMapUnmanaged(Key, void, KeyContext, 80) = .empty;
+    for (selected) |block| try kept_set.put(arena, .{ .el = block.el, .user = block.user, .words = block.words }, {});
+    for (inputs.items) |path| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .unlimited);
+        var all: u64 = 0;
+        var hit: u64 = 0;
+        var lines = std.mem.tokenizeScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0 or line[0] == '#') continue;
+            var fields = std.mem.tokenizeScalar(u8, line, ' ');
+            const count = try std.fmt.parseUnsigned(u64, fields.next() orelse continue, 10);
+            const el = try std.fmt.parseUnsigned(u2, fields.next() orelse continue, 10);
+            const class = fields.next() orelse continue;
+            const len = try std.fmt.parseUnsigned(usize, fields.next() orelse continue, 10);
+            _ = fields.next();
+            const words = try arena.alloc(u32, len);
+            for (words) |*word| word.* = try std.fmt.parseUnsigned(u32, fields.next() orelse return error.TruncatedLine, 16);
+            all += count * len;
+            if (kept_set.contains(.{ .el = el, .user = class[0] == 'u', .words = words })) hit += count * len;
+        }
+        std.debug.print("aot-regions:   {s}: {d:.1}% of {d}M instructions\n", .{ std.fs.path.basename(path), @as(f64, @floatFromInt(hit)) * 100 / @as(f64, @floatFromInt(@max(all, 1))), all / 1_000_000 });
+    }
+
+    const share = if (total_weight == 0) 0 else covered * 100 / total_weight;
+    std.debug.print("aot-regions: {d} of {d} blocks cover {d:.1}% of profiled instructions ({s}); {d} regions ({d} multi-block)\n", .{ kept, blocks.items.len, share, if (absolute) "absolute" else "each profile weighted equally", regions.items.len, multi_block });
 }
 
 fn usage() error{InvalidArguments} {

@@ -951,6 +951,9 @@ pub const Cpu = struct {
     /// block for a different pc (conflicts in the direct-mapped cache).
     decoded_fills: u64 = 0,
     decoded_conflicts: u64 = 0,
+    /// Guest stores that hit a page holding decoded code (self-modifying or
+    /// JIT-generated code), each invalidating decoded blocks.
+    decoded_code_writes: u64 = 0,
     /// Block execution counts for AOT selection (-Daot-profile builds only).
     aot_profile: ?*AotProfile = null,
     power_down: bool = false,
@@ -9908,6 +9911,7 @@ pub const Cpu = struct {
             return;
         }
         word.* &= ~bit;
+        self.decoded_code_writes +%= 1;
         self.bumpDecodedEpoch();
     }
 
