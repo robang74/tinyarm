@@ -1094,7 +1094,7 @@ const BlockLinks = struct {
     block: [2]*DecodedBlock = undefined,
 };
 
-const DecodedCacheStorage = struct {
+pub const DecodedCacheStorage = struct {
     blocks: [decoded_block_cache_size]DecodedBlock = @splat(.{}),
     /// Bit per physical page that has decoded blocks; a store to such a page
     /// invalidates them. Exact, so tracking never forces a spurious flush.
