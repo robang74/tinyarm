@@ -12299,10 +12299,14 @@ fn processNaNs(comptime F: type, operands: []const u64) ?u64 {
 }
 
 /// FSQRT: a NaN operand is quietened; the square root of a negative number
-/// is the default NaN.
+/// is the default NaN. That case is decided from the operand: x86_64 makes a
+/// negative NaN, and since LLVM may give a NaN result any NaN bits it folds
+/// "NaN result -> default NaN" (armResult) on @sqrt's result away in
+/// optimized builds.
 fn armSqrt(comptime F: type, value: F) F {
     if (processNaNs(F, &.{laneFromFloat(F, value)})) |nan| return floatFromLane(F, nan);
-    return armResult(F, @sqrt(value));
+    if (value < 0) return floatFromLane(F, defaultNaN(F));
+    return @sqrt(value);
 }
 
 fn defaultNaN(comptime F: type) u64 {
