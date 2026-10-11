@@ -957,6 +957,32 @@ test "virtio mmio queue and block config" {
     try std.testing.expectEqual(@as(u64, 0x9abcdef012345678), dev.queues[1].desc_addr);
 }
 
+test "virtio block discard is offered only on enabled drives" {
+    const allocator = std.testing.allocator;
+    var bus = try DeviceBus.init(allocator, &.{ 4096, 8192 }, &.{});
+    defer bus.deinit(allocator);
+    bus.enableBlockDiscard(1);
+    const ro = &bus.virtio[config.max_console_devices];
+    const rw = &bus.virtio[config.max_console_devices + 1];
+    try std.testing.expectEqual(@as(u64, 0), ro.read(0x010, .u32) & (1 << VirtioDevice.blk_f_discard));
+    try std.testing.expectEqual(@as(u64, 0), ro.read(0x100 + 36, .u32));
+    const features = rw.read(0x010, .u32);
+    try std.testing.expect(features & (1 << VirtioDevice.blk_f_discard) != 0);
+    try std.testing.expect(features & (1 << VirtioDevice.blk_f_write_zeroes) != 0);
+    // Capacity stays in place; the discard limits follow struct virtio_blk_config.
+    try std.testing.expectEqual(@as(u64, 16), rw.read(0x100, .u64));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_sectors), rw.read(0x100 + 36, .u32));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_seg), rw.read(0x100 + 40, .u32));
+    try std.testing.expectEqual(@as(u64, 8), rw.read(0x100 + 44, .u32));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_sectors), rw.read(0x100 + 48, .u32));
+    try std.testing.expectEqual(@as(u64, VirtioDevice.blk_max_discard_seg), rw.read(0x100 + 52, .u32));
+    try std.testing.expectEqual(@as(u64, 1), rw.read(0x100 + 56, .u8));
+    // A device reset (driver re-probe) keeps the offer.
+    var plic: Plic = .{};
+    _ = rw.write(0x070, 0, .u32, &plic);
+    try std.testing.expect(rw.read(0x010, .u32) & (1 << VirtioDevice.blk_f_discard) != 0);
+}
+
 test "device bus exposes virtio topology config and notify routing" {
     var bus = try DeviceBus.init(std.testing.allocator, &.{4096}, &.{.{ .mac = .{ 0x02, 0, 0, 0, 0, 2 } }});
     defer bus.deinit(std.testing.allocator);
