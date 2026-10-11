@@ -385,11 +385,15 @@ fn targetHasGuaranteedTailCalls() bool {
 }
 
 /// Result of running a threaded block: how far it got and why it stopped.
-const ThreadedExit = packed struct(u32) {
+/// Returned in a register, like the run state handlers pass each other
+/// (`left`), so moving between blocks touches no Cpu fields.
+const ThreadedExit = packed struct(u64) {
     /// .done: instructions completed. .fault: index of the faulting one.
     index: u8,
     status: Status,
     _pad: u16 = 0,
+    /// Step budget left when the block that `index` counts in started.
+    left: u32,
 
     /// fault: the fault is at index `index` of cpu.threaded_block.
     /// fault_at: at cpu.threaded_fault_pc (AOT regions), after `index`
@@ -397,7 +401,11 @@ const ThreadedExit = packed struct(u32) {
     const Status = enum(u8) { done, fault, fault_at };
 };
 
-const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit;
+/// `left`: the step budget left when `block` started; a successor only runs
+/// if it fits. On every exit a handler stores the links of the block it was
+/// in (cpu.threaded_links, for the run loop to link from) and, for .fault,
+/// the block itself (cpu.threaded_block).
+const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit;
 
 /// One handler per DecodedKind, indexed by its backing integer. Each is the
 /// user-scalar executor specialized for that kind, ending in a tail call to
@@ -431,7 +439,7 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
 /// path then makes no calls, so it needs no stack frame or register spills.
 fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
             const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             const terminates = comptime Cpu.decodedKindTerminates(kind);
@@ -443,20 +451,19 @@ fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) T
                         // A direct call would be inlined, bringing the calls
                         // (and their spills) back into this handler.
                         const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(kind)]).*;
-                        return @call(.always_tail, full, .{ cpu, mem, block, index });
+                        return @call(.always_tail, full, .{ cpu, mem, block, index, left });
                     }
                 }
-                cpu.threaded_error = err;
-                return .{ .index = index, .status = .fault };
+                return threadedFault(cpu, block, err, index, left);
             };
-            if (terminates) return threadedNextBlock(cpu, mem, &block.links, index + 1, true);
+            if (terminates) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, true);
             if (may_invalidate and
                 (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
                 cpu.pc = pc_before +% 4;
-                return .{ .index = index + 1, .status = .done };
+                return threadedDone(cpu, &block.links, index + 1, left);
             }
-            return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1 });
+            return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1, left });
         }
     }.run;
 }
@@ -475,19 +482,18 @@ const threaded_general_handler_table = blk: {
 
 fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
             const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             cpu.pc = pc_before +% 4;
             cpu.executeDecoded(mem, kind, decoded, pc_before) catch |err| {
-                cpu.threaded_error = err;
-                return .{ .index = index, .status = .fault };
+                return threadedFault(cpu, block, err, index, left);
             };
-            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, false);
+            if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, false);
             if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
-                return .{ .index = index + 1, .status = .done };
+                return threadedDone(cpu, &block.links, index + 1, left);
             }
-            return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1 });
+            return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1, left });
         }
     }.run;
 }
@@ -643,7 +649,9 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
     const layout = comptime aotLayout(el, words, entries);
     if (layout.offsets.len > aot_standalone) @compileError("AOT region has too many blocks");
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, entry: *const DecodedBlock, entry_arg: u8) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, entry: *const DecodedBlock, entry_arg: u8, entry_left: u32) ThreadedExit {
+            // Budget left when the current region block started.
+            var left = entry_left;
             const entry_ordinal = entry_arg & ~aot_standalone;
             const standalone = entry_arg & aot_standalone != 0;
             const base = entry.tag -% @as(u64, layout.offsets[entry_ordinal]) * 4;
@@ -661,23 +669,23 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             // Branches read the fall-through pc (BL) or overwrite it.
                             if (terminates) cpu.pc = pc_before +% 4;
                             const may_invalidate = cpu.executeDecodedUserScalar(.full, mem, kind, decoded, pc_before) catch |err| {
-                                return aotFault(cpu, err, pc_before, decoded.insn, i);
+                                return aotFault(cpu, err, pc_before, decoded.insn, i, left);
                             };
                             if (!terminates and may_invalidate and
                                 (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
                                 cpu.pc = pc_before +% 4;
-                                return .{ .index = i + 1, .status = .done };
+                                return threadedDone(cpu, &entry.links, i + 1, left);
                             }
                         } else {
                             cpu.pc = pc_before +% 4;
                             cpu.executeDecoded(mem, kind, decoded, pc_before) catch |err| {
-                                return aotFault(cpu, err, pc_before, decoded.insn, i);
+                                return aotFault(cpu, err, pc_before, decoded.insn, i, left);
                             };
                             if (!terminates and
                                 (cpu.power_down or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
-                                return .{ .index = i + 1, .status = .done };
+                                return threadedDone(cpu, &entry.links, i + 1, left);
                             }
                         }
                     }
@@ -692,12 +700,11 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                     };
                     inline for (successors) |maybe_next| if (maybe_next) |next| {
                         if (!standalone and cpu.pc == base +% @as(u64, layout.offsets[next]) * 4) {
-                            const retired = cpu.threaded_retired + len;
-                            if (retired + layout.lens[next] <= cpu.threaded_budget and
+                            if (layout.lens[next] + len <= left and
                                 cpu.decoded_epoch == entry.decoded_epoch and
                                 (user or (!cpu.power_down and !cpu.wfi_wait and cpu.cache_epoch == entry.cache_epoch)))
                             {
-                                cpu.threaded_retired = retired;
+                                left -= len;
                                 continue :blocks next;
                             }
                         }
@@ -706,7 +713,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                     // DecodedBlock with its own links; the others use their
                     // per-CPU region link slots.
                     const links = if (ord == entry_ordinal) &entry.links else &cpu.decoded_cache.aot_links[first_index + ord];
-                    return threadedNextBlock(cpu, mem, links, len, user);
+                    return threadedNextBlock(cpu, mem, links, len, left, user);
                 },
                 else => unreachable,
             }
@@ -716,18 +723,31 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
 
 /// Reports a fault at an exact pc: blocks inside a region have no
 /// DecodedBlock of their own to recover it from.
-inline fn aotFault(cpu: *Cpu, err: anyerror, pc_before: u64, insn: u32, completed: usize) ThreadedExit {
+inline fn aotFault(cpu: *Cpu, err: anyerror, pc_before: u64, insn: u32, completed: usize, left: u32) ThreadedExit {
     cpu.threaded_error = err;
     cpu.threaded_fault_pc = pc_before;
     cpu.threaded_fault_insn = insn;
-    return .{ .index = @intCast(completed), .status = .fault_at };
+    return .{ .index = @intCast(completed), .status = .fault_at, .left = left };
+}
+
+/// Stops at `index` of the current block, which ran `index` instructions.
+inline fn threadedDone(cpu: *Cpu, links: *const BlockLinks, index: u8, left: u32) ThreadedExit {
+    cpu.threaded_links = @constCast(links);
+    return .{ .index = index, .status = .done, .left = left };
+}
+
+inline fn threadedFault(cpu: *Cpu, block: *const DecodedBlock, err: anyerror, index: u8, left: u32) ThreadedExit {
+    cpu.threaded_error = err;
+    cpu.threaded_block = @constCast(block);
+    cpu.threaded_links = @constCast(&block.links);
+    return .{ .index = index, .status = .fault, .left = left };
 }
 
 fn aotEntryHandler(comptime body: ThreadedHandler, comptime ordinal: u8) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
             _ = index;
-            return @call(.always_tail, body, .{ cpu, mem, block, ordinal });
+            return @call(.always_tail, body, .{ cpu, mem, block, ordinal, left });
         }
     }.run;
 }
@@ -877,9 +897,9 @@ inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
 }
 
 /// Block-end handler: the block ran off its end without a branch.
-fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
+fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
-    return threadedNextBlock(cpu, mem, &block.links, index, false);
+    return threadedNextBlock(cpu, mem, &block.links, index, left, false);
 }
 
 /// After `block` completed `completed` instructions and set cpu.pc, continue
@@ -887,30 +907,24 @@ fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const Decoded
 /// and it fits in the remaining budget; otherwise return to the run loop.
 /// `from_user`: the finished block was user-scalar code, which cannot power
 /// down or wait for interrupts, so those checks are skipped.
-inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const BlockLinks, completed: u8, comptime from_user: bool) ThreadedExit {
-    const retired = cpu.threaded_retired + completed;
+inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const BlockLinks, completed: u8, left: u32, comptime from_user: bool) ThreadedExit {
     const pc = cpu.pc;
-    // The run loop links from here if we return.
-    cpu.threaded_links = @constCast(links);
-    const slot: usize = if (links.pc[0] == pc) 0 else if (links.pc[1] == pc) 1 else return .{ .index = completed, .status = .done };
+    const slot: usize = if (links.pc[0] == pc) 0 else if (links.pc[1] == pc) 1 else return threadedDone(cpu, links, completed, left);
     const next = links.block[slot];
     if ((next.dispatch != .user_scalar and next.dispatch != .general) or
-        retired + next.len > cpu.threaded_budget or
+        @as(u32, next.len) + completed > left or
         (!from_user and (cpu.power_down or cpu.wfi_wait)) or
         !cpu.decodedBlockValid(next, pc))
     {
-        return .{ .index = completed, .status = .done };
+        return threadedDone(cpu, links, completed, left);
     }
-    cpu.threaded_retired = retired;
-    cpu.threaded_block = next;
-    cpu.threaded_links = &next.links;
     countAotProfile(cpu, next);
-    return @call(.always_tail, next.handlers[0], .{ cpu, mem, next, 0 });
+    return @call(.always_tail, next.handlers[0], .{ cpu, mem, next, 0, left - completed });
 }
 
 /// Placeholder for kinds that never appear in user-scalar blocks.
-fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8) ThreadedExit {
-    _ = .{ cpu, mem, block, index };
+fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+    _ = .{ cpu, mem, block, index, left };
     unreachable;
 }
 
@@ -957,13 +971,11 @@ pub const Cpu = struct {
     /// Faulting pc and instruction for ThreadedExit.fault_at.
     threaded_fault_pc: u64 = 0,
     threaded_fault_insn: u32 = 0,
-    /// Threaded run state: instructions retired by blocks that already
-    /// finished in this run, the block now executing, and the step budget.
-    threaded_retired: u32 = 0,
+    /// Written when threaded code returns to the run loop (the rest of the
+    /// run state travels in handler arguments): the links of the block it
+    /// stopped in, where the run loop links from, and for .fault the block.
     threaded_block: *DecodedBlock = undefined,
-    /// Link owner of the current position: where the run loop links from.
     threaded_links: *BlockLinks = undefined,
-    threaded_budget: u32 = 0,
     /// Run-time engine switches, so tests (and embedders) can compare engines
     /// in one build. Compile-time support still decides what is available.
     threaded_enabled: bool = true,
@@ -1449,19 +1461,16 @@ pub const Cpu = struct {
     /// Runs `block` and any linked successors as threaded code, within
     /// `max_steps`. Leaves `prev` at the last block executed for chaining.
     inline fn runThreadedBlocks(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, max_steps: u32, prev: *?*BlockLinks) !u64 {
-        self.threaded_retired = 0;
-        self.threaded_block = block;
-        self.threaded_links = &block.links;
-        self.threaded_budget = max_steps;
-        const exit = block.handlers[0](self, mem, block, 0);
-        const last = self.threaded_block;
+        const exit = block.handlers[0](self, mem, block, 0, max_steps);
+        std.debug.assert(exit.left <= max_steps and max_steps - exit.left + exit.index <= max_steps);
         prev.* = self.threaded_links;
-        const retired = @as(u64, self.threaded_retired) + exit.index;
+        const retired = @as(u64, max_steps - exit.left) + exit.index;
         self.insn_counter +%= retired;
         switch (exit.status) {
             .done => return retired,
             .fault => {
                 @branchHint(.unlikely);
+                const last = self.threaded_block;
                 const pc_before = last.tag +% @as(u64, exit.index) * 4;
                 self.pc = pc_before +% 4;
                 return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index], pc_before, self.threaded_error, retired);
