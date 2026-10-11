@@ -16986,3 +16986,160 @@ test "aarch64 stage1 ttbr1 high-half block translation" {
     try cpu.runFor(&fixture.mem, 1);
     try std.testing.expectEqual(@as(u64, 42), cpu.regs[0]);
 }
+
+/// Runs one instruction with v1, v2 and v0 preset and returns v0. Each
+/// call uses a fresh Cpu, so the decoded-block cache never serves a stale
+/// instruction.
+fn runFpInsn(insn: u32, v0: u128, v1: u128, v2: u128) !u128 {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.vregs[0] = v0;
+    cpu.vregs[1] = v1;
+    cpu.vregs[2] = v2;
+    cpu.vregs[3] = v0;
+    writeInsn(fixture.ram, boot.ram_base_addr, insn);
+    try cpu.runFor(&fixture.mem, 1);
+    return cpu.vregs[0];
+}
+
+fn lanes64(hi: u64, lo: u64) u128 {
+    return (@as(u128, hi) << 64) | lo;
+}
+
+fn lanes32(l3: u32, l2: u32, l1: u32, l0: u32) u128 {
+    return (@as(u128, l3) << 96) | (@as(u128, l2) << 64) | (@as(u128, l1) << 32) | l0;
+}
+
+// Expected values below were checked on AArch64 hardware (Apple M-series).
+
+test "aarch64 fused multiply-add with an underflowing product is exact on every host" {
+    const one: u64 = 0x3ff0_0000_0000_0000;
+    const p700: u64 = 0x1430_0000_0000_0000; // 2^-700
+    // fmla v0.2d: 1 + 2^-700*2^-700 = 1 (compiler_rt's fma gave NaN);
+    // 2^-1074 + 2^-600*2^-474 = 2^-1073 (a subnormal product, exact).
+    try std.testing.expectEqual(
+        lanes64(0x2, one),
+        try runFpInsn(0x4e62_cc20, lanes64(0x1, one), lanes64(0x1a70_0000_0000_0000, p700), lanes64(0x2250_0000_0000_0000, p700)),
+    );
+    // fmls v0.2d: 1 - 2^-1400 = 1.
+    try std.testing.expectEqual(lanes64(one, one), try runFpInsn(0x4ee2_cc20, lanes64(one, one), lanes64(p700, p700), lanes64(p700, p700)));
+    // fmla d0, d1, v2.d[0] (scalar by element), FMADD d0, d1, d2, d3.
+    try std.testing.expectEqual(@as(u128, one), try runFpInsn(0x5fc2_1020, one, p700, p700));
+    try std.testing.expectEqual(@as(u128, one), try runFpInsn(0x1f42_0c20, one, p700, p700));
+    // FRECPS/FRSQRTS of a subnormal and a tiny operand (golden input 45).
+    const sub: u64 = 0x000f_ffff_ffff_ffff;
+    const tiny: u64 = 0x36a0_0000_0000_0000;
+    const two: u64 = 0x4000_0000_0000_0000;
+    const one_half: u64 = 0x3ff8_0000_0000_0000;
+    try std.testing.expectEqual(lanes64(two, two), try runFpInsn(0x4e62_fc20, 0, lanes64(tiny, sub), lanes64(sub, tiny)));
+    try std.testing.expectEqual(@as(u128, two), try runFpInsn(0x5e62_fc20, 0, sub, tiny));
+    try std.testing.expectEqual(lanes64(one_half, one_half), try runFpInsn(0x4ee2_fc20, 0, lanes64(tiny, sub), lanes64(sub, tiny)));
+    try std.testing.expectEqual(@as(u128, one_half), try runFpInsn(0x5ee2_fc20, 0, sub, tiny));
+    // fmla v0.4s where rounding through f64 first (compiler_rt's fmaf) is
+    // wrong: 1+2^-23 + (2^-24 - 2^-70) is just below the halfway point.
+    try std.testing.expectEqual(
+        lanes32(0x3f80_0001, 0, 0, 0x3f80_0001),
+        try runFpInsn(0x4e22_cc20, lanes32(0x3f80_0001, 0, 0, 0x3f80_0001), lanes32(0x3980_0001, 0, 0, 0x3980_0001), lanes32(0x397f_fffe, 0, 0, 0x397f_fffe)),
+    );
+}
+
+test "aarch64 software fma matches a fused multiply-add instruction" {
+    // The exact cases hold everywhere; the random comparison needs a host
+    // whose @mulAdd is an instruction.
+    try std.testing.expectEqual(@as(f64, 1.0), softMulAdd(f64, 0x1p-700, 0x1p-700, 1.0));
+    try std.testing.expectEqual(@as(u64, 2), laneFromFloat(f64, softMulAdd(f64, 0x1p-600, 0x1p-474, floatFromLane(f64, 1))));
+    try std.testing.expectEqual(@as(u32, 0x3f80_0001), @as(u32, @bitCast(softMulAdd(f32, @bitCast(@as(u32, 0x3980_0001)), @bitCast(@as(u32, 0x397f_fffe)), @bitCast(@as(u32, 0x3f80_0001))))));
+    try std.testing.expectEqual(@as(f64, 0.0), softMulAdd(f64, 3.0, -2.0, 6.0));
+    try std.testing.expect(!std.math.signbit(softMulAdd(f64, 3.0, -2.0, 6.0)));
+    try std.testing.expectEqual(std.math.inf(f64), softMulAdd(f64, 0x1p600, 0x1p600, -1.0));
+    try std.testing.expectEqual(-std.math.inf(f64), softMulAdd(f64, 0x1p600, 0x1p600, -std.math.inf(f64)));
+    if (!host_has_fma) return;
+
+    var prng = std.Random.DefaultPrng.init(0x7417_a4f0);
+    const random = prng.random();
+    inline for (.{ f32, f64 }) |F| {
+        const Bits = @Int(.unsigned, @bitSizeOf(F));
+        const mantissa_bits = std.math.floatMantissaBits(F);
+        const exp_max = (1 << std.math.floatExponentBits(F)) - 2;
+        const bias = exp_max / 2;
+        const Gen = struct {
+            fn float(r: std.Random, biased: i32) F {
+                const e: Bits = @intCast(std.math.clamp(biased, 0, exp_max));
+                var frac = r.int(Bits) & ((@as(Bits, 1) << mantissa_bits) - 1);
+                // Short significands make exact ties and cancellations likely.
+                if (r.boolean()) frac &= ~((@as(Bits, 1) << @intCast(r.uintLessThan(u32, mantissa_bits))) - 1);
+                const sign: Bits = if (r.boolean()) @as(Bits, 1) << (@bitSizeOf(F) - 1) else 0;
+                return @bitCast(sign | (e << mantissa_bits) | frac);
+            }
+            fn exponent(r: std.Random) i32 {
+                return switch (r.uintLessThan(u8, 4)) {
+                    0 => r.intRangeAtMost(i32, 0, exp_max),
+                    1 => r.intRangeAtMost(i32, 0, 4),
+                    2 => r.intRangeAtMost(i32, exp_max - 4, exp_max),
+                    else => r.intRangeAtMost(i32, bias - 8, bias + 8),
+                };
+            }
+        };
+        for (0..200_000) |_| {
+            const ex = Gen.exponent(random);
+            const ey = Gen.exponent(random);
+            const x = Gen.float(random, ex);
+            const y = Gen.float(random, ey);
+            // The addend near the product's magnitude half of the time.
+            const ez = if (random.boolean()) ex + ey - bias + random.intRangeAtMost(i32, -60, 60) else Gen.exponent(random);
+            const z = Gen.float(random, ez);
+            const want: Bits = @bitCast(@mulAdd(F, x, y, z));
+            const got: Bits = @bitCast(softMulAdd(F, x, y, z));
+            if (want != got) {
+                std.debug.print("{s} fma(0x{x}, 0x{x}, 0x{x}) = 0x{x}, expected 0x{x}\n", .{ @typeName(F), @as(Bits, @bitCast(x)), @as(Bits, @bitCast(y)), @as(Bits, @bitCast(z)), got, want });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "aarch64 FRINT quietens a signalling NaN in every rounding variant" {
+    const nans_in = lanes32(0xff81_2345, 0x7fc1_2345, 0xffa0_0000, 0x7f80_0001);
+    const nans_out = lanes32(0xffc1_2345, 0x7fc1_2345, 0xffe0_0000, 0x7fc0_0001);
+    // FRINTN/M/P/Z/A/X/I, vector single precision.
+    for ([_]u32{ 0x4e21_8820, 0x4e21_9820, 0x4ea1_8820, 0x4ea1_9820, 0x6e21_8820, 0x6e21_9820, 0x6ea1_9820 }) |insn| {
+        try std.testing.expectEqual(nans_out, try runFpInsn(insn, 0, nans_in, 0));
+        // The double-precision vector form (sz = 1).
+        try std.testing.expectEqual(
+            lanes64(0xfffc_0000_0000_0000, 0x7ff8_0000_0000_0001),
+            try runFpInsn(insn | 0x0040_0000, 0, lanes64(0xfff4_0000_0000_0000, 0x7ff0_0000_0000_0001), 0),
+        );
+    }
+    // FRINTN/M/P/Z/A/X/I, scalar double and single precision.
+    for ([_]u32{ 0x1e64_4020, 0x1e65_4020, 0x1e64_c020, 0x1e65_c020, 0x1e66_4020, 0x1e67_4020, 0x1e67_c020 }) |insn| {
+        try std.testing.expectEqual(@as(u128, 0x7ff8_0000_0000_0001), try runFpInsn(insn, 0, 0x7ff0_0000_0000_0001, 0));
+        try std.testing.expectEqual(@as(u128, 0xfffc_0000_0000_0000), try runFpInsn(insn, 0, 0xfff4_0000_0000_0000, 0));
+        try std.testing.expectEqual(@as(u128, 0xffe0_0000), try runFpInsn(insn & ~@as(u32, 0x0040_0000), 0, 0xffa0_0000, 0));
+    }
+}
+
+test "aarch64 precision conversions quieten a signalling NaN and keep its payload" {
+    // fcvtl v0.4s, v1.4h
+    try std.testing.expectEqual(lanes32(0x7fc1_2000, 0x7fc0_0000, 0xffe0_0000, 0x7fc0_2000), try runFpInsn(0x0e21_7820, 0, 0x7e09_7e00_fd00_7c01, 0));
+    // fcvtl2 v0.4s, v1.8h reads the high half.
+    try std.testing.expectEqual(lanes32(0, 0, 0xffe0_0000, 0x7fc0_2000), try runFpInsn(0x4e21_7820, 0, lanes64(0xfd00_7c01, 0), 0));
+    // fcvtl v0.2d, v1.2s
+    try std.testing.expectEqual(lanes64(0xfffc_0400_0000_0000, 0x7ff8_0000_2000_0000), try runFpInsn(0x0e61_7820, 0, 0xffa0_2000_7f80_0001, 0));
+    // fcvtn v0.4h, v1.4s; fcvtn v0.2s, v1.2d
+    try std.testing.expectEqual(@as(u128, 0xff01_7e00), try runFpInsn(0x0e21_6820, 0, lanes32(0, 0, 0xffa0_2000, 0x7f80_0001), 0));
+    try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x0e61_6820, 0, 0x7ff0_0000_2000_0000, 0));
+    // fcvt s0, h1; fcvt d0, h1; fcvt h0, s1; fcvt h0, d1; fcvt d0, s1; fcvt s0, d1
+    try std.testing.expectEqual(@as(u128, 0x7fc0_2000), try runFpInsn(0x1ee2_4020, 0, 0x7c01, 0));
+    try std.testing.expectEqual(@as(u128, 0xffe0_0000), try runFpInsn(0x1ee2_4020, 0, 0xfd00, 0));
+    try std.testing.expectEqual(@as(u128, 0x7ff8_0400_0000_0000), try runFpInsn(0x1ee2_c020, 0, 0x7c01, 0));
+    try std.testing.expectEqual(@as(u128, 0x7e00), try runFpInsn(0x1e23_c020, 0, 0x7f80_0001, 0));
+    try std.testing.expectEqual(@as(u128, 0xff01), try runFpInsn(0x1e23_c020, 0, 0xffa0_2000, 0));
+    try std.testing.expectEqual(@as(u128, 0x7e01), try runFpInsn(0x1e63_c020, 0, 0x7ff0_0400_0000_0000, 0));
+    try std.testing.expectEqual(@as(u128, 0x7ff8_0000_2000_0000), try runFpInsn(0x1e22_c020, 0, 0x7f80_0001, 0));
+    try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x1e62_4020, 0, 0x7ff0_0000_2000_0000, 0));
+    // fcvtxn s0, d1
+    try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x7e61_6820, 0, 0x7ff0_0000_2000_0000, 0));
+}
