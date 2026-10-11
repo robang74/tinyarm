@@ -79,8 +79,6 @@ fi
 if network_enabled; then
   TINYARM_ARGS+=(-net "$TINYARM_NET" -mac "$VM_MAC")
 fi
-TINYARM_ARGS+=(-entrypoint /bin/sh -- -c "$GUEST_CMD")
-
 status_file=${TMPDIR:-/tmp}/tinyarm-aarch64.$$.status
 output_file=${TMPDIR:-/tmp}/tinyarm-aarch64.$$.output
 run_dir=
@@ -112,19 +110,32 @@ fi
 
 run_tinyarm() {
   if [ "$TINYARM_SANDBOX" = none ]; then
-    (cd "$run_cwd" && exec timeout "$TIMEOUT" "$TINYARM" "${TINYARM_ARGS[@]}")
+    (cd "$run_cwd" && exec timeout "$TIMEOUT" "$TINYARM" "$@")
   else
     timeout "$TIMEOUT" bwrap \
       "${BWRAP_ARGS[@]}" \
+      --bind "$(dirname -- "$SNAPSHOT_FILE")" "$(dirname -- "$SNAPSHOT_FILE")" \
       --chdir /tinyarm \
       "$TINYARM" \
-      "${TINYARM_ARGS[@]}"
+      "$@"
   fi
 }
 
+# SNAPSHOT=<file>: resume from a machine snapshot instead of booting. The
+# snapshot is taken first (boot to init's handshake) when the file is missing.
+SNAPSHOT_FILE=${SNAPSHOT:-/tmp/tinyarm-no-snapshot}
+if [ -n "${SNAPSHOT:-}" ]; then
+  case "$SNAPSHOT" in /*) ;; *) echo "error: SNAPSHOT must be an absolute path" >&2; exit 1 ;; esac
+  if [ ! -s "$SNAPSHOT" ]; then
+    run_tinyarm "${TINYARM_ARGS[@]}" -snapshot-save "$SNAPSHOT" </dev/null
+  fi
+  TINYARM_ARGS+=(-snapshot "$SNAPSHOT")
+fi
+TINYARM_ARGS+=(-entrypoint /bin/sh -- -c "$GUEST_CMD")
+
 set +e
 {
-  run_tinyarm </dev/null 2>&1
+  run_tinyarm "${TINYARM_ARGS[@]}" </dev/null 2>&1
   printf '%s\n' "$?" > "$status_file"
 } | perl -Mbytes -ne 'BEGIN { $| = 1 } if (/\x1eMTMUX1\|D\|\d+\|([0-9a-fA-F]*)/) { $s = pack("H*", $1); } else { $s = $_; } $s =~ s/\r//g; print $s' | tee "$output_file"
 decode_status=$?

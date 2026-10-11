@@ -255,6 +255,11 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_step = b.step("acceptance-aarch64", "Boot the AArch64 microterm pack with tinyarm");
     acceptance_aarch64_step.dependOn(&acceptance_aarch64.step);
 
+    const acceptance_aarch64_snapshot = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-snapshot.sh" });
+    acceptance_aarch64_snapshot.step.dependOn(b.getInstallStep());
+    const acceptance_aarch64_snapshot_step = b.step("acceptance-aarch64-snapshot", "Save a machine snapshot and pass the boot gate from it");
+    acceptance_aarch64_snapshot_step.dependOn(&acceptance_aarch64_snapshot.step);
+
     const acceptance_aarch64_wasmtime = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-tinyarm-wasmtime.sh" });
     acceptance_aarch64_wasmtime.step.dependOn(wasmtime_wasi_step);
     const acceptance_aarch64_wasmtime_step = b.step("acceptance-aarch64-wasmtime", "Boot the AArch64 microterm pack with tinyarm under Wasmtime");
@@ -272,6 +277,7 @@ pub fn build(b: *std.Build) void {
 
     const acceptance_step = b.step("acceptance", "Run TinyARM AArch64 boot gates");
     acceptance_step.dependOn(&acceptance_aarch64.step);
+    acceptance_step.dependOn(&acceptance_aarch64_snapshot.step);
     acceptance_step.dependOn(&acceptance_aarch64_userland_tools.step);
     acceptance_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
 
