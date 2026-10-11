@@ -1,8 +1,9 @@
 //! Random AArch64 user-mode program generator for differential testing.
 //!
-//! Programs come from ~20 instruction templates (ALU, bitfield, conditional
+//! Programs come from ~27 instruction templates (ALU, bitfield, conditional
 //! select, multiply/divide, loads/stores of every addressing form, ADR,
-//! forward branches, BL) with random registers and immediates. Loads and
+//! FP/SIMD arithmetic and moves, forward branches, BL) with random registers
+//! and immediates. Loads and
 //! stores use reserved base registers pointing into a data buffer, and
 //! branches only go forward, so every program is valid and terminates on its
 //! final `b .`. Deterministic per seed, and usable at compile time (the test
@@ -72,7 +73,15 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
     // Forward branch distance in instructions: lands inside the program,
     // at most on the end sentinel, so every program terminates.
     const fwd: u32 = @intCast(r.intRangeAtMost(usize, 1, @max(1, @min(4, end - at))));
-    return switch (r.uintLessThan(u8, if (allow_branches) 21 else 19)) {
+    // Templates 19 and 20 branch; 21.. are FP/SIMD (run by the full decoder
+    // in the middle of blocks).
+    const simd_templates = 7;
+    const pick = r.uintLessThan(u8, if (allow_branches) 21 + simd_templates else 19 + simd_templates);
+    const template = if (!allow_branches and pick >= 19) pick + 2 else pick;
+    const vd: u32 = r.uintLessThan(u8, 8);
+    const vn: u32 = r.uintLessThan(u8, 8);
+    const vm: u32 = r.uintLessThan(u8, 8);
+    return switch (template) {
         // ADD/ADDS/SUB/SUBS immediate (S variants may target ZR: CMP/CMN)
         0, 1 => blk: {
             const s_bit: u32 = r.int(u1);
@@ -159,7 +168,21 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
             },
         },
         // B / BL forward
-        else => 0x1400_0000 | @as(u32, r.int(u1)) << 31 | fwd,
+        20 => 0x1400_0000 | @as(u32, r.int(u1)) << 31 | fwd,
+        // DUP Vd.2D, Xn / UMOV Xd, Vn.D[i]: values in and out of the vector file
+        21 => 0x4e08_0c00 | rn << 5 | vd,
+        22 => 0x4e00_3c00 | (@as(u32, r.int(u1)) << 4 | 0b01000) << 16 | vn << 5 | rd,
+        // ADD / USHL / CMHI Vd.2D (vector ALU with no dedicated fast form)
+        23 => (([_]u32{ 0x4ee0_8400, 0x6ee0_4400, 0x6ee0_3400 })[r.uintLessThan(u8, 3)]) | vm << 16 | vn << 5 | vd,
+        // FMOV Dd, Xn / SCVTF Dd, Xn
+        24 => (if (r.int(u1) == 0) @as(u32, 0x9e67_0000) else 0x9e62_0000) | rn << 5 | vd,
+        // FADD / FMUL Dd, Dn, Dm
+        25 => (if (r.int(u1) == 0) @as(u32, 0x1e60_2800) else 0x1e60_0800) | vm << 16 | vn << 5 | vd,
+        // FCVTZS Xd, Dn / FMOV Xd, Dn
+        26 => (if (r.int(u1) == 0) @as(u32, 0x9e78_0000) else 0x9e66_0000) | vn << 5 | rd,
+        // CLZ / RBIT / REV (scalar data processing, 1 source)
+        // (REV is opc 10 for 32-bit, 11 for 64-bit registers.)
+        else => (([_]u32{ 0x5ac0_1000, 0x5ac0_0000, 0x5ac0_0800 | sf << 10 })[r.uintLessThan(u8, 3)]) | sf << 31 | rn << 5 | rd,
     };
 }
 

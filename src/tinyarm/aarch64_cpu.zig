@@ -288,6 +288,10 @@ const DecodedKind = enum(u32) {
     sub_reg64,
     adds_reg64,
     add_lsl_reg32,
+    /// Executed like `generic` (by the full decoder), from an encoding class
+    /// that never changes the pc or the exception level: data processing,
+    /// FP/SIMD and loads/stores. Unlike `generic` it does not end its block.
+    generic_inline,
 };
 
 const decoded_operand_mask: u32 = 0x00ff_ffff;
@@ -4745,7 +4749,24 @@ pub const Cpu = struct {
         if (branch_system_kind != .generic) return branch_system_kind;
         const scalar_data_kind = classifyScalarDataProcessing(insn);
         if (scalar_data_kind != .generic) return scalar_data_kind;
-        return classifyVectorDataProcessing(insn);
+        const vector_kind = classifyVectorDataProcessing(insn);
+        if (vector_kind == .generic and genericStaysInBlock(insn)) return .generic_inline;
+        return vector_kind;
+    }
+
+    /// Encoding classes whose instructions never branch, trap to a higher EL
+    /// on purpose, or change PSTATE beyond NZCV (faults still raise errors,
+    /// which leave the block): data processing (immediate and register),
+    /// FP/SIMD data processing, and loads/stores.
+    inline fn genericStaysInBlock(insn: u32) bool {
+        const op0: u4 = @intCast((insn >> 25) & 0xf);
+        return switch (op0) {
+            0b1000, 0b1001 => true, // data processing, immediate
+            0b0101, 0b1101 => true, // data processing, register
+            0b0111, 0b1111 => true, // FP and SIMD data processing
+            0b0100, 0b0110, 0b1100, 0b1110 => true, // loads and stores
+            else => false, // branches, exceptions, system; unallocated, SVE
+        };
     }
 
     inline fn classifyScalarDataProcessing(insn: u32) DecodedKind {
@@ -5112,7 +5133,7 @@ pub const Cpu = struct {
         const insn = decoded.insn;
         if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         switch (kind) {
-            .generic => try self.execute(mem, insn, pc_before),
+            .generic, .generic_inline => try self.execute(mem, insn, pc_before),
             .nop => {},
             .adr => self.execAdrDecoded(decoded, pc_before),
             .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),

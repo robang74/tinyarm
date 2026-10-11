@@ -28,6 +28,8 @@ pub const State = struct {
     sp_el0: u64,
     sp: u64,
     nzcv: u32,
+    vregs: [32]u128,
+    fpsr: u64,
     pc: u64,
     retired: u64,
     data: [data_size]u8,
@@ -39,7 +41,13 @@ pub const State = struct {
                 return error.StateMismatch;
             }
         }
-        inline for (.{ "sp_el0", "sp", "nzcv", "pc", "retired" }) |field| {
+        for (expected.vregs, actual.vregs, 0..) |e, a, i| {
+            if (e != a) {
+                std.debug.print("v{d}: expected 0x{x}, got 0x{x}\n", .{ i, e, a });
+                return error.StateMismatch;
+            }
+        }
+        inline for (.{ "sp_el0", "sp", "nzcv", "fpsr", "pc", "retired" }) |field| {
             if (@field(expected, field) != @field(actual, field)) {
                 std.debug.print("{s}: expected 0x{x}, got 0x{x}\n", .{ field, @field(expected, field), @field(actual, field) });
                 return error.StateMismatch;
@@ -76,6 +84,7 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
     cpu.sp_el0 = data_base + 0x800;
     cpu.sp = data_base + 0x900;
     cpu.nzcv = program.nzcv;
+    cpu.cpacr_el1 = 3 << 20; // FP/SIMD enabled at EL0 and EL1
     cpu.threaded_enabled = engine != .interpreter;
     cpu.aot_enabled = engine == .aot;
     if (engine == .reference) {
@@ -90,6 +99,8 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
         .sp_el0 = cpu.sp_el0,
         .sp = cpu.sp,
         .nzcv = cpu.nzcv,
+        .vregs = cpu.vregs,
+        .fpsr = cpu.fpsr,
         .pc = cpu.pc,
         .retired = cpu.insn_counter,
         .data = undefined,
@@ -112,12 +123,20 @@ test "engines agree on random user programs" {
         const program = progen.generate(seed, data_base);
         // Odd budgets also exercise blocks cut short by the step limit.
         for ([_]u64{ 400, 37 }) |budget| for ([_]u2{ 0, 1 }) |el| {
-            const expected = try run(&program, .reference, budget, el);
+            const expected = run(&program, .reference, budget, el) catch |err| {
+                std.debug.print("difftest seed {d}, budget {d}, EL{d}: reference failed with {t}\n", .{ seed, budget, el, err });
+                disassemble(&program);
+                return err;
+            };
             // The test build compiles the first programs as AOT blocks.
             const aot_count: u64 = if (el == 0) aot_blocks.program_count else aot_blocks.el1_program_count;
             const engines: []const Engine = if (seed < aot_count) &.{ .interpreter, .threaded, .aot } else &.{ .interpreter, .threaded };
             for (engines) |engine| {
-                const actual = try run(&program, engine, budget, el);
+                const actual = run(&program, engine, budget, el) catch |err| {
+                    std.debug.print("difftest seed {d}, budget {d}, EL{d}: {t} failed with {t}\n", .{ seed, budget, el, engine, err });
+                    disassemble(&program);
+                    return err;
+                };
                 expected.expectEqual(&actual) catch |err| {
                     std.debug.print("difftest seed {d}, budget {d}, EL{d}: reference vs {t}\n", .{ seed, budget, el, engine });
                     disassemble(&program);
