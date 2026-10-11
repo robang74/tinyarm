@@ -50,6 +50,6 @@ export DOCKER_AUTH_CONFIG='{}'
         --build-arg "ROOTFS_CACHEBUST=${INIT_CACHEBUST}" \
         --build-arg "NO_VMTOUCH=${NO_VMTOUCH}" \
         --build-arg "NO_BINFMT=${NO_BINFMT}" \
-        "${CONVERTER_EXTRA_FLAGS[@]}" \
+        ${CONVERTER_EXTRA_FLAGS[@]+"${CONVERTER_EXTRA_FLAGS[@]}"} \
         "${IMAGE}" "${OUTPUT_DIR}"
 )
