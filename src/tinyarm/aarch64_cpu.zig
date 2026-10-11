@@ -3889,6 +3889,88 @@ pub const Cpu = struct {
             try self.execFloatToFixedGeneral(insn);
             return;
         }
+        // Saturating and rounding shifts by register: SRSHL/URSHL,
+        // SQSHL/UQSHL, SQRSHL/UQRSHL (vector; SSHL/USHL are matched above),
+        // and all eight scalar forms.
+        if ((insn & 0x9f20_e400) == 0x0e20_4400) {
+            try self.execShiftByRegister(insn, false);
+            return;
+        }
+        if ((insn & 0xdf20_e400) == 0x5e20_4400) {
+            try self.execShiftByRegister(insn, true);
+            return;
+        }
+        // SQDMULL/SQDMLAL/SQDMLSL: vector, scalar, and by element.
+        if ((insn & 0xbf20_9c00) == 0x0e20_9000) {
+            try self.execSaturatingDoublingLong(insn, false, false);
+            return;
+        }
+        if ((insn & 0xff20_9c00) == 0x5e20_9000) {
+            try self.execSaturatingDoublingLong(insn, false, true);
+            return;
+        }
+        if ((insn & 0xbf00_3400) == 0x0f00_3000) {
+            try self.execSaturatingDoublingLong(insn, true, false);
+            return;
+        }
+        if ((insn & 0xff00_3400) == 0x5f00_3000) {
+            try self.execSaturatingDoublingLong(insn, true, true);
+            return;
+        }
+        // FMULX (by element), vector and scalar.
+        if ((insn & 0xbf80_f400) == 0x2f80_9000) {
+            try self.execFloatMulxByElement(insn, false);
+            return;
+        }
+        if ((insn & 0xff80_f400) == 0x7f80_9000) {
+            try self.execFloatMulxByElement(insn, true);
+            return;
+        }
+        // Reciprocal and reciprocal square root estimates, FRECPX.
+        if ((insn & 0xbfbf_fc00) == 0x0ea1_d800) {
+            try self.execFloatEstimate(insn, .recip, false);
+            return;
+        }
+        if ((insn & 0xbfbf_fc00) == 0x2ea1_d800) {
+            try self.execFloatEstimate(insn, .rsqrt, false);
+            return;
+        }
+        if ((insn & 0xffbf_fc00) == 0x5ea1_d800) {
+            try self.execFloatEstimate(insn, .recip, true);
+            return;
+        }
+        if ((insn & 0xffbf_fc00) == 0x7ea1_d800) {
+            try self.execFloatEstimate(insn, .rsqrt, true);
+            return;
+        }
+        if ((insn & 0xffbf_fc00) == 0x5ea1_f800) {
+            try self.execFloatEstimate(insn, .exponent, true);
+            return;
+        }
+        if ((insn & 0xbfff_fc00) == 0x0ea1_c800) {
+            self.execUnsignedEstimate(insn, false);
+            return;
+        }
+        if ((insn & 0xbfff_fc00) == 0x2ea1_c800) {
+            self.execUnsignedEstimate(insn, true);
+            return;
+        }
+        // FCVTXN/FCVTXN2 (vector) and FCVTXN (scalar): round to odd.
+        if ((insn & 0xbfff_fc00) == 0x2e61_6800) {
+            self.execFloatConvertNarrowOdd(insn, false);
+            return;
+        }
+        if ((insn & 0xffff_fc00) == 0x7e61_6800) {
+            self.execFloatConvertNarrowOdd(insn, true);
+            return;
+        }
+        // FMAXV/FMINV/FMAXNMV/FMINNMV (single precision, 4S).
+        if ((insn & 0xff7f_cc00) == 0x6e30_c800) {
+            try self.execFloatMinMaxAcross(insn);
+            return;
+        }
+        // Scalar forms defined as element 0 of the vector operation.
+        if (try self.execScalarViaVector(insn)) return;
         if ((insn & 0x3f00_0000) == 0x3d00_0000) {
             try self.execVectorLoadStoreUnsigned(mem, insn);
             return;
@@ -9547,6 +9629,287 @@ pub const Cpu = struct {
         self.writeReg(rd, width, bits);
     }
 
+    /// Advanced SIMD scalar forms defined as element 0 of the vector form
+    /// (the same encoding with bit 28 clear): runs the vector operation and
+    /// keeps element 0 of the result. Returns false for other encodings.
+    fn execScalarViaVector(self: *Cpu, insn: u32) !bool {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const vector_q = insn & ~@as(u32, 0x1000_0000);
+        const vector_d = vector_q & ~@as(u32, 0x4000_0000);
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        const immh: u4 = @intCast((insn >> 19) & 0xf);
+        // Element size named by immh (shift by immediate), 0 if reserved.
+        const immh_bits: u8 = if (immh == 0) 0 else @as(u8, 8) << @intCast(31 - @clz(@as(u32, immh)));
+        const imm64 = (immh & 0x8) != 0;
+        var bits: u8 = 0;
+        switch (insn & 0xff80_fc00) {
+            0x5f00_1400, 0x7f00_1400, 0x5f00_2400, 0x7f00_2400, 0x5f00_3400, 0x7f00_3400 => {
+                if (!imm64) return error.UnsupportedInstruction;
+                const signed = (insn & 0x2000_0000) == 0;
+                const opcode = (insn >> 12) & 0x3;
+                try self.execVectorShiftRightImmediate(vector_q, signed, opcode >= 2, opcode != 2);
+                bits = 64;
+            },
+            0x7f00_4400 => {
+                if (!imm64) return error.UnsupportedInstruction;
+                try self.execVectorShiftRightInsertImmediate(vector_q);
+                bits = 64;
+            },
+            0x7f00_5400 => {
+                if (!imm64) return error.UnsupportedInstruction;
+                try self.execVectorShiftLeftInsertImmediate(vector_q);
+                bits = 64;
+            },
+            0x7f00_6400, 0x5f00_7400, 0x7f00_7400 => {
+                const kind: SaturatingShiftLeftKind = switch (insn & 0xff80_fc00) {
+                    0x7f00_6400 => .signed_to_unsigned,
+                    0x5f00_7400 => .signed,
+                    else => .unsigned,
+                };
+                try self.execVectorSaturatingShiftLeftImmediate(vector_q, kind);
+                bits = immh_bits;
+            },
+            0x5f00_9400, 0x5f00_9c00, 0x7f00_9400, 0x7f00_9c00, 0x7f00_8400, 0x7f00_8c00 => {
+                const kind: NarrowShiftKind = switch (insn & 0xff80_f400) {
+                    0x5f00_9400 => .signed,
+                    0x7f00_9400 => .unsigned,
+                    else => .signed_to_unsigned,
+                };
+                try self.execVectorSaturatingShiftRightNarrow(vector_d, kind, (insn & 0x800) != 0);
+                bits = immh_bits;
+            },
+            0x5f00_e400, 0x7f00_e400 => {
+                try self.execVectorFixedToFloat(vector_q, (insn & 0x2000_0000) != 0);
+                bits = immh_bits;
+            },
+            0x5f00_fc00, 0x7f00_fc00 => {
+                try self.execVectorFloatToFixed(vector_q, (insn & 0x2000_0000) != 0);
+                bits = immh_bits;
+            },
+            else => {},
+        }
+        if (bits == 0) switch (insn & 0xff3f_fc00) {
+            0x5e20_3800, 0x7e20_3800 => {
+                try self.execVectorSaturatingAccumulateMixed(vector_q);
+                bits = @as(u8, 8) << size;
+            },
+            0x5e21_4800, 0x7e21_4800, 0x7e21_2800 => {
+                const kind: SaturatingNarrowKind = switch (insn & 0xff3f_fc00) {
+                    0x5e21_4800 => .signed,
+                    0x7e21_4800 => .unsigned,
+                    else => .signed_to_unsigned,
+                };
+                try self.execVectorSaturatingNarrow(vector_d, kind);
+                bits = @as(u8, 8) << size;
+            },
+            else => {},
+        };
+        if (bits == 0) switch (insn & 0xff00_f400) {
+            0x5f00_c000, 0x5f00_d000 => {
+                try self.execVectorSaturatingDoublingMultiplyHighByElement(vector_q, (insn & 0x1000) != 0);
+                bits = @as(u8, 8) << size;
+            },
+            0x5f00_1000, 0x5f00_5000 => {
+                if (size < 2) return false;
+                try self.execVectorFloatMultiplyAccumulateByElement(vector_q, (insn & 0x4000) != 0);
+                bits = if (size == 3) 64 else 32;
+            },
+            else => {},
+        };
+        if (bits == 0) return false;
+        self.vregs[rd] &= maskForBits(@intCast(bits));
+        return true;
+    }
+
+    /// SRSHL/URSHL, SQSHL/UQSHL, SQRSHL/UQRSHL (register) and, as scalars,
+    /// also SSHL/USHL. Each element shifts by the signed low byte of the
+    /// corresponding Rm element: left when positive, right when negative.
+    fn execShiftByRegister(self: *Cpu, insn: u32, scalar: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const signed = ((insn >> 29) & 1) == 0;
+        const saturating = ((insn >> 11) & 1) != 0;
+        const rounding = ((insn >> 12) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (scalar and !saturating and size != 3) return error.UnsupportedInstruction;
+        if (!scalar and size == 3 and !q) return error.UnsupportedInstruction;
+        const elem_bits: u7 = @as(u7, 8) << size;
+        const lanes = if (scalar) 1 else vectorLaneCount(q, elem_bits);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const value = laneInt(self.vregs[rn], index, elem_bits, signed);
+            const shift: i8 = @bitCast(@as(u8, @truncate(vectorElement(self.vregs[rm], index, elem_bits))));
+            var shifted: i128 = undefined;
+            if (shift >= 0) {
+                const amount: u7 = @intCast(shift);
+                if (saturating) {
+                    shifted = saturatingShiftLeft(value, @min(amount, 100));
+                } else {
+                    shifted = if (amount >= elem_bits) 0 else value << amount;
+                }
+            } else {
+                const amount: u8 = @intCast(-@as(i16, shift));
+                if (rounding) {
+                    // |value| < 2^64, so from 66 on the rounded result is 0.
+                    shifted = if (amount >= 66) 0 else (value + (@as(i128, 1) << @intCast(amount - 1))) >> @intCast(amount);
+                } else {
+                    shifted = value >> @intCast(@min(amount, 127));
+                }
+            }
+            const out = if (saturating) saturateLane(shifted, elem_bits, signed) else truncateLane(shifted, elem_bits);
+            setVectorElement(&result, index, elem_bits, out);
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// SQDMULL/SQDMLAL/SQDMLSL (and the "2" forms): 2 * a * b at twice the
+    /// element width, saturated, then optionally added to or subtracted from
+    /// the accumulator with saturation. Vector, scalar, and by element.
+    fn execSaturatingDoublingLong(self: *Cpu, insn: u32, by_element: bool, scalar: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const top = !scalar and ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size != 1 and size != 2) return error.UnsupportedInstruction;
+        // Three-different opcode 1001/1011/1101, by element 0011/0111/1011.
+        const opcode: u4 = @intCast((insn >> 12) & 0xf);
+        const Op = enum { mull, mlal, mlsl };
+        const op: Op = if (by_element) switch (opcode) {
+            0x3 => .mlal,
+            0x7 => .mlsl,
+            0xb => .mull,
+            else => return error.UnsupportedInstruction,
+        } else switch (opcode) {
+            0x9 => .mlal,
+            0xb => .mlsl,
+            0xd => .mull,
+            else => return error.UnsupportedInstruction,
+        };
+        const src_bits: u7 = @as(u7, 8) << size;
+        const dst_bits: u7 = src_bits * 2;
+        const lanes: usize = if (scalar) 1 else 64 / @as(usize, src_bits);
+        const src_base: usize = if (top) lanes else 0;
+        const element = byElementOperand(insn, size);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const lhs = laneInt(self.vregs[rn], src_base + index, src_bits, true);
+            const rhs = if (by_element)
+                laneInt(self.vregs[element.rm], element.index, src_bits, true)
+            else
+                laneInt(self.vregs[rm], src_base + index, src_bits, true);
+            const product = clampSigned(2 * lhs * rhs, dst_bits);
+            const acc = laneInt(self.vregs[rd], index, dst_bits, true);
+            const value = switch (op) {
+                .mull => product,
+                .mlal => clampSigned(acc + product, dst_bits),
+                .mlsl => clampSigned(acc - product, dst_bits),
+            };
+            setVectorElement(&result, index, dst_bits, truncateLane(value, dst_bits));
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// FMULX (by element), vector or scalar.
+    fn execFloatMulxByElement(self: *Cpu, insn: u32, scalar: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const is_double = ((insn >> 22) & 1) != 0;
+        if (is_double and ((!scalar and !q) or ((insn >> 21) & 1) != 0)) return error.UnsupportedInstruction;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const lanes = if (scalar) 1 else vectorLaneCount(q, elem_bits);
+        const elem_index: usize = if (is_double)
+            @intCast((insn >> 11) & 1)
+        else
+            @intCast((((insn >> 11) & 1) << 1) | ((insn >> 21) & 1));
+        const rhs = vectorElement(self.vregs[rm], elem_index, elem_bits);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const lhs = vectorElement(self.vregs[rn], index, elem_bits);
+            const value = if (is_double) floatThreeSame(f64, .mulx, lhs, rhs, 0) else floatThreeSame(f32, .mulx, lhs, rhs, 0);
+            setVectorElement(&result, index, elem_bits, value);
+        }
+        self.vregs[rd] = result;
+    }
+
+    const FloatEstimate = enum { recip, rsqrt, exponent };
+
+    /// FRECPE/FRSQRTE (vector and scalar) and FRECPX (scalar).
+    fn execFloatEstimate(self: *Cpu, insn: u32, kind: FloatEstimate, scalar: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const is_double = ((insn >> 22) & 1) != 0;
+        if (!scalar and is_double and !q) return error.UnsupportedInstruction;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const lanes = if (scalar) 1 else vectorLaneCount(q, elem_bits);
+        const mode = self.currentFloatRoundMode();
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const raw = vectorElement(self.vregs[rn], index, elem_bits);
+            const value = if (is_double) floatEstimate(f64, kind, raw, mode) else floatEstimate(f32, kind, raw, mode);
+            setVectorElement(&result, index, elem_bits, value);
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// URECPE/URSQRTE (vector, 32-bit lanes).
+    fn execUnsignedEstimate(self: *Cpu, insn: u32, rsqrt: bool) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const lanes: usize = if (q) 4 else 2;
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const value: u32 = @truncate(vectorElement(self.vregs[rn], index, 32));
+            const out: u64 = if (rsqrt) blk: {
+                if ((value >> 30) == 0) break :blk 0xffff_ffff;
+                break :blk @as(u64, recipSqrtEstimate(value >> 23)) << 23;
+            } else blk: {
+                if ((value >> 31) == 0) break :blk 0xffff_ffff;
+                break :blk @as(u64, recipEstimate(value >> 23)) << 23;
+            };
+            setVectorElement(&result, index, 32, out);
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// FCVTXN/FCVTXN2: double to single precision, rounding to odd.
+    fn execFloatConvertNarrowOdd(self: *Cpu, insn: u32, scalar: bool) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const top = !scalar and ((insn >> 30) & 1) != 0;
+        const lanes: usize = if (scalar) 1 else 2;
+        var narrowed: u64 = 0;
+        for (0..lanes) |index| {
+            const value: f64 = @bitCast(vectorElement(self.vregs[rn], index, 64));
+            narrowed |= @as(u64, convertToSingleRoundOdd(value)) << @intCast(index * 32);
+        }
+        self.vregs[rd] = if (top)
+            (self.vregs[rd] & std.math.maxInt(u64)) | (@as(u128, narrowed) << 64)
+        else
+            narrowed;
+    }
+
+    /// FMAXV/FMINV/FMAXNMV/FMINNMV over four single-precision lanes.
+    fn execFloatMinMaxAcross(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const opcode = (insn >> 12) & 0x1f;
+        if (opcode != 0x0c and opcode != 0x0f) return error.UnsupportedInstruction;
+        const op: FloatMinMaxOp = if (((insn >> 23) & 1) != 0) .min else .max;
+        const numeric = opcode == 0x0c;
+        const src = self.vregs[rn];
+        // Pairwise reduction, as the architecture defines it.
+        const low = floatMinMaxLane(f32, vectorElement(src, 0, 32), vectorElement(src, 1, 32), op, numeric);
+        const high = floatMinMaxLane(f32, vectorElement(src, 2, 32), vectorElement(src, 3, 32), op, numeric);
+        self.vregs[rd] = floatMinMaxLane(f32, low, high, op, numeric);
+    }
+
     fn execVectorMultiplyLongAccumulate(self: *Cpu, insn: u32, signed: bool, subtract: bool) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -11710,6 +12073,129 @@ fn setVectorByte(value: *u128, index: usize, byte: u8) void {
     const shift: u7 = @intCast(index * 8);
     value.* &= ~(@as(u128, 0xff) << shift);
     value.* |= @as(u128, byte) << shift;
+}
+
+/// `value` clamped to the range of a signed `bits`-bit integer.
+fn clampSigned(value: i128, bits: u7) i128 {
+    const min = -(@as(i128, 1) << @intCast(bits - 1));
+    const max = (@as(i128, 1) << @intCast(bits - 1)) - 1;
+    return @max(min, @min(max, value));
+}
+
+/// RecipEstimate(): `a` in 256..511 represents [0.5, 1.0) in steps of 1/512;
+/// returns 1/a in 256..511 representing [1.0, 2.0).
+fn recipEstimate(a_in: u32) u32 {
+    const a = a_in * 2 + 1;
+    const b = (@as(u32, 1) << 19) / a;
+    return (b + 1) / 2;
+}
+
+/// RecipSqrtEstimate(): `a` in 128..511 represents [0.25, 1.0); returns
+/// 1/sqrt(a) in 256..511 representing [1.0, 2.0).
+fn recipSqrtEstimate(a_in: u32) u32 {
+    var a: u64 = a_in;
+    if (a < 256) {
+        a = a * 2 + 1;
+    } else {
+        a = (a >> 1) << 1;
+        a = (a + 1) * 2;
+    }
+    var b: u64 = 512;
+    while (a * (b + 1) * (b + 1) < (1 << 28)) b += 1;
+    return @intCast((b + 1) / 2);
+}
+
+/// FPRecipEstimate, FPRSqrtEstimate and FPRecpX (FPCR.FZ and FPCR.DN clear).
+fn floatEstimate(comptime F: type, kind: Cpu.FloatEstimate, raw: u64, mode: FloatToIntRound) u64 {
+    const bits = @bitSizeOf(F);
+    const exp_bits = if (F == f64) 11 else 8;
+    const frac_bits = bits - exp_bits - 1;
+    const U = @Int(.unsigned, bits);
+    const op: U = @truncate(raw);
+    const sign: U = op & (@as(U, 1) << (bits - 1));
+    const exp_mask: U = (@as(U, 1) << exp_bits) - 1;
+    const exponent: U = (op >> frac_bits) & exp_mask;
+    const fraction: U = op & ((@as(U, 1) << frac_bits) - 1);
+    const quiet: U = @as(U, 1) << (frac_bits - 1);
+    const inf: U = exp_mask << frac_bits;
+    if (exponent == exp_mask and fraction != 0) return op | quiet; // NaN, quietened
+    switch (kind) {
+        .exponent => {
+            if (exponent == 0) return sign | ((exp_mask - 1) << frac_bits);
+            return sign | ((~exponent & exp_mask) << frac_bits);
+        },
+        .recip => {
+            if (exponent == exp_mask) return sign; // +-inf -> +-0
+            if (exponent == 0 and fraction == 0) return sign | inf;
+            // 52-bit fraction, as the pseudocode works in double precision.
+            var frac52: u64 = @as(u64, fraction) << (52 - frac_bits);
+            var exp: i32 = @intCast(exponent);
+            if (exp == 0) {
+                // Too small: the reciprocal overflows.
+                if ((frac52 >> 50) == 0) {
+                    const to_inf = switch (mode) {
+                        .nearest_even, .nearest_away => true,
+                        .plus => sign == 0,
+                        .minus => sign != 0,
+                        .zero => false,
+                    };
+                    return if (to_inf) sign | inf else sign | (inf - 1);
+                }
+                if ((frac52 >> 51) == 0) {
+                    exp = -1;
+                    frac52 = (frac52 << 2) & ((1 << 52) - 1);
+                } else {
+                    frac52 = (frac52 << 1) & ((1 << 52) - 1);
+                }
+            }
+            const scaled: u32 = @intCast((1 << 8) | (frac52 >> 44));
+            var result_exp: i32 = (if (F == f64) @as(i32, 2045) else 253) - exp;
+            const estimate = recipEstimate(scaled);
+            var out_frac: u64 = @as(u64, estimate & 0xff) << 44;
+            if (result_exp == 0) {
+                out_frac = (1 << 51) | (out_frac >> 1);
+            } else if (result_exp == -1) {
+                out_frac = (1 << 50) | (out_frac >> 2);
+                result_exp = 0;
+            }
+            return sign | (@as(U, @intCast(result_exp)) << frac_bits) | @as(U, @intCast(out_frac >> (52 - frac_bits)));
+        },
+        .rsqrt => {
+            if (exponent == 0 and fraction == 0) return sign | inf;
+            if (sign != 0) return inf | quiet; // default NaN
+            if (exponent == exp_mask) return 0;
+            var frac52: u64 = @as(u64, fraction) << (52 - frac_bits);
+            var exp: i32 = @intCast(exponent);
+            if (exp == 0) {
+                while ((frac52 >> 51) == 0) {
+                    frac52 = (frac52 << 1) & ((1 << 52) - 1);
+                    exp -= 1;
+                }
+                frac52 = (frac52 << 1) & ((1 << 52) - 1);
+            }
+            const scaled: u32 = if ((exp & 1) == 0)
+                @intCast((1 << 8) | (frac52 >> 44))
+            else
+                @intCast((1 << 7) | (frac52 >> 45));
+            const result_exp: i32 = @divFloor((if (F == f64) @as(i32, 3068) else 380) - exp, 2);
+            const estimate = recipSqrtEstimate(scaled);
+            return (@as(U, @intCast(result_exp)) << frac_bits) | (@as(U, estimate & 0xff) << (frac_bits - 8));
+        },
+    }
+}
+
+/// Double to single precision rounded to odd (FCVTXN): truncate, then set
+/// the lowest bit if the conversion was inexact.
+fn convertToSingleRoundOdd(value: f64) u32 {
+    if (std.math.isNan(value) or std.math.isInf(value)) return @bitCast(@as(f32, @floatCast(value)));
+    var single: f32 = @floatCast(value);
+    if (@abs(@as(f64, single)) > @abs(value)) {
+        // Rounded away from zero: step one unit towards zero (inf -> max).
+        single = @bitCast(@as(u32, @bitCast(single)) - 1);
+    }
+    var bits: u32 = @bitCast(single);
+    if (@as(f64, single) != value) bits |= 1;
+    return bits;
 }
 
 /// Carry-less (GF(2) polynomial) product of two bytes.
