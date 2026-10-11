@@ -12276,7 +12276,128 @@ fn fusedMulAdd(comptime F: type, addend_bits: u64, op1_bits: u64, op2_bits: u64)
         if (addend_quiet_nan and infTimesZero(F, op1, op2)) return defaultNaN(F);
         return nan;
     }
-    return laneFromFloat(F, armResult(F, @mulAdd(F, op1, op2, addend)));
+    return laneFromFloat(F, armResult(F, mulAddExact(F, op1, op2, addend)));
+}
+
+/// Whether @mulAdd compiles to a fused multiply-add instruction. Without
+/// one it calls compiler_rt's software fma, which is not exact: Zig 0.17's
+/// f64 fma returns NaN when the product is far below the addend (it scales
+/// the addend by the exponent gap, overflowing it to inf), and its f32 fma
+/// rounds twice (through f64).
+const host_has_fma = switch (builtin.target.cpu.arch) {
+    .aarch64, .aarch64_be => true,
+    .x86_64, .x86 => std.Target.x86.featureSetHas(builtin.target.cpu.features, .fma),
+    else => false,
+};
+
+/// x*y + z rounded once to nearest even (FPCR.RMode is not modelled for
+/// arithmetic), on every host. NaN operands are the caller's business.
+inline fn mulAddExact(comptime F: type, x: F, y: F, z: F) F {
+    if (host_has_fma) return @mulAdd(F, x, y, z);
+    return softMulAdd(F, x, y, z);
+}
+
+/// FMA in integer arithmetic: the exact product and sum in a 200-bit window
+/// below the larger operand's top bit, anything further down folded into a
+/// sticky bit, then rounded once.
+fn softMulAdd(comptime F: type, x: F, y: F, z: F) F {
+    if (!std.math.isFinite(x) or !std.math.isFinite(y)) return x * y + z;
+    // A finite product cannot change an infinite addend (x * y may overflow).
+    if (std.math.isInf(z) or std.math.isNan(z)) return z;
+    // The product is an exact zero: +-0 + z follows the IEEE sign rules.
+    if (x == 0 or y == 0) return x * y + z;
+
+    const window = 200;
+    const product_sig = @as(u256, softFloatSig(F, x)) * softFloatSig(F, y);
+    const product_exp = softFloatExp(F, x) + softFloatExp(F, y);
+    const product_neg = std.math.signbit(x) != std.math.signbit(y);
+    if (z == 0) return softRound(F, product_neg, product_sig, product_exp);
+
+    const addend_sig: u256 = softFloatSig(F, z);
+    const addend_exp = softFloatExp(F, z);
+    const addend_neg = std.math.signbit(z);
+    const top = @max(product_exp + softBitLen(product_sig), addend_exp + softBitLen(addend_sig));
+    const base = top - window;
+    const product = softAlign(product_sig, product_exp - base);
+    const addend = softAlign(addend_sig, addend_exp - base);
+    if (product_neg == addend_neg) return softRound(F, product_neg, product + addend, base);
+    if (product == addend) return 0.0;
+    if (product > addend) return softRound(F, product_neg, product - addend, base);
+    return softRound(F, addend_neg, addend - product, base);
+}
+
+/// Integer significand of a finite F (value = sig * 2^exp).
+fn softFloatSig(comptime F: type, value: F) u64 {
+    const mantissa_bits = std.math.floatMantissaBits(F);
+    const bits: u64 = laneFromFloat(F, value);
+    const frac = bits & ((@as(u64, 1) << mantissa_bits) - 1);
+    return if (softBiasedExp(F, bits) == 0) frac else frac | (@as(u64, 1) << mantissa_bits);
+}
+
+fn softFloatExp(comptime F: type, value: F) i32 {
+    const biased = softBiasedExp(F, laneFromFloat(F, value));
+    const bias = (1 << (std.math.floatExponentBits(F) - 1)) - 1;
+    return @as(i32, @max(biased, 1)) - bias - std.math.floatMantissaBits(F);
+}
+
+fn softBiasedExp(comptime F: type, bits: u64) i32 {
+    const mask = (@as(u64, 1) << std.math.floatExponentBits(F)) - 1;
+    return @intCast((bits >> std.math.floatMantissaBits(F)) & mask);
+}
+
+fn softBitLen(value: u256) i32 {
+    return 256 - @as(i32, @clz(value));
+}
+
+/// value * 2^shift; a negative shift folds the bits it drops into bit 0
+/// (sticky), which keeps the final rounding exact as long as bit 0 is at
+/// least two bits below the rounding position.
+fn softAlign(value: u256, shift: i32) u256 {
+    if (shift >= 0) return value << @intCast(shift);
+    if (shift <= -256) return @intFromBool(value != 0);
+    const right: u8 = @intCast(-shift);
+    const lost = value & ((@as(u256, 1) << right) - 1);
+    return (value >> right) | @intFromBool(lost != 0);
+}
+
+/// (-1)^neg * mag * 2^exp (mag != 0) rounded to nearest even as an F.
+fn softRound(comptime F: type, neg: bool, mag: u256, exp: i32) F {
+    const mantissa_bits = std.math.floatMantissaBits(F);
+    const exponent_bits = std.math.floatExponentBits(F);
+    const bias = (1 << (exponent_bits - 1)) - 1;
+    const Bits = @Int(.unsigned, @bitSizeOf(F));
+    const sign: Bits = if (neg) @as(Bits, 1) << (@bitSizeOf(F) - 1) else 0;
+    const len = softBitLen(mag);
+    var lead = exp + len - 1;
+    const normal = lead >= 1 - bias;
+    // Bits of `mag` below the result's last significand bit.
+    const shift: i32 = if (normal) len - (mantissa_bits + 1) else (1 - bias - mantissa_bits) - exp;
+    var q: u256 = undefined;
+    if (shift <= 0) {
+        q = mag << @intCast(-shift);
+    } else if (shift > len) {
+        q = 0; // below half the smallest subnormal
+    } else {
+        const s: u8 = @intCast(shift);
+        q = mag >> s;
+        const rem = mag & ((@as(u256, 1) << s) - 1);
+        const half = @as(u256, 1) << (s - 1);
+        if (rem > half or (rem == half and q & 1 == 1)) q += 1;
+    }
+    var bits: Bits = undefined;
+    if (normal) {
+        if (q == @as(u256, 1) << (mantissa_bits + 1)) {
+            q >>= 1;
+            lead += 1;
+        }
+        const biased = lead + bias;
+        if (biased >= (1 << exponent_bits) - 1) return @bitCast(sign | (@as(Bits, (1 << exponent_bits) - 1) << mantissa_bits));
+        bits = (@as(Bits, @intCast(biased)) << mantissa_bits) | @as(Bits, @intCast(q & ((@as(u256, 1) << mantissa_bits) - 1)));
+    } else {
+        // Up to 2^mantissa_bits, which is the smallest normal's encoding.
+        bits = @intCast(q);
+    }
+    return @bitCast(sign | bits);
 }
 
 /// FPProcessNaNs with FPCR.DN clear: the first signalling NaN operand, else
@@ -12346,7 +12467,7 @@ fn floatThreeSame(comptime F: type, op: Cpu.FloatThreeSameOp, lhs_bits: u64, rhs
         else if (infTimesZero(F, lhs, rhs))
             laneFromFloat(F, 2.0)
         else
-            laneFromFloat(F, @mulAdd(F, -lhs, rhs, 2.0)),
+            laneFromFloat(F, mulAddExact(F, -lhs, rhs, 2.0)),
         .rsqrts => if (processNaNs(F, &.{ lhs_bits ^ signBit(@bitSizeOf(F)), rhs_bits })) |nan|
             nan
         else if (infTimesZero(F, lhs, rhs))
@@ -12364,8 +12485,8 @@ fn floatThreeSame(comptime F: type, op: Cpu.FloatThreeSameOp, lhs_bits: u64, rhs
 /// (3 - lhs*rhs) / 2 rounded once. Halving the larger-magnitude operand is
 /// exact (when it is tiny the product cannot affect the rounded result).
 fn reciprocalSqrtStep(comptime F: type, lhs: F, rhs: F) F {
-    if (@abs(lhs) >= @abs(rhs)) return @mulAdd(F, -lhs * 0.5, rhs, 1.5);
-    return @mulAdd(F, -lhs, rhs * 0.5, 1.5);
+    if (@abs(lhs) >= @abs(rhs)) return mulAddExact(F, -lhs * 0.5, rhs, 1.5);
+    return mulAddExact(F, -lhs, rhs * 0.5, 1.5);
 }
 
 fn floatPairwise(comptime F: type, op: Cpu.FloatPairwiseOp, a: u64, b: u64) u64 {
