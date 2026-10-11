@@ -25,12 +25,18 @@ export fn tinyarm_main(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null
 }
 
 /// int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path,
-///                           const char *const *envp);
+///                           const char *warmup, const char *const *envp);
 ///
 /// Boots the pack at `config_path` until init waits for its command, saves the
-/// machine to `snapshot_path` and returns 0. Resume it with tinyarm_main and
-/// `-snapshot <path>` (plus the usual -config and command arguments).
-export fn tinyarm_snapshot_save(config_path: [*:0]const u8, snapshot_path: [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) c_int {
+/// machine to `snapshot_path` and returns 0. A non-NULL `warmup` shell command
+/// runs in the guest first, so the files it touches are cached in the
+/// snapshot. Resume it with tinyarm_main and `-snapshot <path>` (plus the
+/// usual -config and command arguments).
+export fn tinyarm_snapshot_save(config_path: [*:0]const u8, snapshot_path: [*:0]const u8, warmup: ?[*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) c_int {
+    if (warmup) |command| {
+        const argv = [_][*:0]const u8{ "tinyarm", "-config", config_path, "-no-stdin", "-snapshot-save", snapshot_path, "-snapshot-warmup", command };
+        return tinyarm_main(argv.len, &argv, envp);
+    }
     const argv = [_][*:0]const u8{ "tinyarm", "-config", config_path, "-no-stdin", "-snapshot-save", snapshot_path };
     return tinyarm_main(argv.len, &argv, envp);
 }

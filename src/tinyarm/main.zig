@@ -38,6 +38,8 @@ const CliOptions = struct {
     snapshot_save: ?[]const u8 = null,
     /// Resume the machine saved here instead of booting.
     snapshot: ?[]const u8 = null,
+    /// With snapshot_save: a shell command init runs before the save.
+    snapshot_warmup: ?[]const u8 = null,
 };
 
 const DriveRuntime = struct {
@@ -387,6 +389,31 @@ pub fn run(init: std.process.Init) !u8 {
         if (!runtime.initHandshakeStarted()) {
             try preboot_result;
             return error.SnapshotHandshakeNotReached;
+        }
+        if (options.snapshot_warmup) |command| {
+            // Warm the guest first: init runs this command like any other,
+            // then asks for the next one, and the machine is saved there with
+            // the command's files in the guest page cache.
+            const warmup_info = try runtime_info.buildInfo(allocator, .{
+                .entrypoint = "/bin/sh",
+                .args = &.{ "-c", command },
+                .mounts = options.mounts,
+                .timestamp = std.Io.Timestamp.now(io, .real).toSeconds(),
+                .again = true,
+            });
+            defer allocator.free(warmup_info);
+            runtime.setInfoText(warmup_info);
+            runtime.rearm_handshake = true;
+            cpu.power_down = false;
+            const warmup_result = cpu.runForWithHooks(&mem, max_steps, .{
+                .context = &runtime,
+                .after_step = virtio_runtime.Runtime.prebootStepHook,
+                .interval = runtime_hook_interval,
+            });
+            if (runtime.rearm_handshake or !runtime.initHandshakeStarted() or runtime.initHandshakeDone()) {
+                try warmup_result;
+                return error.SnapshotWarmupHandshakeNotReached;
+            }
         }
         try snapshot.save(allocator, io, path, machine, loaded.identity);
         return 0;
@@ -974,6 +1001,12 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.snapshot_save = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--snapshot-warmup") or std.mem.eql(u8, arg, "-snapshot-warmup")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.snapshot_warmup = args[i];
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--snapshot") or std.mem.eql(u8, arg, "-snapshot")) {
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
@@ -1013,6 +1046,8 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -external-bundle <address> external bundle mount passed to the guest
         \\  -mount <path>              bind host path from wasi0 into the guest container
         \\  -snapshot-save <file>      boot to init, save the machine to <file> and exit
+        \\  -snapshot-warmup <command> with -snapshot-save: run <command> in the guest first,
+        \\                             so its files are cached in the snapshot
         \\  -snapshot <file>           resume the machine saved in <file> instead of booting
         \\
     ;

@@ -122,12 +122,15 @@ run_tinyarm() {
 }
 
 # SNAPSHOT=<file>: resume from a machine snapshot instead of booting. The
-# snapshot is taken first (boot to init's handshake) when the file is missing.
+# snapshot is taken first (boot to init's handshake) when the file is missing,
+# after running SNAPSHOT_WARMUP in the guest when that is set.
 SNAPSHOT_FILE=${SNAPSHOT:-/tmp/tinyarm-no-snapshot}
 if [ -n "${SNAPSHOT:-}" ]; then
   case "$SNAPSHOT" in /*) ;; *) echo "error: SNAPSHOT must be an absolute path" >&2; exit 1 ;; esac
   if [ ! -s "$SNAPSHOT" ]; then
-    run_tinyarm "${TINYARM_ARGS[@]}" -snapshot-save "$SNAPSHOT" </dev/null
+    warmup=()
+    [ -z "${SNAPSHOT_WARMUP:-}" ] || warmup=(-snapshot-warmup "$SNAPSHOT_WARMUP")
+    run_tinyarm "${TINYARM_ARGS[@]}" -snapshot-save "$SNAPSHOT" ${warmup[@]+"${warmup[@]}"} </dev/null
   fi
   TINYARM_ARGS+=(-snapshot "$SNAPSHOT")
 fi

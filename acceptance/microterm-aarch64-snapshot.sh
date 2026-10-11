@@ -18,4 +18,11 @@ bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" >/dev/null
 output=$(bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" 'echo resumed > /tmp/probe; cat /tmp/probe')
 grep -qx resumed <<<"$output" || { echo "error: resumed guest did not run the command" >&2; exit 1; }
 [ "$(checksum)" = "$before" ] || { echo "error: resuming modified the snapshot" >&2; exit 1; }
-echo "snapshot gate: ok ($(du -h "$SNAPSHOT" | cut -f1 | tr -d " ") on disk)"
+cold_size=$(du -h "$SNAPSHOT" | cut -f1 | tr -d " ")
+
+# A warm snapshot: init runs a command first, then waits for the next one.
+export SNAPSHOT="$work/warm.snap" SNAPSHOT_WARMUP='echo warming > /dev/null; ls /usr/bin > /dev/null'
+bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" >/dev/null
+output=$(bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" 'echo resumed-warm')
+grep -qx resumed-warm <<<"$output" || { echo "error: warm snapshot did not run the command" >&2; exit 1; }
+echo "snapshot gate: ok ($cold_size on disk, warm $(du -h "$SNAPSHOT" | cut -f1 | tr -d " "))"

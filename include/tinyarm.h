@@ -30,7 +30,8 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  * guest RAM) stopped where init asks the host for its command, so resuming
  * it runs only the command.
  *
- *   tinyarm_snapshot_save("/path/to/pack/config", "/path/to/vm.snap", NULL);
+ *   tinyarm_snapshot_save("/path/to/pack/config", "/path/to/vm.snap",
+ *                         "node -e 0; bun -e 0", NULL);
  *
  *   const char *argv[] = { "tinyarm", "-config", "/path/to/pack/config",
  *                          "-snapshot", "/path/to/vm.snap", "-no-stdin",
@@ -38,8 +39,12 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  *                          NULL };
  *   int status = tinyarm_main(11, argv, NULL);
  *
- * Equivalent to `tinyarm -config <config> -snapshot-save <file>`. Returns 0
- * once the snapshot is written, like tinyarm_main otherwise.
+ * Equivalent to `tinyarm -config <config> -snapshot-save <file>
+ * [-snapshot-warmup <command>]`. The optional warm-up command runs in the
+ * guest before the save (init then asks for the next command), so the files
+ * it touches are already in the guest page cache when a snapshot resumes; it
+ * needs a pack whose init supports warm-up rounds. Pass NULL to skip it.
+ * Returns 0 once the snapshot is written, like tinyarm_main otherwise.
  *
  * Guest RAM is stored sparsely (only pages the guest used) and mapped
  * copy-on-write on resume, so one snapshot can be resumed any number of
@@ -50,7 +55,8 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  * snapshot from the same directory layout, with or without ./workspace
  * alike. Networking is not supported with snapshots.
  */
-int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *const *envp);
+int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *warmup,
+                          const char *const *envp);
 
 #ifdef __cplusplus
 }

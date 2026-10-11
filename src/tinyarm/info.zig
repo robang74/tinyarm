@@ -9,6 +9,9 @@ pub const RuntimeOptions = struct {
     mac: ?[]const u8 = null,
     external_bundle: ?[]const u8 = null,
     timestamp: i64,
+    /// Ask init to return to the console handshake after the command instead
+    /// of powering off (a warm-up round before a snapshot).
+    again: bool = false,
 };
 
 pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
@@ -56,6 +59,8 @@ pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
     if (options.external_bundle) |bundle| {
         try writeEscapedLine(allocator, &out, "b: ", bundle, .none);
     }
+
+    if (options.again) try out.appendSlice(allocator, "r: 1\n");
 
     var time_buf: [32]u8 = undefined;
     const timestamp = try std.fmt.bufPrint(&time_buf, "{d}", .{options.timestamp});

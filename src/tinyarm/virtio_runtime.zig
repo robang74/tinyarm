@@ -112,6 +112,9 @@ pub const Runtime = struct {
     acceptance_seen_boot: bool = false,
     acceptance_seen_arch: bool = false,
     acceptance_seen_alpine: bool = false,
+    /// Once the host answers the current handshake, expect another one: the
+    /// guest runs a warm-up command and asks again.
+    rearm_handshake: bool = false,
     profile: ?*profile.Counters = null,
 
     pub fn init(
@@ -257,7 +260,7 @@ pub const Runtime = struct {
         try self.drainNotifications(mem);
         try self.pollReadyQueues(mem);
         try self.pollNetwork(mem);
-        if (self.initHandshakeStarted() and !self.initHandshakeDone()) {
+        if (self.initHandshakeStarted() and !self.initHandshakeDone() and !self.rearm_handshake) {
             cpu.power_down = true;
             return;
         }
@@ -660,7 +663,16 @@ pub const Runtime = struct {
     fn consumeConsoleInput(self: *Runtime, count: usize) void {
         if (!self.console.init_done) {
             self.console.init_done_pos += @intCast(count);
-            if (self.console.init_done_pos >= "=\n".len) self.console.init_done = true;
+            if (self.console.init_done_pos >= "=\n".len) {
+                self.console.init_done = true;
+                if (self.rearm_handshake) {
+                    self.rearm_handshake = false;
+                    self.console.init_start = false;
+                    self.console.init_done = false;
+                    self.console.init_done_pos = 0;
+                    self.console.init_str_pos = 0;
+                }
+            }
             return;
         }
 
