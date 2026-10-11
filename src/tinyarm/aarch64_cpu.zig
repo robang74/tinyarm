@@ -7105,7 +7105,94 @@ pub const Cpu = struct {
         }
     }
 
+    // Fast SIMD executors: whole-register or @Vector forms of the hottest
+    // AdvSIMD ops (sha256/md5-style code). The per-lane *Reference versions
+    // define the semantics; a fuzz test checks the two agree.
+
     fn execVectorExtract(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const imm: u7 = @intCast((insn >> 11) & 0xf);
+        if (q) {
+            const lo = self.vregs[rn];
+            const hi = self.vregs[rm];
+            const shift: u7 = imm * 8;
+            self.vregs[rd] = if (imm == 0) lo else (lo >> shift) | (hi << @intCast(128 - @as(u8, shift)));
+        } else {
+            if (imm >= 8) return error.UnsupportedInstruction;
+            const lo: u64 = @truncate(self.vregs[rn]);
+            const hi: u64 = @truncate(self.vregs[rm]);
+            const shift: u6 = @intCast(imm * 8);
+            self.vregs[rd] = if (imm == 0) lo else (lo >> shift) | (hi << @intCast(64 - @as(u7, shift)));
+        }
+    }
+
+    fn execVectorShiftLeftInsertImmediate(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const immh: u4 = @intCast((insn >> 19) & 0xf);
+        if (immh == 0) return error.UnsupportedInstruction;
+        const immb: u3 = @intCast((insn >> 16) & 0x7);
+        const elem_shift: u3 = @intCast(31 - @clz(@as(u32, immh)));
+        const elem_bits: u7 = @as(u7, 8) << elem_shift;
+        if (elem_bits == 64 and !q) return error.UnsupportedInstruction;
+        const imm: u7 = (@as(u7, immh) << 3) | immb;
+        const shift: u6 = @intCast(imm - elem_bits);
+        const dst = self.vregs[rd];
+        const src = self.vregs[rn];
+        const result: u128 = switch (elem_bits) {
+            8 => sliLanes(u8, dst, src, shift),
+            16 => sliLanes(u16, dst, src, shift),
+            32 => sliLanes(u32, dst, src, shift),
+            else => sliLanes(u64, dst, src, shift),
+        };
+        self.vregs[rd] = result & vectorActiveMask(q);
+    }
+
+    fn execVectorShiftRightImmediate(self: *Cpu, insn: u32, signed: bool, rounding: bool, accumulate: bool) !void {
+        if (rounding) return self.execVectorShiftRightImmediateReference(insn, signed, rounding, accumulate);
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const immh: u4 = @intCast((insn >> 19) & 0xf);
+        if (immh == 0) return error.UnsupportedInstruction;
+        const immb: u3 = @intCast((insn >> 16) & 0x7);
+        const elem_shift: u3 = @intCast(31 - @clz(@as(u32, immh)));
+        const elem_bits: u7 = @as(u7, 8) << elem_shift;
+        if (elem_bits == 64 and !q) return error.UnsupportedInstruction;
+        const imm: u7 = (@as(u7, immh) << 3) | immb;
+        const shift: u8 = @as(u8, elem_bits) * 2 - imm;
+        const src = self.vregs[rn];
+        const acc = self.vregs[rd];
+        const result: u128 = switch (elem_bits) {
+            8 => shrLanes(u8, src, acc, shift, signed, accumulate),
+            16 => shrLanes(u16, src, acc, shift, signed, accumulate),
+            32 => shrLanes(u32, src, acc, shift, signed, accumulate),
+            else => shrLanes(u64, src, acc, shift, signed, accumulate),
+        };
+        self.vregs[rd] = result & vectorActiveMask(q);
+    }
+
+    fn execVectorRev32(self: *Cpu, insn: u32) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size > 2) return;
+        const words: @Vector(4, u32) = @bitCast(self.vregs[rn]);
+        // 32-bit elements: reversing one element per word is a plain copy.
+        const swapped: @Vector(4, u32) = switch (size) {
+            0 => @byteSwap(words),
+            1 => std.math.rotl(@Vector(4, u32), words, 16),
+            else => words,
+        };
+        self.vregs[rd] = @as(u128, @bitCast(swapped)) & vectorActiveMask(q);
+    }
+
+    fn execVectorExtractReference(self: *Cpu, insn: u32) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rm: u5 = @intCast((insn >> 16) & 0x1f);
@@ -7310,7 +7397,7 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
-    fn execVectorRev32(self: *Cpu, insn: u32) void {
+    fn execVectorRev32Reference(self: *Cpu, insn: u32) void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const q = ((insn >> 30) & 1) != 0;
@@ -7629,7 +7716,7 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
-    fn execVectorShiftLeftInsertImmediate(self: *Cpu, insn: u32) !void {
+    fn execVectorShiftLeftInsertImmediateReference(self: *Cpu, insn: u32) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const q = ((insn >> 30) & 1) != 0;
@@ -7654,7 +7741,7 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
-    fn execVectorShiftRightImmediate(self: *Cpu, insn: u32, signed: bool, rounding: bool, accumulate: bool) !void {
+    fn execVectorShiftRightImmediateReference(self: *Cpu, insn: u32, signed: bool, rounding: bool, accumulate: bool) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const q = ((insn >> 30) & 1) != 0;
@@ -10046,6 +10133,40 @@ inline fn signExtend(value: u64, bits: u7) u64 {
     const sign = @as(u64, 1) << @intCast(bits - 1);
     const masked = value & mask;
     return if ((masked & sign) != 0) masked | ~mask else masked;
+}
+
+/// SLI on every lane of a 128-bit value: keep dst's low `shift` bits, insert
+/// src << shift above them.
+inline fn sliLanes(comptime T: type, dst: u128, src: u128, shift: u6) u128 {
+    const lanes = 128 / @bitSizeOf(T);
+    const V = @Vector(lanes, T);
+    const S = std.math.Log2Int(T);
+    const amount: S = @intCast(shift);
+    const low_mask: T = if (amount == 0) 0 else (@as(T, std.math.maxInt(T)) >> @intCast(@bitSizeOf(T) - @as(u8, amount)));
+    const d: V = @bitCast(dst);
+    const s: V = @bitCast(src);
+    const out = (d & @as(V, @splat(low_mask))) | (s << @as(@Vector(lanes, S), @splat(amount)));
+    return @bitCast(out);
+}
+
+/// USHR/SSHR (and USRA/SSRA with `accumulate`) on every lane; `shift` is
+/// 1..bit width (a full-width shift yields 0, or the sign for signed).
+inline fn shrLanes(comptime T: type, src: u128, acc: u128, shift: u8, signed: bool, accumulate: bool) u128 {
+    const bits = @bitSizeOf(T);
+    const lanes = 128 / bits;
+    const V = @Vector(lanes, T);
+    const S = std.math.Log2Int(T);
+    const I = @Int(.signed, bits);
+    const VI = @Vector(lanes, I);
+    const s: V = @bitCast(src);
+    const shifted: V = if (signed) blk: {
+        const amount: S = @intCast(@min(shift, bits - 1));
+        const si: VI = @bitCast(s);
+        break :blk @bitCast(si >> @as(@Vector(lanes, S), @splat(amount)));
+    } else if (shift >= bits) @splat(0) else s >> @as(@Vector(lanes, S), @splat(@as(S, @intCast(shift))));
+    if (!accumulate) return @bitCast(shifted);
+    const a: V = @bitCast(acc);
+    return @bitCast(a +% shifted);
 }
 
 fn vectorByte(value: u128, index: usize) u8 {
@@ -13972,6 +14093,54 @@ test "aarch64 AOT region is not entered when the code around the block differs" 
     try std.testing.expectEqual(@as(u64, 1), cpu.regs[0]);
     try std.testing.expectEqual(@as(u64, 5), cpu.regs[1]);
     try expectAotUsed(&cpu);
+}
+
+test "aarch64 fast SIMD executors match the per-lane reference" {
+    var fast = Cpu.init(boot.ram_base_addr, 0);
+    defer fast.deinit();
+    var reference = Cpu.init(boot.ram_base_addr, 0);
+    defer reference.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5eed_51d);
+    const r = prng.random();
+    for (0..30_000) |iteration| {
+        for (&fast.vregs, &reference.vregs) |*f, *ref| {
+            const value = r.int(u128);
+            f.* = value;
+            ref.* = value;
+        }
+        const rd: u32 = r.int(u5);
+        const rn: u32 = r.int(u5);
+        const rm: u32 = r.int(u5);
+        const q: u32 = r.int(u1);
+        const immh: u32 = r.int(u4);
+        const immb: u32 = r.int(u3);
+        const op = r.uintLessThan(u8, 10);
+        const insn: u32 = switch (op) {
+            0 => 0x2e00_0000 | q << 30 | rm << 16 | @as(u32, r.int(u4)) << 11 | rn << 5 | rd, // EXT
+            1 => 0x2f00_5400 | q << 30 | immh << 19 | immb << 16 | rn << 5 | rd, // SLI
+            9 => 0x2e20_0800 | q << 30 | @as(u32, r.int(u2)) << 22 | rn << 5 | rd, // REV32
+            else => 0x0f00_0400 | q << 30 | immh << 19 | immb << 16 | rn << 5 | rd, // shift right family
+        };
+        const signed = op & 1 == 0;
+        const rounding = op >= 6;
+        const accumulate = op == 4 or op == 5 or op == 8;
+        const fast_result = switch (op) {
+            0 => fast.execVectorExtract(insn),
+            1 => fast.execVectorShiftLeftInsertImmediate(insn),
+            9 => fast.execVectorRev32(insn),
+            else => fast.execVectorShiftRightImmediate(insn, signed, rounding, accumulate),
+        };
+        const reference_result = switch (op) {
+            0 => reference.execVectorExtractReference(insn),
+            1 => reference.execVectorShiftLeftInsertImmediateReference(insn),
+            9 => reference.execVectorRev32Reference(insn),
+            else => reference.execVectorShiftRightImmediateReference(insn, signed, rounding, accumulate),
+        };
+        if (std.meta.isError(fast_result) != std.meta.isError(reference_result) or !std.mem.eql(u128, &fast.vregs, &reference.vregs)) {
+            std.debug.print("SIMD mismatch at iteration {d}: op {d} insn 0x{x:0>8}\n", .{ iteration, op, insn });
+            return error.SimdMismatch;
+        }
+    }
 }
 
 test "aarch64 stage1 ttbr0 block translation for fetch load and store" {
