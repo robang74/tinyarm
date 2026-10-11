@@ -476,17 +476,32 @@ const threaded_general_handler_table = blk: {
     @setEvalBranchQuota(100_000);
     const kinds = std.enums.values(DecodedKind);
     var table: [kinds.len]ThreadedHandler = undefined;
-    for (kinds) |kind| table[@backingInt(kind)] = threadedGeneralHandlerFor(kind);
+    for (kinds) |kind| table[@backingInt(kind)] = threadedGeneralHandler(kind, .fast);
     break :blk table;
 };
 
-fn threadedGeneralHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
+/// The .full variants of the general handlers (see threadedUserHandler).
+var threaded_general_full_handler_table = blk: {
+    @setEvalBranchQuota(100_000);
+    const kinds = std.enums.values(DecodedKind);
+    var table: [kinds.len]ThreadedHandler = undefined;
+    for (kinds) |kind| table[@backingInt(kind)] = threadedGeneralHandler(kind, .full);
+    break :blk table;
+};
+
+fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) ThreadedHandler {
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
             const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             cpu.pc = pc_before +% 4;
-            cpu.executeDecoded(mem, kind, decoded, pc_before) catch |err| {
+            cpu.executeDecoded(path, mem, kind, decoded, pc_before) catch |err| {
+                if (comptime path == .fast) {
+                    if (err == error.ThreadedSlowPath) {
+                        const full = @as(*const volatile ThreadedHandler, &threaded_general_full_handler_table[@backingInt(kind)]).*;
+                        return @call(.always_tail, full, .{ cpu, mem, block, index, left });
+                    }
+                }
                 return threadedFault(cpu, block, err, index, left);
             };
             if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, false);
@@ -679,7 +694,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             }
                         } else {
                             cpu.pc = pc_before +% 4;
-                            cpu.executeDecoded(mem, kind, decoded, pc_before) catch |err| {
+                            cpu.executeDecoded(.full, mem, kind, decoded, pc_before) catch |err| {
                                 return aotFault(cpu, err, pc_before, decoded.insn, i, left);
                             };
                             if (!terminates and
@@ -1448,7 +1463,7 @@ pub const Cpu = struct {
             pc +%= 4;
             self.pc = pc;
             self.recordDecodedProfile(pc_before, decoded);
-            self.executeDecoded(mem, decoded.kind(), decoded, pc_before) catch |err| {
+            self.executeDecoded(.full, mem, decoded.kind(), decoded, pc_before) catch |err| {
                 return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
             };
             steps += 1;
@@ -4274,7 +4289,7 @@ pub const Cpu = struct {
 
     /// Executes one decoded instruction of any kind. `kind` is
     /// `decoded.kind()`; threaded handlers pass it as a compile-time constant.
-    inline fn executeDecoded(self: *Cpu, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !void {
+    inline fn executeDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !void {
         @setEvalBranchQuota(30000);
         const insn = decoded.insn;
         if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
@@ -4314,33 +4329,33 @@ pub const Cpu = struct {
             .add_lsl_reg32 => self.execAddLslReg32Decoded(decoded),
             .data_processing_register => try self.execDataProcessingRegisterDecoded(decoded),
             .load_store_unsigned => try self.execLoadStoreUnsigned(mem, insn),
-            .str_u8_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u8, decoded),
-            .str_u16_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u16, decoded),
-            .str_u32_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u32, decoded),
-            .str_u64_unsigned => try self.execStoreUnsignedDecoded(.full, mem, u64, decoded),
-            .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u8, decoded),
-            .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u16, decoded),
-            .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u32, decoded),
-            .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(.full, mem, u64, decoded),
+            .str_u8_unsigned => try self.execStoreUnsignedDecoded(path, mem, u8, decoded),
+            .str_u16_unsigned => try self.execStoreUnsignedDecoded(path, mem, u16, decoded),
+            .str_u32_unsigned => try self.execStoreUnsignedDecoded(path, mem, u32, decoded),
+            .str_u64_unsigned => try self.execStoreUnsignedDecoded(path, mem, u64, decoded),
+            .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(path, mem, u8, decoded),
+            .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(path, mem, u16, decoded),
+            .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(path, mem, u32, decoded),
+            .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(path, mem, u64, decoded),
             .load_store_indexed => try self.execLoadStoreIndexedDecoded(mem, decoded),
-            .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(.full, mem, decoded),
-            .str_u64_indexed => try self.execStoreIndexedU64Decoded(.full, mem, decoded),
-            .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(.full, mem, decoded),
-            .ldrsw_indexed => try self.execLoadIndexedS32Decoded(.full, mem, decoded),
+            .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(path, mem, decoded),
+            .str_u64_indexed => try self.execStoreIndexedU64Decoded(path, mem, decoded),
+            .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(path, mem, decoded),
+            .ldrsw_indexed => try self.execLoadIndexedS32Decoded(path, mem, decoded),
             .load_store_register_offset => try self.execLoadStoreRegisterOffset(mem, insn),
-            .str_u8_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u8, decoded),
-            .str_u16_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u16, decoded),
-            .str_u32_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u32, decoded),
-            .str_u64_register_offset => try self.execStoreRegisterOffsetDecoded(.full, mem, u64, decoded),
-            .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u8, decoded),
-            .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u16, decoded),
-            .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u32, decoded),
-            .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(.full, mem, u64, decoded),
+            .str_u8_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u8, decoded),
+            .str_u16_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u16, decoded),
+            .str_u32_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u32, decoded),
+            .str_u64_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u64, decoded),
+            .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u8, decoded),
+            .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u16, decoded),
+            .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u32, decoded),
+            .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u64, decoded),
             .load_store_pair => try self.execLoadStorePair(mem, insn),
-            .stp_u32 => try self.execStorePairDecoded(.full, mem, u32, decoded),
-            .stp_u64 => try self.execStorePairDecoded(.full, mem, u64, decoded),
-            .ldp_u32 => try self.execLoadPairDecoded(.full, mem, u32, decoded),
-            .ldp_u64 => try self.execLoadPairDecoded(.full, mem, u64, decoded),
+            .stp_u32 => try self.execStorePairDecoded(path, mem, u32, decoded),
+            .stp_u64 => try self.execStorePairDecoded(path, mem, u64, decoded),
+            .ldp_u32 => try self.execLoadPairDecoded(path, mem, u32, decoded),
+            .ldp_u64 => try self.execLoadPairDecoded(path, mem, u64, decoded),
             .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
             .load_store_exclusive => try self.execLoadStoreExclusive(mem, insn),
             .atomic_memory => try self.execAtomicMemory(mem, insn),
