@@ -32,6 +32,42 @@ const (
 
 var dataDiskMounted bool
 
+// mke2fsArgs formats the data disk lean, so a new home.img (a sparse file
+// on the host) allocates little more than what the user stores:
+//   - -i 131072: one inode per 128 KiB, 32 MB of inode tables on a 16 GiB
+//     disk instead of the default 256 MB (131072 inodes; resize2fs keeps
+//     the ratio when the disk grows);
+//   - -J size=32: a 32 MB journal instead of 128 MB (the journal is
+//     written in a circle, so all of it ends up allocated);
+//   - lazy_itable_init/lazy_journal_init: mke2fs writes no zeros to the
+//     inode tables or the journal;
+//   - nodiscard: the disk is new (no ext4 superblock), there is nothing to
+//     give back, so skip discarding the whole device.
+//
+// Only new disks are formatted; existing ones keep their layout.
+func mke2fsArgs(device string) []string {
+	return []string{
+		"-F", "-q", "-t", "ext4", "-L", "home",
+		"-i", "131072",
+		"-J", "size=32",
+		"-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
+		device,
+	}
+}
+
+// dataDiskMountData is the ext4 mount data for the data disk:
+//   - nodelalloc: data reaches the disk with each journal commit (5 s), so a
+//     host that stops the VM abruptly loses at most a few seconds of writes;
+//   - noinit_itable: the kernel's ext4lazyinit thread does not zero the
+//     never-used inode tables in the background (256 MB of written zeros on
+//     a default 16 GiB disk; zeros allocate on the host). ext4 never reads
+//     inode table blocks past a group's used inodes, so they need no zeroing.
+//
+// No "discard": online discard issues a discard for each freed extent at
+// every journal commit, which on the emulated CPU taxes rm -rf of big trees;
+// space is given back with a periodic trim instead.
+const dataDiskMountData = "nodelalloc,noinit_itable"
+
 // setupDataDisk mounts the data disk at /home inside the container rootfs,
 // formatting it ext4 and seeding it from the image's /home when it is new.
 // imageRootfs is the read-only image root (the overlay's lower layer).
@@ -56,17 +92,14 @@ func setupDataDisk(imageRootfs string) error {
 		if err := injectUnsafeRandomEntropy(); err != nil {
 			log.Printf("data disk: %v", err)
 		}
-		if out, err := exec.Command(mke2fsPath, "-F", "-q", "-t", "ext4", "-L", "home",
-			"-E", "lazy_itable_init=1,lazy_journal_init=1", dataDiskDevice).CombinedOutput(); err != nil {
+		if out, err := exec.Command(mke2fsPath, mke2fsArgs(dataDiskDevice)...).CombinedOutput(); err != nil {
 			return fmt.Errorf("mke2fs %s: %v: %s", dataDiskDevice, err, out)
 		}
 	}
 	if err := os.MkdirAll(dataDiskMount, 0755); err != nil {
 		return err
 	}
-	// nodelalloc: data reaches the disk with each journal commit (5 s), so a
-	// host that stops the VM abruptly loses at most a few seconds of writes.
-	if err := syscall.Mount(dataDiskDevice, dataDiskMount, "ext4", syscall.MS_NOATIME, "nodelalloc"); err != nil {
+	if err := syscall.Mount(dataDiskDevice, dataDiskMount, "ext4", syscall.MS_NOATIME, dataDiskMountData); err != nil {
 		return fmt.Errorf("mount %s on %s: %w", dataDiskDevice, dataDiskMount, err)
 	}
 	dataDiskMounted = true
