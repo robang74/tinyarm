@@ -69,6 +69,8 @@ BWRAP_ARGS=(
 )
 
 TINYARM_ARGS=(-no-stdin)
+# TINYARM_DIRECT=1: run the command in a chroot instead of a runc container.
+[ "${TINYARM_DIRECT:-0}" != 1 ] || TINYARM_ARGS+=(-direct)
 if [ -n "${WORKSPACE_DIR:-}" ]; then
   BWRAP_ARGS+=(--dir /tinyarm/workspace --bind "$WORKSPACE_DIR" /tinyarm/workspace)
   TINYARM_ARGS+=(-mount workspace)

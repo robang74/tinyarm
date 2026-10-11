@@ -25,4 +25,7 @@ export SNAPSHOT="$work/warm.snap" SNAPSHOT_WARMUP='echo warming > /dev/null; ls 
 bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" >/dev/null
 output=$(bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" 'echo resumed-warm')
 grep -qx resumed-warm <<<"$output" || { echo "error: warm snapshot did not run the command" >&2; exit 1; }
+# Direct mode (no runc) from the warm snapshot.
+output=$(TINYARM_DIRECT=1 bash "$SCRIPT_DIR/microterm-aarch64-tinyarm.sh" 'echo resumed-direct; cat /etc/alpine-release')
+grep -qx resumed-direct <<<"$output" || { echo "error: direct run did not run the command" >&2; exit 1; }
 echo "snapshot gate: ok ($cold_size on disk, warm $(du -h "$SNAPSHOT" | cut -f1 | tr -d " "))"

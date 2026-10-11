@@ -12,6 +12,8 @@ pub const RuntimeOptions = struct {
     /// Ask init to return to the console handshake after the command instead
     /// of powering off (a warm-up round before a snapshot).
     again: bool = false,
+    /// Ask init to run the command in a chroot instead of a runc container.
+    direct: bool = false,
 };
 
 pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
@@ -61,6 +63,7 @@ pub fn buildInfo(allocator: std.mem.Allocator, options: RuntimeOptions) ![]u8 {
     }
 
     if (options.again) try out.appendSlice(allocator, "r: 1\n");
+    if (options.direct) try out.appendSlice(allocator, "d: 1\n");
 
     var time_buf: [32]u8 = undefined;
     const timestamp = try std.fmt.bufPrint(&time_buf, "{d}", .{options.timestamp});

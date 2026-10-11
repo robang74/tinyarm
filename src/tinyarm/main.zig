@@ -40,6 +40,8 @@ const CliOptions = struct {
     snapshot: ?[]const u8 = null,
     /// With snapshot_save: a shell command init runs before the save.
     snapshot_warmup: ?[]const u8 = null,
+    /// Run the command without a container runtime (see info.zig).
+    direct: bool = false,
 };
 
 const DriveRuntime = struct {
@@ -287,6 +289,7 @@ pub fn run(init: std.process.Init) !u8 {
         .mac = effective_mac,
         .external_bundle = options.external_bundle,
         .timestamp = std.Io.Timestamp.now(io, .real).toSeconds(),
+        .direct = options.direct,
     });
     defer allocator.free(info_text);
 
@@ -400,6 +403,7 @@ pub fn run(init: std.process.Init) !u8 {
                 .mounts = options.mounts,
                 .timestamp = std.Io.Timestamp.now(io, .real).toSeconds(),
                 .again = true,
+                .direct = options.direct,
             });
             defer allocator.free(warmup_info);
             runtime.setInfoText(warmup_info);
@@ -1001,6 +1005,10 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.snapshot_save = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--direct") or std.mem.eql(u8, arg, "-direct")) {
+            options.direct = true;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--snapshot-warmup") or std.mem.eql(u8, arg, "-snapshot-warmup")) {
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
@@ -1045,6 +1053,8 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -mac <mac address>         VM MAC address (default: 02:00:00:00:00:01)
         \\  -external-bundle <address> external bundle mount passed to the guest
         \\  -mount <path>              bind host path from wasi0 into the guest container
+        \\  -direct                    run the command in a chroot, without runc (faster start;
+        \\                             no container namespaces inside the VM)
         \\  -snapshot-save <file>      boot to init, save the machine to <file> and exit
         \\  -snapshot-warmup <command> with -snapshot-save: run <command> in the guest first,
         \\                             so its files are cached in the snapshot
