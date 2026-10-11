@@ -30,7 +30,8 @@ const virtio_blk_s_ok = 0;
 const virtio_blk_s_ioerr = 1;
 const virtio_blk_s_unsupp = 2;
 const virtio_net_header_size = 12;
-const max_console_channels = @import("config.zig").max_console_devices;
+const config = @import("config.zig");
+const max_console_channels = config.max_console_devices;
 const mux_record_separator = 0x1e;
 const max_stdin_mux_frame_bytes = 64 * 1024;
 const max_pending_console_input_bytes = 256 * 1024;
@@ -279,6 +280,12 @@ pub const Runtime = struct {
         for (&self.ninep_backends) |*backend| {
             backend.configureWorkspace(options);
         }
+    }
+
+    /// Share options from the config (`fsN` configures the share with tag
+    /// `wasiN`).
+    pub fn configureShares(self: *Runtime, shares: [config.max_fs_devices]config.Share) void {
+        for (&self.ninep_backends, 0..) |*backend, index| backend.configureShare(shares[index]);
     }
 
     pub fn stepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {

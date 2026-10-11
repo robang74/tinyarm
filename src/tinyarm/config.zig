@@ -34,6 +34,38 @@ pub const Eth = struct {
     }
 };
 
+/// How a 9p share presents ownership and permissions to the guest. `fsN`
+/// configures the share the guest mounts with tag `wasiN` (0: the host
+/// root, 1: the pack, 2: the workspace).
+pub const SecurityModel = enum {
+    /// Every file is owned by whichever guest user asks, and modes the guest
+    /// sets on the workspace are kept in a metadata file. The default: the
+    /// behaviour before shares could be configured.
+    attach,
+    /// Files are owned by `uid`:`gid` unless the guest made them someone
+    /// else's (created them as another user, or chowned them); that, and
+    /// modes the host permissions cannot carry, live in an extended attribute
+    /// on the host file (QEMU's mapped-xattr). Host files stay readable and
+    /// writable by the host user.
+    mapped,
+    /// Files are always owned by `uid`:`gid`; chown is accepted and ignored.
+    /// Modes live in the host permissions, which keep the host user's read
+    /// and write bits.
+    none,
+};
+
+pub const Share = struct {
+    security_model: SecurityModel = .attach,
+    uid: u32 = 0,
+    gid: u32 = 0,
+};
+
+/// A byte range of the config source.
+pub const Span = struct {
+    start: usize,
+    end: usize,
+};
+
 pub const FileEntry = struct {
     filename: ?[]const u8 = null,
     data: ?[]u8 = null,
@@ -56,6 +88,10 @@ pub const Config = struct {
     drives: []Drive = &.{},
     eths: []Eth = &.{},
     rtc_local_time: bool = false,
+    shares: [max_fs_devices]Share = @splat(.{}),
+    /// Where the `fsN` entries are in the source. They are host policy, not
+    /// part of the machine, so a snapshot's pack identity leaves them out.
+    share_spans: [max_fs_devices]?Span = @splat(null),
 
     pub fn parse(allocator: std.mem.Allocator, cfg_filename: []const u8, source: []const u8) !Config {
         var parser = Parser{
@@ -76,6 +112,25 @@ pub const Config = struct {
         allocator.free(self.drives);
         for (self.eths) |eth| eth.deinit(allocator);
         allocator.free(self.eths);
+    }
+
+    /// Feeds the source to `hasher`, minus the `fsN` entries.
+    pub fn hashIdentitySource(self: Config, hasher: anytype, source: []const u8) void {
+        var spans: [max_fs_devices]Span = undefined;
+        var count: usize = 0;
+        for (self.share_spans) |maybe| {
+            const span = maybe orelse continue;
+            var at = count;
+            while (at > 0 and spans[at - 1].start > span.start) : (at -= 1) spans[at] = spans[at - 1];
+            spans[at] = span;
+            count += 1;
+        }
+        var pos: usize = 0;
+        for (spans[0..count]) |span| {
+            if (span.start > pos) hasher.update(source[pos..span.start]);
+            pos = @max(pos, span.end);
+        }
+        if (pos < source.len) hasher.update(source[pos..]);
     }
 
     pub fn getBootCmdline(self: Config, allocator: std.mem.Allocator) ![]const u8 {
@@ -141,6 +196,8 @@ const Parser = struct {
         var cmdline: ?[]const u8 = null;
         var drives: std.ArrayList(Drive) = .empty;
         var eths: std.ArrayList(Eth) = .empty;
+        var shares: [max_fs_devices]Share = @splat(.{});
+        var share_spans: [max_fs_devices]?Span = @splat(null);
         errdefer {
             if (machine) |value| self.allocator.free(value);
             bios.deinit(self.allocator);
@@ -155,6 +212,8 @@ const Parser = struct {
 
         try self.expectByte('{');
         while (true) {
+            // An fsN entry's span starts here, with the space before it.
+            const entry_start = self.pos;
             self.skipSpacesAndComments();
             if (self.consumeByte('}')) break;
 
@@ -162,7 +221,15 @@ const Parser = struct {
             defer self.allocator.free(key);
             try self.expectByte(':');
 
-            if (std.mem.eql(u8, key, "version")) {
+            if (isNumberedKey(key, "fs")) {
+                const index = std.fmt.parseUnsigned(usize, key[2..], 10) catch return error.TooManyShares;
+                if (index >= max_fs_devices) return error.TooManyShares;
+                shares[index] = try self.parseShare();
+                var end = self.pos;
+                self.skipSpacesAndComments();
+                if (!self.eof() and self.source[self.pos] == ',') end = self.pos + 1;
+                share_spans[index] = .{ .start = entry_start, .end = end };
+            } else if (std.mem.eql(u8, key, "version")) {
                 version = try self.parseInteger();
             } else if (std.mem.eql(u8, key, "machine")) {
                 if (machine) |old| self.allocator.free(old);
@@ -226,7 +293,45 @@ const Parser = struct {
             .cmdline = cmdline,
             .drives = owned_drives,
             .eths = owned_eths,
+            .shares = shares,
+            .share_spans = share_spans,
         };
+    }
+
+    fn parseShare(self: *Parser) !Share {
+        var share: Share = .{};
+        var model: ?SecurityModel = null;
+        var owned = false;
+        try self.expectByte('{');
+        while (true) {
+            self.skipSpacesAndComments();
+            if (self.consumeByte('}')) break;
+
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "uid")) {
+                share.uid = std.math.cast(u32, try self.parseInteger()) orelse return error.InvalidShareOwner;
+                owned = true;
+            } else if (std.mem.eql(u8, key, "gid")) {
+                share.gid = std.math.cast(u32, try self.parseInteger()) orelse return error.InvalidShareOwner;
+                owned = true;
+            } else if (std.mem.eql(u8, key, "security_model")) {
+                const name = try self.parseString();
+                defer self.allocator.free(name);
+                model = std.meta.stringToEnum(SecurityModel, name) orelse return error.UnknownSecurityModel;
+            } else {
+                try self.skipValue();
+            }
+
+            self.skipSpacesAndComments();
+            if (self.consumeByte(',')) continue;
+            if (self.peekByte() == '}') continue;
+            return error.ExpectedCommaOrObjectEnd;
+        }
+        // An owner alone asks for it to be shown: the mapped model.
+        share.security_model = model orelse if (owned) .mapped else .attach;
+        return share;
     }
 
     fn parseDrive(self: *Parser) !Drive {
@@ -554,4 +659,65 @@ test "drive readonly defaults" {
     try std.testing.expect(cfg.drives[0].isReadOnly(0));
     try std.testing.expect(!cfg.drives[1].isReadOnly(1));
     try std.testing.expect(cfg.drives[2].isReadOnly(2));
+}
+
+test "share options" {
+    const source =
+        \\{ version: 1, machine: "aarch64", memory_size: 64, kernel: "k",
+        \\  fs2: { uid: 1000, gid: 1001, security_model: "mapped" },
+        \\  fs1: { security_model: "none", uid: 5 }, fs0: { gid: 7 } }
+    ;
+    const allocator = std.testing.allocator;
+    var cfg = try Config.parse(allocator, "config", source);
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(SecurityModel.mapped, cfg.shares[2].security_model);
+    try std.testing.expectEqual(@as(u32, 1000), cfg.shares[2].uid);
+    try std.testing.expectEqual(@as(u32, 1001), cfg.shares[2].gid);
+    try std.testing.expectEqual(SecurityModel.none, cfg.shares[1].security_model);
+    try std.testing.expectEqual(@as(u32, 5), cfg.shares[1].uid);
+    try std.testing.expectEqual(@as(u32, 0), cfg.shares[1].gid);
+    try std.testing.expectEqual(SecurityModel.mapped, cfg.shares[0].security_model);
+    try std.testing.expectEqual(SecurityModel.attach, cfg.shares[3].security_model);
+
+    try std.testing.expectError(error.UnknownSecurityModel, Config.parse(allocator, "config",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, fs2: { security_model: "passthrough" } }
+    ));
+    try std.testing.expectError(error.TooManyShares, Config.parse(allocator, "config",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, fs9: { uid: 1 } }
+    ));
+}
+
+test "share options are not part of the identity source" {
+    const allocator = std.testing.allocator;
+    const plain =
+        \\{ version: 1, machine: "aarch64", memory_size: 64,
+        \\  drive0: { file: "rootfs.bin" },
+        \\}
+    ;
+    const with_share =
+        \\{ version: 1, machine: "aarch64", memory_size: 64,
+        \\  drive0: { file: "rootfs.bin" },
+        \\  fs2: { uid: 1000, gid: 1000 },
+        \\}
+    ;
+    const other_share =
+        \\{ version: 1, machine: "aarch64", memory_size: 64,
+        \\  drive0: { file: "rootfs.bin" },
+        \\  fs2: { uid: 0, security_model: "none" },
+        \\}
+    ;
+    const Collect = struct {
+        list: *std.ArrayList(u8),
+        pub fn update(self: @This(), bytes: []const u8) void {
+            self.list.appendSlice(std.testing.allocator, bytes) catch unreachable;
+        }
+    };
+    for ([_][]const u8{ plain, with_share, other_share }) |source| {
+        var cfg = try Config.parse(allocator, "config", source);
+        defer cfg.deinit(allocator);
+        var stripped: std.ArrayList(u8) = .empty;
+        defer stripped.deinit(allocator);
+        cfg.hashIdentitySource(Collect{ .list = &stripped }, source);
+        try std.testing.expectEqualStrings(plain, stripped.items);
+    }
 }
