@@ -558,6 +558,9 @@ const AotBlock = struct {
     words: []const u32,
     /// Compiled for the user-scalar class; otherwise for the general class.
     user: bool,
+    /// Exception level the region was compiled for. Its general blocks run
+    /// at either level, but moving on to a user-scalar block assumes EL0.
+    el: u2,
     /// Global block index: its handlers (see aotHandlers) and per-CPU links.
     index: u32,
     /// The whole region, and this block's offset in it (in instructions).
@@ -805,6 +808,7 @@ fn aotRegionBlocks(comptime el: u2, comptime words: []const u32, comptime entrie
             .hash = aotHash(block_words),
             .words = block_words,
             .user = layout.user[ord],
+            .el = el,
             .index = first_index + ord,
             .region_words = words,
             .offset = layout.offsets[ord],
@@ -979,7 +983,7 @@ fn findAotHandler(block: *const DecodedBlock, page: [*]const u8) ?ThreadedHandle
     var slot: usize = @intCast(hash & (aot_lookup_size - 1));
     while (aot_lookup[slot] != 0) : (slot = (slot + 1) & (aot_lookup_size - 1)) {
         const entry = &aot_blocks[aot_lookup[slot] - 1];
-        if (entry.hash != hash or entry.user != (block.dispatch == .user_scalar) or !std.mem.eql(u32, entry.words, key)) continue;
+        if (entry.hash != hash or entry.user != (block.dispatch == .user_scalar) or entry.el != block.current_el or !std.mem.eql(u32, entry.words, key)) continue;
         if (standalone == null) standalone = @ptrCast(@alignCast(aotHandlers(entry.index).standalone));
         // The region must sit inside this page around the block, word for word.
         const before = @as(usize, entry.offset) * 4;
