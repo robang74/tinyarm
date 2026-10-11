@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const cpu_profile_options = @import("cpu_profile_options");
 const devices = @import("devices.zig");
+const embed = @import("embed.zig");
 const embedded_pack = @import("embedded_pack");
 const memory = @import("memory.zig");
 const network = @import("network.zig");
@@ -16,11 +17,20 @@ const sector_size = 512;
 const virtio_blk_t_in = 0;
 const virtio_blk_t_out = 1;
 const virtio_blk_t_flush = 4;
+const virtio_blk_t_discard = 11;
+const virtio_blk_t_write_zeroes = 13;
+/// struct virtio_blk_discard_write_zeroes: le64 sector, le32 num_sectors,
+/// le32 flags.
+const discard_segment_size = 16;
+const virtio_blk_wz_flag_unmap = 1;
+/// Holes are punched in whole host file system blocks (4 KiB on APFS and
+/// ext4); the guest is told the same granularity.
+const punch_alignment = devices.VirtioDevice.blk_discard_sector_alignment * sector_size;
 const virtio_blk_s_ok = 0;
 const virtio_blk_s_ioerr = 1;
 const virtio_blk_s_unsupp = 2;
 const virtio_net_header_size = 12;
-const max_console_channels = 8;
+const max_console_channels = @import("config.zig").max_console_devices;
 const mux_record_separator = 0x1e;
 const max_stdin_mux_frame_bytes = 64 * 1024;
 const max_pending_console_input_bytes = 256 * 1024;
@@ -28,6 +38,8 @@ const max_pending_console_input_bytes = 256 * 1024;
 pub const BlockSpec = struct {
     path: []const u8,
     size: u64,
+    /// Opened read-write so guest writes reach the file.
+    writable: bool = false,
 };
 
 pub const DebugOptions = struct {
@@ -43,6 +55,8 @@ const BlockBackend = struct {
     file: ?std.Io.File = null,
     data: ?[]const u8 = null,
     size: u64,
+    /// Opened read-write: discard and write-zeroes are served.
+    writable: bool = false,
 
     fn close(self: *BlockBackend, io: std.Io) void {
         if (self.file) |file| file.close(io);
@@ -68,6 +82,34 @@ const BlockBackend = struct {
         if (self.data != null) return false;
         try self.file.?.writePositionalAll(io, src, offset);
         return true;
+    }
+
+    /// Gives the whole host file system blocks inside the range back to the
+    /// host. Discarded data is undefined to the guest (virtio does not promise
+    /// zeroes), so the unaligned edges are left alone, and a host that cannot
+    /// punch holes does nothing: writing zeros would allocate, the opposite
+    /// of what a discard asks for.
+    fn discard(self: *BlockBackend, offset: u64, len: u64) void {
+        const file = self.file orelse return;
+        const inner = alignInward(offset, len) orelse return;
+        _ = punchHole(file, inner.offset, inner.len);
+    }
+
+    /// Makes the range read back as zeros: unmapped (a hole) where the guest
+    /// allows it and the host can, written zeros elsewhere.
+    fn writeZeroes(self: *BlockBackend, io: std.Io, offset: u64, len: u64, unmap: bool) !void {
+        const file = self.file orelse return error.ReadOnly;
+        if (unmap) {
+            if (alignInward(offset, len)) |inner| {
+                if (punchHole(file, inner.offset, inner.len)) {
+                    try writeZeroBytes(io, file, offset, inner.offset - offset);
+                    const inner_end = inner.offset + inner.len;
+                    try writeZeroBytes(io, file, inner_end, offset + len - inner_end);
+                    return;
+                }
+            }
+        }
+        try writeZeroBytes(io, file, offset, len);
     }
 
     fn readAt(self: *BlockBackend, io: std.Io, dest: []u8, offset: u64) !usize {
@@ -115,6 +157,11 @@ pub const Runtime = struct {
     /// Once the host answers the current handshake, expect another one: the
     /// guest runs a warm-up command and asks again.
     rearm_handshake: bool = false,
+    /// The host asked the VM to stop (tinyarm_request_stop).
+    stopped: bool = false,
+    /// The host asked for a live snapshot (tinyarm_snapshot_request): the
+    /// run loop returns to save it, then continues or stops.
+    snapshot_pending: bool = false,
     profile: ?*profile.Counters = null,
 
     pub fn init(
@@ -141,10 +188,11 @@ pub const Runtime = struct {
             } else {
                 blocks[index] = .{
                     .file = try std.Io.Dir.cwd().openFile(io, hostPath(spec.path), .{
-                        .mode = .read_only,
+                        .mode = if (spec.writable) .read_write else .read_only,
                         .allow_directory = false,
                     }),
                     .size = spec.size,
+                    .writable = spec.writable,
                 };
             }
             initialized += 1;
@@ -238,6 +286,7 @@ pub const Runtime = struct {
         if (cpu_profile_options.runtime_profile_enabled) {
             if (self.profile) |counters| counters.runtime_hooks +|= 1;
         }
+        if (self.checkStopRequest(cpu)) return;
         cpu.updateTimer(self.io);
         try self.drainHtifConsole(mem);
         try self.drainNotifications(mem);
@@ -248,6 +297,13 @@ pub const Runtime = struct {
             cpu.power_down = true;
             return;
         }
+        // Every device request the guest has queued so far is serviced
+        // (block writes are on the host file), so the machine and its
+        // writable drives agree here.
+        if (embed.snapshotRequested()) {
+            self.snapshot_pending = true;
+            cpu.power_down = true;
+        }
     }
 
     pub fn prebootStepHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
@@ -255,6 +311,7 @@ pub const Runtime = struct {
         if (cpu_profile_options.runtime_profile_enabled) {
             if (self.profile) |counters| counters.runtime_hooks +|= 1;
         }
+        if (self.checkStopRequest(cpu)) return;
         cpu.updateTimer(self.io);
         try self.drainHtifConsole(mem);
         try self.drainNotifications(mem);
@@ -269,6 +326,13 @@ pub const Runtime = struct {
             cpu.power_down = true;
             return;
         }
+    }
+
+    fn checkStopRequest(self: *Runtime, cpu: *aarch64_cpu.Cpu) bool {
+        if (!embed.stopRequested()) return false;
+        self.stopped = true;
+        cpu.power_down = true;
+        return true;
     }
 
     fn drainHtifConsole(self: *Runtime, mem: *memory.MachineMemory) !void {
@@ -494,9 +558,51 @@ pub const Runtime = struct {
                 try completeBlockStatus(mem, queue, desc_index, if (ok) virtio_blk_s_ok else virtio_blk_s_ioerr, 1);
             },
             virtio_blk_t_flush => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ok, 1),
+            virtio_blk_t_discard, virtio_blk_t_write_zeroes => {
+                const status = try self.serviceBlockDiscard(mem, queue, desc_index, &self.blocks[block_index], req_type, stats);
+                try completeBlockStatus(mem, queue, desc_index, status, 1);
+            },
             else => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_unsupp, 1),
         }
         bus.raiseVirtioUsedBufferInterrupt(dev);
+    }
+
+    /// Serves a discard or write-zeroes request: validates every segment
+    /// first (a bad request changes nothing), then applies them.
+    fn serviceBlockDiscard(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        block: *BlockBackend,
+        req_type: u32,
+        stats: virtq.ChainStats,
+    ) !u8 {
+        if (!block.writable or block.file == null) return virtio_blk_s_unsupp;
+        const data_len = stats.read_size - 16;
+        if (data_len == 0 or data_len % discard_segment_size != 0) return virtio_blk_s_ioerr;
+        if (data_len / discard_segment_size > devices.VirtioDevice.blk_max_discard_seg) return virtio_blk_s_ioerr;
+        try self.block_scratch.resize(self.allocator, @intCast(data_len));
+        const data = self.block_scratch.items[0..@intCast(data_len)];
+        try virtq.copyFromChain(mem, queue, desc_index, 16, data);
+        const kind: DiscardKind = if (req_type == virtio_blk_t_discard) .discard else .write_zeroes;
+
+        var segments = std.mem.window(u8, data, discard_segment_size, discard_segment_size);
+        while (segments.next()) |segment| {
+            _ = parseDiscardSegment(segment[0..discard_segment_size], kind, block.size) catch |err| return discardStatus(err);
+        }
+        segments.reset();
+        while (segments.next()) |segment| {
+            const range = parseDiscardSegment(segment[0..discard_segment_size], kind, block.size) catch unreachable;
+            if (cpu_profile_options.runtime_profile_enabled) {
+                if (self.profile) |counters| counters.virtio_block_bytes +|= range.len;
+            }
+            switch (kind) {
+                .discard => block.discard(range.offset, range.len),
+                .write_zeroes => block.writeZeroes(self.io, range.offset, range.len, range.unmap) catch return virtio_blk_s_ioerr,
+            }
+        }
+        return virtio_blk_s_ok;
     }
 
     fn copyBlockReadToChain(
@@ -626,8 +732,24 @@ pub const Runtime = struct {
         try self.pollHostStdinMux();
         for (0..max_console_channels) |channel| {
             try self.servicePendingConsoleInput(mem, bus, channel);
+            var sink: EmbedInputSink = .{ .runtime = self, .mem = mem, .bus = bus, .channel = channel };
+            try embed.drainInput(channel, &sink, EmbedInputSink.take);
         }
     }
+
+    /// Moves host-queued input (tinyarm_console_input) into a guest buffer.
+    const EmbedInputSink = struct {
+        runtime: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        channel: usize,
+
+        fn take(self: *EmbedInputSink, bytes: []const u8) anyerror!usize {
+            // Bytes the CLI queued (stdin, MTMUX) go first.
+            if (self.runtime.console_input_queues[self.channel].items.len > 0) return 0;
+            return self.runtime.writeConsoleInput(self.mem, self.bus, self.channel, bytes);
+        }
+    };
 
     fn writeConsoleInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, channel: usize, source: []const u8) !usize {
         if (source.len == 0) return 0;
@@ -788,6 +910,8 @@ pub const Runtime = struct {
 
     fn readHostStdin(self: *Runtime, dest: []u8) !usize {
         if (!self.console.host_stdin or self.console.host_stdin_eof or dest.len == 0) return 0;
+        // A host that drives the console through the C API owns it.
+        if (embed.hostConsole()) return 0;
 
         if (builtin.target.os.tag == .wasi) {
             if (!wasiStdinReady()) return 0;
@@ -870,6 +994,7 @@ pub const Runtime = struct {
             data;
         defer if (payload.ptr != data.ptr) self.allocator.free(payload);
         try self.appendGuestOutput(payload);
+        if (embed.deliverOutput(channel, payload)) return;
 
         self.mux_scratch.clearRetainingCapacity();
         try self.mux_scratch.appendSlice(self.allocator, "\x1eMTMUX1|D|");
@@ -960,6 +1085,92 @@ fn hostPath(path: []const u8) []const u8 {
     if (path[0] != '/') return path;
     const relative = path[1..];
     return if (relative.len == 0) "." else relative;
+}
+
+const DiscardKind = enum { discard, write_zeroes };
+
+const DiscardRange = struct {
+    offset: u64,
+    len: u64,
+    /// Write-zeroes may leave a hole instead of written zeros.
+    unmap: bool,
+};
+
+const DiscardError = error{
+    /// Reserved flags, or unmap on a discard: VIRTIO_BLK_S_UNSUPP.
+    Unsupported,
+    /// Empty, too long or past the end of the disk: VIRTIO_BLK_S_IOERR.
+    BadRange,
+};
+
+fn discardStatus(err: DiscardError) u8 {
+    return switch (err) {
+        error.Unsupported => virtio_blk_s_unsupp,
+        error.BadRange => virtio_blk_s_ioerr,
+    };
+}
+
+/// Decodes one struct virtio_blk_discard_write_zeroes segment into a byte
+/// range of a disk of `disk_size` bytes.
+fn parseDiscardSegment(segment: *const [discard_segment_size]u8, kind: DiscardKind, disk_size: u64) DiscardError!DiscardRange {
+    const sector = std.mem.readInt(u64, segment[0..8], .little);
+    const num_sectors = std.mem.readInt(u32, segment[8..12], .little);
+    const flags = std.mem.readInt(u32, segment[12..16], .little);
+    if (flags & ~@as(u32, virtio_blk_wz_flag_unmap) != 0) return error.Unsupported;
+    if (kind == .discard and flags != 0) return error.Unsupported;
+    if (num_sectors == 0 or num_sectors > devices.VirtioDevice.blk_max_discard_sectors) return error.BadRange;
+    const offset = std.math.mul(u64, sector, sector_size) catch return error.BadRange;
+    const len = @as(u64, num_sectors) * sector_size;
+    if (offset > disk_size or len > disk_size - offset) return error.BadRange;
+    return .{ .offset = offset, .len = len, .unmap = flags & virtio_blk_wz_flag_unmap != 0 };
+}
+
+const AlignedRange = struct { offset: u64, len: u64 };
+
+/// The whole `punch_alignment` blocks inside [offset, offset + len), if any.
+fn alignInward(offset: u64, len: u64) ?AlignedRange {
+    const start = std.mem.alignForward(u64, offset, punch_alignment);
+    const end = std.mem.alignBackward(u64, offset + len, punch_alignment);
+    if (end <= start) return null;
+    return .{ .offset = start, .len = end - start };
+}
+
+/// struct fpunchhole for fcntl(F_PUNCHHOLE) on Darwin.
+const FPunchhole = extern struct {
+    fp_flags: u32 = 0,
+    reserved: u32 = 0,
+    fp_offset: i64,
+    fp_length: i64,
+};
+
+/// Deallocates [offset, offset + len) of the file, keeping its size; the
+/// range reads back as zeros. False when the host cannot (no such call,
+/// unsupported file system or alignment).
+fn punchHole(file: std.Io.File, offset: u64, len: u64) bool {
+    if (len == 0) return true;
+    const off = std.math.cast(i64, offset) orelse return false;
+    const length = std.math.cast(i64, len) orelse return false;
+    if (comptime builtin.os.tag.isDarwin()) {
+        var arg: FPunchhole = .{ .fp_offset = off, .fp_length = length };
+        return std.c.fcntl(file.handle, std.c.F.PUNCHHOLE, &arg) == 0;
+    } else if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const rc = linux.fallocate(file.handle, linux.FALLOC.FL_PUNCH_HOLE | linux.FALLOC.FL_KEEP_SIZE, off, length);
+        return linux.errno(rc) == .SUCCESS;
+    } else {
+        return false;
+    }
+}
+
+const zero_chunk: [64 * 1024]u8 = @splat(0);
+
+fn writeZeroBytes(io: std.Io, file: std.Io.File, offset: u64, len: u64) !void {
+    var done: u64 = 0;
+    while (done < len) {
+        const take: usize = @intCast(@min(len - done, zero_chunk.len));
+        try file.writePositionalAll(io, zero_chunk[0..take], offset + done);
+        done += take;
+    }
 }
 
 fn completeBlockStatus(
@@ -1115,7 +1326,7 @@ test "virtio runtime services block read requests" {
         .ram = &ram,
         .devices = &bus,
     };
-    const dev = &bus.virtio[8];
+    const dev = &bus.virtio[max_console_channels];
     dev.queues[0] = .{
         .ready = 1,
         .num = 4,
@@ -1131,7 +1342,7 @@ test "virtio runtime services block read requests" {
     try mem.writeInt(u64, base + 0x308, 0);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
     try mem.writeInt(u16, queue.avail_addr + 4, 0);
-    bus.pushPendingNotify(.{ .virtio_index = 8, .queue_index = 0 });
+    bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
 
     try runtime.drainNotifications(&mem);
 
@@ -1171,7 +1382,7 @@ test "virtio runtime services block write requests" {
         .ram = &ram,
         .devices = &bus,
     };
-    const dev = &bus.virtio[8];
+    const dev = &bus.virtio[max_console_channels];
     dev.queues[0] = .{
         .ready = 1,
         .num = 4,
@@ -1190,7 +1401,7 @@ test "virtio runtime services block write requests" {
     @memcpy(try mem.slice(base + 0x320, sector_size, .write), &pattern);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
     try mem.writeInt(u16, queue.avail_addr + 4, 0);
-    bus.pushPendingNotify(.{ .virtio_index = 8, .queue_index = 0 });
+    bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
 
     try runtime.drainNotifications(&mem);
 
@@ -1240,4 +1451,263 @@ test "acceptance markers tolerate CRLF console output" {
     try runtime.appendGuestOutput("TINYARM_AARCH64_BOOT_OK\r\naarch64\r\n3.23.4\r\n");
 
     try std.testing.expect(runtime.acceptanceComplete());
+}
+
+test "stdin mux frames address two-digit console channels" {
+    const allocator = std.testing.allocator;
+    const blocks = try allocator.alloc(BlockBackend, 0);
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = blocks,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    try std.testing.expectEqual(@as(usize, 16), max_console_channels);
+    // "hi\n" on 12, "x" on 15 (split across reads), 16 is out of range,
+    // and plain bytes go to the default input channel (0).
+    try runtime.consumeHostStdinBytes("\x1eMTMUX1|I|12|68690a\n\x1eMTMUX1|I|1");
+    try runtime.consumeHostStdinBytes("5|78\n\x1eMTMUX1|I|16|79\nplain");
+    try runtime.consumeHostStdinBytes("\x1eMTMUX1|R|12|80|24\n");
+    try std.testing.expectEqualStrings("hi\n", runtime.console_input_queues[12].items);
+    try std.testing.expectEqualStrings("x", runtime.console_input_queues[15].items);
+    try std.testing.expectEqualStrings("plain", runtime.console_input_queues[0].items);
+    for (runtime.console_input_queues, 0..) |queue, channel| {
+        if (channel == 0 or channel == 12 or channel == 15) continue;
+        try std.testing.expectEqual(@as(usize, 0), queue.items.len);
+    }
+}
+
+fn discardSegment(sector: u64, num_sectors: u32, flags: u32) [discard_segment_size]u8 {
+    var segment: [discard_segment_size]u8 = undefined;
+    std.mem.writeInt(u64, segment[0..8], sector, .little);
+    std.mem.writeInt(u32, segment[8..12], num_sectors, .little);
+    std.mem.writeInt(u32, segment[12..16], flags, .little);
+    return segment;
+}
+
+test "virtio block discard segments decode and validate" {
+    const disk = 1 << 20;
+    const ok = try parseDiscardSegment(&discardSegment(8, 16, 0), .discard, disk);
+    try std.testing.expectEqual(@as(u64, 4096), ok.offset);
+    try std.testing.expectEqual(@as(u64, 8192), ok.len);
+    try std.testing.expect(!ok.unmap);
+    const wz = try parseDiscardSegment(&discardSegment(0, 2048, virtio_blk_wz_flag_unmap), .write_zeroes, disk);
+    try std.testing.expectEqual(@as(u64, disk), wz.len);
+    try std.testing.expect(wz.unmap);
+    // Discard must not carry unmap; neither may carry reserved flags.
+    try std.testing.expectError(error.Unsupported, parseDiscardSegment(&discardSegment(0, 1, virtio_blk_wz_flag_unmap), .discard, disk));
+    try std.testing.expectError(error.Unsupported, parseDiscardSegment(&discardSegment(0, 1, 2), .write_zeroes, disk));
+    try std.testing.expectError(error.BadRange, parseDiscardSegment(&discardSegment(0, 0, 0), .discard, disk));
+    try std.testing.expectError(error.BadRange, parseDiscardSegment(&discardSegment(2047, 2, 0), .discard, disk));
+    try std.testing.expectError(error.BadRange, parseDiscardSegment(&discardSegment(std.math.maxInt(u64) / 256, 1, 0), .discard, disk));
+    try std.testing.expectError(error.BadRange, parseDiscardSegment(&discardSegment(0, devices.VirtioDevice.blk_max_discard_sectors + 1, 0), .discard, 1 << 40));
+}
+
+test "virtio block discard aligns ranges inward to host blocks" {
+    try std.testing.expectEqual(AlignedRange{ .offset = 4096, .len = 8192 }, alignInward(512, 4096 * 3).?);
+    try std.testing.expectEqual(AlignedRange{ .offset = 0, .len = 4096 }, alignInward(0, 4096).?);
+    try std.testing.expectEqual(@as(?AlignedRange, null), alignInward(512, 4096));
+    try std.testing.expectEqual(@as(?AlignedRange, null), alignInward(4096, 512));
+}
+
+/// Bytes the host file system has allocated for the file (st_blocks * 512).
+fn allocatedBytes(file: std.Io.File) !u64 {
+    if (comptime builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var stx: linux.Statx = undefined;
+        const rc = linux.statx(file.handle, "", 0x1000, .{ .BLOCKS = true }, &stx); // AT_EMPTY_PATH
+        if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+        return stx.blocks * 512;
+    } else if (comptime builtin.os.tag.isDarwin()) {
+        var st: std.c.Stat = undefined;
+        if (std.c.fstat(file.handle, &st) != 0) return error.Unexpected;
+        return @intCast(st.blocks * 512);
+    } else {
+        return error.SkipZigTest;
+    }
+}
+
+/// A runtime with one block device backed by `file` and a 4-entry queue in
+/// guest RAM: header at 0x300, segments from 0x320, status at 0x700.
+const DiscardHarness = struct {
+    const base = boot.ram_base_addr;
+
+    runtime: Runtime,
+    bus: devices.DeviceBus,
+    low: [16]u8 = @splat(0),
+    ram: [4096]u8 = @splat(0),
+    requests: u16 = 0,
+
+    fn init(self: *DiscardHarness, file: std.Io.File, size: u64, writable: bool) !void {
+        const allocator = std.testing.allocator;
+        const block_storage = try allocator.alloc(BlockBackend, 1);
+        block_storage[0] = .{ .file = file, .size = size, .writable = writable };
+        self.* = .{
+            .runtime = .{
+                .allocator = allocator,
+                .io = std.testing.io,
+                .blocks = block_storage,
+                .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+            },
+            .bus = try devices.DeviceBus.init(allocator, &.{size}, &.{}),
+        };
+        self.bus.virtio[max_console_channels].queues[0] = .{
+            .ready = 1,
+            .num = 4,
+            .desc_addr = base,
+            .avail_addr = base + 0x100,
+            .used_addr = base + 0x200,
+        };
+    }
+
+    fn deinit(self: *DiscardHarness) void {
+        self.bus.deinit(std.testing.allocator);
+        // The test owns the file.
+        self.runtime.blocks[0].file = null;
+        self.runtime.deinit();
+    }
+
+    fn submit(self: *DiscardHarness, req_type: u32, segments: []const [discard_segment_size]u8) !u8 {
+        var mem = memory.MachineMemory{ .low_ram = &self.low, .ram = &self.ram, .devices = &self.bus };
+        const queue = self.bus.virtio[max_console_channels].queues[0];
+        const data_len: u32 = @intCast(segments.len * discard_segment_size);
+        try writeDesc(&mem, queue, 0, .{ .addr = base + 0x300, .len = 16, .flags = virtq.desc_f_next, .next = 1 });
+        try writeDesc(&mem, queue, 1, .{ .addr = base + 0x320, .len = data_len, .flags = virtq.desc_f_next, .next = 2 });
+        try writeDesc(&mem, queue, 2, .{ .addr = base + 0x700, .len = 1, .flags = virtq.desc_f_write, .next = 0 });
+        try mem.writeInt(u32, base + 0x300, req_type);
+        try mem.writeInt(u64, base + 0x308, 0);
+        for (segments, 0..) |segment, index| {
+            @memcpy(try mem.slice(base + 0x320 + index * discard_segment_size, discard_segment_size, .write), &segment);
+        }
+        try mem.writeInt(u8, base + 0x700, 0xff);
+        try mem.writeInt(u16, queue.avail_addr + 4 + 2 * @as(u64, self.requests % 4), 0);
+        self.requests += 1;
+        try mem.writeInt(u16, queue.avail_addr + 2, self.requests);
+        self.bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
+        try self.runtime.drainNotifications(&mem);
+        try std.testing.expectEqual(self.requests, self.bus.virtio[max_console_channels].queues[0].last_avail_idx);
+        return mem.readInt(u8, base + 0x700, .read);
+    }
+};
+
+const discard_test_disk = 1 << 20;
+
+/// A 1 MiB disk file full of 0xa5, flushed so its blocks are allocated.
+fn createFilledDisk(dir: std.Io.Dir) !std.Io.File {
+    var file = try dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
+    errdefer file.close(std.testing.io);
+    var chunk: [64 * 1024]u8 = @splat(0xa5);
+    var offset: u64 = 0;
+    while (offset < discard_test_disk) : (offset += chunk.len) {
+        try file.writePositionalAll(std.testing.io, &chunk, offset);
+    }
+    try file.sync(std.testing.io);
+    return file;
+}
+
+fn expectBytes(file: std.Io.File, offset: u64, len: usize, value: u8) !void {
+    const buf = try std.testing.allocator.alloc(u8, len);
+    defer std.testing.allocator.free(buf);
+    try std.testing.expectEqual(len, try file.readPositionalAll(std.testing.io, buf, offset));
+    for (buf) |byte| try std.testing.expectEqual(value, byte);
+}
+
+test "virtio block discard punches holes in the disk file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try createFilledDisk(tmp.dir);
+    defer file.close(std.testing.io);
+    const before = try allocatedBytes(file);
+    try std.testing.expect(before >= discard_test_disk);
+
+    var harness: DiscardHarness = undefined;
+    try harness.init(file, discard_test_disk, true);
+    defer harness.deinit();
+    // Two segments: 256 KiB at 64 KiB, and 128 KiB + 1 sector at 512 KiB - 1
+    // sector (its unaligned edges stay allocated).
+    const status = try harness.submit(virtio_blk_t_discard, &.{
+        discardSegment(128, 512, 0),
+        discardSegment(1023, 257, 0),
+    });
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), status);
+    try file.sync(std.testing.io);
+
+    // 380 KiB of whole blocks were discarded; allow file system slack.
+    const after = try allocatedBytes(file);
+    try std.testing.expect(after + 256 * 1024 <= before);
+    try expectBytes(file, 64 * 1024 - 512, 512, 0xa5);
+    try expectBytes(file, 64 * 1024, 256 * 1024, 0);
+    try expectBytes(file, 320 * 1024, 512, 0xa5);
+    // 512 KiB - 512: the leading unaligned sector keeps its data.
+    try expectBytes(file, 512 * 1024 - 512, 512, 0xa5);
+    try expectBytes(file, 512 * 1024, 128 * 1024, 0);
+    try expectBytes(file, 640 * 1024, 4096, 0xa5);
+}
+
+test "virtio block write-zeroes zeroes unaligned edges and unmaps the rest" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try createFilledDisk(tmp.dir);
+    defer file.close(std.testing.io);
+    const before = try allocatedBytes(file);
+
+    var harness: DiscardHarness = undefined;
+    try harness.init(file, discard_test_disk, true);
+    defer harness.deinit();
+    // 512 B .. 512 KiB + 1 KiB, may unmap.
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try harness.submit(virtio_blk_t_write_zeroes, &.{
+        discardSegment(1, 1024 + 1, virtio_blk_wz_flag_unmap),
+    }));
+    // A range that must stay allocated is written as zeros.
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try harness.submit(virtio_blk_t_write_zeroes, &.{
+        discardSegment(1536, 8, 0),
+    }));
+    try file.sync(std.testing.io);
+
+    try expectBytes(file, 0, 512, 0xa5);
+    try expectBytes(file, 512, 512 * 1024 + 512, 0);
+    try expectBytes(file, 512 * 1024 + 1024, 512, 0xa5);
+    try expectBytes(file, 768 * 1024 - 512, 512, 0xa5);
+    try expectBytes(file, 768 * 1024, 4096, 0);
+    try expectBytes(file, 768 * 1024 + 4096, 512, 0xa5);
+    // 508 KiB were unmapped. Copy-on-write file systems (APFS) may allocate
+    // a little for the rewritten edge blocks; half is a safe floor.
+    const after = try allocatedBytes(file);
+    try std.testing.expect(after + 256 * 1024 <= before);
+}
+
+test "virtio block discard rejects bad requests without changing the disk" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try createFilledDisk(tmp.dir);
+    defer file.close(std.testing.io);
+
+    var harness: DiscardHarness = undefined;
+    try harness.init(file, discard_test_disk, true);
+    defer harness.deinit();
+    // The second segment runs past the end: nothing is discarded.
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ioerr), try harness.submit(virtio_blk_t_discard, &.{
+        discardSegment(0, 64, 0),
+        discardSegment(2040, 16, 0),
+    }));
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_unsupp), try harness.submit(virtio_blk_t_discard, &.{
+        discardSegment(0, 64, virtio_blk_wz_flag_unmap),
+    }));
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_unsupp), try harness.submit(virtio_blk_t_write_zeroes, &.{
+        discardSegment(0, 64, 4),
+    }));
+    var too_many: [devices.VirtioDevice.blk_max_discard_seg + 1][discard_segment_size]u8 = undefined;
+    for (&too_many, 0..) |*segment, index| segment.* = discardSegment(index * 8, 8, 0);
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ioerr), try harness.submit(virtio_blk_t_discard, &too_many));
+    try expectBytes(file, 0, discard_test_disk, 0xa5);
+
+    // A read-only drive takes neither request.
+    var ro: DiscardHarness = undefined;
+    try ro.init(file, discard_test_disk, false);
+    defer ro.deinit();
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_unsupp), try ro.submit(virtio_blk_t_discard, &.{discardSegment(0, 64, 0)}));
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_unsupp), try ro.submit(virtio_blk_t_write_zeroes, &.{discardSegment(0, 64, 1)}));
+    try expectBytes(file, 0, discard_test_disk, 0xa5);
 }

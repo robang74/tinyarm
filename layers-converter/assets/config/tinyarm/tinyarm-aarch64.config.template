@@ -5,4 +5,5 @@
     kernel: "bzImage",
     cmdline: "console=hvc0 root=/dev/vda ro quiet virtio_net.napi_tx=false loglevel=${LOGLEVEL} init=/sbin/init",
     drive0: { file: "rootfs.bin" },
+${CONFIG_EXTRA}
 }

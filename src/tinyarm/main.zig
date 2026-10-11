@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const cfgmod = @import("config.zig");
+const embed = @import("embed.zig");
 const embedded_pack = @import("embedded_pack");
 const cpu_profile_options = @import("cpu_profile_options");
 const devmod = @import("devices.zig");
@@ -47,6 +48,7 @@ const CliOptions = struct {
 const DriveRuntime = struct {
     path: []const u8,
     size: u64,
+    writable: bool,
 
     fn deinit(self: DriveRuntime, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
@@ -108,6 +110,7 @@ const SnapshotState = struct {
             state.block_specs[index] = .{
                 .path = drive.path,
                 .size = drive.size,
+                .writable = drive.writable,
             };
         }
 
@@ -117,6 +120,9 @@ const SnapshotState = struct {
         }
 
         state.device_bus = try devmod.DeviceBus.init(allocator, state.drive_sizes, state.net_device_specs);
+        for (state.loaded.drives, 0..) |drive, index| {
+            if (drive.writable) state.device_bus.enableBlockDiscard(index);
+        }
         state.info_text = try runtime_info.buildInfo(allocator, .{
             .timestamp = 0,
         });
@@ -298,7 +304,6 @@ pub fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
-    if ((options.snapshot != null or options.snapshot_save != null) and effective_network_enabled) return error.SnapshotNetworkUnsupported;
     var snapshot_file: ?snapshot.Snapshot = if (options.snapshot) |path|
         try snapshot.Snapshot.open(allocator, io, path, loaded.identity)
     else
@@ -329,6 +334,7 @@ pub fn run(init: std.process.Init) !u8 {
         block_specs[index] = .{
             .path = drive.path,
             .size = drive.size,
+            .writable = drive.writable,
         };
     }
 
@@ -340,13 +346,22 @@ pub fn run(init: std.process.Init) !u8 {
 
     var device_bus = try devmod.DeviceBus.init(allocator, drive_sizes, net_device_specs);
     defer device_bus.deinit(allocator);
+    // Writable drives (data disks) take discard: the guest's fstrim gives the
+    // space of deleted files back to the host.
+    for (loaded.drives, 0..) |drive, index| {
+        if (drive.writable) device_bus.enableBlockDiscard(index);
+    }
     const debug_options = virtio_runtime.DebugOptions{
         .profile = if (profile_enabled) &profile_counters else null,
         .console_input = options.console_input,
         .host_stdin = !options.no_stdin,
         .console_channel = options.console_channel,
     };
-    const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0) network_config.devices[0] else null;
+    // The NIC is part of the machine (a snapshot taken with -net only resumes
+    // with -net), but its backend is host state: saving a snapshot stops before
+    // init brings eth0 up and needs no proxy, and a resumed machine connects
+    // afresh. Init configures eth0 and runs DHCP after the handshake.
+    const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0 and options.snapshot_save == null) network_config.devices[0] else null;
     var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
     defer runtime.deinit();
     runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
@@ -377,7 +392,12 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
     const machine: snapshot.Machine = .{ .cpu = &cpu, .image = image, .devices = &device_bus, .runtime = &runtime };
-    if (snapshot_file) |*file| try file.restore(io, machine);
+    if (snapshot_file) |*file| {
+        try file.restore(io, machine);
+        for (loaded.drives, 0..) |drive, index| {
+            if (drive.writable) device_bus.updateBlockCapacity(index, drive.size);
+        }
+    }
     cpu.updateTimer(io);
 
     const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
@@ -389,6 +409,7 @@ pub fn run(init: std.process.Init) !u8 {
             .after_step = virtio_runtime.Runtime.prebootStepHook,
             .interval = runtime_hook_interval,
         });
+        if (runtime.stopped) return exit_vm_stopped;
         if (!runtime.initHandshakeStarted()) {
             try preboot_result;
             return error.SnapshotHandshakeNotReached;
@@ -414,6 +435,7 @@ pub fn run(init: std.process.Init) !u8 {
                 .after_step = virtio_runtime.Runtime.prebootStepHook,
                 .interval = runtime_hook_interval,
             });
+            if (runtime.stopped) return exit_vm_stopped;
             if (runtime.rearm_handshake or !runtime.initHandshakeStarted() or runtime.initHandshakeDone()) {
                 try warmup_result;
                 return error.SnapshotWarmupHandshakeNotReached;
@@ -423,11 +445,33 @@ pub fn run(init: std.process.Init) !u8 {
         return 0;
     }
     const bios_start_counter = cpu.insn_counter;
-    const bios_result = cpu.runForWithHooks(&mem, max_steps, .{
+    var bios_result = cpu.runForWithHooks(&mem, max_steps, .{
         .context = &runtime,
         .after_step = virtio_runtime.Runtime.stepHook,
         .interval = runtime_hook_interval,
     });
+    // Live snapshots (tinyarm_snapshot_request): the step hook paused the
+    // machine between two steps; save it, then go on or stop.
+    while (runtime.snapshot_pending and !runtime.stopped) {
+        runtime.snapshot_pending = false;
+        const request = embed.takeSnapshotRequest() orelse break;
+        const status: c_int = if (saveLive(allocator, io, request.path(), machine, loaded.identity)) 0 else |err| blk: {
+            std.log.err("tinyarm: live snapshot to {s} failed: {t}", .{ request.path(), err });
+            break :blk -1;
+        };
+        // The host may copy the writable drives while the machine is paused.
+        request.finish(status);
+        if (request.stop and status == 0) return 0;
+        cpu.power_down = false;
+        bios_result = cpu.runForWithHooks(&mem, max_steps, .{
+            .context = &runtime,
+            .after_step = virtio_runtime.Runtime.stepHook,
+            .interval = runtime_hook_interval,
+        });
+    }
+
+    // Stopped on the host's request (tinyarm_request_stop): not a fault.
+    if (runtime.stopped) return exit_vm_stopped;
 
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
@@ -526,6 +570,15 @@ pub fn run(init: std.process.Init) !u8 {
     return exit_vm_stopped;
 }
 
+/// Saves a running machine and flushes the file, so it survives the host
+/// process being killed right after.
+fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64) !void {
+    try snapshot.save(allocator, io, path, machine, identity);
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    defer file.close(io);
+    try file.sync(io);
+}
+
 fn writeAotProfile(io: std.Io, path: []const u8, aot_profile: *const aarch64_cpu.AotProfile) !void {
     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
     defer file.close(io);
@@ -576,19 +629,26 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
         for (drives.items) |drive| drive.deinit(allocator);
         drives.deinit(allocator);
     }
-    for (cfg.drives) |drive| {
+    for (cfg.drives, 0..) |drive, index| {
         const resolved = try cfgmod.resolvePath(allocator, cfg.cfg_filename, drive.file);
         errdefer allocator.free(resolved);
-        const size: u64 = if (embedded_pack.file(resolved)) |data|
+        const embedded = embedded_pack.file(resolved);
+        const size: u64 = if (embedded) |data|
             @as(u64, @intCast(data.len))
         else blk: {
             const stat = try std.Io.Dir.cwd().statFile(io, hostPath(resolved), .{});
             break :blk stat.size;
         };
-        try identifyFile(&identity, io, resolved);
+        const writable = embedded == null and !drive.isReadOnly(index);
+        // A writable data disk changes under the guest by design; only its
+        // name identifies the pack. (Init mounts it only for the command,
+        // after the handshake where snapshots are saved, so a resumed guest
+        // reads it afresh.)
+        if (writable) identity.update(resolved) else try identifyFile(&identity, io, resolved);
         try drives.append(allocator, .{
             .path = resolved,
             .size = size,
+            .writable = writable,
         });
     }
 

@@ -1,10 +1,13 @@
 ARG BUSYBOX_VERSION=1.37.0
 ARG RUNC_VERSION=v1.4.2
+ARG E2FSPROGS_VERSION=1.47.2
 ARG LINUX_BRANCH=v7.0.3
 
 ARG LINUX_LOGLEVEL=7
 ARG INIT_DEBUG=true
 ARG VM_MEMORY_SIZE_MB=320
+# Extra config entries (e.g. 'drive1: { file: "home.img" },'), one per line.
+ARG VM_CONFIG_EXTRA=
 ARG NO_VMTOUCH=
 ARG NO_BINFMT=
 ARG EXTERNAL_BUNDLE=
@@ -57,6 +60,11 @@ RUN git clone -b ${LINUX_BRANCH} --depth 1 https://git.kernel.org/pub/scm/linux/
 
 FROM linux-aarch64-dev-common AS linux-aarch64-dev
 WORKDIR /work-buildlinux/linux
+# tinyarm exposes 16 virtio consoles (hvc0..hvc15); the hvc tty driver
+# allocates only 8 lines by default, so hvc8+ would fail to open.
+RUN sed -i -E 's/^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+8$/#define HVC_ALLOC_TTY_ADAPTERS\t16/' drivers/tty/hvc/hvc_console.h && \
+    grep -qE '^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+16$' drivers/tty/hvc/hvc_console.h && \
+    grep -qE '^#define MAX_NR_HVC_CONSOLES[[:space:]]+16$' drivers/tty/hvc/hvc_console.h
 COPY --link --from=assets /config/tinyarm/linux_arm64_config ./.config
 RUN make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig && \
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image && \
@@ -89,11 +97,18 @@ RUN git clone https://github.com/opencontainers/runc.git /go/src/github.com/open
     make static GOARCH=arm64 CC=aarch64-linux-gnu-gcc GO_BUILDMODE_STATIC= LDFLAGS_STATIC='-linkmode external -extldflags -static' EXTRA_LDFLAGS='-s -w' BUILDTAGS="" && \
     mkdir -p /out/ && mv runc /out/runc
 
+# vmtouch preloads runc and init into the page cache at boot. Packs built
+# with NO_VMTOUCH=true (create-images.sh's default) never run it, so the
+# stage then leaves /out empty and the ISO does not ship it.
 FROM gcc-aarch64-linux-gnu-base AS vmtouch-aarch64-dev
-RUN git clone https://github.com/hoytech/vmtouch.git && \
-    cd vmtouch && \
-    CC="aarch64-linux-gnu-gcc -static" make && \
-    mkdir /out && mv vmtouch /out/
+ARG NO_VMTOUCH
+RUN mkdir /out && \
+    if test "${NO_VMTOUCH}" != "true" ; then \
+        git clone https://github.com/hoytech/vmtouch.git && \
+        cd vmtouch && \
+        CC="aarch64-linux-gnu-gcc -static" make && \
+        mv vmtouch /out/ ; \
+    fi
 
 FROM gcc-aarch64-linux-gnu-base AS busybox-aarch64-dev
 ARG BUSYBOX_VERSION
@@ -123,6 +138,19 @@ RUN make LDFLAGS=--static -j$(nproc)
 RUN for i in $(./busybox --list) ; do ln -s busybox /out/bin/$i ; done
 RUN mkdir -p /out/usr/share/udhcpc/ && cp ./examples/udhcp/simple.script /out/usr/share/udhcpc/default.script
 
+# Static mke2fs/resize2fs: init formats a blank data disk (drive1) as ext4
+# and grows the filesystem when the disk file grew.
+FROM alpine:3.22 AS e2fsprogs-aarch64-dev
+ARG E2FSPROGS_VERSION
+RUN apk add --no-cache build-base linux-headers wget xz
+WORKDIR /work
+RUN wget -q https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz && \
+    tar xf e2fsprogs-${E2FSPROGS_VERSION}.tar.xz
+WORKDIR /work/e2fsprogs-${E2FSPROGS_VERSION}
+RUN ./configure --disable-nls --enable-libuuid --enable-libblkid --disable-fuse2fs --disable-fsck --disable-uuidd LDFLAGS=-static && \
+    make -j$(nproc) libs && make -j$(nproc) -C misc mke2fs && make -j$(nproc) -C resize resize2fs && \
+    strip misc/mke2fs resize/resize2fs && mkdir -p /out/sbin && cp misc/mke2fs resize/resize2fs /out/sbin/
+
 FROM gcc-aarch64-linux-gnu-base AS tini-aarch64-dev
 RUN apt-get update -y && apt-get install -y cmake
 ENV CFLAGS="-DPR_SET_CHILD_SUBREAPER=36 -DPR_GET_CHILD_SUBREAPER=37"
@@ -140,8 +168,9 @@ COPY --link --from=busybox-aarch64-dev /out/ /rootfs/
 COPY --link --from=runc-aarch64-dev /out/runc /rootfs/sbin/runc
 COPY --link --from=bundle-dev /out/ /rootfs/
 COPY --link --from=init-aarch64-dev /out/init /rootfs/sbin/init
-COPY --link --from=vmtouch-aarch64-dev /out/vmtouch /rootfs/bin/
+COPY --link --from=vmtouch-aarch64-dev /out/ /rootfs/bin/
 COPY --link --from=tini-aarch64-dev /out/tini /rootfs/sbin/tini
+COPY --link --from=e2fsprogs-aarch64-dev /out/sbin/ /rootfs/sbin/
 RUN mkdir -p /rootfs/proc /rootfs/sys /rootfs/mnt /rootfs/run /rootfs/tmp /rootfs/dev /rootfs/var /rootfs/etc && \
     mknod /rootfs/dev/null c 1 3 && chmod 666 /rootfs/dev/null
 RUN mkdir /out/ && mkisofs -R -o /out/rootfs.bin /rootfs/
@@ -149,9 +178,10 @@ RUN mkdir /out/ && mkisofs -R -o /out/rootfs.bin /rootfs/
 FROM ubuntu:26.04 AS tinyarm-config-dev
 ARG LINUX_LOGLEVEL
 ARG VM_MEMORY_SIZE_MB
+ARG VM_CONFIG_EXTRA
 RUN apt-get update && apt-get install -y gettext-base && mkdir /out
 COPY --link --from=assets /config/tinyarm/tinyarm-aarch64.config.template /
-RUN cat /tinyarm-aarch64.config.template | LOGLEVEL=$LINUX_LOGLEVEL MEMORY_SIZE=$VM_MEMORY_SIZE_MB envsubst > /out/tinyarm.config
+RUN cat /tinyarm-aarch64.config.template | LOGLEVEL=$LINUX_LOGLEVEL MEMORY_SIZE=$VM_MEMORY_SIZE_MB CONFIG_EXTRA="$VM_CONFIG_EXTRA" envsubst > /out/tinyarm.config
 
 FROM scratch AS vm-aarch64-dev
 COPY --link --from=linux-aarch64-dev /out/bzImage /pack/bzImage

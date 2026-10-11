@@ -3,9 +3,11 @@
 //! The library runs the exact CLI code path: `tinyarm_main` takes the same
 //! arguments and environment variables as the `tinyarm` executable and
 //! returns its exit status instead of exiting the host process. Guest console
-//! output goes to the host process's stdout/stderr.
+//! output goes to the host process's stdout/stderr, unless the host installs a
+//! console output sink (tinyarm_set_console_output); see include/tinyarm.h.
 const std = @import("std");
 const cli = @import("main.zig");
+const embed = @import("embed.zig");
 
 /// std resolves relative paths through this root hook (see main.zig).
 pub const std_options_cwd = cli.std_options_cwd;
@@ -16,6 +18,8 @@ pub const std_options_cwd = cli.std_options_cwd;
 /// "NAME=value" strings, or NULL for an empty environment. Blocks until the
 /// guest powers down. Not reentrant: run at most one VM per process.
 export fn tinyarm_main(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) c_int {
+    embed.beginRun();
+    defer embed.endRun();
     const status = runFromC(argc, argv, envp) catch |err| {
         std.log.err("tinyarm: {t}", .{err});
         if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
@@ -71,4 +75,51 @@ fn runFromC(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:
         .environ_map = &environ_map,
         .preopens = try std.process.Preopens.init(arena.allocator()),
     });
+}
+
+/// void tinyarm_set_console_output(tinyarm_console_output_fn fn, void *ctx);
+///
+/// Guest console bytes go to `func` (raw, per channel) instead of MTMUX frames
+/// on stdout; NULL restores stdout. Set it before each tinyarm_main call (it
+/// is cleared when the run ends). Called on the VM thread.
+export fn tinyarm_set_console_output(func: ?embed.OutputFn, ctx: ?*anyopaque) void {
+    embed.setOutput(func, ctx);
+}
+
+/// size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
+///
+/// Thread-safe. Queues bytes for guest console `channel` (0..15) and returns how
+/// many were accepted (fewer than `len` when the 256 KiB queue is full). Once
+/// used, the VM never reads process stdin.
+export fn tinyarm_console_input(channel: c_int, data: ?[*]const u8, len: usize) usize {
+    if (channel < 0 or len == 0) return 0;
+    const bytes = data orelse return 0;
+    return embed.queueInput(@intCast(channel), bytes[0..len]);
+}
+
+/// void tinyarm_request_stop(void);
+///
+/// Thread-safe. The running tinyarm_main returns promptly with 78; a no-op
+/// when no VM runs.
+export fn tinyarm_request_stop() void {
+    embed.requestStop();
+}
+
+/// int tinyarm_snapshot_request(const char *path, int stop,
+///                              tinyarm_snapshot_done_fn done, void *ctx);
+///
+/// Thread-safe. Asks the running VM to save itself to `path` at its next safe
+/// point and then keep running (stop = 0) or return 0 (stop != 0). `done` is
+/// called on the VM thread once the file is written and flushed (status 0) or
+/// the save failed (< 0), while the machine is still paused. Returns 0 when
+/// queued, -1 when no VM runs, -2 when a request is already pending, -3 for
+/// a bad path.
+export fn tinyarm_snapshot_request(path: ?[*:0]const u8, stop: c_int, done: ?embed.SnapshotDoneFn, ctx: ?*anyopaque) c_int {
+    const p = path orelse return -3;
+    embed.requestSnapshot(std.mem.sliceTo(p, 0), stop != 0, done, ctx) catch |err| return switch (err) {
+        error.NotRunning => -1,
+        error.Busy => -2,
+        error.PathTooLong => -3,
+    };
+    return 0;
 }

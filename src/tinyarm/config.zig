@@ -3,12 +3,20 @@ const std = @import("std");
 pub const max_drive_devices = 4;
 pub const max_fs_devices = 4;
 pub const max_eth_devices = 1;
-pub const max_console_devices = 8;
+pub const max_console_devices = 16;
 pub const config_version = 1;
 
 pub const Drive = struct {
     file: []const u8,
     device: ?[]const u8 = null,
+    /// `readonly: false` makes the guest's writes reach the file. When unset,
+    /// drive0 (the root filesystem) is read-only and further drives are
+    /// writable data disks.
+    readonly: ?bool = null,
+
+    pub fn isReadOnly(self: Drive, index: usize) bool {
+        return self.readonly orelse (index == 0);
+    }
 
     pub fn deinit(self: Drive, allocator: std.mem.Allocator) void {
         allocator.free(self.file);
@@ -84,6 +92,11 @@ pub fn resolvePath(allocator: std.mem.Allocator, base_filename: []const u8, file
         return allocator.dupe(u8, filename);
     }
     if (std.fs.path.dirname(base_filename)) |dirname| {
+        // "../x" is resolved lexically, so a pack directory reached through a
+        // symlink (sandbox/pack -> shared pack) names files next to the link.
+        if (std.mem.indexOf(u8, filename, "..") != null) {
+            return std.fs.path.resolveAllocPosix(allocator, &.{ dirname, filename });
+        }
         return std.fs.path.join(allocator, &.{ dirname, filename });
     }
     return allocator.dupe(u8, filename);
@@ -219,6 +232,7 @@ const Parser = struct {
     fn parseDrive(self: *Parser) !Drive {
         var file: ?[]const u8 = null;
         var device: ?[]const u8 = null;
+        var readonly: ?bool = null;
         errdefer {
             if (file) |value| self.allocator.free(value);
             if (device) |value| self.allocator.free(value);
@@ -238,6 +252,8 @@ const Parser = struct {
             } else if (std.mem.eql(u8, key, "device")) {
                 if (device) |old| self.allocator.free(old);
                 device = try self.parseString();
+            } else if (std.mem.eql(u8, key, "readonly")) {
+                readonly = try self.parseBool();
             } else {
                 try self.skipValue();
             }
@@ -251,6 +267,7 @@ const Parser = struct {
         return .{
             .file = file orelse return error.MissingDriveFile,
             .device = device,
+            .readonly = readonly,
         };
     }
 
@@ -519,4 +536,22 @@ test resolvePath {
     const relative = try resolvePath(allocator, "/tmp/vm/config", "rootfs.bin");
     defer allocator.free(relative);
     try std.testing.expectEqualStrings("/tmp/vm/rootfs.bin", relative);
+
+    const sibling = try resolvePath(allocator, "pack/config", "../home.img");
+    defer allocator.free(sibling);
+    try std.testing.expectEqualStrings("home.img", sibling);
+}
+
+test "drive readonly defaults" {
+    const source =
+        \\{ version: 1, machine: "aarch64", memory_size: 64, kernel: "k",
+        \\  drive0: { file: "rootfs.bin" }, drive1: { file: "../home.img" },
+        \\  drive2: { file: "scratch.img", readonly: true } }
+    ;
+    const allocator = std.testing.allocator;
+    var cfg = try Config.parse(allocator, "pack/config", source);
+    defer cfg.deinit(allocator);
+    try std.testing.expect(cfg.drives[0].isReadOnly(0));
+    try std.testing.expect(!cfg.drives[1].isReadOnly(1));
+    try std.testing.expect(cfg.drives[2].isReadOnly(2));
 }

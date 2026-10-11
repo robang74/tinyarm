@@ -138,6 +138,7 @@ func doInit() error {
 	for round := 0; ; round++ {
 		again, err := runRound(cfg, baseSpec, imageConfig, qemuMode, externalBundle, workspaceTagMounted, round == 0)
 		if err != nil || !again {
+			teardownDataDisk()
 			if perr := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF); perr != nil {
 				return fmt.Errorf("failed running poweroff: %w", perr)
 			}
@@ -169,32 +170,22 @@ func runRound(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig imagespec
 		dropWasi0WorkspaceMount(&info)
 	}
 	if !first {
-		// Networking, bundles and post-mounts were set up by the first round.
+		// Bundles and post-mounts were set up by the first round. A warm
+		// snapshot is saved after warm-up rounds, which have no networking
+		// and leave the data disk alone, so a later round may be the first
+		// to need them.
+		if err := setupNetwork(cfg, info); err != nil {
+			return false, err
+		}
+		setupDataDiskOnce(cfg, info)
 		return runContainer(cfg, s, imageConfig, info, qemuMode, workspaceTagMounted, false)
 	}
 
 	if err := bringUpLoopback(info.withNet); err != nil {
 		return false, err
 	}
-
-	if info.withNet {
-		if info.mac != "" {
-			if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "down").CombinedOutput(); err != nil {
-				return false, fmt.Errorf("failed eth0 down: %v: %w", string(o), err)
-			}
-			if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "address", info.mac).CombinedOutput(); err != nil {
-				return false, fmt.Errorf("failed change mac address of eth0: %v: %w", string(o), err)
-			}
-		}
-		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "up").CombinedOutput(); err != nil {
-			return false, fmt.Errorf("failed eth0 up: %v: %w", string(o), err)
-		}
-		if o, err := exec.Command("udhcpc", "-i", "eth0").CombinedOutput(); err != nil {
-			return false, fmt.Errorf("failed udhcpc: %w", err)
-		} else if cfg.Debug {
-			o2, _ := exec.Command("ip", "a").CombinedOutput()
-			log.Printf("finished udhcpc: %s\n %s\n", string(o), string(o2))
-		}
+	if err := setupNetwork(cfg, info); err != nil {
+		return false, err
 	}
 
 	if externalBundle {
@@ -256,6 +247,7 @@ func runRound(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig imagespec
 	if err := mountAll(cfg.PostMounts); err != nil {
 		return false, err
 	}
+	setupDataDiskOnce(cfg, info)
 	return runContainer(cfg, s, imageConfig, info, qemuMode, workspaceTagMounted, true)
 }
 
@@ -290,15 +282,11 @@ func runContainer(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig image
 	if err := os.WriteFile(filepath.Join(cfg.Container.BundlePath, "config.json"), sd, 0600); err != nil {
 		return false, err
 	}
+	if err := bindNetworkFiles(info); err != nil {
+		return false, err
+	}
 	if !first {
 		return runCommands(cfg, s, info, qemuMode)
-	}
-	if info.withNet {
-		for _, f := range []string{"/etc/hosts", "/etc/resolv.conf"} {
-			if err := syscall.Mount(f, filepath.Join("/run/rootfs", f), "", syscall.MS_BIND, ""); err != nil {
-				return false, fmt.Errorf("cannot mount %q: %w", f, err)
-			}
-		}
 	}
 
 	// FIXME: current "injectRandomEntropy" tries to get entropy from crypto/rand,
@@ -314,6 +302,69 @@ func runContainer(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig image
 		log.Printf("[ERR] failed to inject random entropy: %v\n", err)
 	}
 	return runCommands(cfg, s, info, qemuMode)
+}
+
+var (
+	networkUp         bool
+	networkFilesBound bool
+)
+
+// setupNetwork configures eth0 and runs DHCP, once, in the first round whose
+// info asks for networking.
+func setupNetwork(cfg inittype.BootConfig, info runtimeFlags) error {
+	if !info.withNet || networkUp {
+		return nil
+	}
+	if info.mac != "" {
+		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "down").CombinedOutput(); err != nil {
+			return fmt.Errorf("failed eth0 down: %v: %w", string(o), err)
+		}
+		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "address", info.mac).CombinedOutput(); err != nil {
+			return fmt.Errorf("failed change mac address of eth0: %v: %w", string(o), err)
+		}
+	}
+	if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "up").CombinedOutput(); err != nil {
+		return fmt.Errorf("failed eth0 up: %v: %w", string(o), err)
+	}
+	if o, err := exec.Command("udhcpc", "-i", "eth0").CombinedOutput(); err != nil {
+		return fmt.Errorf("failed udhcpc: %w", err)
+	} else if cfg.Debug {
+		o2, _ := exec.Command("ip", "a").CombinedOutput()
+		log.Printf("finished udhcpc: %s\n %s\n", string(o), string(o2))
+	}
+	networkUp = true
+	return nil
+}
+
+// bindNetworkFiles shows the guest's DHCP-written /etc/hosts and
+// /etc/resolv.conf to the container, once networking is up.
+func bindNetworkFiles(info runtimeFlags) error {
+	if !info.withNet || networkFilesBound {
+		return nil
+	}
+	for _, f := range []string{"/etc/hosts", "/etc/resolv.conf"} {
+		if err := syscall.Mount(f, filepath.Join("/run/rootfs", f), "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("cannot mount %q: %w", f, err)
+		}
+	}
+	networkFilesBound = true
+	return nil
+}
+
+var dataDiskSetUpTried bool
+
+// setupDataDiskOnce mounts the data disk in the first round that is not a
+// warm-up. Warm-up rounds run before a warm snapshot is saved; the disk must
+// not be mounted in the saved machine, since it changes between resumes.
+func setupDataDiskOnce(cfg inittype.BootConfig, info runtimeFlags) {
+	if info.again || dataDiskSetUpTried {
+		return
+	}
+	dataDiskSetUpTried = true
+	if err := setupDataDisk(cfg.Container.ImageRootfsPath); err != nil {
+		// Keep booting: the guest still works, only /home is not persistent.
+		fmt.Fprintf(os.Stderr, "init: data disk: %v\n", err)
+	}
 }
 
 func runCommands(cfg inittype.BootConfig, s runtimespec.Spec, info runtimeFlags, qemuMode bool) (bool, error) {
@@ -911,6 +962,9 @@ func ensureHVCDeviceAccess(s runtimespec.Spec) runtimespec.Spec {
 	return s
 }
 
+// hvcDeviceCount matches tinyarm's virtio consoles (config.max_console_devices).
+const hvcDeviceCount = 16
+
 func ensureHVCDevices(s runtimespec.Spec) runtimespec.Spec {
 	if s.Linux == nil {
 		s.Linux = &runtimespec.Linux{}
@@ -920,7 +974,7 @@ func ensureHVCDevices(s runtimespec.Spec) runtimespec.Spec {
 	gid := uint32(0)
 	major := int64(229)
 
-	for i := 0; i < 8; i++ {
+	for i := 0; i < hvcDeviceCount; i++ {
 		path := fmt.Sprintf("/dev/hvc%d", i)
 		minor := int64(i)
 		if hasLinuxDevicePath(s.Linux.Devices, path) {

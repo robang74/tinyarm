@@ -1,38 +1,68 @@
-name: Build
+name: CI
 
 on: [push, pull_request]
 
+env:
+  ZIG_VERSION: 0.17.0
+
 jobs:
-
-  build_linux:
-    runs-on: ubuntu-18.04
+  # The golden instruction tables come from AArch64 hardware; the arm64 job
+  # runs them on the architecture they were taken from, the x86_64 job checks
+  # that the emulator matches it on an x86_64 host too.
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest-arm
+            arch: aarch64
+            test_flags: ""
+          # Zig's own x86_64 backend (Debug) cannot do the tail calls of the
+          # threaded interpreter; test an LLVM build with safety checks.
+          - runner: ubuntu-latest
+            arch: x86_64
+            test_flags: -Dtest-optimize=safe
+          # Baseline x86_64 (no FMA, SSE4.1 or F16C): fused multiply-add,
+          # rounding and half-precision conversion are compiler_rt calls
+          # there, not instructions; the golden tables must hold anyway.
+          - runner: ubuntu-latest
+            arch: x86_64
+            test_flags: -Dtarget=x86_64-linux -Dcpu=baseline -Dtest-optimize=safe
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v2
-      - run: sudo apt-get install libcurl4-openssl-dev libssl-dev zlib1g-dev libsdl2-dev
-      - run: make
+      - uses: actions/checkout@v4
+      - name: Install Zig
+        run: |
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+      - run: zig version
+      - name: Build
+        run: zig build
+      - name: Build the embeddable library
+        run: zig build lib
+      - name: Unit, golden instruction and differential tests
+        run: zig build test ${{ matrix.test_flags }}
+      # The library ships as ReleaseFast: the golden tables must hold there too.
+      - name: Tests, optimized like the shipped library
+        if: matrix.arch == 'aarch64'
+        run: zig build test -Dtest-optimize=fast
 
-  build_js:
-    runs-on: ubuntu-18.04
+  init:
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v2
-      - run: docker run -dit --name emscripten -v $(pwd):/src trzeci/emscripten:sdk-incoming-64bit bash
-      - run: docker exec emscripten make -f Makefile.js
-
-  build_mac:
-      runs-on: macos-10.15
-      env:
-        DEVELOPER_DIR: /Applications/Xcode_11.5.app/Contents/Developer
-      steps:
-        - uses: actions/checkout@v2
-        - run: brew install openssl sdl2
-        - run: make CFLAGS=-I$(brew --prefix)/opt/openssl/include LDFLAGS=-L$(brew --prefix)/opt/openssl/lib CONFIG_MACOS=y
-
-  build_ios:
-      runs-on: macos-10.15
-      env:
-        DEVELOPER_DIR: /Applications/Xcode_11.5.app/Contents/Developer
-      steps:
-        - uses: actions/checkout@v2
-        - run: make CONFIG_IOS=y CONFIG_FS_NET= CONFIG_SDL=
-        - run: make clean
-        - run: make CONFIG_IOS_SIMULATOR=y CONFIG_FS_NET= CONFIG_SDL=
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: layers-converter/assets/go.mod
+      # The data disk tests format a file with init's mke2fs arguments.
+      - name: Install e2fsprogs
+        run: |
+          if ! command -v mke2fs >/dev/null && ! test -x /sbin/mke2fs && ! test -x /usr/sbin/mke2fs; then
+            sudo apt-get update && sudo apt-get install -y e2fsprogs
+          fi
+      - name: Guest init tests
+        working-directory: layers-converter/assets
+        run: |
+          go vet ./cmd/init
+          go test ./cmd/init
+          go test -v -run 'Mke2fs|DataDisk|FITRIM' ./cmd/init
