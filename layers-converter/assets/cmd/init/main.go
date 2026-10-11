@@ -323,6 +323,18 @@ func runCommands(cfg inittype.BootConfig, s runtimespec.Spec, info runtimeFlags,
 		}
 	}
 
+	if info.direct {
+		// No container runtime: chroot into the image rootfs with the spec's
+		// bind mounts. The VM is the isolation boundary; this skips runc's
+		// namespace and cgroup setup, the bulk of a short command's run.
+		log.Printf("executing directly: %+v\n", s.Process.Args)
+		err := runDirectSpec(s)
+		if err == nil && info.again {
+			return true, nil
+		}
+		return false, err
+	}
+
 	var lastErr error
 	for _, cmd := range cfg.Cmd {
 		log.Printf("executing: %+v\n", cmd)
@@ -599,6 +611,8 @@ type runtimeFlags struct {
 	bundle  string
 	// again: return to the handshake after the command ("r: 1").
 	again bool
+	// direct: run the command in a chroot without runc ("d: 1").
+	direct bool
 }
 
 func parseInfo(infoD []byte) (info runtimeFlags) {
@@ -668,6 +682,8 @@ func parseInfoLine(info *runtimeFlags, l string) {
 		info.bundle = o
 	case "r":
 		info.again = o == "1"
+	case "d":
+		info.direct = o == "1"
 	default:
 		log.Printf("unsupported info prefix: %q", inst)
 	}
