@@ -4,6 +4,7 @@ test {
     _ = @import("config.zig");
     _ = @import("boot.zig");
     _ = @import("devices.zig");
+    _ = @import("embed.zig");
     _ = @import("fdt.zig");
     _ = @import("memory.zig");
     _ = @import("profile.zig");

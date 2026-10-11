@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const cpu_profile_options = @import("cpu_profile_options");
 const devices = @import("devices.zig");
+const embed = @import("embed.zig");
 const embedded_pack = @import("embedded_pack");
 const memory = @import("memory.zig");
 const network = @import("network.zig");
@@ -115,6 +116,8 @@ pub const Runtime = struct {
     /// Once the host answers the current handshake, expect another one: the
     /// guest runs a warm-up command and asks again.
     rearm_handshake: bool = false,
+    /// The host asked the VM to stop (tinyarm_request_stop).
+    stopped: bool = false,
     profile: ?*profile.Counters = null,
 
     pub fn init(
@@ -238,6 +241,7 @@ pub const Runtime = struct {
         if (cpu_profile_options.runtime_profile_enabled) {
             if (self.profile) |counters| counters.runtime_hooks +|= 1;
         }
+        if (self.checkStopRequest(cpu)) return;
         cpu.updateTimer(self.io);
         try self.drainHtifConsole(mem);
         try self.drainNotifications(mem);
@@ -255,6 +259,7 @@ pub const Runtime = struct {
         if (cpu_profile_options.runtime_profile_enabled) {
             if (self.profile) |counters| counters.runtime_hooks +|= 1;
         }
+        if (self.checkStopRequest(cpu)) return;
         cpu.updateTimer(self.io);
         try self.drainHtifConsole(mem);
         try self.drainNotifications(mem);
@@ -269,6 +274,13 @@ pub const Runtime = struct {
             cpu.power_down = true;
             return;
         }
+    }
+
+    fn checkStopRequest(self: *Runtime, cpu: *aarch64_cpu.Cpu) bool {
+        if (!embed.stopRequested()) return false;
+        self.stopped = true;
+        cpu.power_down = true;
+        return true;
     }
 
     fn drainHtifConsole(self: *Runtime, mem: *memory.MachineMemory) !void {
@@ -626,8 +638,24 @@ pub const Runtime = struct {
         try self.pollHostStdinMux();
         for (0..max_console_channels) |channel| {
             try self.servicePendingConsoleInput(mem, bus, channel);
+            var sink: EmbedInputSink = .{ .runtime = self, .mem = mem, .bus = bus, .channel = channel };
+            try embed.drainInput(channel, &sink, EmbedInputSink.take);
         }
     }
+
+    /// Moves host-queued input (tinyarm_console_input) into a guest buffer.
+    const EmbedInputSink = struct {
+        runtime: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        channel: usize,
+
+        fn take(self: *EmbedInputSink, bytes: []const u8) anyerror!usize {
+            // Bytes the CLI queued (stdin, MTMUX) go first.
+            if (self.runtime.console_input_queues[self.channel].items.len > 0) return 0;
+            return self.runtime.writeConsoleInput(self.mem, self.bus, self.channel, bytes);
+        }
+    };
 
     fn writeConsoleInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, channel: usize, source: []const u8) !usize {
         if (source.len == 0) return 0;
@@ -788,6 +816,8 @@ pub const Runtime = struct {
 
     fn readHostStdin(self: *Runtime, dest: []u8) !usize {
         if (!self.console.host_stdin or self.console.host_stdin_eof or dest.len == 0) return 0;
+        // A host that drives the console through the C API owns it.
+        if (embed.hostConsole()) return 0;
 
         if (builtin.target.os.tag == .wasi) {
             if (!wasiStdinReady()) return 0;
@@ -870,6 +900,7 @@ pub const Runtime = struct {
             data;
         defer if (payload.ptr != data.ptr) self.allocator.free(payload);
         try self.appendGuestOutput(payload);
+        if (embed.deliverOutput(channel, payload)) return;
 
         self.mux_scratch.clearRetainingCapacity();
         try self.mux_scratch.appendSlice(self.allocator, "\x1eMTMUX1|D|");

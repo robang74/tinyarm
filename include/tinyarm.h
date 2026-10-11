@@ -2,6 +2,9 @@
 #ifndef TINYARM_H
 #define TINYARM_H
 
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -19,9 +22,11 @@ extern "C" {
  * "NAME=value" strings (e.g. "TINYARM_DUMP_EXIT=1"), or NULL.
  *
  * Blocks until the guest powers down and returns the CLI exit status:
- * 0 on a clean power-down, 78 if the VM stopped early, 1 on a host error.
- * Guest console output is written to the process's stdout. Run it on a
- * background thread, and at most one VM per process.
+ * 0 on a clean power-down, 78 if the VM stopped early (also after
+ * tinyarm_request_stop), 1 on a host error. Guest console output is written
+ * to the process's stdout as MTMUX frames unless a console output sink is set
+ * (tinyarm_set_console_output). Run it on a background thread, and at most
+ * one VM per process.
  */
 int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
 
@@ -57,6 +62,33 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  */
 int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *warmup,
                           const char *const *envp);
+
+/*
+ * Console output sink. When set, guest console bytes are delivered here (raw
+ * bytes, no MTMUX hex framing) instead of being written to stdout. `channel`
+ * is the virtio console (0 = hvc0 .. 7 = hvc7). Called on the VM thread;
+ * copy the bytes and return quickly. Set it before each tinyarm_main call:
+ * it is cleared when tinyarm_main returns (NULL also restores stdout).
+ */
+typedef void (*tinyarm_console_output_fn)(void *ctx, int channel,
+                                          const uint8_t *data, size_t len);
+void tinyarm_set_console_output(tinyarm_console_output_fn fn, void *ctx);
+
+/*
+ * Thread-safe: queue bytes for guest console `channel` (0..7). Returns the
+ * number of bytes accepted (less than len when the channel's 256 KiB queue is
+ * full; retry the rest later). Bytes reach the guest once init has started
+ * and the guest reads the channel. Once an input or output sink is in use,
+ * process stdin is never read. Queues are cleared when tinyarm_main returns.
+ */
+size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
+
+/*
+ * Thread-safe: ask the running VM to stop. tinyarm_main (and
+ * tinyarm_snapshot_save) return promptly with 78. A no-op when no VM runs.
+ * This is a hard stop: ask the guest to power off first to flush its disks.
+ */
+void tinyarm_request_stop(void);
 
 #ifdef __cplusplus
 }

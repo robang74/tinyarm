@@ -389,6 +389,7 @@ pub fn run(init: std.process.Init) !u8 {
             .after_step = virtio_runtime.Runtime.prebootStepHook,
             .interval = runtime_hook_interval,
         });
+        if (runtime.stopped) return exit_vm_stopped;
         if (!runtime.initHandshakeStarted()) {
             try preboot_result;
             return error.SnapshotHandshakeNotReached;
@@ -414,6 +415,7 @@ pub fn run(init: std.process.Init) !u8 {
                 .after_step = virtio_runtime.Runtime.prebootStepHook,
                 .interval = runtime_hook_interval,
             });
+            if (runtime.stopped) return exit_vm_stopped;
             if (runtime.rearm_handshake or !runtime.initHandshakeStarted() or runtime.initHandshakeDone()) {
                 try warmup_result;
                 return error.SnapshotWarmupHandshakeNotReached;
@@ -428,6 +430,9 @@ pub fn run(init: std.process.Init) !u8 {
         .after_step = virtio_runtime.Runtime.stepHook,
         .interval = runtime_hook_interval,
     });
+
+    // Stopped on the host's request (tinyarm_request_stop): not a fault.
+    if (runtime.stopped) return exit_vm_stopped;
 
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
