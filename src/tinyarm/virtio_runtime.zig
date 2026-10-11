@@ -120,6 +120,9 @@ pub const Runtime = struct {
     rearm_handshake: bool = false,
     /// The host asked the VM to stop (tinyarm_request_stop).
     stopped: bool = false,
+    /// The host asked for a live snapshot (tinyarm_snapshot_request): the
+    /// run loop returns to save it, then continues or stops.
+    snapshot_pending: bool = false,
     profile: ?*profile.Counters = null,
 
     pub fn init(
@@ -253,6 +256,13 @@ pub const Runtime = struct {
         if (self.acceptanceComplete()) {
             cpu.power_down = true;
             return;
+        }
+        // Every device request the guest has queued so far is serviced
+        // (block writes are on the host file), so the machine and its
+        // writable drives agree here.
+        if (embed.snapshotRequested()) {
+            self.snapshot_pending = true;
+            cpu.power_down = true;
         }
     }
 

@@ -20,6 +20,35 @@ var stop_requested: std.atomic.Value(bool) = .init(false);
 var vm_running: std.atomic.Value(bool) = .init(false);
 
 var input_lock: std.atomic.Mutex = .unlocked;
+
+/// A live snapshot the host asked for (tinyarm_snapshot_request): saved by
+/// the running VM at its next safe point, between two guest steps.
+pub const SnapshotDoneFn = *const fn (ctx: ?*anyopaque, status: c_int) callconv(.c) void;
+
+pub const max_snapshot_path = 4096;
+
+pub const SnapshotRequest = struct {
+    path_buf: [max_snapshot_path]u8 = undefined,
+    path_len: usize = 0,
+    stop: bool = false,
+    done: ?SnapshotDoneFn = null,
+    ctx: ?*anyopaque = null,
+
+    pub fn path(self: *const SnapshotRequest) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    /// Tells the host how the save went (0 = written; < 0 = failed).
+    pub fn finish(self: *const SnapshotRequest, status: c_int) void {
+        if (self.done) |func| func(self.ctx, status);
+    }
+};
+
+var snapshot_lock: std.atomic.Mutex = .unlocked;
+var snapshot_pending: std.atomic.Value(bool) = .init(false);
+var snapshot_request: SnapshotRequest = .{};
+
+pub const SnapshotRequestError = error{ NotRunning, Busy, PathTooLong };
 var input_queues: [max_channels]Queue = @splat(.{});
 
 const Queue = struct {
@@ -109,6 +138,35 @@ pub fn stopRequested() bool {
     return stop_requested.load(.monotonic);
 }
 
+/// Thread-safe. Queues a live snapshot of the running VM.
+pub fn requestSnapshot(path: []const u8, stop: bool, done: ?SnapshotDoneFn, ctx: ?*anyopaque) SnapshotRequestError!void {
+    if (path.len == 0 or path.len > max_snapshot_path) return error.PathTooLong;
+    while (!snapshot_lock.tryLock()) std.atomic.spinLoopHint();
+    defer snapshot_lock.unlock();
+    if (!vm_running.load(.acquire)) return error.NotRunning;
+    if (snapshot_pending.load(.acquire)) return error.Busy;
+    @memcpy(snapshot_request.path_buf[0..path.len], path);
+    snapshot_request.path_len = path.len;
+    snapshot_request.stop = stop;
+    snapshot_request.done = done;
+    snapshot_request.ctx = ctx;
+    snapshot_pending.store(true, .release);
+}
+
+/// Cheap check for the VM's step hook.
+pub fn snapshotRequested() bool {
+    return snapshot_pending.load(.monotonic);
+}
+
+/// Hands the pending request to the VM, which must `finish` it.
+pub fn takeSnapshotRequest() ?SnapshotRequest {
+    while (!snapshot_lock.tryLock()) std.atomic.spinLoopHint();
+    defer snapshot_lock.unlock();
+    if (!snapshot_pending.load(.acquire)) return null;
+    snapshot_pending.store(false, .release);
+    return snapshot_request;
+}
+
 /// Brackets one VM run (tinyarm_main).
 pub fn beginRun() void {
     stop_requested.store(false, .release);
@@ -117,6 +175,9 @@ pub fn beginRun() void {
 
 pub fn endRun() void {
     vm_running.store(false, .release);
+    // A request the VM never reached (it stopped or failed first) still gets
+    // its answer, so the host does not wait forever.
+    if (takeSnapshotRequest()) |request| request.finish(-1);
     // Each run starts clean: queued input, the stdin takeover and the output
     // sink belong to the VM that just ended.
     resetInput();
@@ -156,6 +217,23 @@ test "input queue wraps and drains partially" {
     @memset(big, 'z');
     try std.testing.expectEqual(@as(usize, max_queued_input), queueInput(2, big));
     try std.testing.expectEqual(@as(usize, 0), queueInput(2, "more"));
+}
+
+test "snapshot requests need a running VM and are answered at the end of a run" {
+    try std.testing.expectError(error.NotRunning, requestSnapshot("x.snap", false, null, null));
+    beginRun();
+    const Done = struct {
+        var status: c_int = 1;
+        fn done(_: ?*anyopaque, s: c_int) callconv(.c) void {
+            status = s;
+        }
+    };
+    try requestSnapshot("x.snap", true, Done.done, null);
+    try std.testing.expect(snapshotRequested());
+    try std.testing.expectError(error.Busy, requestSnapshot("y.snap", false, null, null));
+    endRun();
+    try std.testing.expectEqual(@as(c_int, -1), Done.status);
+    try std.testing.expect(!snapshotRequested());
 }
 
 test "stop is a no-op without a running VM" {

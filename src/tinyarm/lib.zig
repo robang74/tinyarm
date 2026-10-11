@@ -104,3 +104,22 @@ export fn tinyarm_console_input(channel: c_int, data: ?[*]const u8, len: usize) 
 export fn tinyarm_request_stop() void {
     embed.requestStop();
 }
+
+/// int tinyarm_snapshot_request(const char *path, int stop,
+///                              tinyarm_snapshot_done_fn done, void *ctx);
+///
+/// Thread-safe. Asks the running VM to save itself to `path` at its next safe
+/// point and then keep running (stop = 0) or return 0 (stop != 0). `done` is
+/// called on the VM thread once the file is written and flushed (status 0) or
+/// the save failed (< 0), while the machine is still paused. Returns 0 when
+/// queued, -1 when no VM runs, -2 when a request is already pending, -3 for
+/// a bad path.
+export fn tinyarm_snapshot_request(path: ?[*:0]const u8, stop: c_int, done: ?embed.SnapshotDoneFn, ctx: ?*anyopaque) c_int {
+    const p = path orelse return -3;
+    embed.requestSnapshot(std.mem.sliceTo(p, 0), stop != 0, done, ctx) catch |err| return switch (err) {
+        error.NotRunning => -1,
+        error.Busy => -2,
+        error.PathTooLong => -3,
+    };
+    return 0;
+}
