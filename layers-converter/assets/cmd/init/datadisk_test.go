@@ -57,13 +57,12 @@ func TestFITRIMRequestNumber(t *testing.T) {
 // and checks the layout and how much of the file mke2fs allocated. It needs
 // e2fsprogs on the test host (present on Linux CI runners).
 func TestMke2fsLayout(t *testing.T) {
-	mke2fs, err := exec.LookPath("mke2fs")
-	if err != nil {
-		t.Skip("mke2fs not installed")
-	}
-	dumpe2fs, err := exec.LookPath("dumpe2fs")
-	if err != nil {
-		t.Skip("dumpe2fs not installed")
+	mke2fs, dumpe2fs := e2fsprogsTool("mke2fs"), e2fsprogsTool("dumpe2fs")
+	if mke2fs == "" || dumpe2fs == "" {
+		if os.Getenv("CI") == "true" {
+			t.Fatal("e2fsprogs (mke2fs, dumpe2fs) is not installed on the CI runner")
+		}
+		t.Skip("e2fsprogs not installed")
 	}
 	img := filepath.Join(t.TempDir(), "home.img")
 	f, err := os.Create(img)
@@ -116,4 +115,19 @@ func TestMke2fsLayout(t *testing.T) {
 		t.Errorf("mke2fs allocated %d KiB of home.img, want at most 16 MiB", allocated>>10)
 	}
 	t.Logf("mke2fs allocated %d KiB of a 16 GiB home.img", allocated>>10)
+}
+
+// e2fsprogsTool finds an e2fsprogs binary in PATH or the sbin directories,
+// which an unprivileged user's PATH may lack.
+func e2fsprogsTool(name string) string {
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	for _, dir := range []string{"/usr/sbin", "/sbin"} {
+		p := filepath.Join(dir, name)
+		if fi, err := os.Stat(p); err == nil && fi.Mode()&0111 != 0 {
+			return p
+		}
+	}
+	return ""
 }
