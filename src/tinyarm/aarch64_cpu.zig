@@ -4438,6 +4438,10 @@ pub const Cpu = struct {
     /// the switch reduces to that single arm.
     inline fn executeDecodedUserScalar(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !bool {
         @setEvalBranchQuota(20000);
+        // User-scalar blocks only run at EL0 (classifyDecodedExec) and none of
+        // their instructions changes EL, so SP is SP_EL0: optimized builds
+        // drop the current_el check from every SP access.
+        std.debug.assert(self.current_el == 0);
         const insn = decoded.insn;
         switch (kind) {
             .nop => {},
