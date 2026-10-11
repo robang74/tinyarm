@@ -288,6 +288,18 @@ const DecodedKind = enum(u32) {
     sub_reg64,
     adds_reg64,
     add_lsl_reg32,
+    /// Vector forms with their own executors, picked at decode time instead
+    /// of by the full decoder's long chain of encoding tests.
+    vector_add,
+    vector_sub,
+    vector_sshl,
+    vector_ushl,
+    vector_cmgt,
+    vector_cmge,
+    vector_cmhi,
+    vector_cmhs,
+    vector_cmeq,
+    vector_dup_general,
     /// Executed like `generic` (by the full decoder), from an encoding class
     /// that never changes the pc or the exception level: data processing,
     /// FP/SIMD and loads/stores. Unlike `generic` it does not end its block.
@@ -4961,7 +4973,20 @@ pub const Cpu = struct {
         if ((insn & 0xbfe0_fc00) == 0x2ea0_1c00) return .vector_bit;
         if ((insn & 0xbfe0_fc00) == 0x2e60_1c00) return .vector_bsl;
         if ((insn & 0xbfe0_fc00) == 0x2ee0_1c00) return .vector_bif;
-        return .generic;
+        // The full decoder tests these encodings ahead of any other that
+        // matches them (the difftest checks both paths agree).
+        return switch (insn & 0xbf20_fc00) {
+            0x0e20_8400 => .vector_add,
+            0x2e20_8400 => .vector_sub,
+            0x0e20_4400 => .vector_sshl,
+            0x2e20_4400 => .vector_ushl,
+            0x0e20_3400 => .vector_cmgt,
+            0x0e20_3c00 => .vector_cmge,
+            0x2e20_3400 => .vector_cmhi,
+            0x2e20_3c00 => .vector_cmhs,
+            0x2e20_8c00 => .vector_cmeq,
+            else => if ((insn & 0xbfe0_fc00) == 0x0e00_0c00) .vector_dup_general else .generic,
+        };
     }
 
     inline fn decodedKindTerminates(kind: DecodedKind) bool {
@@ -4996,8 +5021,10 @@ pub const Cpu = struct {
     }
 
     inline fn decodedKindIsFpSimd(kind: DecodedKind) bool {
-        return @backingInt(kind) >= @backingInt(DecodedKind.vector_multiple_structure) and
-            @backingInt(kind) <= @backingInt(DecodedKind.vector_bif);
+        return (@backingInt(kind) >= @backingInt(DecodedKind.vector_multiple_structure) and
+            @backingInt(kind) <= @backingInt(DecodedKind.vector_bif)) or
+            (@backingInt(kind) >= @backingInt(DecodedKind.vector_add) and
+                @backingInt(kind) <= @backingInt(DecodedKind.vector_dup_general));
     }
 
     inline fn decodedKindIsAddSubImmediate(kind: DecodedKind) bool {
@@ -5284,6 +5311,16 @@ pub const Cpu = struct {
             .vector_bit => self.execVectorBit(insn),
             .vector_bsl => self.execVectorBsl(insn),
             .vector_bif => self.execVectorBif(insn),
+            .vector_add => self.execVectorAddElements(insn),
+            .vector_sub => self.execVectorSubElements(insn),
+            .vector_sshl => self.execVectorShiftByVector(insn, true),
+            .vector_ushl => self.execVectorShiftByVector(insn, false),
+            .vector_cmgt => self.execVectorCompareSigned(insn, false),
+            .vector_cmge => self.execVectorCompareSigned(insn, true),
+            .vector_cmhi => self.execVectorCompareHigher(insn),
+            .vector_cmhs => self.execVectorCompareHigherSame(insn),
+            .vector_cmeq => self.execVectorCompareEqual(insn),
+            .vector_dup_general => try self.execVectorDup(insn),
         }
     }
 
@@ -17167,4 +17204,46 @@ test "aarch64 precision conversions quieten a signalling NaN and keep its payloa
     try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x1e62_4020, 0, 0x7ff0_0000_2000_0000, 0));
     // fcvtxn s0, d1
     try std.testing.expectEqual(@as(u128, 0x7fc0_0001), try runFpInsn(0x7e61_6820, 0, 0x7ff0_0000_2000_0000, 0));
+}
+
+test "aarch64 pre-decoded vector forms match the full decoder" {
+    @setEvalBranchQuota(200_000);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var prng: std.Random.DefaultPrng = .init(0x5eed_7ec7);
+    const r = prng.random();
+    const forms = [_]struct { mask: u32, value: u32 }{
+        .{ .mask = 0xbf20_fc00, .value = 0x0e20_8400 },
+        .{ .mask = 0xbf20_fc00, .value = 0x2e20_8400 },
+        .{ .mask = 0xbf20_fc00, .value = 0x0e20_4400 },
+        .{ .mask = 0xbf20_fc00, .value = 0x2e20_4400 },
+        .{ .mask = 0xbf20_fc00, .value = 0x0e20_3400 },
+        .{ .mask = 0xbf20_fc00, .value = 0x0e20_3c00 },
+        .{ .mask = 0xbf20_fc00, .value = 0x2e20_3400 },
+        .{ .mask = 0xbf20_fc00, .value = 0x2e20_3c00 },
+        .{ .mask = 0xbf20_fc00, .value = 0x2e20_8c00 },
+        .{ .mask = 0xbfe0_fc00, .value = 0x0e00_0c00 },
+    };
+    for (forms) |form| for (0..4000) |_| {
+        const insn = form.value | (r.int(u32) & ~form.mask);
+        const decoded = Cpu.decodeInsnPayload(insn);
+        try std.testing.expect(decoded.kind() != .generic and decoded.kind() != .generic_inline);
+        var full = Cpu.init(boot.ram_base_addr, 0);
+        defer full.deinit();
+        full.cpacr_el1 = 3 << 20;
+        for (&full.vregs) |*v| v.* = r.int(u128);
+        for (full.regs[0..31]) |*x| x.* = r.int(u64);
+        var fast = Cpu.init(boot.ram_base_addr, 0);
+        defer fast.deinit();
+        fast.cpacr_el1 = full.cpacr_el1;
+        fast.vregs = full.vregs;
+        fast.regs = full.regs;
+        const full_result = full.execute(&fixture.mem, insn, boot.ram_base_addr);
+        const fast_result = fast.executeDecoded(.full, &fixture.mem, decoded.kind(), decoded, boot.ram_base_addr);
+        if (full_result) |_| {
+            try fast_result;
+        } else |err| try std.testing.expectError(err, fast_result);
+        try std.testing.expectEqual(full.vregs, fast.vregs);
+    };
 }
