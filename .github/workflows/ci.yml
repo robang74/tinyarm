@@ -71,22 +71,20 @@ jobs:
           go test -v -run 'Mke2fs|DataDisk|FITRIM' ./cmd/init
       # The direct path for real: as root, in a mount namespace with
       # pivot_root, in an Alpine rootfs with bubblewrap, sudo and util-linux.
+      # A privileged container provides root with every capability (the
+      # runner's own root cannot set sudo's setuid bit).
       - name: Direct path in an Alpine rootfs
         working-directory: layers-converter/assets
         run: |
-          set -eux
-          id
-          alpine=3.24.2
-          root="$RUNNER_TEMP/direct-rootfs"
-          sudo mkdir -p "$root"
-          # On tmpfs: the work directory's filesystem keeps apk from setting
-          # sudo's setuid bit.
-          sudo mount -t tmpfs -o size=512m tmpfs "$root"
-          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v${alpine%.*}/releases/$(uname -m)/alpine-minirootfs-${alpine}-$(uname -m).tar.gz" | sudo tar -xz -C "$root"
-          sudo cp -L /etc/resolv.conf "$root/etc/resolv.conf"
-          sudo chroot "$root" /bin/sh -c 'apk add -q --no-cache bubblewrap sudo util-linux-misc && adduser -D user && echo "user ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/user'
+          set -eu
           # Ubuntu's AppArmor keeps unprivileged users from creating user
           # namespaces, which the test does as "user" with bwrap.
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
-          go test -c -o "$RUNNER_TEMP/init.test" ./cmd/init
-          sudo TINYARM_DIRECT_ROOTFS="$root" "$RUNNER_TEMP/init.test" -test.run InARootfs -test.v 2>&1
+          CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/init.test" ./cmd/init
+          docker run --rm --privileged -v "$RUNNER_TEMP/init.test:/init.test:ro" alpine:3.24.2 sh -euc '
+            apk add -q --no-cache bubblewrap sudo util-linux-misc
+            adduser -D user
+            echo "user ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/user
+            mkdir /rootfs
+            tar -C / --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./rootfs --exclude=./init.test -cf - . | tar -C /rootfs -xf -
+            TINYARM_DIRECT_ROOTFS=/rootfs /init.test -test.run InARootfs -test.v'
