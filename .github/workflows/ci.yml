@@ -74,7 +74,8 @@ jobs:
       - name: Direct path in an Alpine rootfs
         working-directory: layers-converter/assets
         run: |
-          set -eu
+          set -eux
+          id
           alpine=3.24.2
           root="$RUNNER_TEMP/direct-rootfs"
           sudo mkdir -p "$root"
@@ -85,4 +86,4 @@ jobs:
           # namespaces, which the test does as "user" with bwrap.
           sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 2>/dev/null || true
           go test -c -o "$RUNNER_TEMP/init.test" ./cmd/init
-          sudo TINYARM_DIRECT_ROOTFS="$root" "$RUNNER_TEMP/init.test" -test.run InARootfs -test.v
+          sudo TINYARM_DIRECT_ROOTFS="$root" "$RUNNER_TEMP/init.test" -test.run InARootfs -test.v 2>&1
