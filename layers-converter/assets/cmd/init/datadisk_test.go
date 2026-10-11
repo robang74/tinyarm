@@ -16,7 +16,7 @@ func TestMke2fsArgsFormatLean(t *testing.T) {
 	args := mke2fsArgs("/dev/vdb")
 	want := []string{
 		"-F", "-q", "-t", "ext4", "-L", "home",
-		"-i", "131072",
+		"-i", "65536",
 		"-J", "size=32",
 		"-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
 		"/dev/vdb",
@@ -94,8 +94,8 @@ func TestMke2fsLayout(t *testing.T) {
 		t.Fatalf("dumpe2fs: none of %q in\n%s", names, header)
 		return ""
 	}
-	if got := field("Inode count"); got != "131072" {
-		t.Errorf("inode count = %s, want 131072 (one per 128 KiB)", got)
+	if got := field("Inode count"); got != "262144" {
+		t.Errorf("inode count = %s, want 262144 (one per 64 KiB)", got)
 	}
 	if got := field("Journal size", "Total journal size"); got != "32M" {
 		t.Errorf("journal size = %s, want 32M", got)

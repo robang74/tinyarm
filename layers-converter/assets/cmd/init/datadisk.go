@@ -34,9 +34,10 @@ var dataDiskMounted bool
 
 // mke2fsArgs formats the data disk lean, so a new home.img (a sparse file
 // on the host) allocates little more than what the user stores:
-//   - -i 131072: one inode per 128 KiB, 32 MB of inode tables on a 16 GiB
-//     disk instead of the default 256 MB (131072 inodes; resize2fs keeps
-//     the ratio when the disk grows);
+//   - -i 65536: one inode per 64 KiB, 64 MB of inode tables on a 16 GiB
+//     disk instead of the default 256 MB (262144 inodes, enough for a few
+//     node_modules trees and toolchains; resize2fs keeps the ratio when the
+//     disk grows);
 //   - -J size=32: a 32 MB journal instead of 128 MB (the journal is
 //     written in a circle, so all of it ends up allocated);
 //   - lazy_itable_init/lazy_journal_init: mke2fs writes no zeros to the
@@ -48,7 +49,7 @@ var dataDiskMounted bool
 func mke2fsArgs(device string) []string {
 	return []string{
 		"-F", "-q", "-t", "ext4", "-L", "home",
-		"-i", "131072",
+		"-i", "65536",
 		"-J", "size=32",
 		"-E", "lazy_itable_init=1,lazy_journal_init=1,nodiscard",
 		device,
