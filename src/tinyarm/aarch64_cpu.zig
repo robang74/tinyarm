@@ -407,9 +407,10 @@ const ThreadedExit = packed struct(u64) {
 };
 
 /// `left`: the step budget left when `block` started; a successor only runs
-/// if it fits. On every exit a handler stores the links of the block it was
-/// in (cpu.threaded_links, for the run loop to link from) and, for .fault,
-/// the block itself (cpu.threaded_block).
+/// if it fits. On a .done exit a handler stores the links of the block it was
+/// in (cpu.threaded_links, for the run loop to link from); on .fault it
+/// stores the block itself (cpu.threaded_block). The run loop reads
+/// threaded_links only after .done.
 const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit;
 
 /// One handler per DecodedKind, indexed by its backing integer. Each is the
@@ -778,7 +779,6 @@ inline fn threadedDone(cpu: *Cpu, links: *const BlockLinks, index: u8, left: u32
 inline fn threadedFault(cpu: *Cpu, block: *const DecodedBlock, err: anyerror, index: u8, left: u32) ThreadedExit {
     cpu.setThreadedError(err);
     cpu.threaded_block = @constCast(block);
-    cpu.threaded_links = @constCast(&block.links);
     return .{ .index = index, .status = .fault, .left = left };
 }
 
@@ -1669,11 +1669,18 @@ pub const Cpu = struct {
     inline fn runThreadedBlocks(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, max_steps: u32, prev: *?*BlockLinks) !u64 {
         const exit = block.handlers[0](self, mem, block, 0, max_steps);
         std.debug.assert(exit.left <= max_steps and max_steps - exit.left + exit.index <= max_steps);
-        prev.* = self.threaded_links;
         const retired = @as(u64, max_steps - exit.left) + exit.index;
         self.insn_counter +%= retired;
+        // A fault leaves no block to link from: the exception vector is not
+        // a successor worth a hint, and AOT region faults do not write
+        // threaded_links, which still holds an earlier run's (possibly
+        // dangling) pointer.
+        prev.* = null;
         switch (exit.status) {
-            .done => return retired,
+            .done => {
+                prev.* = self.threaded_links;
+                return retired;
+            },
             .fault => {
                 @branchHint(.unlikely);
                 const last = self.threaded_block;
@@ -16469,6 +16476,73 @@ test "aarch64 fault inside a user block stops at the faulting instruction" {
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     // add + faulting store, then the vector's `b .` twice.
     try std.testing.expectEqual(@as(u64, 4), cpu.insn_counter);
+}
+
+test "aarch64 fault inside a threaded or AOT block does not chain through stale links" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const table = boot.ram_base_addr + 0x1000;
+    const desc = boot.ram_base_addr | pte_valid | pte_af | pte_ap_unprivileged | pte_ap_read_only;
+    try fixture.mem.writeInt(u64, table, desc);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x200, 0x9100_0442); // add x2, x2, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x204, 0xf900_0001); // str x1, [x0]  (read-only page)
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x208, 0x9100_0442); // add x2, x2, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x20c, 0x1400_0000); // b .
+    writeInsn(fixture.ram, boot.ram_base_addr + 0xc00, 0x1400_0000); // lower-EL sync vector: b .
+
+    var cpu = Cpu.init(0x200, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+    cpu.regs[0] = 0x300;
+    cpu.ttbr0_el1 = table;
+    cpu.tcr_el1 = 0;
+    cpu.sctlr_el1 = sctlr_m;
+
+    // Whatever threaded_links held before the run (undefined after init, or
+    // the links of a block from an earlier run) must not be chained from
+    // after a fault. Poison it with a link to the exception vector whose
+    // block looks valid there but runs `movz x5, #77`.
+    const vector_pc = boot.ram_base_addr + 0xc00;
+    var decoy: DecodedBlock = .{
+        .tag = vector_pc,
+        .validity = (cpu.block_generation << 2) | 1,
+        .current_el = 1,
+        .len = 1,
+        .exec_kind = .general,
+        .dispatch = .general,
+    };
+    decoy.insns[0] = Cpu.decodeInsnPayload(0xd280_09a5); // movz x5, #77
+    if (threaded_dispatch) {
+        decoy.handlers[0] = threaded_general_handler_table[@backingInt(decoy.insns[0].kind())];
+        decoy.handlers[1] = &threadedBlockEnd;
+    }
+    var poison: BlockLinks = .{ .pc = .{ vector_pc, vector_pc }, .block = .{ &decoy, &decoy } };
+    cpu.threaded_links = &poison;
+
+    try cpu.runFor(&fixture.mem, 4);
+
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[5]);
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[2]);
+    try std.testing.expectEqual(@as(u64, 0x204), cpu.elr_el1);
+    try std.testing.expectEqual(vector_pc, cpu.pc);
+    try std.testing.expectEqual(@as(u64, 4), cpu.insn_counter);
+
+    // The same with the AOT engine off: plain threaded code faulting.
+    var plain = Cpu.init(0x200, 0);
+    defer plain.deinit();
+    plain.aot_enabled = false;
+    plain.current_el = 0;
+    plain.vbar_el1 = boot.ram_base_addr + 0x800;
+    plain.regs[0] = 0x300;
+    plain.ttbr0_el1 = table;
+    plain.tcr_el1 = 0;
+    plain.sctlr_el1 = sctlr_m;
+    plain.threaded_links = &poison;
+    try plain.runFor(&fixture.mem, 4);
+    try std.testing.expectEqual(@as(u64, 0), plain.regs[5]);
+    try std.testing.expectEqual(vector_pc, plain.pc);
 }
 
 test "aarch64 fault on the second of two loads in a user block is precise" {
