@@ -54,8 +54,15 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: layers-converter/assets/go.mod
+      # The data disk tests format a file with init's mke2fs arguments.
+      - name: Install e2fsprogs
+        run: |
+          if ! command -v mke2fs >/dev/null && ! test -x /sbin/mke2fs && ! test -x /usr/sbin/mke2fs; then
+            sudo apt-get update && sudo apt-get install -y e2fsprogs
+          fi
       - name: Guest init tests
         working-directory: layers-converter/assets
         run: |
           go vet ./cmd/init
           go test ./cmd/init
+          go test -v -run 'Mke2fs|DataDisk|FITRIM' ./cmd/init

@@ -120,6 +120,9 @@ const SnapshotState = struct {
         }
 
         state.device_bus = try devmod.DeviceBus.init(allocator, state.drive_sizes, state.net_device_specs);
+        for (state.loaded.drives, 0..) |drive, index| {
+            if (drive.writable) state.device_bus.enableBlockDiscard(index);
+        }
         state.info_text = try runtime_info.buildInfo(allocator, .{
             .timestamp = 0,
         });
@@ -343,6 +346,11 @@ pub fn run(init: std.process.Init) !u8 {
 
     var device_bus = try devmod.DeviceBus.init(allocator, drive_sizes, net_device_specs);
     defer device_bus.deinit(allocator);
+    // Writable drives (data disks) take discard: the guest's fstrim gives the
+    // space of deleted files back to the host.
+    for (loaded.drives, 0..) |drive, index| {
+        if (drive.writable) device_bus.enableBlockDiscard(index);
+    }
     const debug_options = virtio_runtime.DebugOptions{
         .profile = if (profile_enabled) &profile_counters else null,
         .console_input = options.console_input,
