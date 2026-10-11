@@ -2884,11 +2884,11 @@ pub const Cpu = struct {
             self.execVectorRev16(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_0800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_0800) {
             try self.execVectorRev64(insn);
             return;
         }
-        if ((insn & 0xbfb0_fc00) == 0x2e20_0800) {
+        if ((insn & 0xbfbf_fc00) == 0x2e20_0800) {
             self.execVectorRev32(insn);
             return;
         }
@@ -2896,27 +2896,27 @@ pub const Cpu = struct {
             self.execVectorCountBits(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_4800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_4800) {
             try self.execVectorCountLeading(insn, true);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x2e20_4800) {
+        if ((insn & 0xbf3f_fc00) == 0x2e20_4800) {
             try self.execVectorCountLeading(insn, false);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_2800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_2800) {
             try self.execVectorPairwiseAddLong(insn, true, false);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x2e20_2800) {
+        if ((insn & 0xbf3f_fc00) == 0x2e20_2800) {
             try self.execVectorPairwiseAddLong(insn, false, false);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_6800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_6800) {
             try self.execVectorPairwiseAddLong(insn, true, true);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x2e20_6800) {
+        if ((insn & 0xbf3f_fc00) == 0x2e20_6800) {
             try self.execVectorPairwiseAddLong(insn, false, true);
             return;
         }
@@ -2960,31 +2960,31 @@ pub const Cpu = struct {
             self.execScalarVectorSub(insn);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x5ee0_b800) {
+        if ((insn & 0xffff_fc00) == 0x5ee0_b800) {
             self.execScalarAbs(insn);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x7ee0_b800) {
+        if ((insn & 0xffff_fc00) == 0x7ee0_b800) {
             self.execScalarNeg(insn);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x5ee0_9800) {
+        if ((insn & 0xffff_fc00) == 0x5ee0_9800) {
             self.execScalarCompareZero(insn, .eq);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x5ee0_8800) {
+        if ((insn & 0xffff_fc00) == 0x5ee0_8800) {
             self.execScalarCompareZero(insn, .gt);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x7ee0_8800) {
+        if ((insn & 0xffff_fc00) == 0x7ee0_8800) {
             self.execScalarCompareZero(insn, .ge);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x5ee0_a800) {
+        if ((insn & 0xffff_fc00) == 0x5ee0_a800) {
             self.execScalarCompareZero(insn, .lt);
             return;
         }
-        if ((insn & 0xffe0_fc00) == 0x7ee0_9800) {
+        if ((insn & 0xffff_fc00) == 0x7ee0_9800) {
             self.execScalarCompareZero(insn, .le);
             return;
         }
@@ -3012,47 +3012,47 @@ pub const Cpu = struct {
             self.execScalarCompareRegister(insn, .unsigned_hs);
             return;
         }
-        if ((insn & 0xff80_f800) == 0x5f00_0000) {
+        if ((insn & 0xff80_fc00) == 0x5f00_0400) {
             try self.execScalarShiftRightImmediate(insn, true);
             return;
         }
-        if ((insn & 0xff80_f800) == 0x7f00_0000) {
+        if ((insn & 0xff80_fc00) == 0x7f00_0400) {
             try self.execScalarShiftRightImmediate(insn, false);
             return;
         }
-        if ((insn & 0xff80_f800) == 0x5f00_5000) {
+        if ((insn & 0xff80_fc00) == 0x5f00_5400) {
             try self.execScalarShiftLeftImmediate(insn);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x0f00_0000) {
+        if ((insn & 0xbf80_fc00) == 0x0f00_0400) {
             try self.execVectorShiftRightImmediate(insn, true, false, false);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_0000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_0400) {
             try self.execVectorShiftRightImmediate(insn, false, false, false);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x0f00_1000) {
+        if ((insn & 0xbf80_fc00) == 0x0f00_1400) {
             try self.execVectorShiftRightImmediate(insn, true, false, true);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_1000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_1400) {
             try self.execVectorShiftRightImmediate(insn, false, false, true);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x0f00_2000) {
+        if ((insn & 0xbf80_fc00) == 0x0f00_2400) {
             try self.execVectorShiftRightImmediate(insn, true, true, false);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_2000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_2400) {
             try self.execVectorShiftRightImmediate(insn, false, true, false);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x0f00_3000) {
+        if ((insn & 0xbf80_fc00) == 0x0f00_3400) {
             try self.execVectorShiftRightImmediate(insn, true, true, true);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_3000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_3400) {
             try self.execVectorShiftRightImmediate(insn, false, true, true);
             return;
         }
@@ -3060,31 +3060,31 @@ pub const Cpu = struct {
             try self.execVectorMultiplyByElement(insn);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x0f00_5000) {
+        if ((insn & 0xbf80_fc00) == 0x0f00_5400) {
             try self.execVectorShiftLeftImmediate(insn);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_5000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_5400) {
             try self.execVectorShiftLeftInsertImmediate(insn);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x0f00_a000) {
+        if ((insn & 0xbf80_fc00) == 0x0f00_a400) {
             try self.execVectorShiftLeftLongImmediate(insn, true);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_a000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_a400) {
             try self.execVectorShiftLeftLongImmediate(insn, false);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x2e20_3800) {
+        if ((insn & 0xbf3f_fc00) == 0x2e21_3800) {
             try self.execVectorShiftLeftLongByWidth(insn);
             return;
         }
-        if ((insn & 0xbf80_f800) == 0x2f00_4000) {
+        if ((insn & 0xbf80_fc00) == 0x2f00_4400) {
             try self.execVectorShiftRightInsertImmediate(insn);
             return;
         }
-        if ((insn & 0xbf80_f000) == 0x0f00_8000) {
+        if ((insn & 0xbf80_f400) == 0x0f00_8400) {
             try self.execVectorShiftRightNarrowImmediate(insn);
             return;
         }
@@ -3224,27 +3224,27 @@ pub const Cpu = struct {
             self.execVectorAddPairwise(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_9800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_9800) {
             self.execVectorCompareEqualZero(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_8800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_8800) {
             self.execVectorCompareGreaterThanZero(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x2e20_8800) {
+        if ((insn & 0xbf3f_fc00) == 0x2e20_8800) {
             self.execVectorCompareGreaterEqualZero(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_a800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_a800) {
             self.execVectorCompareLessThanZero(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x0e20_b800) {
+        if ((insn & 0xbf3f_fc00) == 0x0e20_b800) {
             try self.execVectorAbs(insn);
             return;
         }
-        if ((insn & 0xbf20_fc00) == 0x2e20_b800) {
+        if ((insn & 0xbf3f_fc00) == 0x2e20_b800) {
             try self.execVectorNeg(insn);
             return;
         }
