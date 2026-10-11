@@ -130,18 +130,35 @@ func doInit() error {
 		log.SetOutput(io.Discard)
 	}
 
+	// Each round waits for the host, reads the info record and runs its
+	// command. A round whose info carries "r: 1" (a warm-up, e.g. before the
+	// host saves a machine snapshot) returns to the handshake afterwards;
+	// otherwise the machine powers off. One-time setup runs in the first round.
+	baseSpec := s
+	for round := 0; ; round++ {
+		again, err := runRound(cfg, baseSpec, imageConfig, qemuMode, externalBundle, workspaceTagMounted, round == 0)
+		if err != nil || !again {
+			if perr := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF); perr != nil {
+				return fmt.Errorf("failed running poweroff: %w", perr)
+			}
+			return err
+		}
+	}
+}
+
+func runRound(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig imagespec.Image, qemuMode, externalBundle, workspaceTagMounted, first bool) (bool, error) {
 	fmt.Print("==========")
 	if qemuMode {
 		fmt.Print("\n")
 	} else {
 		if err := waitForResumeSignal(); err != nil {
-			return err
+			return false, err
 		}
 	}
 
 	infoD, err := os.ReadFile(filepath.Join("/mnt", packFSTag, "info"))
 	if err != nil {
-		return err
+		return false, err
 	}
 	log.Printf("INFO:\n%s\n", string(infoD))
 	info := parseInfo(infoD)
@@ -151,25 +168,29 @@ func doInit() error {
 	if workspaceTagMounted {
 		dropWasi0WorkspaceMount(&info)
 	}
+	if !first {
+		// Networking, bundles and post-mounts were set up by the first round.
+		return runContainer(cfg, s, imageConfig, info, qemuMode, workspaceTagMounted, false)
+	}
 
 	if err := bringUpLoopback(info.withNet); err != nil {
-		return err
+		return false, err
 	}
 
 	if info.withNet {
 		if info.mac != "" {
 			if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "down").CombinedOutput(); err != nil {
-				return fmt.Errorf("failed eth0 down: %v: %w", string(o), err)
+				return false, fmt.Errorf("failed eth0 down: %v: %w", string(o), err)
 			}
 			if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "address", info.mac).CombinedOutput(); err != nil {
-				return fmt.Errorf("failed change mac address of eth0: %v: %w", string(o), err)
+				return false, fmt.Errorf("failed change mac address of eth0: %v: %w", string(o), err)
 			}
 		}
 		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "up").CombinedOutput(); err != nil {
-			return fmt.Errorf("failed eth0 up: %v: %w", string(o), err)
+			return false, fmt.Errorf("failed eth0 up: %v: %w", string(o), err)
 		}
 		if o, err := exec.Command("udhcpc", "-i", "eth0").CombinedOutput(); err != nil {
-			return fmt.Errorf("failed udhcpc: %w", err)
+			return false, fmt.Errorf("failed udhcpc: %w", err)
 		} else if cfg.Debug {
 			o2, _ := exec.Command("ip", "a").CombinedOutput()
 			log.Printf("finished udhcpc: %s\n %s\n", string(o), string(o2))
@@ -178,16 +199,16 @@ func doInit() error {
 
 	if externalBundle {
 		if info.bundle == "" {
-			return fmt.Errorf("neither of embedded image nor external bundle is provided")
+			return false, fmt.Errorf("neither of embedded image nor external bundle is provided")
 		}
 		if !info.withNet {
-			return fmt.Errorf("networking must be enabled")
+			return false, fmt.Errorf("networking must be enabled")
 		}
 
 		// mount bundle
 		addr, ok := strings.CutPrefix(info.bundle, "9p=")
 		if !ok {
-			return fmt.Errorf("unsupported external bundle %q", info.bundle)
+			return false, fmt.Errorf("unsupported external bundle %q", info.bundle)
 		}
 
 		bundle9pPath := "/run/9pbundle"
@@ -195,45 +216,56 @@ func doInit() error {
 		bundle9pImageConfigPath := filepath.Join(bundle9pPath, "config", "imageconfig.json")
 
 		if err := os.MkdirAll(bundle9pPath, os.FileMode(0755)); err != nil {
-			return fmt.Errorf("failed to create %q: %w", bundle9pPath, err)
+			return false, fmt.Errorf("failed to create %q: %w", bundle9pPath, err)
 		}
 		if err := syscall.Mount(addr, bundle9pPath, "9p", 0, "trans=tcp,version=9p2000.L,msize=5000000,port=80,cache=loose,ro"); err != nil {
-			return fmt.Errorf("failed mounting oci %v", err)
+			return false, fmt.Errorf("failed mounting oci %v", err)
 		}
 
 		// make bundle usable
 		// TODO: ovrelay mount /run/bundle/rootfs directly to /run/rootfs
 		if cfg.Container.ImageRootfsPath == "" {
-			return fmt.Errorf("specify image rootfs path")
+			return false, fmt.Errorf("specify image rootfs path")
 		}
 		if err := os.MkdirAll(cfg.Container.ImageRootfsPath, os.FileMode(0755)); err != nil {
-			return fmt.Errorf("failed to create %q: %w", cfg.Container.ImageRootfsPath, err)
+			return false, fmt.Errorf("failed to create %q: %w", cfg.Container.ImageRootfsPath, err)
 		}
 		if err := syscall.Mount(filepath.Join(bundle9pPath, "rootfs"), cfg.Container.ImageRootfsPath, "", syscall.MS_BIND, ""); err != nil {
-			return fmt.Errorf("cannot bind mount 9p rootfs to %q: %w", cfg.Container.ImageRootfsPath, err)
+			return false, fmt.Errorf("cannot bind mount 9p rootfs to %q: %w", cfg.Container.ImageRootfsPath, err)
 		}
 
 		// parse config
 		f, err := os.Open(bundle9pSpecPath)
 		if err != nil {
-			return fmt.Errorf("failed to open spec file: %v", err)
+			return false, fmt.Errorf("failed to open spec file: %v", err)
 		}
 		if err := json.NewDecoder(f).Decode(&s); err != nil {
-			return err
+			return false, err
 		}
 		f.Close()
 		f, err = os.Open(bundle9pImageConfigPath)
 		if err != nil {
-			return fmt.Errorf("failed to open image config file: %v", err)
+			return false, fmt.Errorf("failed to open image config file: %v", err)
 		}
 		if err := json.NewDecoder(f).Decode(&imageConfig); err != nil {
-			return err
+			return false, err
 		}
 		f.Close()
 	}
 
 	if err := mountAll(cfg.PostMounts); err != nil {
-		return err
+		return false, err
+	}
+	return runContainer(cfg, s, imageConfig, info, qemuMode, workspaceTagMounted, true)
+}
+
+func runContainer(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig imagespec.Image, info runtimeFlags, qemuMode, workspaceTagMounted, first bool) (bool, error) {
+	// The base spec is shared between rounds; patch a copy.
+	s.Mounts = append([]runtimespec.Mount(nil), s.Mounts...)
+	if s.Process != nil {
+		process := *s.Process
+		process.Env = append([]string(nil), process.Env...)
+		s.Process = &process
 	}
 	if workspaceTagMounted {
 		const workspaceDst = "/run/rootfs/workspace"
@@ -253,15 +285,18 @@ func doInit() error {
 	log.Printf("Running: %+v\n", s.Process.Args)
 	sd, err := json.Marshal(s)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := os.WriteFile(filepath.Join(cfg.Container.BundlePath, "config.json"), sd, 0600); err != nil {
-		return err
+		return false, err
+	}
+	if !first {
+		return runCommands(cfg, s, info, qemuMode)
 	}
 	if info.withNet {
 		for _, f := range []string{"/etc/hosts", "/etc/resolv.conf"} {
 			if err := syscall.Mount(f, filepath.Join("/run/rootfs", f), "", syscall.MS_BIND, ""); err != nil {
-				return fmt.Errorf("cannot mount %q: %w", f, err)
+				return false, fmt.Errorf("cannot mount %q: %w", f, err)
 			}
 		}
 	}
@@ -278,6 +313,10 @@ func doInit() error {
 	if err := injectUnsafeRandomEntropy(); err != nil {
 		log.Printf("[ERR] failed to inject random entropy: %v\n", err)
 	}
+	return runCommands(cfg, s, info, qemuMode)
+}
+
+func runCommands(cfg inittype.BootConfig, s runtimespec.Spec, info runtimeFlags, qemuMode bool) (bool, error) {
 	if qemuMode {
 		if err := runStty("sane"); err != nil {
 			log.Printf("failed to reset tty: %v\n", err)
@@ -307,11 +346,10 @@ func doInit() error {
 		}
 		log.Printf("finished: %+v\n", cmd)
 	}
-
-	if err := syscall.Reboot(syscall.LINUX_REBOOT_CMD_POWER_OFF); err != nil {
-		return fmt.Errorf("failed running poweroff: %w", err)
+	if info.again && lastErr == nil {
+		return true, nil
 	}
-	return lastErr
+	return false, lastErr
 }
 
 func tinyARM9PMountData() string {
@@ -559,6 +597,8 @@ type runtimeFlags struct {
 	withNet bool
 	mac     string
 	bundle  string
+	// again: return to the handshake after the command ("r: 1").
+	again bool
 }
 
 func parseInfo(infoD []byte) (info runtimeFlags) {
@@ -626,6 +666,8 @@ func parseInfoLine(info *runtimeFlags, l string) {
 		}
 	case "b":
 		info.bundle = o
+	case "r":
+		info.again = o == "1"
 	default:
 		log.Printf("unsupported info prefix: %q", inst)
 	}
