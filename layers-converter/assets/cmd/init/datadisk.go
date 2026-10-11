@@ -65,7 +65,7 @@ func mke2fsArgs(device string) []string {
 //
 // No "discard": online discard issues a discard for each freed extent at
 // every journal commit, which on the emulated CPU taxes rm -rf of big trees;
-// space is given back with a periodic trim instead.
+// the periodic trim (trimDataDisk) batches that instead.
 const dataDiskMountData = "nodelalloc,noinit_itable"
 
 // setupDataDisk mounts the data disk at /home inside the container rootfs,
@@ -104,6 +104,7 @@ func setupDataDisk(imageRootfs string) error {
 	}
 	dataDiskMounted = true
 	growDataDisk()
+	startDataDiskTrim()
 	if _, err := os.Stat(filepath.Join(dataDiskMount, seededMarker)); err == nil {
 		return nil
 	}
@@ -141,6 +142,8 @@ func setupDataDisk(imageRootfs string) error {
 // teardownDataDisk flushes and unmounts the data disk before power-off.
 func teardownDataDisk() {
 	syscall.Sync()
+	dataDiskMu.Lock()
+	defer dataDiskMu.Unlock()
 	if !dataDiskMounted {
 		return
 	}
