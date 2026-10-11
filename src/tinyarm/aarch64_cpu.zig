@@ -31,6 +31,11 @@ const page_fast_slots = if (cpu_profile_options.page_fast_slots_enabled) 2 else 
 const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 16384 else 1;
 const decoded_block_cache_ways = 2;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
+const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 65536 else 1;
+
+inline fn codeWriteSlot(paddr: u64) usize {
+    return @intCast((paddr >> page_shift) & (decoded_code_write_slots - 1));
+}
 const decoded_block_max_insns = if (cpu_profile_options.decode_cache_enabled) 16 else 1;
 /// Physical pages tracked for "holds decoded code": everything below
 /// ram_base plus up to 16 GiB of RAM, one bit per page (~0.6 MiB).
@@ -957,6 +962,11 @@ const DecodedCacheStorage = struct {
     /// invalidates them. Exact, so tracking never forces a spurious flush.
     code_page_bits: [decoded_code_page_limit / 64]u64 = @splat(0),
     replacement: [decoded_block_cache_sets]u8 = @splat(0),
+    /// decoded_epoch of the latest store into a code page, per hash slot of
+    /// the physical page. A block from an older epoch whose slot is newer may
+    /// hold overwritten code; any other block survives a code write (it is
+    /// revalidated, not re-decoded). Collisions only cost a refill.
+    code_write_epoch: [decoded_code_write_slots]u64 = @splat(0),
     /// Links of the blocks inside AOT regions, which have no DecodedBlock.
     aot_links: [aot_block_count]BlockLinks = @splat(.{}),
 
@@ -967,6 +977,7 @@ const DecodedCacheStorage = struct {
         @memset(&self.code_page_bits, 0);
         @memset(&self.aot_links, .{});
         @memset(&self.replacement, 0);
+        @memset(&self.code_write_epoch, 0);
     }
 };
 
@@ -3272,7 +3283,8 @@ pub const Cpu = struct {
             const entry = &cache.blocks[set_base + way];
             if (entry.tag == pc and
                 (entry.validity == self.block_validity or
-                    (entry.decoded_epoch == self.decoded_epoch and entry.current_el == self.current_el and
+                    (entry.current_el == self.current_el and
+                        cache.code_write_epoch[codeWriteSlot(entry.paddr)] <= entry.decoded_epoch and
                         self.revalidateDecodedBlock(mem, entry, pc))))
             {
                 if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
@@ -10001,6 +10013,7 @@ pub const Cpu = struct {
         if (word != block.insns[0].insn) return false;
         if ((self.code_cache_paddr_base | (pc & min_page_mask)) != block.paddr) return false;
         block.cache_epoch = self.cache_epoch;
+        block.decoded_epoch = self.decoded_epoch;
         block.validity = self.block_validity;
         self.decoded_revalidations +%= 1;
         return true;
@@ -10035,6 +10048,7 @@ pub const Cpu = struct {
         word.* &= ~bit;
         self.decoded_code_writes +%= 1;
         self.bumpDecodedEpoch();
+        self.decoded_cache.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
     }
 
     inline fn bumpDecodedEpoch(self: *Cpu) void {
@@ -14099,6 +14113,32 @@ test "aarch64 store to a code page invalidates its decoded blocks" {
     try cpu.store(&fixture.mem, u32, boot.ram_base_addr, 0x9100_1400);
     try cpu.runFor(&fixture.mem, 2);
     try std.testing.expectEqual(@as(u64, 7), cpu.regs[0]);
+}
+
+test "aarch64 code write re-decodes only blocks on the written page" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0x9100_0400); // l: add x0, x0, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0x9100_0421); //    add x1, x1, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x8, 0x1400_03fe); //    b m
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x1000, 0x9100_0442); // m: add x2, x2, #1
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x1004, 0x17ff_fbff); //    b l
+
+    try cpu.runFor(&fixture.mem, 10);
+    try std.testing.expectEqual(@as(u64, 2), cpu.regs[1]);
+
+    // Rewrite the second instruction only: the block's first word still
+    // matches, so only the code-write record can catch the change.
+    try cpu.store(&fixture.mem, u32, boot.ram_base_addr + 4, 0x9100_1421); // add x1, x1, #5
+    const fills = cpu.decoded_fills;
+    try cpu.runFor(&fixture.mem, 5);
+    try std.testing.expectEqual(@as(u64, 7), cpu.regs[1]);
+    try std.testing.expectEqual(@as(u64, 3), cpu.regs[2]);
+    // The block on the other page was revalidated, not decoded again.
+    try std.testing.expectEqual(fills + 1, cpu.decoded_fills);
 }
 
 test "aarch64 page caches do not leak EL1 permissions to EL0" {
