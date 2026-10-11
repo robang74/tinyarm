@@ -36,7 +36,16 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
     cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
     const embedded_pack_module = createEmbeddedPackModule(b);
-    const aot_blocks_module = createAotBlocksModule(b);
+    const aot_blocks_path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)");
+    const aot_blocks_module = if (aot_blocks_path) |path|
+        b.createModule(.{ .root_source_file = .{ .cwd_relative = path } })
+    else
+        b.createModule(.{ .root_source_file = b.path("src/tinyarm/aot_blocks_none.zig") });
+    // LLVM's time grows faster than linearly with module size; AOT regions
+    // compile as separate objects, in parallel.
+    const aot_shards = b.option(u32, "aot-shards", "Compile AOT regions as this many separate objects (default 8 with -Daot-blocks, 0 = in the main module)") orelse
+        if (aot_blocks_path != null) @as(u32, 8) else 0;
+    const aot_main_options = aotOptionsModule(b, aot_shards, -1);
     // Random AArch64 program generator shared by the differential tests and
     // the test build's AOT block list.
     const progen_module = b.createModule(.{ .root_source_file = b.path("src/tinyarm/aarch64_progen.zig") });
@@ -63,7 +72,16 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, tool[0], "tinyarm")) {
                 root_module.addImport("embedded_pack", embedded_pack_module);
                 root_module.addImport("aot_blocks", aot_blocks_module);
+                root_module.addImport("aot_options", aot_main_options);
                 root_module.omit_frame_pointer = omit_frame_pointer;
+                addAotShards(b, root_module, aot_shards, .{
+                    .target = target,
+                    .optimize = optimize,
+                    .omit_frame_pointer = omit_frame_pointer,
+                    .cpu_profile_options = cpu_profile_options,
+                    .embedded_pack = embedded_pack_module,
+                    .aot_blocks = aot_blocks_module,
+                });
             }
             const exe = b.addExecutable(.{
                 .name = tool[0],
@@ -85,7 +103,16 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
             .{ .name = "embedded_pack", .module = embedded_pack_module },
             .{ .name = "aot_blocks", .module = aot_blocks_module },
+            .{ .name = "aot_options", .module = aot_main_options },
         },
+    });
+    addAotShards(b, lib_module, aot_shards, .{
+        .target = target,
+        .optimize = optimize,
+        .omit_frame_pointer = omit_frame_pointer,
+        .cpu_profile_options = cpu_profile_options,
+        .embedded_pack = embedded_pack_module,
+        .aot_blocks = aot_blocks_module,
     });
     const tinyarm_lib = b.addLibrary(.{
         .name = "tinyarm",
@@ -115,6 +142,7 @@ pub fn build(b: *std.Build) void {
     });
     wasi_tinyarm_module.addImport("embedded_pack", embedded_pack_module);
     wasi_tinyarm_module.addImport("aot_blocks", aot_blocks_module);
+    wasi_tinyarm_module.addImport("aot_options", aotOptionsModule(b, 0, -1));
     const wasi_tinyarm = b.addExecutable(.{
         .name = "tinyarm",
         .root_module = wasi_tinyarm_module,
@@ -222,10 +250,22 @@ pub fn build(b: *std.Build) void {
     tinyarm_tests.root_module.addImport("aarch64_progen", progen_module);
     // Tests compile the first differential-test programs as AOT blocks so the
     // AOT engine is checked against the interpreter on them.
-    tinyarm_tests.root_module.addImport("aot_blocks", b.createModule(.{
+    // They are compiled as separate shard objects, like release builds.
+    const test_aot_shards = b.option(u32, "test-aot-shards", "AOT shard objects in the test build (default 2; 0 = in the test module)") orelse 2;
+    const test_aot_blocks = b.createModule(.{
         .root_source_file = b.path("src/tinyarm/aot_blocks_difftest.zig"),
         .imports = &.{.{ .name = "aarch64_progen", .module = progen_module }},
-    }));
+    });
+    tinyarm_tests.root_module.addImport("aot_options", aotOptionsModule(b, test_aot_shards, -1));
+    tinyarm_tests.root_module.addImport("aot_blocks", test_aot_blocks);
+    addAotShards(b, tinyarm_tests.root_module, test_aot_shards, .{
+        .target = target,
+        .optimize = test_optimize,
+        .omit_frame_pointer = null,
+        .cpu_profile_options = cpu_profile_options,
+        .embedded_pack = embedded_pack_module,
+        .aot_blocks = test_aot_blocks,
+    });
 
     const test_step = b.step("test", "Run Zig unit tests");
     test_step.dependOn(&b.addRunArtifact(fs_utils_tests).step);
@@ -313,10 +353,44 @@ pub fn build(b: *std.Build) void {
     microterm_guest_probes_step.dependOn(&microterm_guest_probes.step);
 }
 
-fn createAotBlocksModule(b: *std.Build) *std.Build.Module {
-    const path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)") orelse
-        return b.createModule(.{ .root_source_file = b.path("src/tinyarm/aot_blocks_none.zig") });
-    return b.createModule(.{ .root_source_file = .{ .cwd_relative = path } });
+fn aotOptionsModule(b: *std.Build, shards: u32, shard: i32) *std.Build.Module {
+    const options = b.addOptions();
+    options.addOption(usize, "shards", shards);
+    options.addOption(i32, "shard", shard);
+    return options.createModule();
+}
+
+const AotShardConfig = struct {
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    omit_frame_pointer: ?bool,
+    cpu_profile_options: *std.Build.Step.Options,
+    embedded_pack: *std.Build.Module,
+    aot_blocks: *std.Build.Module,
+};
+
+/// Adds the AOT shard objects (src/tinyarm/aot_shard.zig, one per shard) to
+/// a module whose aot_options name `shards` shards.
+fn addAotShards(b: *std.Build, module: *std.Build.Module, shards: u32, config: AotShardConfig) void {
+    for (0..shards) |k| {
+        const shard = b.addObject(.{
+            .name = b.fmt("tinyarm-aot-{d}", .{k}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/tinyarm/aot_shard.zig"),
+                .target = config.target,
+                .optimize = config.optimize,
+                .omit_frame_pointer = config.omit_frame_pointer,
+                .link_libc = module.link_libc,
+                .imports = &.{
+                    .{ .name = "cpu_profile_options", .module = config.cpu_profile_options.createModule() },
+                    .{ .name = "embedded_pack", .module = config.embedded_pack },
+                    .{ .name = "aot_blocks", .module = config.aot_blocks },
+                    .{ .name = "aot_options", .module = aotOptionsModule(b, shards, @intCast(k)) },
+                },
+            }),
+        });
+        module.addObject(shard);
+    }
 }
 
 fn createEmbeddedPackModule(b: *std.Build) *std.Build.Module {

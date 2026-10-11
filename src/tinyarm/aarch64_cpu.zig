@@ -541,19 +541,36 @@ fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath
 
 const aot_source = @import("aot_blocks");
 
+/// Where the region code is compiled. LLVM's time grows faster than linearly
+/// with module size, so large region lists are split into `shards` separate
+/// objects that build in parallel (see build.zig `-Daot-shards`):
+///   shards == 0: compiled into this module.
+///   shard == null: this is the main module; handlers come from the shards'
+///     exported tables.
+///   shard == k: this module is shard k and only compiles its regions.
+const aot_options = @import("aot_options");
+const aot_sharded = aot_options.shards > 0;
+
 const AotBlock = struct {
     hash: u64,
     /// This block's words: the lookup key.
     words: []const u32,
     /// Compiled for the user-scalar class; otherwise for the general class.
     user: bool,
-    /// Enters the region at this block.
-    handler: ThreadedHandler,
-    /// Runs only this block (used when the region around it does not match).
-    standalone_handler: ThreadedHandler,
+    /// Global block index: its handlers (see aotHandlers) and per-CPU links.
+    index: u32,
     /// The whole region, and this block's offset in it (in instructions).
     region_words: []const u32,
     offset: u16,
+};
+
+/// A compiled block's two entry points. Exported across objects, hence the
+/// extern layout and type-erased pointers.
+const AotHandlers = extern struct {
+    /// Enters the region at this block.
+    region: *const anyopaque,
+    /// Runs only this block (used when the region around it does not match).
+    standalone: *const anyopaque,
 };
 
 fn aotHash(words: []const u32) u64 {
@@ -670,6 +687,8 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
     if (layout.offsets.len > aot_standalone) @compileError("AOT region has too many blocks");
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, entry: *const DecodedBlock, entry_arg: u8, entry_left: u32) ThreadedExit {
+            // Every instruction of a large region is expanded inline.
+            @setEvalBranchQuota(10_000_000);
             // Budget left when the current region block started.
             var left = entry_left;
             const entry_ordinal = entry_arg & ~aot_standalone;
@@ -744,7 +763,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
 /// Reports a fault at an exact pc: blocks inside a region have no
 /// DecodedBlock of their own to recover it from.
 inline fn aotFault(cpu: *Cpu, err: anyerror, pc_before: u64, insn: u32, completed: usize, left: u32) ThreadedExit {
-    cpu.threaded_error = err;
+    cpu.setThreadedError(err);
     cpu.threaded_fault_pc = pc_before;
     cpu.threaded_fault_insn = insn;
     return .{ .index = @intCast(completed), .status = .fault_at, .left = left };
@@ -757,7 +776,7 @@ inline fn threadedDone(cpu: *Cpu, links: *const BlockLinks, index: u8, left: u32
 }
 
 inline fn threadedFault(cpu: *Cpu, block: *const DecodedBlock, err: anyerror, index: u8, left: u32) ThreadedExit {
-    cpu.threaded_error = err;
+    cpu.setThreadedError(err);
     cpu.threaded_block = @constCast(block);
     cpu.threaded_links = @constCast(&block.links);
     return .{ .index = index, .status = .fault, .left = left };
@@ -776,9 +795,9 @@ fn aotRegionEntries(comptime region: anytype) []const u16 {
     return if (@hasField(@TypeOf(region), "entries")) region.entries else &.{0};
 }
 
+/// Lookup data for a region's blocks; compiles no code.
 fn aotRegionBlocks(comptime el: u2, comptime words: []const u32, comptime entries: []const u16, comptime first_index: usize) [aotBlockCount(words, entries)]AotBlock {
     const layout = aotLayout(el, words, entries);
-    const body = aotRegionBody(el, words, entries, first_index);
     var out: [layout.offsets.len]AotBlock = undefined;
     for (&out, 0..) |*block, ord| {
         const block_words = words[layout.offsets[ord]..][0..layout.lens[ord]];
@@ -786,8 +805,7 @@ fn aotRegionBlocks(comptime el: u2, comptime words: []const u32, comptime entrie
             .hash = aotHash(block_words),
             .words = block_words,
             .user = layout.user[ord],
-            .handler = aotEntryHandler(body, ord),
-            .standalone_handler = aotEntryHandler(body, ord | aot_standalone),
+            .index = first_index + ord,
             .region_words = words,
             .offset = layout.offsets[ord],
         };
@@ -795,24 +813,144 @@ fn aotRegionBlocks(comptime el: u2, comptime words: []const u32, comptime entrie
     return out;
 }
 
-/// Number of AOT blocks, computed without compiling them (sizes per-CPU state).
-const aot_block_count: usize = if (!threaded_dispatch) 0 else blk: {
+/// Compiles a region and returns its blocks' entry points, by ordinal.
+fn aotRegionHandlers(comptime el: u2, comptime words: []const u32, comptime entries: []const u16, comptime first_index: usize) [aotBlockCount(words, entries)]AotHandlers {
+    const body = aotRegionBody(el, words, entries, first_index);
+    var out: [aotBlockCount(words, entries)]AotHandlers = undefined;
+    for (&out, 0..) |*handlers, ord| handlers.* = .{
+        .region = @ptrCast(aotEntryHandler(body, ord)),
+        .standalone = @ptrCast(aotEntryHandler(body, ord | aot_standalone)),
+    };
+    return out;
+}
+
+/// First global block index of each region, and the total at the end.
+const aot_region_first_block: [aot_source.regions.len + 1]usize = if (!threaded_dispatch) @splat(0) else blk: {
     @setEvalBranchQuota(100_000_000);
+    var first: [aot_source.regions.len + 1]usize = undefined;
     var count: usize = 0;
-    for (aot_source.regions) |region| count += aotBlockCount(region.words, aotRegionEntries(region));
-    break :blk count;
+    for (aot_source.regions, 0..) |region, i| {
+        first[i] = count;
+        count += aotBlockCount(region.words, aotRegionEntries(region));
+    }
+    first[aot_source.regions.len] = count;
+    break :blk first;
 };
+
+/// Number of AOT blocks, computed without compiling them (sizes per-CPU state).
+const aot_block_count: usize = aot_region_first_block[aot_source.regions.len];
 
 const aot_blocks: []const AotBlock = if (!threaded_dispatch) &.{} else blk: {
     @setEvalBranchQuota(100_000_000);
     var out: []const AotBlock = &.{};
-    for (aot_source.regions) |region| {
+    for (aot_source.regions, 0..) |region, i| {
         if (region.words.len > min_page_size / 4) @compileError("AOT region larger than a page");
-        const blocks = aotRegionBlocks(region.el, region.words, aotRegionEntries(region), out.len);
+        const blocks = aotRegionBlocks(region.el, region.words, aotRegionEntries(region), aot_region_first_block[i]);
         out = out ++ &blocks;
     }
     break :blk out;
 };
+
+/// Shard k compiles the regions whose first block falls in the k-th equal
+/// share of all blocks: whole regions, in order, so shard tables are
+/// contiguous ranges of global block indices.
+fn aotShardOfRegion(region: usize) usize {
+    return aot_region_first_block[region] * aot_options.shards / @max(aot_block_count, 1);
+}
+
+/// First global block index of each shard, and the total at the end.
+const aot_shard_first_block: [aot_options.shards + 1]usize = blk: {
+    @setEvalBranchQuota(100_000_000);
+    var first: [aot_options.shards + 1]usize = @splat(aot_block_count);
+    var region = aot_source.regions.len;
+    while (region > 0) {
+        region -= 1;
+        first[aotShardOfRegion(region)] = aot_region_first_block[region];
+    }
+    // Empty shards start where the next one does.
+    var k = aot_options.shards;
+    while (k > 0) {
+        k -= 1;
+        first[k] = @min(first[k], first[k + 1]);
+    }
+    break :blk first;
+};
+
+fn aotShardSymbol(comptime k: usize) [:0]const u8 {
+    return std.fmt.comptimePrint("tinyarm_aot_shard_{d}", .{k});
+}
+
+/// Layout of everything region code touches. Shards export it; the main
+/// module refuses shards built from a different layout.
+pub const aot_abi_hash: u64 = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var hasher = std.hash.Wyhash.init(aot_block_count);
+    for (.{ Cpu, DecodedBlock, DecodedCacheStorage, BlockLinks, memory.MachineMemory, ThreadedExit }) |T| {
+        hasher.update(@typeName(T));
+        hasher.update(std.mem.asBytes(&@as(u64, @sizeOf(T))));
+        if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".layout != .@"packed") {
+            for (@typeInfo(T).@"struct".field_names) |name| {
+                hasher.update(name);
+                hasher.update(std.mem.asBytes(&@as(u64, @offsetOf(T, name))));
+            }
+        }
+    }
+    break :blk hasher.final();
+};
+
+/// Shard k's exported table: entry points of its blocks in global order.
+pub fn aotShardTable(comptime k: usize) [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers {
+    @setEvalBranchQuota(100_000_000);
+    var out: [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers = undefined;
+    for (aot_source.regions, 0..) |region, i| {
+        if (aotShardOfRegion(i) != k) continue;
+        const first = aot_region_first_block[i];
+        const handlers = aotRegionHandlers(region.el, region.words, aotRegionEntries(region), first);
+        @memcpy(out[first - aot_shard_first_block[k] ..][0..handlers.len], &handlers);
+    }
+    return out;
+}
+
+pub fn aotShardSymbolName(comptime k: usize) [:0]const u8 {
+    return aotShardSymbol(k);
+}
+
+/// Unsharded builds compile every region here.
+const aot_inline_handlers: [if (aot_sharded) 0 else aot_block_count]AotHandlers = if (aot_sharded or !threaded_dispatch) .{} else blk: {
+    @setEvalBranchQuota(100_000_000);
+    var out: [aot_block_count]AotHandlers = undefined;
+    for (aot_source.regions, 0..) |region, i| {
+        const first = aot_region_first_block[i];
+        const handlers = aotRegionHandlers(region.el, region.words, aotRegionEntries(region), first);
+        @memcpy(out[first..][0..handlers.len], &handlers);
+    }
+    break :blk out;
+};
+
+fn aotShardTablePtr(comptime k: usize) *const [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers {
+    return @extern(*const [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers, .{ .name = aotShardSymbol(k) });
+}
+
+fn aotShardAbiPtr(comptime k: usize) *const u64 {
+    return @extern(*const u64, .{ .name = aotShardSymbol(k) ++ "_abi" });
+}
+
+/// Whether the linked shards were built with this module's layout.
+fn aotShardsMatch() bool {
+    if (!aot_sharded or !threaded_dispatch) return true;
+    inline for (0..aot_options.shards) |k| {
+        if (aotShardAbiPtr(k).* != aot_abi_hash) return false;
+    }
+    return true;
+}
+
+inline fn aotHandlers(index: usize) AotHandlers {
+    if (!aot_sharded) return aot_inline_handlers[index];
+    inline for (0..aot_options.shards) |k| {
+        if (index < aot_shard_first_block[k + 1]) return aotShardTablePtr(k)[index - aot_shard_first_block[k]];
+    }
+    unreachable;
+}
 
 /// Open-addressing index into aot_blocks by hash (0 = empty, else index+1).
 const aot_lookup_size = std.math.ceilPowerOfTwoAssert(usize, @max(aot_blocks.len * 2, 2));
@@ -842,7 +980,7 @@ fn findAotHandler(block: *const DecodedBlock, page: [*]const u8) ?ThreadedHandle
     while (aot_lookup[slot] != 0) : (slot = (slot + 1) & (aot_lookup_size - 1)) {
         const entry = &aot_blocks[aot_lookup[slot] - 1];
         if (entry.hash != hash or entry.user != (block.dispatch == .user_scalar) or !std.mem.eql(u32, entry.words, key)) continue;
-        if (standalone == null) standalone = entry.standalone_handler;
+        if (standalone == null) standalone = @ptrCast(@alignCast(aotHandlers(entry.index).standalone));
         // The region must sit inside this page around the block, word for word.
         const before = @as(usize, entry.offset) * 4;
         if (before > page_offset or page_offset - before + entry.region_words.len * 4 > min_page_size) continue;
@@ -850,7 +988,7 @@ fn findAotHandler(block: *const DecodedBlock, page: [*]const u8) ?ThreadedHandle
         const matches = for (entry.region_words, 0..) |word, i| {
             if (std.mem.readInt(u32, page[region_start + i * 4 ..][0..4], .little) != word) break false;
         } else true;
-        if (matches) return entry.handler;
+        if (matches) return @ptrCast(@alignCast(aotHandlers(entry.index).region));
     }
     return standalone;
 }
@@ -994,6 +1132,10 @@ pub const Cpu = struct {
     insn_counter: u64 = 0,
     /// Error raised inside threaded code, handed back with ThreadedExit.fault.
     threaded_error: anyerror = error.Unexpected,
+    /// The same error as a code valid in every compilation unit (see
+    /// portable_errors), with its name for errors outside the list.
+    threaded_error_code: u8 = 0,
+    threaded_error_name: [*:0]const u8 = "",
     /// Faulting pc and instruction for ThreadedExit.fault_at.
     threaded_fault_pc: u64 = 0,
     threaded_fault_insn: u32 = 0,
@@ -1162,6 +1304,40 @@ pub const Cpu = struct {
         return initWithAllocator(std.heap.page_allocator, kernel_addr, fdt_addr) catch @panic("failed to allocate AArch64 decoded cache");
     }
 
+    /// Errors threaded code hands back that the run loop acts on. Error values
+    /// are numbered per compilation unit, so AOT shard objects pass them by
+    /// position in this list instead (0: anything else, by name).
+    const portable_errors = [_]anyerror{
+        error.SupervisorCall,
+        error.AddressSizeFault,
+        error.TranslationFault,
+        error.AccessFlagFault,
+        error.PermissionFault,
+        error.UnmappedAddress,
+        error.AccessCrossesRange,
+        error.UnsupportedInstruction,
+        error.FpAccessTrap,
+        error.Breakpoint,
+    };
+
+    inline fn setThreadedError(self: *Cpu, err: anyerror) void {
+        self.threaded_error = err;
+        if (!aot_sharded) return;
+        self.threaded_error_code = inline for (portable_errors, 1..) |candidate, code| {
+            if (err == candidate) break code;
+        } else 0;
+        if (self.threaded_error_code == 0) self.threaded_error_name = @errorName(err);
+    }
+
+    fn threadedError(self: *const Cpu) anyerror {
+        if (!aot_sharded) return self.threaded_error;
+        if (self.threaded_error_code == 0) {
+            std.log.err("tinyarm: threaded code failed with {s}", .{std.mem.span(self.threaded_error_name)});
+            return error.ThreadedCodeFailed;
+        }
+        return portable_errors[self.threaded_error_code - 1];
+    }
+
     pub fn initWithAllocator(allocator: std.mem.Allocator, kernel_addr: u64, fdt_addr: u64) !Cpu {
         const decoded_cache = try allocator.create(DecodedCacheStorage);
         decoded_cache.reset();
@@ -1171,6 +1347,10 @@ pub const Cpu = struct {
             .decoded_cache_allocator = allocator,
         };
         cpu.regs[0] = fdt_addr;
+        if (!aotShardsMatch()) {
+            std.log.warn("tinyarm: AOT shards were built for a different CPU layout; AOT disabled", .{});
+            cpu.aot_enabled = false;
+        }
         return cpu;
     }
 
@@ -1499,13 +1679,13 @@ pub const Cpu = struct {
                 const last = self.threaded_block;
                 const pc_before = last.tag +% @as(u64, exit.index) * 4;
                 self.pc = pc_before +% 4;
-                return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index], pc_before, self.threaded_error, retired);
+                return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index], pc_before, self.threadedError(), retired);
             },
             .fault_at => {
                 @branchHint(.unlikely);
                 const pc_before = self.threaded_fault_pc;
                 self.pc = pc_before +% 4;
-                return self.handleDecodedBlockExecutionError(mem, .{ .insn = self.threaded_fault_insn }, pc_before, self.threaded_error, retired);
+                return self.handleDecodedBlockExecutionError(mem, .{ .insn = self.threaded_fault_insn }, pc_before, self.threadedError(), retired);
             },
         }
     }
