@@ -3820,6 +3820,25 @@ pub const Cpu = struct {
                             (shift_type << 16) |
                             (1 << 22));
                     }
+                } else if ((insn & 0x1fe0_0800) == 0x1a80_0000) {
+                    // Conditional select family (CSEL, CSINC, CSINV, CSNEG).
+                    decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
+                        (((insn >> 5) & 0x1f) << 5) |
+                        (((insn >> 16) & 0x1f) << 10) |
+                        (((insn >> 31) & 1) << 15) |
+                        (((insn >> 12) & 0xf) << 16) |
+                        (((insn >> 30) & 1) << 20) |
+                        (((insn >> 10) & 1) << 21) |
+                        (2 << 22));
+                } else if ((insn & 0x7fe0_0000) == 0x1b00_0000) {
+                    // MADD, MSUB (MUL, MNEG).
+                    decoded.op0 = (insn >> 10) & 0x1f;
+                    decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
+                        (((insn >> 5) & 0x1f) << 5) |
+                        (((insn >> 16) & 0x1f) << 10) |
+                        (((insn >> 31) & 1) << 15) |
+                        (((insn >> 15) & 1) << 16) |
+                        (3 << 22));
                 }
             },
             .str_u8_unsigned,
@@ -4833,14 +4852,35 @@ pub const Cpu = struct {
     inline fn execDataProcessingRegisterDecoded(self: *Cpu, decoded: DecodedInsn) !void {
         const operand = decoded.operand();
         const subkind = (operand >> 22) & 0x3;
-        if (subkind != 1) return self.execDataProcessingRegister(decoded.insn);
+        if (subkind == 0) return self.execDataProcessingRegister(decoded.insn);
         const rd: u5 = @intCast(operand & 0x1f);
         const rn: u5 = @intCast((operand >> 5) & 0x1f);
         const rm: u5 = @intCast((operand >> 10) & 0x1f);
         const width: u8 = if ((operand & (1 << 15)) != 0) 64 else 32;
-        const shift_type: u2 = @intCast((operand >> 16) & 0x3);
-        const amount: u6 = @intCast(self.readReg(rm, width) & (@as(u64, width) - 1));
-        self.writeReg(rd, width, shiftValue(self.readReg(rn, width), width, shift_type, amount));
+        switch (subkind) {
+            1 => {
+                const shift_type: u2 = @intCast((operand >> 16) & 0x3);
+                const amount: u6 = @intCast(self.readReg(rm, width) & (@as(u64, width) - 1));
+                self.writeReg(rd, width, shiftValue(self.readReg(rn, width), width, shift_type, amount));
+            },
+            2 => {
+                const cond: u4 = @intCast((operand >> 16) & 0xf);
+                const invert = (operand & (1 << 20)) != 0;
+                const increment = (operand & (1 << 21)) != 0;
+                const rhs = self.readReg(rm, width);
+                const other = if (invert) (if (increment) 0 -% rhs else ~rhs) else if (increment) rhs +% 1 else rhs;
+                const result = if (self.conditionHolds(cond)) self.readReg(rn, width) else other & maskForWidth(width);
+                self.writeReg(rd, width, result);
+            },
+            3 => {
+                const ra: u5 = @intCast(decoded.op0);
+                const product = self.readReg(rn, width) *% self.readReg(rm, width);
+                const acc = self.readReg(ra, width);
+                const result = if ((operand & (1 << 16)) != 0) acc -% product else acc +% product;
+                self.writeReg(rd, width, result & maskForWidth(width));
+            },
+            else => unreachable,
+        }
     }
 
     inline fn execAddSubImmediateDecoded(self: *Cpu, decoded: DecodedInsn) void {
