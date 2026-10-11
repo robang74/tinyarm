@@ -170,9 +170,13 @@ func runRound(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig imagespec
 		dropWasi0WorkspaceMount(&info)
 	}
 	if !first {
-		// Networking, bundles and post-mounts were set up by the first round.
-		// A warm snapshot is saved after warm-up rounds, which leave the data
-		// disk alone, so a later round may be the first to need it.
+		// Bundles and post-mounts were set up by the first round. A warm
+		// snapshot is saved after warm-up rounds, which have no networking
+		// and leave the data disk alone, so a later round may be the first
+		// to need them.
+		if err := setupNetwork(cfg, info); err != nil {
+			return false, err
+		}
 		setupDataDiskOnce(cfg, info)
 		return runContainer(cfg, s, imageConfig, info, qemuMode, workspaceTagMounted, false)
 	}
@@ -180,25 +184,8 @@ func runRound(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig imagespec
 	if err := bringUpLoopback(info.withNet); err != nil {
 		return false, err
 	}
-
-	if info.withNet {
-		if info.mac != "" {
-			if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "down").CombinedOutput(); err != nil {
-				return false, fmt.Errorf("failed eth0 down: %v: %w", string(o), err)
-			}
-			if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "address", info.mac).CombinedOutput(); err != nil {
-				return false, fmt.Errorf("failed change mac address of eth0: %v: %w", string(o), err)
-			}
-		}
-		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "up").CombinedOutput(); err != nil {
-			return false, fmt.Errorf("failed eth0 up: %v: %w", string(o), err)
-		}
-		if o, err := exec.Command("udhcpc", "-i", "eth0").CombinedOutput(); err != nil {
-			return false, fmt.Errorf("failed udhcpc: %w", err)
-		} else if cfg.Debug {
-			o2, _ := exec.Command("ip", "a").CombinedOutput()
-			log.Printf("finished udhcpc: %s\n %s\n", string(o), string(o2))
-		}
+	if err := setupNetwork(cfg, info); err != nil {
+		return false, err
 	}
 
 	if externalBundle {
@@ -295,15 +282,11 @@ func runContainer(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig image
 	if err := os.WriteFile(filepath.Join(cfg.Container.BundlePath, "config.json"), sd, 0600); err != nil {
 		return false, err
 	}
+	if err := bindNetworkFiles(info); err != nil {
+		return false, err
+	}
 	if !first {
 		return runCommands(cfg, s, info, qemuMode)
-	}
-	if info.withNet {
-		for _, f := range []string{"/etc/hosts", "/etc/resolv.conf"} {
-			if err := syscall.Mount(f, filepath.Join("/run/rootfs", f), "", syscall.MS_BIND, ""); err != nil {
-				return false, fmt.Errorf("cannot mount %q: %w", f, err)
-			}
-		}
 	}
 
 	// FIXME: current "injectRandomEntropy" tries to get entropy from crypto/rand,
@@ -319,6 +302,53 @@ func runContainer(cfg inittype.BootConfig, s runtimespec.Spec, imageConfig image
 		log.Printf("[ERR] failed to inject random entropy: %v\n", err)
 	}
 	return runCommands(cfg, s, info, qemuMode)
+}
+
+var (
+	networkUp         bool
+	networkFilesBound bool
+)
+
+// setupNetwork configures eth0 and runs DHCP, once, in the first round whose
+// info asks for networking.
+func setupNetwork(cfg inittype.BootConfig, info runtimeFlags) error {
+	if !info.withNet || networkUp {
+		return nil
+	}
+	if info.mac != "" {
+		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "down").CombinedOutput(); err != nil {
+			return fmt.Errorf("failed eth0 down: %v: %w", string(o), err)
+		}
+		if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "address", info.mac).CombinedOutput(); err != nil {
+			return fmt.Errorf("failed change mac address of eth0: %v: %w", string(o), err)
+		}
+	}
+	if o, err := exec.Command("ip", "link", "set", "dev", "eth0", "up").CombinedOutput(); err != nil {
+		return fmt.Errorf("failed eth0 up: %v: %w", string(o), err)
+	}
+	if o, err := exec.Command("udhcpc", "-i", "eth0").CombinedOutput(); err != nil {
+		return fmt.Errorf("failed udhcpc: %w", err)
+	} else if cfg.Debug {
+		o2, _ := exec.Command("ip", "a").CombinedOutput()
+		log.Printf("finished udhcpc: %s\n %s\n", string(o), string(o2))
+	}
+	networkUp = true
+	return nil
+}
+
+// bindNetworkFiles shows the guest's DHCP-written /etc/hosts and
+// /etc/resolv.conf to the container, once networking is up.
+func bindNetworkFiles(info runtimeFlags) error {
+	if !info.withNet || networkFilesBound {
+		return nil
+	}
+	for _, f := range []string{"/etc/hosts", "/etc/resolv.conf"} {
+		if err := syscall.Mount(f, filepath.Join("/run/rootfs", f), "", syscall.MS_BIND, ""); err != nil {
+			return fmt.Errorf("cannot mount %q: %w", f, err)
+		}
+	}
+	networkFilesBound = true
+	return nil
 }
 
 var dataDiskSetUpTried bool

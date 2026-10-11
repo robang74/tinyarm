@@ -15,8 +15,8 @@
 //! The Cpu and device state are stored as raw bytes, so a snapshot only loads
 //! into the same tinyarm build layout (`layout_hash`) and the same guest pack
 //! (`pack_identity`, computed by the embedder). Host resources (block device
-//! files, open 9p files) are reopened by path on restore. Networking is not
-//! captured.
+//! files, open 9p files) are reopened by path on restore. A NIC's backend
+//! (the proxy connection) is not captured: it connects afresh on resume.
 const std = @import("std");
 const builtin = @import("builtin");
 const aarch64_cpu = @import("aarch64_cpu.zig");

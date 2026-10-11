@@ -300,7 +300,6 @@ pub fn run(init: std.process.Init) !u8 {
         return 0;
     }
 
-    if ((options.snapshot != null or options.snapshot_save != null) and effective_network_enabled) return error.SnapshotNetworkUnsupported;
     var snapshot_file: ?snapshot.Snapshot = if (options.snapshot) |path|
         try snapshot.Snapshot.open(allocator, io, path, loaded.identity)
     else
@@ -349,7 +348,11 @@ pub fn run(init: std.process.Init) !u8 {
         .host_stdin = !options.no_stdin,
         .console_channel = options.console_channel,
     };
-    const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0) network_config.devices[0] else null;
+    // The NIC is part of the machine (a snapshot taken with -net only resumes
+    // with -net), but its backend is host state: saving a snapshot stops before
+    // init brings eth0 up and needs no proxy, and a resumed machine connects
+    // afresh. Init configures eth0 and runs DHCP after the handshake.
+    const network_backend_spec: ?netmod.DeviceSpec = if (network_config.devices.len > 0 and options.snapshot_save == null) network_config.devices[0] else null;
     var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
     defer runtime.deinit();
     runtime.configureWorkspace(try workspaceOptionsFromEnv(init));

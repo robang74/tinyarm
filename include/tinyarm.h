@@ -58,7 +58,14 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  * otherwise resuming fails with an error. Paths the guest has open over 9p
  * are reopened relative to the working directory, so take and resume a
  * snapshot from the same directory layout, with or without ./workspace
- * alike. Networking is not supported with snapshots.
+ * alike.
+ *
+ * Networking: the NIC is part of the machine, so a snapshot saved with
+ * `-net <mode>` resumes only with `-net` (and one saved without, only
+ * without). Saving needs no running proxy; on resume the backend connects
+ * afresh and init brings eth0 up and runs DHCP after the handshake. To save
+ * with networking call tinyarm_main with "-snapshot-save <file> -net <mode>".
+ *
  * Writable data drives (see the `readonly` drive option; drives after drive0
  * are writable by default) are not part of the pack identity: their contents
  * and size may change between saving and resuming. Init mounts them only
