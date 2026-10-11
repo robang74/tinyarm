@@ -7,6 +7,9 @@ pub fn build(b: *std.Build) void {
         .preferred_optimize_mode = .fast,
     });
     const optimize = requested_optimize orelse if (release_optimize == .debug) .fast else release_optimize;
+    // Threaded handlers are tiny; a frame record in each costs ~3-5%.
+    const frame_pointers = b.option(bool, "frame-pointers", "Keep frame pointers in optimized tinyarm builds (whole call stacks in profilers)") orelse false;
+    const omit_frame_pointer: ?bool = if (optimize == .debug or frame_pointers) null else true;
     const test_optimize = b.option(std.lang.Optimize, "test-optimize", "Optimize Zig unit tests") orelse .debug;
     const bench_optimize = b.option(std.lang.Optimize, "bench-optimize", "Optimize Zig microbenchmarks") orelse .fast;
     const cpu_profile_enabled = b.option(bool, "cpu-profile", "Compile optional CPU instruction mix profiler") orelse false;
@@ -60,6 +63,7 @@ pub fn build(b: *std.Build) void {
             if (std.mem.eql(u8, tool[0], "tinyarm")) {
                 root_module.addImport("embedded_pack", embedded_pack_module);
                 root_module.addImport("aot_blocks", aot_blocks_module);
+                root_module.omit_frame_pointer = omit_frame_pointer;
             }
             const exe = b.addExecutable(.{
                 .name = tool[0],
@@ -75,6 +79,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/tinyarm/lib.zig"),
         .target = target,
         .optimize = optimize,
+        .omit_frame_pointer = omit_frame_pointer,
         .link_libc = true,
         .imports = &.{
             .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
