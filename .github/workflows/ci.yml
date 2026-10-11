@@ -79,6 +79,9 @@ jobs:
           alpine=3.24.2
           root="$RUNNER_TEMP/direct-rootfs"
           sudo mkdir -p "$root"
+          # On tmpfs: the work directory's filesystem keeps apk from setting
+          # sudo's setuid bit.
+          sudo mount -t tmpfs -o size=512m tmpfs "$root"
           curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/v${alpine%.*}/releases/$(uname -m)/alpine-minirootfs-${alpine}-$(uname -m).tar.gz" | sudo tar -xz -C "$root"
           sudo cp -L /etc/resolv.conf "$root/etc/resolv.conf"
           sudo chroot "$root" /bin/sh -c 'apk add -q --no-cache bubblewrap sudo util-linux-misc && adduser -D user && echo "user ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/user'
