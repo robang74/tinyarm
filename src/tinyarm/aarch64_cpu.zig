@@ -5885,7 +5885,8 @@ pub const Cpu = struct {
 
         const source = self.readReg(rn, width);
         const result = if (imms >= immr) blk: {
-            const len: u7 = @intCast(imms - immr + 1);
+            // u7: imms = 63, immr = 0 takes all 64 bits.
+            const len: u7 = @as(u7, imms) - immr + 1;
             const field = (source >> immr) & maskForBits(len);
             break :blk switch (opc) {
                 0 => signExtend(field, len),

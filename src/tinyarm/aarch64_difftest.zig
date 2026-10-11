@@ -4,8 +4,10 @@
 //! and requires the complete final state to match: general registers, SP,
 //! flags, pc, retired instruction count and data memory.
 //!
-//! Every engine (interpreter loop, threaded code, AOT blocks) must pass this
-//! before a change lands; it is the regression gate for engine work.
+//! The reference is the single-step interpreter, which executes raw
+//! instruction words without the decoder's pre-decoded fast forms. Every
+//! engine (decoded-block interpreter loop, threaded code, AOT blocks) must
+//! match it before a change lands; it is the regression gate for engine work.
 const std = @import("std");
 const boot = @import("boot.zig");
 const memory = @import("memory.zig");
@@ -19,7 +21,7 @@ const code_base = boot.ram_base_addr;
 const data_base = boot.ram_base_addr + 0x2000;
 const data_size = progen.data_size;
 
-pub const Engine = enum { interpreter, threaded, aot };
+pub const Engine = enum { reference, interpreter, threaded, aot };
 
 pub const State = struct {
     regs: [31]u64,
@@ -76,7 +78,11 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
     cpu.nzcv = program.nzcv;
     cpu.threaded_enabled = engine != .interpreter;
     cpu.aot_enabled = engine == .aot;
-    try cpu.runFor(&mem, budget);
+    if (engine == .reference) {
+        for (0..budget) |_| try cpu.step(&mem);
+    } else {
+        try cpu.runFor(&mem, budget);
+    }
     if (engine == .aot and cpu.aot_blocks_installed == 0) return error.AotNotUsed;
 
     var state: State = .{
@@ -106,14 +112,14 @@ test "engines agree on random user programs" {
         const program = progen.generate(seed, data_base);
         // Odd budgets also exercise blocks cut short by the step limit.
         for ([_]u64{ 400, 37 }) |budget| for ([_]u2{ 0, 1 }) |el| {
-            const expected = try run(&program, .interpreter, budget, el);
+            const expected = try run(&program, .reference, budget, el);
             // The test build compiles the first programs as AOT blocks.
             const aot_count: u64 = if (el == 0) aot_blocks.program_count else aot_blocks.el1_program_count;
-            const engines: []const Engine = if (seed < aot_count) &.{ .threaded, .aot } else &.{.threaded};
+            const engines: []const Engine = if (seed < aot_count) &.{ .interpreter, .threaded, .aot } else &.{ .interpreter, .threaded };
             for (engines) |engine| {
                 const actual = try run(&program, engine, budget, el);
                 expected.expectEqual(&actual) catch |err| {
-                    std.debug.print("difftest seed {d}, budget {d}, EL{d}: interpreter vs {t}\n", .{ seed, budget, el, engine });
+                    std.debug.print("difftest seed {d}, budget {d}, EL{d}: reference vs {t}\n", .{ seed, budget, el, engine });
                     disassemble(&program);
                     return err;
                 };
