@@ -766,6 +766,26 @@ pub const DeviceBus = struct {
         return self.gic.hasPendingEnabled();
     }
 
+    /// Sets the capacity of the `block_index`th block device and, when it
+    /// changed (a data disk resized while a snapshot waited), tells the guest
+    /// with a configuration-change interrupt.
+    pub fn updateBlockCapacity(self: *DeviceBus, block_index: usize, byte_size: u64) void {
+        var index: usize = 0;
+        for (self.virtio) |*dev| {
+            if (dev.kind != .block) continue;
+            if (index == block_index) {
+                const sectors = byte_size / 512;
+                if (std.mem.readInt(u64, dev.config_space[0..8], .little) == sectors) return;
+                std.mem.writeInt(u64, dev.config_space[0..8], sectors, .little);
+                dev.int_status |= 2;
+                self.plic.setIrq(dev.irq_num, true);
+                self.syncVirtioGicIrq(dev);
+                return;
+            }
+            index += 1;
+        }
+    }
+
     pub fn raiseVirtioUsedBufferInterrupt(self: *DeviceBus, dev: *VirtioDevice) void {
         dev.raiseUsedBufferInterrupt(&self.plic);
         self.syncVirtioGicIrq(dev);

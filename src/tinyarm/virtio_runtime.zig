@@ -29,6 +29,8 @@ const max_pending_console_input_bytes = 256 * 1024;
 pub const BlockSpec = struct {
     path: []const u8,
     size: u64,
+    /// Opened read-write so guest writes reach the file.
+    writable: bool = false,
 };
 
 pub const DebugOptions = struct {
@@ -144,7 +146,7 @@ pub const Runtime = struct {
             } else {
                 blocks[index] = .{
                     .file = try std.Io.Dir.cwd().openFile(io, hostPath(spec.path), .{
-                        .mode = .read_only,
+                        .mode = if (spec.writable) .read_write else .read_only,
                         .allow_directory = false,
                     }),
                     .size = spec.size,

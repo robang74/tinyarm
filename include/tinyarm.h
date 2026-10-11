@@ -59,6 +59,11 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  * are reopened relative to the working directory, so take and resume a
  * snapshot from the same directory layout, with or without ./workspace
  * alike. Networking is not supported with snapshots.
+ * Writable data drives (see the `readonly` drive option; drives after drive0
+ * are writable by default) are not part of the pack identity: their contents
+ * and size may change between saving and resuming. Init mounts them only
+ * for the command itself, after the handshake where (cold or warm) snapshots
+ * are saved, so a resumed guest reads them afresh.
  */
 int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *warmup,
                           const char *const *envp);

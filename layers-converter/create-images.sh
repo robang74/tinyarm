@@ -17,6 +17,13 @@ NO_VMTOUCH="${NO_VMTOUCH:-true}"
 NO_BINFMT="${NO_BINFMT:-true}"
 DOCKER_BUILDX_NETWORK="${DOCKER_BUILDX_NETWORK:-}"
 CONVERTER_EXTRA_FLAGS=()
+# VM_MEMORY_SIZE_MB and VM_CONFIG_EXTRA (extra pack config entries) override
+# the Dockerfile defaults when set.
+for arg in VM_MEMORY_SIZE_MB VM_CONFIG_EXTRA; do
+    if [ -n "${!arg:-}" ]; then
+        CONVERTER_EXTRA_FLAGS+=(--build-arg "${arg}=${!arg}")
+    fi
+done
 if [ -n "${DOCKER_BUILDX_NETWORK}" ]; then
     CONVERTER_EXTRA_FLAGS+=(--extra-flag "--network=${DOCKER_BUILDX_NETWORK}")
 fi

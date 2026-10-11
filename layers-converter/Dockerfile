@@ -1,10 +1,13 @@
 ARG BUSYBOX_VERSION=1.37.0
 ARG RUNC_VERSION=v1.4.2
+ARG E2FSPROGS_VERSION=1.47.2
 ARG LINUX_BRANCH=v7.0.3
 
 ARG LINUX_LOGLEVEL=7
 ARG INIT_DEBUG=true
 ARG VM_MEMORY_SIZE_MB=320
+# Extra config entries (e.g. 'drive1: { file: "home.img" },'), one per line.
+ARG VM_CONFIG_EXTRA=
 ARG NO_VMTOUCH=
 ARG NO_BINFMT=
 ARG EXTERNAL_BUNDLE=
@@ -123,6 +126,19 @@ RUN make LDFLAGS=--static -j$(nproc)
 RUN for i in $(./busybox --list) ; do ln -s busybox /out/bin/$i ; done
 RUN mkdir -p /out/usr/share/udhcpc/ && cp ./examples/udhcp/simple.script /out/usr/share/udhcpc/default.script
 
+# Static mke2fs/resize2fs: init formats a blank data disk (drive1) as ext4
+# and grows the filesystem when the disk file grew.
+FROM alpine:3.22 AS e2fsprogs-aarch64-dev
+ARG E2FSPROGS_VERSION
+RUN apk add --no-cache build-base linux-headers wget xz
+WORKDIR /work
+RUN wget -q https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/e2fsprogs-${E2FSPROGS_VERSION}.tar.xz && \
+    tar xf e2fsprogs-${E2FSPROGS_VERSION}.tar.xz
+WORKDIR /work/e2fsprogs-${E2FSPROGS_VERSION}
+RUN ./configure --disable-nls --enable-libuuid --enable-libblkid --disable-fuse2fs --disable-fsck --disable-uuidd LDFLAGS=-static && \
+    make -j$(nproc) libs && make -j$(nproc) -C misc mke2fs && make -j$(nproc) -C resize resize2fs && \
+    strip misc/mke2fs resize/resize2fs && mkdir -p /out/sbin && cp misc/mke2fs resize/resize2fs /out/sbin/
+
 FROM gcc-aarch64-linux-gnu-base AS tini-aarch64-dev
 RUN apt-get update -y && apt-get install -y cmake
 ENV CFLAGS="-DPR_SET_CHILD_SUBREAPER=36 -DPR_GET_CHILD_SUBREAPER=37"
@@ -142,6 +158,7 @@ COPY --link --from=bundle-dev /out/ /rootfs/
 COPY --link --from=init-aarch64-dev /out/init /rootfs/sbin/init
 COPY --link --from=vmtouch-aarch64-dev /out/vmtouch /rootfs/bin/
 COPY --link --from=tini-aarch64-dev /out/tini /rootfs/sbin/tini
+COPY --link --from=e2fsprogs-aarch64-dev /out/sbin/ /rootfs/sbin/
 RUN mkdir -p /rootfs/proc /rootfs/sys /rootfs/mnt /rootfs/run /rootfs/tmp /rootfs/dev /rootfs/var /rootfs/etc && \
     mknod /rootfs/dev/null c 1 3 && chmod 666 /rootfs/dev/null
 RUN mkdir /out/ && mkisofs -R -o /out/rootfs.bin /rootfs/
@@ -149,9 +166,10 @@ RUN mkdir /out/ && mkisofs -R -o /out/rootfs.bin /rootfs/
 FROM ubuntu:26.04 AS tinyarm-config-dev
 ARG LINUX_LOGLEVEL
 ARG VM_MEMORY_SIZE_MB
+ARG VM_CONFIG_EXTRA
 RUN apt-get update && apt-get install -y gettext-base && mkdir /out
 COPY --link --from=assets /config/tinyarm/tinyarm-aarch64.config.template /
-RUN cat /tinyarm-aarch64.config.template | LOGLEVEL=$LINUX_LOGLEVEL MEMORY_SIZE=$VM_MEMORY_SIZE_MB envsubst > /out/tinyarm.config
+RUN cat /tinyarm-aarch64.config.template | LOGLEVEL=$LINUX_LOGLEVEL MEMORY_SIZE=$VM_MEMORY_SIZE_MB CONFIG_EXTRA="$VM_CONFIG_EXTRA" envsubst > /out/tinyarm.config
 
 FROM scratch AS vm-aarch64-dev
 COPY --link --from=linux-aarch64-dev /out/bzImage /pack/bzImage

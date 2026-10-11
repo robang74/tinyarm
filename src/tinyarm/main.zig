@@ -47,6 +47,7 @@ const CliOptions = struct {
 const DriveRuntime = struct {
     path: []const u8,
     size: u64,
+    writable: bool,
 
     fn deinit(self: DriveRuntime, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
@@ -108,6 +109,7 @@ const SnapshotState = struct {
             state.block_specs[index] = .{
                 .path = drive.path,
                 .size = drive.size,
+                .writable = drive.writable,
             };
         }
 
@@ -329,6 +331,7 @@ pub fn run(init: std.process.Init) !u8 {
         block_specs[index] = .{
             .path = drive.path,
             .size = drive.size,
+            .writable = drive.writable,
         };
     }
 
@@ -377,7 +380,12 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
     const machine: snapshot.Machine = .{ .cpu = &cpu, .image = image, .devices = &device_bus, .runtime = &runtime };
-    if (snapshot_file) |*file| try file.restore(io, machine);
+    if (snapshot_file) |*file| {
+        try file.restore(io, machine);
+        for (loaded.drives, 0..) |drive, index| {
+            if (drive.writable) device_bus.updateBlockCapacity(index, drive.size);
+        }
+    }
     cpu.updateTimer(io);
 
     const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
@@ -581,19 +589,26 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
         for (drives.items) |drive| drive.deinit(allocator);
         drives.deinit(allocator);
     }
-    for (cfg.drives) |drive| {
+    for (cfg.drives, 0..) |drive, index| {
         const resolved = try cfgmod.resolvePath(allocator, cfg.cfg_filename, drive.file);
         errdefer allocator.free(resolved);
-        const size: u64 = if (embedded_pack.file(resolved)) |data|
+        const embedded = embedded_pack.file(resolved);
+        const size: u64 = if (embedded) |data|
             @as(u64, @intCast(data.len))
         else blk: {
             const stat = try std.Io.Dir.cwd().statFile(io, hostPath(resolved), .{});
             break :blk stat.size;
         };
-        try identifyFile(&identity, io, resolved);
+        const writable = embedded == null and !drive.isReadOnly(index);
+        // A writable data disk changes under the guest by design; only its
+        // name identifies the pack. (Init mounts it only for the command,
+        // after the handshake where snapshots are saved, so a resumed guest
+        // reads it afresh.)
+        if (writable) identity.update(resolved) else try identifyFile(&identity, io, resolved);
         try drives.append(allocator, .{
             .path = resolved,
             .size = size,
+            .writable = writable,
         });
     }
 
