@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 
 	runtimespec "github.com/opencontainers/runtime-spec/specs-go"
@@ -131,5 +132,21 @@ func TestParseInfoHexShellScriptOverridesIncrementalArgs(t *testing.T) {
 		if info.args[i] != want[i] {
 			t.Fatalf("args[%d] = %q, want %q", i, info.args[i], want[i])
 		}
+	}
+}
+
+func TestEnsureHVCDevicesCreatesAllConsoles(t *testing.T) {
+	s := ensureHVCDevices(runtimespec.Spec{})
+	if got := len(s.Linux.Devices); got != 16 {
+		t.Fatalf("devices = %d, want 16", got)
+	}
+	for i, d := range s.Linux.Devices {
+		if want := fmt.Sprintf("/dev/hvc%d", i); d.Path != want || d.Major != 229 || d.Minor != int64(i) {
+			t.Fatalf("device %d = %s %d:%d, want %s 229:%d", i, d.Path, d.Major, d.Minor, want, i)
+		}
+	}
+	// Idempotent.
+	if got := len(ensureHVCDevices(s).Linux.Devices); got != 16 {
+		t.Fatalf("second call: devices = %d, want 16", got)
 	}
 }

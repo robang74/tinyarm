@@ -21,7 +21,7 @@ const virtio_blk_s_ok = 0;
 const virtio_blk_s_ioerr = 1;
 const virtio_blk_s_unsupp = 2;
 const virtio_net_header_size = 12;
-const max_console_channels = 8;
+const max_console_channels = @import("config.zig").max_console_devices;
 const mux_record_separator = 0x1e;
 const max_stdin_mux_frame_bytes = 64 * 1024;
 const max_pending_console_input_bytes = 256 * 1024;
@@ -1148,7 +1148,7 @@ test "virtio runtime services block read requests" {
         .ram = &ram,
         .devices = &bus,
     };
-    const dev = &bus.virtio[8];
+    const dev = &bus.virtio[max_console_channels];
     dev.queues[0] = .{
         .ready = 1,
         .num = 4,
@@ -1164,7 +1164,7 @@ test "virtio runtime services block read requests" {
     try mem.writeInt(u64, base + 0x308, 0);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
     try mem.writeInt(u16, queue.avail_addr + 4, 0);
-    bus.pushPendingNotify(.{ .virtio_index = 8, .queue_index = 0 });
+    bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
 
     try runtime.drainNotifications(&mem);
 
@@ -1204,7 +1204,7 @@ test "virtio runtime services block write requests" {
         .ram = &ram,
         .devices = &bus,
     };
-    const dev = &bus.virtio[8];
+    const dev = &bus.virtio[max_console_channels];
     dev.queues[0] = .{
         .ready = 1,
         .num = 4,
@@ -1223,7 +1223,7 @@ test "virtio runtime services block write requests" {
     @memcpy(try mem.slice(base + 0x320, sector_size, .write), &pattern);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
     try mem.writeInt(u16, queue.avail_addr + 4, 0);
-    bus.pushPendingNotify(.{ .virtio_index = 8, .queue_index = 0 });
+    bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
 
     try runtime.drainNotifications(&mem);
 
@@ -1273,4 +1273,30 @@ test "acceptance markers tolerate CRLF console output" {
     try runtime.appendGuestOutput("TINYARM_AARCH64_BOOT_OK\r\naarch64\r\n3.23.4\r\n");
 
     try std.testing.expect(runtime.acceptanceComplete());
+}
+
+test "stdin mux frames address two-digit console channels" {
+    const allocator = std.testing.allocator;
+    const blocks = try allocator.alloc(BlockBackend, 0);
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = blocks,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    try std.testing.expectEqual(@as(usize, 16), max_console_channels);
+    // "hi\n" on 12, "x" on 15 (split across reads), 16 is out of range,
+    // and plain bytes go to the default input channel (0).
+    try runtime.consumeHostStdinBytes("\x1eMTMUX1|I|12|68690a\n\x1eMTMUX1|I|1");
+    try runtime.consumeHostStdinBytes("5|78\n\x1eMTMUX1|I|16|79\nplain");
+    try runtime.consumeHostStdinBytes("\x1eMTMUX1|R|12|80|24\n");
+    try std.testing.expectEqualStrings("hi\n", runtime.console_input_queues[12].items);
+    try std.testing.expectEqualStrings("x", runtime.console_input_queues[15].items);
+    try std.testing.expectEqualStrings("plain", runtime.console_input_queues[0].items);
+    for (runtime.console_input_queues, 0..) |queue, channel| {
+        if (channel == 0 or channel == 12 or channel == 15) continue;
+        try std.testing.expectEqual(@as(usize, 0), queue.items.len);
+    }
 }

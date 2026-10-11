@@ -185,7 +185,7 @@ test "layout follows arm64 Image boot placement" {
     );
     try std.testing.expectEqual(@as(u64, kernel_load_addr), layout.kernel_addr);
     try std.testing.expect(layout.fdt_addr >= ram_base_addr + 128 * 1024 * 1024);
-    try std.testing.expectEqual(@as(u8, 12), layout.virtio_count);
+    try std.testing.expectEqual(@as(u8, config.max_console_devices + 1 + 3), layout.virtio_count);
 }
 
 test "loaded arm64 image writes FDT into RAM" {

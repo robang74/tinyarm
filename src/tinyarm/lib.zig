@@ -88,7 +88,7 @@ export fn tinyarm_set_console_output(func: ?embed.OutputFn, ctx: ?*anyopaque) vo
 
 /// size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
 ///
-/// Thread-safe. Queues bytes for guest console `channel` (0..7) and returns how
+/// Thread-safe. Queues bytes for guest console `channel` (0..15) and returns how
 /// many were accepted (fewer than `len` when the 256 KiB queue is full). Once
 /// used, the VM never reads process stdin.
 export fn tinyarm_console_input(channel: c_int, data: ?[*]const u8, len: usize) usize {

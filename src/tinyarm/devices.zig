@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
+const config = @import("config.zig");
 
 pub const mip_ssip: u32 = 1 << 1;
 pub const mip_msip: u32 = 1 << 3;
@@ -460,13 +461,18 @@ pub const Plic = struct {
     }
 };
 
+/// GICv2 interrupt lines: SGIs/PPIs (0..31) plus 96 SPIs, enough for 16
+/// consoles, a NIC, 4 drives and 3 9p devices from SPI 16 up.
+pub const gic_irq_words = 4;
+pub const gic_max_irqs = gic_irq_words * 32;
+
 pub const Gic = struct {
     dist_ctlr: u32 = 0,
     cpu_ctlr: u32 = 0,
     pmr: u32 = 0xff,
-    enabled: [2]u32 = @splat(0),
-    pending: [2]u32 = @splat(0),
-    active: [2]u32 = @splat(0),
+    enabled: [gic_irq_words]u32 = @splat(0),
+    pending: [gic_irq_words]u32 = @splat(0),
+    active: [gic_irq_words]u32 = @splat(0),
 
     pub fn readDist(self: *Gic, offset: u64, size: AccessSize) u64 {
         return self.readRegister(offset, size, readDist32);
@@ -509,19 +515,19 @@ pub const Gic = struct {
     }
 
     fn readDist32(self: *Gic, offset: u64) u32 {
-        if (offset >= 0x100 and offset < 0x108) {
+        if (offset >= 0x100 and offset < 0x100 + 4 * gic_irq_words) {
             return self.enabled[@intCast((offset - 0x100) / 4)];
         }
-        if (offset >= 0x180 and offset < 0x188) {
+        if (offset >= 0x180 and offset < 0x180 + 4 * gic_irq_words) {
             return self.enabled[@intCast((offset - 0x180) / 4)];
         }
-        if (offset >= 0x200 and offset < 0x208) {
+        if (offset >= 0x200 and offset < 0x200 + 4 * gic_irq_words) {
             return self.pending[@intCast((offset - 0x200) / 4)];
         }
-        if (offset >= 0x280 and offset < 0x288) {
+        if (offset >= 0x280 and offset < 0x280 + 4 * gic_irq_words) {
             return self.pending[@intCast((offset - 0x280) / 4)];
         }
-        if (offset >= 0x300 and offset < 0x308) {
+        if (offset >= 0x300 and offset < 0x300 + 4 * gic_irq_words) {
             return self.active[@intCast((offset - 0x300) / 4)];
         }
         if (offset >= 0x400 and offset < 0x800) return 0xa0a0_a0a0;
@@ -529,7 +535,7 @@ pub const Gic = struct {
         if (offset >= 0xc00 and offset < 0xd00) return 0;
         return switch (offset) {
             0x000 => self.dist_ctlr,
-            0x004 => 1,
+            0x004 => gic_irq_words - 1, // ITLinesNumber: 32 * (N + 1) lines
             0x008 => 0x0102_043b,
             0xf00 => 0,
             0xfe8 => 0x20,
@@ -538,19 +544,19 @@ pub const Gic = struct {
     }
 
     fn writeDist32(self: *Gic, offset: u64, value: u32) void {
-        if (offset >= 0x100 and offset < 0x108) {
+        if (offset >= 0x100 and offset < 0x100 + 4 * gic_irq_words) {
             self.enabled[@intCast((offset - 0x100) / 4)] |= value;
             return;
         }
-        if (offset >= 0x180 and offset < 0x188) {
+        if (offset >= 0x180 and offset < 0x180 + 4 * gic_irq_words) {
             self.enabled[@intCast((offset - 0x180) / 4)] &= ~value;
             return;
         }
-        if (offset >= 0x200 and offset < 0x208) {
+        if (offset >= 0x200 and offset < 0x200 + 4 * gic_irq_words) {
             self.pending[@intCast((offset - 0x200) / 4)] |= value;
             return;
         }
-        if (offset >= 0x280 and offset < 0x288) {
+        if (offset >= 0x280 and offset < 0x280 + 4 * gic_irq_words) {
             self.pending[@intCast((offset - 0x280) / 4)] &= ~value;
             return;
         }
@@ -600,7 +606,7 @@ pub const Gic = struct {
     }
 
     pub fn setIrq(self: *Gic, intid: u32, state: bool) void {
-        if (intid >= 64) return;
+        if (intid >= gic_max_irqs) return;
         const index: usize = @intCast(intid / 32);
         const mask = @as(u32, 1) << @intCast(intid % 32);
         if (state) {
@@ -612,7 +618,7 @@ pub const Gic = struct {
 
     pub fn hasPendingEnabled(self: Gic) bool {
         if ((self.dist_ctlr & 1) == 0 or (self.cpu_ctlr & 1) == 0) return false;
-        for (0..2) |index| {
+        for (0..gic_irq_words) |index| {
             if ((self.pending[index] & self.enabled[index] & ~self.active[index]) != 0) return true;
         }
         return false;
@@ -620,7 +626,7 @@ pub const Gic = struct {
 
     fn claim(self: *Gic) u32 {
         if (!self.hasPendingEnabled()) return 1023;
-        for (0..2) |index| {
+        for (0..gic_irq_words) |index| {
             const mask = self.pending[index] & self.enabled[index] & ~self.active[index];
             if (mask == 0) continue;
             const bit: u5 = @intCast(@ctz(mask));
@@ -634,7 +640,7 @@ pub const Gic = struct {
 
     fn peek(self: Gic) u32 {
         if (!self.hasPendingEnabled()) return 1023;
-        for (0..2) |index| {
+        for (0..gic_irq_words) |index| {
             const mask = self.pending[index] & self.enabled[index] & ~self.active[index];
             if (mask != 0) return @as(u32, @intCast(index * 32)) + @as(u32, @intCast(@ctz(mask)));
         }
@@ -643,7 +649,7 @@ pub const Gic = struct {
 
     fn complete(self: *Gic, value: u32) void {
         const intid = value & 0x3ff;
-        if (intid >= 64) return;
+        if (intid >= gic_max_irqs) return;
         const index: usize = @intCast(intid / 32);
         const mask = @as(u32, 1) << @intCast(intid % 32);
         self.active[index] &= ~mask;
@@ -671,7 +677,7 @@ pub const DeviceBus = struct {
 
         var irq: u32 = boot.virtio_irq;
         var i: usize = 0;
-        while (i < 8) : (i += 1) {
+        while (i < config.max_console_devices) : (i += 1) {
             try devices.append(allocator, VirtioDevice.console(irq));
             irq += 1;
         }
@@ -918,28 +924,50 @@ test "device bus exposes virtio topology config and notify routing" {
     var bus = try DeviceBus.init(std.testing.allocator, &.{4096}, &.{.{ .mac = .{ 0x02, 0, 0, 0, 0, 2 } }});
     defer bus.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(usize, 13), bus.virtio.len);
-    try std.testing.expectEqual(VirtioKind.console, bus.virtio[0].kind);
-    try std.testing.expectEqual(VirtioKind.net, bus.virtio[8].kind);
-    try std.testing.expectEqual(VirtioKind.block, bus.virtio[9].kind);
-    try std.testing.expectEqual(VirtioKind.@"9p", bus.virtio[10].kind);
-    try std.testing.expectEqual(@as(u64, 0x02), bus.virtio[8].read(0x100, .u8));
-    try std.testing.expectEqual(@as(u64, 8), bus.virtio[9].read(0x100, .u64));
-    try std.testing.expectEqual(@as(u64, 5), bus.virtio[10].read(0x100, .u16));
+    const consoles = config.max_console_devices;
+    try std.testing.expectEqual(@as(usize, consoles + 5), bus.virtio.len);
+    for (bus.virtio[0..consoles]) |dev| try std.testing.expectEqual(VirtioKind.console, dev.kind);
+    try std.testing.expectEqual(VirtioKind.net, bus.virtio[consoles].kind);
+    try std.testing.expectEqual(VirtioKind.block, bus.virtio[consoles + 1].kind);
+    try std.testing.expectEqual(VirtioKind.@"9p", bus.virtio[consoles + 2].kind);
+    try std.testing.expectEqual(@as(u64, 0x02), bus.virtio[consoles].read(0x100, .u8));
+    try std.testing.expectEqual(@as(u64, 8), bus.virtio[consoles + 1].read(0x100, .u64));
+    try std.testing.expectEqual(@as(u64, 5), bus.virtio[consoles + 2].read(0x100, .u16));
 
-    const block_addr = boot.virtio_base_addr + 9 * boot.virtio_size;
+    const block_addr = boot.virtio_base_addr + (consoles + 1) * boot.virtio_size;
     try std.testing.expectEqual(@as(?u32, 0), bus.write(block_addr + 0x050, 3, .u32));
     const notify = bus.takePendingNotify() orelse return error.MissingNotify;
-    try std.testing.expectEqual(@as(usize, 9), notify.virtio_index);
+    try std.testing.expectEqual(@as(usize, consoles + 1), notify.virtio_index);
     try std.testing.expectEqual(@as(u32, 3), notify.queue_index);
     try std.testing.expectEqual(@as(?VirtioNotify, null), bus.takePendingNotify());
+}
+
+test "every virtio device of a full bus has a gic interrupt line" {
+    // 16 consoles, a NIC, 4 drives and 3 9p devices: SPIs up to 32 + 16 + 23.
+    var bus = try DeviceBus.init(std.testing.allocator, &.{ 4096, 4096, 4096, 4096 }, &.{.{ .mac = .{ 0x02, 0, 0, 0, 0, 2 } }});
+    defer bus.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(?u64, gic_irq_words - 1), bus.read(boot.gic_dist_base_addr + 0x004, .u32));
+    for (bus.virtio, 0..) |*dev, index| {
+        const intid = 32 + dev.irq_num;
+        try std.testing.expect(intid < gic_max_irqs);
+        const word: usize = intid / 32;
+        const mask = @as(u32, 1) << @as(u5, @intCast(intid % 32));
+        // Enable it through GICD_ISENABLER, raise it, and claim it.
+        _ = bus.write(boot.gic_dist_base_addr + 0x000, 1, .u32);
+        _ = bus.write(boot.gic_cpu_base_addr + 0x000, 1, .u32);
+        _ = bus.write(boot.gic_dist_base_addr + 0x100 + word * 4, mask, .u32);
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+        try std.testing.expectEqual(@as(?u64, intid), bus.read(boot.gic_cpu_base_addr + 0x00c, .u32));
+        _ = bus.write(boot.gic_cpu_base_addr + 0x010, intid, .u32);
+        _ = bus.write(boot.virtio_base_addr + index * boot.virtio_size + 0x064, 1, .u32);
+    }
 }
 
 test "device bus exposes minimal gicv2 registers" {
     var bus = try DeviceBus.init(std.testing.allocator, &.{}, &.{});
     defer bus.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(@as(?u64, 1), bus.read(boot.gic_dist_base_addr + 0x004, .u32));
+    try std.testing.expectEqual(@as(?u64, gic_irq_words - 1), bus.read(boot.gic_dist_base_addr + 0x004, .u32));
     try std.testing.expectEqual(@as(?u64, 1023), bus.read(boot.gic_cpu_base_addr + 0x00c, .u32));
     try std.testing.expectEqual(@as(?u32, 0), bus.write(boot.gic_dist_base_addr + 0x100, 0x20, .u32));
     try std.testing.expectEqual(@as(?u64, 0x20), bus.read(boot.gic_dist_base_addr + 0x100, .u32));
@@ -976,7 +1004,7 @@ test "virtio used-buffer interrupt asserts and ack clears plic" {
 test "device bus mirrors virtio interrupts to gic" {
     var bus = try DeviceBus.init(std.testing.allocator, &.{4096}, &.{});
     defer bus.deinit(std.testing.allocator);
-    const block_index = 8;
+    const block_index = config.max_console_devices;
     const intid = 32 + bus.virtio[block_index].irq_num;
     const pending_index: usize = @intCast(intid / 32);
     const pending_mask = @as(u32, 1) << @as(u5, @intCast(intid % 32));

@@ -3,7 +3,7 @@ const std = @import("std");
 pub const max_drive_devices = 4;
 pub const max_fs_devices = 4;
 pub const max_eth_devices = 1;
-pub const max_console_devices = 8;
+pub const max_console_devices = 16;
 pub const config_version = 1;
 
 pub const Drive = struct {

@@ -962,6 +962,9 @@ func ensureHVCDeviceAccess(s runtimespec.Spec) runtimespec.Spec {
 	return s
 }
 
+// hvcDeviceCount matches tinyarm's virtio consoles (config.max_console_devices).
+const hvcDeviceCount = 16
+
 func ensureHVCDevices(s runtimespec.Spec) runtimespec.Spec {
 	if s.Linux == nil {
 		s.Linux = &runtimespec.Linux{}
@@ -971,7 +974,7 @@ func ensureHVCDevices(s runtimespec.Spec) runtimespec.Spec {
 	gid := uint32(0)
 	major := int64(229)
 
-	for i := 0; i < 8; i++ {
+	for i := 0; i < hvcDeviceCount; i++ {
 		path := fmt.Sprintf("/dev/hvc%d", i)
 		minor := int64(i)
 		if hasLinuxDevicePath(s.Linux.Devices, path) {

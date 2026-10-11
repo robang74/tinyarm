@@ -60,6 +60,11 @@ RUN git clone -b ${LINUX_BRANCH} --depth 1 https://git.kernel.org/pub/scm/linux/
 
 FROM linux-aarch64-dev-common AS linux-aarch64-dev
 WORKDIR /work-buildlinux/linux
+# tinyarm exposes 16 virtio consoles (hvc0..hvc15); the hvc tty driver
+# allocates only 8 lines by default, so hvc8+ would fail to open.
+RUN sed -i -E 's/^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+8$/#define HVC_ALLOC_TTY_ADAPTERS\t16/' drivers/tty/hvc/hvc_console.h && \
+    grep -qE '^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+16$' drivers/tty/hvc/hvc_console.h && \
+    grep -qE '^#define MAX_NR_HVC_CONSOLES[[:space:]]+16$' drivers/tty/hvc/hvc_console.h
 COPY --link --from=assets /config/tinyarm/linux_arm64_config ./.config
 RUN make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig && \
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image && \

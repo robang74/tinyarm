@@ -78,7 +78,7 @@ int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, co
 /*
  * Console output sink. When set, guest console bytes are delivered here (raw
  * bytes, no MTMUX hex framing) instead of being written to stdout. `channel`
- * is the virtio console (0 = hvc0 .. 7 = hvc7). Called on the VM thread;
+ * is the virtio console (0 = hvc0 .. 15 = hvc15). Called on the VM thread;
  * copy the bytes and return quickly. Set it before each tinyarm_main call:
  * it is cleared when tinyarm_main returns (NULL also restores stdout).
  */
@@ -87,7 +87,7 @@ typedef void (*tinyarm_console_output_fn)(void *ctx, int channel,
 void tinyarm_set_console_output(tinyarm_console_output_fn fn, void *ctx);
 
 /*
- * Thread-safe: queue bytes for guest console `channel` (0..7). Returns the
+ * Thread-safe: queue bytes for guest console `channel` (0..15). Returns the
  * number of bytes accepted (less than len when the channel's 256 KiB queue is
  * full; retry the rest later). Bytes reach the guest once init has started
  * and the guest reads the channel. Once an input or output sink is in use,

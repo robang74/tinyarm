@@ -41,11 +41,22 @@ const Header = extern struct {
     blob_len: u64,
 };
 
+/// 2: 16 console channels and a 128-line GIC (was 8 consoles, 64 lines).
+const machine_format = 2;
+
 /// Changes whenever the raw-saved types change shape, so a snapshot from
 /// another build is rejected instead of misread.
 pub const layout_hash: u64 = blk: {
     @setEvalBranchQuota(1_000_000);
     var hasher = std.hash.Wyhash.init(0);
+    // Machine topology that is not visible in the saved types: the number of
+    // virtio-console devices (hvc0..hvcN-1) and GIC lines. Bumping
+    // `machine_format` rejects every older snapshot (SnapshotFromOtherBuild).
+    hasher.update(std.fmt.comptimePrint("machine_format={d};consoles={d};gic_irqs={d}", .{
+        machine_format,
+        @import("config.zig").max_console_devices,
+        devmod.gic_max_irqs,
+    }));
     hashLayout(&hasher, aarch64_cpu.Cpu);
     hashLayout(&hasher, boot.Layout);
     hashLayout(&hasher, devmod.Htif);
