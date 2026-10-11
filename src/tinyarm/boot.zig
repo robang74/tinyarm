@@ -93,13 +93,20 @@ pub const Layout = struct {
     }
 };
 
+/// Guest RAM comes straight from the OS page allocator (anonymous mmap): it is
+/// zero-filled lazily, page by page, so a VM only pays for the memory its
+/// guest actually uses. WebAssembly's page allocator can reuse freed pages,
+/// so wasm builds still clear it.
+const guest_ram_allocator = std.heap.page_allocator;
+const guest_ram_starts_zeroed = !@import("builtin").target.cpu.arch.isWasm();
+
 pub const LoadedImage = struct {
     ram: []u8,
     low_ram: []u8,
     layout: Layout,
 
     pub fn deinit(self: LoadedImage, allocator: std.mem.Allocator) void {
-        allocator.free(self.ram);
+        guest_ram_allocator.free(self.ram);
         allocator.free(self.low_ram);
     }
 };
@@ -115,9 +122,11 @@ pub fn loadRawImages(
 ) !LoadedImage {
     const layout = try Layout.compute(ram_size, bios.len, kernel.len, initrd.len, devices);
     const ram_len: usize = @intCast(layout.ram_size);
-    var ram = try allocator.alloc(u8, ram_len);
-    errdefer allocator.free(ram);
-    @memset(ram, 0);
+    var ram = try guest_ram_allocator.alloc(u8, ram_len);
+    errdefer guest_ram_allocator.free(ram);
+    // Fresh OS pages are already zero and are only faulted in when the guest
+    // touches them; zeroing here would touch all of guest RAM up front.
+    if (!guest_ram_starts_zeroed) @memset(ram, 0);
 
     const low_len: usize = @intCast(low_ram_size);
     const low_ram = try allocator.alloc(u8, low_len);
