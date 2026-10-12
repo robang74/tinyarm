@@ -75,7 +75,7 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
     const fwd: u32 = @intCast(r.intRangeAtMost(usize, 1, @max(1, @min(4, end - at))));
     // Templates 19 and 20 branch; 21.. are FP/SIMD (run by the full decoder
     // in the middle of blocks).
-    const simd_templates = 10;
+    const simd_templates = 11;
     const pick = r.uintLessThan(u8, if (allow_branches) 21 + simd_templates else 19 + simd_templates);
     const template = if (!allow_branches and pick >= 19) pick + 2 else pick;
     const vd: u32 = r.uintLessThan(u8, 8);
@@ -198,6 +198,14 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
             0x08a0_7c00 | @as(u32, r.int(u2)) << 30 | @as(u32, r.int(u1)) << 22 | rm << 16 | @as(u32, r.int(u1)) << 15 | @as(u32, data_reg) << 5 | rd
         else
             0x0820_7c00 | @as(u32, r.int(u1)) << 30 | @as(u32, r.int(u1)) << 22 | (rn & ~@as(u32, 1)) << 16 | @as(u32, r.int(u1)) << 15 | @as(u32, data_reg) << 5 | (rd & ~@as(u32, 1)),
+        // Crypto: AESE/AESD/AESMC/AESIMC, SHA1/SHA256 three- and
+        // two-register forms, PMULL{2} 1Q
+        30 => switch (r.uintLessThan(u8, 4)) {
+            0 => 0x4e28_4800 | @as(u32, r.int(u2)) << 12 | vn << 5 | vd,
+            1 => 0x5e00_0000 | @as(u32, r.uintLessThan(u8, 7)) << 12 | vm << 16 | vn << 5 | vd,
+            2 => 0x5e28_0800 | @as(u32, r.uintLessThan(u8, 3)) << 12 | vn << 5 | vd,
+            else => 0x0ee0_e000 | @as(u32, r.int(u1)) << 30 | vm << 16 | vn << 5 | vd,
+        },
         // CLZ / RBIT / REV (scalar data processing, 1 source)
         // (REV is opc 10 for 32-bit, 11 for 64-bit registers.)
         else => (([_]u32{ 0x5ac0_1000, 0x5ac0_0000, 0x5ac0_0800 | sf << 10 })[r.uintLessThan(u8, 3)]) | sf << 31 | rn << 5 | rd,

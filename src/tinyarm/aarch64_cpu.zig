@@ -2531,6 +2531,7 @@ pub const Cpu = struct {
         }
         if (self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         if (isHalfPrecisionScalarFp(insn)) return error.UnsupportedInstruction;
+        if ((insn & 0xef00_0000) == 0x4e00_0000 and try self.tryExecuteCrypto(insn)) return;
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
             self.wfi_wait = true;
             return;
@@ -9145,16 +9146,20 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
-    /// PMULL/PMULL2 with 8-bit polynomial lanes (8B -> 8H). Baseline Advanced
-    /// SIMD; ring and OpenSSL GHASH fall back to it when PMULL (the 64-bit
-    /// variant, FEAT_PMULL) is not advertised. The 1Q form stays unsupported
-    /// because HWCAP_PMULL is not reported.
+    /// PMULL/PMULL2: 8-bit polynomial lanes (8B -> 8H, baseline Advanced
+    /// SIMD) and the 64-bit 1D -> 1Q form (FEAT_PMULL, GHASH).
     fn execVectorPolynomialMultiplyLong(self: *Cpu, insn: u32) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rm: u5 = @intCast((insn >> 16) & 0x1f);
         const top = ((insn >> 30) & 1) != 0;
         const size: u2 = @intCast((insn >> 22) & 0x3);
+        if (size == 3) {
+            const lhs = vectorElement(self.vregs[rn], @intFromBool(top), 64);
+            const rhs = vectorElement(self.vregs[rm], @intFromBool(top), 64);
+            self.vregs[rd] = carrylessMultiply64(lhs, rhs);
+            return;
+        }
         if (size != 0) return error.UnsupportedInstruction;
         const src_base: usize = if (top) 8 else 0;
         var result: u128 = 0;
@@ -9164,6 +9169,53 @@ pub const Cpu = struct {
             setVectorElement(&result, index, 16, polynomialMultiply8(lhs, rhs));
         }
         self.vregs[rd] = result;
+    }
+
+    /// Cryptographic extension: AESE/AESD/AESMC/AESIMC and the SHA1/SHA256
+    /// three- and two-register forms. Returns false for anything else.
+    fn tryExecuteCrypto(self: *Cpu, insn: u32) !bool {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const opcode: u3 = @intCast((insn >> 12) & 0x7);
+        if ((insn & 0xffff_cc00) == 0x4e28_4800) {
+            const d = self.vregs[rd];
+            const n = self.vregs[rn];
+            self.vregs[rd] = switch (opcode) {
+                4 => aesSubBytes(aesShiftRows(d ^ n, false), &aes_sbox),
+                5 => aesSubBytes(aesShiftRows(d ^ n, true), &aes_inv_sbox),
+                6 => aesMixColumns(n, false),
+                7 => aesMixColumns(n, true),
+                else => unreachable,
+            };
+            return true;
+        }
+        if ((insn & 0xff20_8c00) == 0x5e00_0000) {
+            const d = self.vregs[rd];
+            const n = self.vregs[rn];
+            const m = self.vregs[rm];
+            self.vregs[rd] = switch (opcode) {
+                0, 1, 2 => sha1Hash(d, @truncate(n), m, opcode),
+                3 => ((n << 64) | (d >> 64)) ^ d ^ m,
+                4 => sha256Hash(d, n, m, true),
+                5 => sha256Hash(n, d, m, false),
+                6 => sha256ScheduleUpdate1(d, n, m),
+                else => return error.UnsupportedInstruction,
+            };
+            return true;
+        }
+        if ((insn & 0xffff_cc00) == 0x5e28_0800) {
+            const d = self.vregs[rd];
+            const n = self.vregs[rn];
+            self.vregs[rd] = switch (opcode) {
+                0 => std.math.rotl(u32, @truncate(n), 30),
+                1 => sha1ScheduleUpdate1(d, n),
+                2 => sha256ScheduleUpdate0(d, n),
+                else => return error.UnsupportedInstruction,
+            };
+            return true;
+        }
+        return false;
     }
 
     /// PMUL (vector), 8-bit polynomial lanes; the low 8 bits of each product.
@@ -11178,7 +11230,9 @@ pub const Cpu = struct {
             // table-free loops (Julia's crc32c, the kernel's ext4 checksums).
             // Atomic (bits 23:20, LSE): one instruction per atomic instead
             // of an exclusive load/store retry loop.
-            sys_id_aa64isar0_el1 => 0x0000_0000_0021_0000,
+            // AES = 2 (AES + 64-bit PMULL), SHA1 = 1, SHA2 = 1: TLS (AES-GCM,
+            // GHASH) and SHA digests otherwise run bit-sliced software.
+            sys_id_aa64isar0_el1 => 0x0000_0000_0021_1120,
             sys_id_aa64isar1_el1 => 0,
             sys_id_aa64mmfr0_el1 => 0x0000_0000_0000_0005,
             sys_id_aa64mmfr1_el1 => 0,
@@ -12358,6 +12412,171 @@ fn convertToSingleRoundOdd(value: f64) u32 {
 }
 
 /// Carry-less (GF(2) polynomial) product of two bytes.
+fn carrylessMultiply64(lhs: u64, rhs: u64) u128 {
+    var result: u128 = 0;
+    var bits = rhs;
+    var shifted: u128 = lhs;
+    while (bits != 0) : (bits >>= 1) {
+        if (bits & 1 != 0) result ^= shifted;
+        shifted <<= 1;
+    }
+    return result;
+}
+
+fn gfMultiply(lhs: u8, rhs: u8) u8 {
+    var a = lhs;
+    var b = rhs;
+    var result: u8 = 0;
+    while (b != 0) : (b >>= 1) {
+        if (b & 1 != 0) result ^= a;
+        a = (a << 1) ^ (if (a & 0x80 != 0) @as(u8, 0x1b) else 0);
+    }
+    return result;
+}
+
+fn aesSbox(comptime inverse: bool) [256]u8 {
+    @setEvalBranchQuota(20_000);
+    // Powers of the generator 3 give the multiplicative inverse as
+    // 3^(255 - log a); the affine transform follows.
+    var exp: [255]u8 = undefined;
+    var log: [256]u8 = undefined;
+    var power: u8 = 1;
+    for (0..255) |i| {
+        exp[i] = power;
+        log[power] = @intCast(i);
+        power = gfMultiply(power, 3);
+    }
+    var forward: [256]u8 = undefined;
+    for (0..256) |index| {
+        const inv: u8 = if (index == 0) 0 else exp[(255 - @as(usize, log[index])) % 255];
+        forward[index] = inv ^ std.math.rotl(u8, inv, 1) ^ std.math.rotl(u8, inv, 2) ^
+            std.math.rotl(u8, inv, 3) ^ std.math.rotl(u8, inv, 4) ^ 0x63;
+    }
+    if (!inverse) return forward;
+    var backward: [256]u8 = undefined;
+    for (forward, 0..) |value, index| backward[value] = @intCast(index);
+    return backward;
+}
+
+const aes_sbox = aesSbox(false);
+const aes_inv_sbox = aesSbox(true);
+
+/// The state's byte i is row i % 4 of column i / 4; ShiftRows rotates row r
+/// left by r columns.
+fn aesShiftRows(state: u128, inverse: bool) u128 {
+    const in: [16]u8 = @bitCast(state);
+    var out: [16]u8 = undefined;
+    for (0..16) |i| {
+        const shift = 4 * (i % 4);
+        out[i] = in[if (inverse) (i + 16 - shift) % 16 else (i + shift) % 16];
+    }
+    return @bitCast(out);
+}
+
+fn aesSubBytes(state: u128, box: *const [256]u8) u128 {
+    var bytes: [16]u8 = @bitCast(state);
+    for (&bytes) |*byte| byte.* = box[byte.*];
+    return @bitCast(bytes);
+}
+
+fn aesMixColumns(state: u128, inverse: bool) u128 {
+    const in: [16]u8 = @bitCast(state);
+    const coeffs: [4]u8 = if (inverse) .{ 14, 11, 13, 9 } else .{ 2, 3, 1, 1 };
+    var out: [16]u8 = undefined;
+    for (0..4) |col| {
+        for (0..4) |row| {
+            var acc: u8 = 0;
+            for (0..4) |k| acc ^= gfMultiply(coeffs[(k + 4 - row) % 4], in[col * 4 + k]);
+            out[col * 4 + row] = acc;
+        }
+    }
+    return @bitCast(out);
+}
+
+fn lane32(value: u128, index: u7) u32 {
+    return @truncate(value >> (index * 32));
+}
+
+/// SHA1C (op 0, choose), SHA1P (op 1, parity), SHA1M (op 2, majority).
+fn sha1Hash(abcd: u128, e_in: u32, w: u128, op: u3) u128 {
+    var x = abcd;
+    var y = e_in;
+    for (0..4) |index| {
+        const b = lane32(x, 1);
+        const c = lane32(x, 2);
+        const d = lane32(x, 3);
+        const t = switch (op) {
+            0 => ((c ^ d) & b) ^ d,
+            1 => b ^ c ^ d,
+            else => (b & c) | ((b | c) & d),
+        };
+        y +%= std.math.rotl(u32, lane32(x, 0), 5) +% t +% lane32(w, @intCast(index));
+        x = (x & ~(@as(u128, 0xffff_ffff) << 32)) | (@as(u128, std.math.rotl(u32, b, 30)) << 32);
+        // ROL(Y:X, 32) over the 160-bit concatenation.
+        const top = lane32(x, 3);
+        x = (x << 32) | y;
+        y = top;
+    }
+    return x;
+}
+
+fn sha1ScheduleUpdate1(d: u128, n: u128) u128 {
+    const t = d ^ (n >> 32);
+    var result: u128 = 0;
+    for (0..4) |index| {
+        var lane = std.math.rotl(u32, lane32(t, @intCast(index)), 1);
+        if (index == 3) lane ^= std.math.rotl(u32, lane32(t, 0), 2);
+        result |= @as(u128, lane) << @intCast(index * 32);
+    }
+    return result;
+}
+
+fn sha256Hash(x_in: u128, y_in: u128, w: u128, part1: bool) u128 {
+    var x = x_in;
+    var y = y_in;
+    const ror = std.math.rotr;
+    for (0..4) |index| {
+        const choose = ((lane32(y, 1) ^ lane32(y, 2)) & lane32(y, 0)) ^ lane32(y, 2);
+        const majority = (lane32(x, 0) & lane32(x, 1)) | ((lane32(x, 0) | lane32(x, 1)) & lane32(x, 2));
+        const y0 = lane32(y, 0);
+        const sigma1 = ror(u32, y0, 6) ^ ror(u32, y0, 11) ^ ror(u32, y0, 25);
+        const t = lane32(y, 3) +% sigma1 +% choose +% lane32(w, @intCast(index));
+        const x0 = lane32(x, 0);
+        const sigma0 = ror(u32, x0, 2) ^ ror(u32, x0, 13) ^ ror(u32, x0, 22);
+        const x3 = t +% lane32(x, 3);
+        const y3 = t +% sigma0 +% majority;
+        // ROL(Y:X, 32) over the 256-bit concatenation.
+        x = (x << 32) | y3;
+        y = (y << 32) | x3;
+    }
+    return if (part1) x else y;
+}
+
+fn sha256ScheduleUpdate0(d: u128, n: u128) u128 {
+    const t = (n << 96) | (d >> 32);
+    var result: u128 = 0;
+    for (0..4) |index| {
+        const elt = lane32(t, @intCast(index));
+        const sigma = std.math.rotr(u32, elt, 7) ^ std.math.rotr(u32, elt, 18) ^ (elt >> 3);
+        result |= @as(u128, sigma +% lane32(d, @intCast(index))) << @intCast(index * 32);
+    }
+    return result;
+}
+
+fn sha256ScheduleUpdate1(d: u128, n: u128, m: u128) u128 {
+    const t0 = (m << 96) | (n >> 32);
+    var t1 = m >> 64;
+    var result: u128 = 0;
+    for (0..4) |index| {
+        if (index == 2) t1 = result;
+        const elt = lane32(t1, @intCast(index % 2));
+        const sigma = std.math.rotr(u32, elt, 17) ^ std.math.rotr(u32, elt, 19) ^ (elt >> 10);
+        const lane = sigma +% lane32(d, @intCast(index)) +% lane32(t0, @intCast(index));
+        result |= @as(u128, lane) << @intCast(index * 32);
+    }
+    return result;
+}
+
 fn polynomialMultiply8(lhs: u8, rhs: u8) u64 {
     var product: u64 = 0;
     for (0..8) |bit| {
@@ -15339,10 +15558,6 @@ test "aarch64 vector polynomial multiply" {
     try std.testing.expectEqual(@as(u128, 0x2000_7367_31af_0100_1144_1111_00ff_0004), cpu.vregs[18]);
     try std.testing.expectEqual(@as(u128, 0x0067_af00_4411_ff04_b101_00a5_5000_0555), cpu.vregs[19]);
     try std.testing.expectEqual(@as(u128, 0xb101_00a5_5000_0555), cpu.vregs[20]);
-
-    // The 64-bit (1Q) form needs FEAT_PMULL, which is not advertised.
-    writeInsn(fixture.ram, boot.ram_base_addr + 16, 0x0ee3_e211);
-    try std.testing.expectError(error.UnsupportedInstruction, cpu.runFor(&fixture.mem, 1));
 }
 
 test "aarch64 vector integer halving, absolute difference and saturating forms" {
