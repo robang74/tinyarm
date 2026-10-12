@@ -11101,7 +11101,9 @@ pub const Cpu = struct {
             sys_id_aa64pfr0_el1 => 0x0000_0000_0000_0011,
             sys_id_aa64pfr1_el1 => 0,
             sys_id_aa64dfr0_el1 => 0x0000_0000_0000_0006,
-            sys_id_aa64isar0_el1 => 0,
+            // CRC32 (bits 19:16): software otherwise falls back to slow
+            // table-free loops (Julia's crc32c, the kernel's ext4 checksums).
+            sys_id_aa64isar0_el1 => 0x0000_0000_0001_0000,
             sys_id_aa64isar1_el1 => 0,
             sys_id_aa64mmfr0_el1 => 0x0000_0000_0000_0005,
             sys_id_aa64mmfr1_el1 => 0,
@@ -12063,16 +12065,29 @@ fn signBit(width: u8) u64 {
 }
 
 fn crc32Update(accumulator: u32, value: u64, bytes: u4, reflected_poly: u32) u32 {
+    const table = if (reflected_poly == 0x82f6_3b78) &crc32c_table else &crc32_table;
     var crc = accumulator;
     const count: usize = @intCast(bytes);
     for (0..count) |index| {
-        crc ^= @as(u8, @truncate(value >> @intCast(index * 8)));
-        for (0..8) |_| {
-            crc = (crc >> 1) ^ if ((crc & 1) != 0) reflected_poly else 0;
-        }
+        const byte: u8 = @truncate(value >> @intCast(index * 8));
+        crc = (crc >> 8) ^ table[@as(u8, @truncate(crc)) ^ byte];
     }
     return crc;
 }
+
+fn crc32Table(comptime reflected_poly: u32) [256]u32 {
+    @setEvalBranchQuota(10_000);
+    var table: [256]u32 = undefined;
+    for (&table, 0..) |*entry, i| {
+        var crc: u32 = i;
+        for (0..8) |_| crc = (crc >> 1) ^ if ((crc & 1) != 0) reflected_poly else 0;
+        entry.* = crc;
+    }
+    return table;
+}
+
+const crc32_table = crc32Table(0xedb8_8320);
+const crc32c_table = crc32Table(0x82f6_3b78);
 
 inline fn signExtend(value: u64, bits: u7) u64 {
     if (bits == 64) return value;
@@ -17270,4 +17285,28 @@ test "aarch64 generic timer counter advances between run-loop hooks" {
     const second = cpu.genericTimerCounter();
     // 2 ms at 62.5 MHz is 125000 ticks.
     try std.testing.expect(second - first >= 100_000);
+}
+
+test "aarch64 crc32 instructions match known check values" {
+    @setEvalBranchQuota(200_000);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    // CRC-32 and CRC-32C of "123456789", one CRC32B/CRC32CB per byte with
+    // the usual ~0 pre- and post-conditioning.
+    for ([_]struct { insn: u32, check: u32 }{
+        .{ .insn = 0x1ac2_4020, .check = 0xcbf4_3926 }, // crc32b w0, w1, w2
+        .{ .insn = 0x1ac2_5020, .check = 0xe306_9283 }, // crc32cb w0, w1, w2
+    }) |case| {
+        var crc: u32 = 0xffff_ffff;
+        for ("123456789") |byte| {
+            cpu.regs[1] = crc;
+            cpu.regs[2] = byte;
+            try cpu.execute(&fixture.mem, case.insn, boot.ram_base_addr);
+            crc = @truncate(cpu.regs[0]);
+        }
+        try std.testing.expectEqual(case.check, ~crc);
+    }
 }
