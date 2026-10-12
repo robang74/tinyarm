@@ -325,12 +325,18 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_direct_step = b.step("acceptance-aarch64-direct", "Run the guest command without runc: pivot_root, user namespaces, ptys");
     acceptance_aarch64_direct_step.dependOn(&acceptance_aarch64_direct.step);
 
+    const acceptance_aarch64_workspace = b.addSystemCommand(&.{ "bash", "acceptance/microterm-aarch64-workspace.sh" });
+    acceptance_aarch64_workspace.step.dependOn(b.getInstallStep());
+    const acceptance_aarch64_workspace_step = b.step("acceptance-aarch64-workspace", "Use a workspace share owned by uid 1000 as that user (mapped security model)");
+    acceptance_aarch64_workspace_step.dependOn(&acceptance_aarch64_workspace.step);
+
     const acceptance_step = b.step("acceptance", "Run TinyARM AArch64 boot gates");
     acceptance_step.dependOn(&acceptance_aarch64.step);
     acceptance_step.dependOn(&acceptance_aarch64_snapshot.step);
     acceptance_step.dependOn(&acceptance_aarch64_userland_tools.step);
     acceptance_step.dependOn(&acceptance_aarch64_bun_host_binary.step);
     acceptance_step.dependOn(&acceptance_aarch64_direct.step);
+    acceptance_step.dependOn(&acceptance_aarch64_workspace.step);
 
     const bench_tinyarm = b.addSystemCommand(&.{ "bash", "bench/microterm-bench-aarch64-tinyarm.sh" });
     bench_tinyarm.step.dependOn(b.getInstallStep());

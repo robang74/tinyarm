@@ -189,6 +189,7 @@ const SnapshotState = struct {
         self.runtime.setIo(io);
         self.runtime.setInfoText(info_text);
         self.runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
+        self.runtime.configureShares(self.loaded.config.shares);
         self.runtime.configureConsole(.{
             .console_input = options.console_input,
             .host_stdin = !options.no_stdin,
@@ -365,6 +366,7 @@ pub fn run(init: std.process.Init) !u8 {
     var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
     defer runtime.deinit();
     runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
+    runtime.configureShares(loaded.config.shares);
 
     var mem = memory.MachineMemory{
         .low_ram = image.low_ram,
@@ -606,11 +608,10 @@ const LoadedVm = struct {
 fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, load_images: bool) !LoadedVm {
     const source = try readEntireFile(allocator, io, config_path);
     defer allocator.free(source);
-    var identity = std.hash.Wyhash.init(0);
-    identity.update(source);
-
     var cfg = try cfgmod.Config.parse(allocator, config_path, source);
     errdefer cfg.deinit(allocator);
+    var identity = std.hash.Wyhash.init(0);
+    cfg.hashIdentitySource(&identity, source);
 
     if (!std.mem.eql(u8, cfg.machine, "aarch64")) {
         return error.UnsupportedMachine;

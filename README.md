@@ -47,6 +47,38 @@ drive0: { file: "rootfs.bin" }
 Relative paths resolve against the config file's directory, so a pack can be
 used in place (`tinyarm -config path/to/pack/config`) or mounted at `/pack`.
 
+### 9p shares
+
+The guest mounts three 9p shares from the VM's working directory: `wasi0`
+(the host root), `wasi1` (`./pack`) and `wasi2` (`./workspace`, at
+`/workspace` when the directory exists). `fsN` in the config sets how share
+`wasiN` presents ownership and permissions:
+
+```text
+fs2: { uid: 1000, gid: 1000, security_model: "mapped" }
+```
+
+- `attach` (the default): every file shows as owned by whichever guest user
+  asks. The guest kernel caches one owner per file, so after root has looked
+  at a file an unprivileged user sees it as root's (and gets `EACCES`).
+  Modes set on the workspace are kept in `.tinyarm-9p-meta/`.
+- `mapped`: files are owned by `uid`:`gid`, except those the guest made
+  someone else's: created by another user, or chowned. That, and modes the
+  host permissions cannot carry (bits the host user must keep: read and write,
+  plus search on directories; setuid, setgid, sticky), live in the host file's
+  `user.tinyarm.attr` extended attribute (16 bytes; like QEMU's
+  `security_model=mapped-xattr`). Host files stay readable and writable by the
+  host user, so the host can read and change what the guest makes. On a host
+  without extended attributes the default owner and the host permissions show.
+- `none`: files are always owned by `uid`:`gid`; chown is accepted and has no
+  effect. Modes are the host permissions (with the host user's read and write
+  bits).
+
+Giving only `uid`/`gid` selects `mapped`. Under `mapped` and `none` the
+`attach` model's mode file is folded into the host files on first use and
+removed. Share options are host policy, not machine state: they are left out
+of a snapshot's pack identity, so a snapshot resumes under different ones.
+
 ## WASI Web Demo
 
 Build a deployable browser bundle:
@@ -135,6 +167,14 @@ It is also part of the aggregate `make acceptance` target:
 
 ```sh
 make acceptance-aarch64-bun-host-binary
+```
+
+A workspace share owned by uid 1000 (`mapped`), used as that user after root
+(mkdir, create, chmod, rename, rm, symlinks, `git init` and commit), with the
+results checked on the host:
+
+```sh
+make acceptance-aarch64-workspace
 ```
 
 Node benchmark:

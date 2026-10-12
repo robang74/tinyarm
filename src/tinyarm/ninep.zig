@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const config = @import("config.zig");
 const devices = @import("devices.zig");
 const memory = @import("memory.zig");
 const profile = @import("profile.zig");
@@ -26,6 +27,8 @@ const p9_o_directory: u32 = 0x0001_0000;
 const p9_o_nofollow: u32 = 0x0002_0000;
 
 const p9_setattr_mode: u32 = 0x0000_0001;
+const p9_setattr_uid: u32 = 0x0000_0002;
+const p9_setattr_gid: u32 = 0x0000_0004;
 const p9_setattr_size: u32 = 0x0000_0008;
 const p9_at_removedir: u32 = 0x200;
 
@@ -79,6 +82,11 @@ pub const Backend = struct {
     workspace_has_statfs_quota: bool = false,
     workspace_statfs_quota_bytes: u64 = 0,
     workspace_statfs_usage_bytes: u64 = 0,
+    /// Ownership and permissions shown to the guest (config `fsN`).
+    share: config.Share = .{},
+    /// Under the mapped and none models the workspace mode file is folded
+    /// into the host files once, on the first request.
+    share_mode_db_folded: bool = false,
 
     pub fn init(root_path: []const u8, info_path: ?[]const u8, info_text: []const u8) Backend {
         return .{
@@ -99,6 +107,80 @@ pub const Backend = struct {
         self.workspace_has_statfs_quota = options.quota_bytes != null;
         self.workspace_statfs_quota_bytes = options.quota_bytes orelse 0;
         self.workspace_statfs_usage_bytes = options.usage_bytes orelse 0;
+    }
+
+    pub fn configureShare(self: *Backend, share: config.Share) void {
+        self.share = share;
+        self.share_mode_db_folded = false;
+    }
+
+    fn mapsOwnership(self: Backend) bool {
+        return self.share.security_model != .attach;
+    }
+
+    fn recordsAttrs(self: Backend) bool {
+        return self.share.security_model == .mapped;
+    }
+
+    /// The owner a file shows when nothing says otherwise.
+    fn defaultOwner(self: Backend, attach_uid: u32) Owner {
+        if (self.mapsOwnership()) return .{ .uid = self.share.uid, .gid = self.share.gid };
+        return .{ .uid = attach_uid, .gid = attach_uid };
+    }
+
+    /// What the mapped model records for a file the guest wants with `mode`
+    /// (and, when given, owned by `uid`:`gid`) whose host permissions are
+    /// `host_bits`: only what differs from what the host file and the default
+    /// owner already say.
+    fn attrRecordFor(self: Backend, prev: AttrRecord, mode: ?u32, host_bits: u32, uid: ?u32, gid: ?u32) AttrRecord {
+        var rec = prev;
+        if (mode) |m| rec.mode = if ((m & 0o7777) == host_bits) null else m & 0o7777;
+        if (uid) |u| rec.uid = if (u == self.share.uid) null else u;
+        if (gid) |g| rec.gid = if (g == self.share.gid) null else g;
+        return rec;
+    }
+
+    /// Mapped and none models: modes the workspace mode file kept (the attach
+    /// model's way) go to the host files once, and the file is removed.
+    fn foldModeDb(self: *Backend, allocator: std.mem.Allocator, io: std.Io) void {
+        if (self.share_mode_db_folded) return;
+        self.share_mode_db_folded = true;
+        if (!self.is_workspace or !self.workspace_mode_db_enabled) {
+            self.workspace_mode_db_enabled = false;
+            return;
+        }
+        self.workspaceModeLoad(allocator, io, 0) catch {};
+        for (self.workspace_modes.items) |entry| {
+            const path = std.fs.path.join(allocator, &.{ self.root_path, entry.rel_path }) catch continue;
+            defer allocator.free(path);
+            const stat = statHost(io, path) catch continue;
+            if (stat.kind == .sym_link) continue;
+            const bits = hostBitsFor(entry.mode, stat.kind == .directory);
+            setHostPermissions(io, path, bits) catch continue;
+            if (self.recordsAttrs()) {
+                const rec = self.attrRecordFor(readAttrRecord(path) orelse .{}, entry.mode, bits, null, null);
+                writeAttrRecord(path, rec);
+            }
+        }
+        for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
+        self.workspace_modes.clearRetainingCapacity();
+        if (self.workspace_mode_db_path) |db_path| {
+            std.Io.Dir.cwd().deleteFile(io, hostPath(db_path)) catch {};
+            if (std.fs.path.dirname(db_path)) |parent| std.Io.Dir.cwd().deleteDir(io, hostPath(parent)) catch {};
+        }
+        self.workspace_mode_db_enabled = false;
+    }
+
+    /// Mapped model: a file the guest just made, as `uid`:`gid` with `mode`.
+    /// Host permissions keep the host user's access; the rest is recorded.
+    fn adoptCreated(self: *Backend, io: std.Io, path: []const u8, mode: u32, is_dir: bool, uid: u32, gid: u32) void {
+        if (!self.mapsOwnership()) return;
+        const bits = hostBitsFor(mode, is_dir);
+        // Exact bits: creation went through the host's umask.
+        setHostPermissions(io, path, bits) catch {};
+        if (!self.recordsAttrs()) return;
+        const rec = self.attrRecordFor(.{}, mode, bits, uid, gid);
+        if (!rec.isEmpty()) writeAttrRecord(path, rec);
     }
 
     pub fn deinit(self: *Backend, allocator: std.mem.Allocator, io: std.Io) void {
@@ -521,7 +603,7 @@ fn handleRequest(
     id: u8,
     profile_counters: ?*profile.Counters,
 ) !void {
-    try backend.refreshWorkspaceModes(allocator, io);
+    if (backend.mapsOwnership()) backend.foldModeDb(allocator, io) else try backend.refreshWorkspaceModes(allocator, io);
     switch (id) {
         8 => {
             _ = try reader.readU32();
@@ -558,7 +640,7 @@ fn handleRequest(
             const name = try reader.readString();
             const flags = try reader.readU32();
             const mode = try reader.readU32();
-            _ = try reader.readU32();
+            const gid = try reader.readU32();
             const file = backend.find(fid) orelse return P9Error.Proto;
             const uid = file.uid;
             const path = try childPath(allocator, backend.*, file.path, name);
@@ -570,11 +652,14 @@ fn handleRequest(
                 .read = accessMode(flags) == p9_o_rdonly or accessMode(flags) == p9_o_rdwr,
                 .truncate = (flags & p9_o_trunc) != 0,
                 .exclusive = (flags & p9_o_excl) != 0,
-                .permissions = permissionsFromMode(mode),
+                .permissions = permissionsFromMode(if (backend.mapsOwnership()) hostBitsFor(mode, false) else mode),
             }) catch |err| return mapFileError(err);
             var keep_created = false;
             defer if (!keep_created) created.close(io);
-            if (!existed) try backend.workspaceModeSet(allocator, io, path, mode);
+            if (!existed) {
+                try backend.workspaceModeSet(allocator, io, path, mode);
+                backend.adoptCreated(io, path, mode, false, uid, gid);
+            }
             const st = try statPath(io, backend.*, path, uid);
             try backend.setFid(allocator, io, fid, path, uid);
             const updated = backend.find(fid).?;
@@ -592,12 +677,18 @@ fn handleRequest(
             const fid = try reader.readU32();
             const name = try reader.readString();
             const target = try reader.readString();
-            _ = try reader.readU32();
+            const gid = try reader.readU32();
             const file = backend.find(fid) orelse return P9Error.Proto;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
             std.Io.Dir.cwd().symLink(io, target, hostPath(path), .{}) catch |err| return mapFileError(err);
+            // Owner only (symlink modes mean nothing); some hosts keep no
+            // attributes on symlinks, and then the default owner shows.
+            if (backend.recordsAttrs()) {
+                const rec = backend.attrRecordFor(.{}, null, 0, file.uid, gid);
+                if (!rec.isEmpty()) writeAttrRecord(path, rec);
+            }
             const st = try statPath(io, backend.*, path, file.uid);
             try appendQid(allocator, out, st.qid);
         },
@@ -621,8 +712,8 @@ fn handleRequest(
             const fid = try reader.readU32();
             const mask = try reader.readU32();
             const mode = try reader.readU32();
-            _ = try reader.readU32();
-            _ = try reader.readU32();
+            const new_uid = try reader.readU32();
+            const new_gid = try reader.readU32();
             const size = try reader.readU64();
             _ = try reader.readU64();
             _ = try reader.readU64();
@@ -638,7 +729,25 @@ fn handleRequest(
                 defer host_file.close(io);
                 host_file.setLength(io, size) catch |err| return mapFileError(err);
             }
-            if ((mask & p9_setattr_mode) != 0) {
+            if (backend.mapsOwnership() and (mask & (p9_setattr_mode | p9_setattr_uid | p9_setattr_gid)) != 0) {
+                const stat = statHost(io, file.path) catch |err| return mapFileError(err);
+                const is_link = stat.kind == .sym_link;
+                const want_mode: ?u32 = if ((mask & p9_setattr_mode) != 0 and !is_link) mode else null;
+                const bits = if (want_mode) |m| hostBitsFor(m, stat.kind == .directory) else hostPermissionBits(stat.permissions);
+                if (want_mode != null) setHostPermissions(io, file.path, bits) catch |err| return mapFileError(err);
+                if (backend.recordsAttrs()) {
+                    const prev = readAttrRecord(file.path) orelse AttrRecord{};
+                    const rec = backend.attrRecordFor(
+                        prev,
+                        want_mode,
+                        bits,
+                        if ((mask & p9_setattr_uid) != 0) new_uid else null,
+                        if ((mask & p9_setattr_gid) != 0) new_gid else null,
+                    );
+                    if (!std.meta.eql(rec, prev)) writeAttrRecord(file.path, rec);
+                }
+                // The none model takes chown and keeps the configured owner.
+            } else if ((mask & p9_setattr_mode) != 0) {
                 if (backend.is_workspace and backend.workspace_mode_db_enabled) {
                     try backend.workspaceModeSet(allocator, io, file.path, mode);
                 } else {
@@ -675,13 +784,15 @@ fn handleRequest(
             const fid = try reader.readU32();
             const name = try reader.readString();
             const mode = try reader.readU32();
-            _ = try reader.readU32();
+            const gid = try reader.readU32();
             const file = backend.find(fid) orelse return P9Error.Proto;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
-            std.Io.Dir.cwd().createDir(io, hostPath(path), permissionsFromMode(mode)) catch |err| return mapFileError(err);
+            const host_mode = if (backend.mapsOwnership()) hostBitsFor(mode, true) else mode;
+            std.Io.Dir.cwd().createDir(io, hostPath(path), permissionsFromMode(host_mode)) catch |err| return mapFileError(err);
             try backend.workspaceModeSet(allocator, io, path, mode);
+            backend.adoptCreated(io, path, mode, true, file.uid, gid);
             const st = try statPath(io, backend.*, path, file.uid);
             try appendQid(allocator, out, st.qid);
         },
@@ -925,14 +1036,27 @@ fn workspaceStatFs(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !
     };
 }
 
-fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
+fn statPath(io: std.Io, backend: Backend, path: []const u8, attach_uid: u32) !P9Stat {
     if (isHiddenMetaPath(path)) return P9Error.NoEnt;
+    const owner = backend.defaultOwner(attach_uid);
+    var st = try statPathAs(io, backend, path, owner);
+    if (backend.recordsAttrs() and !backend.isInfoRoot(path) and !backend.isInfoPath(path)) {
+        if (readAttrRecord(path)) |rec| {
+            if (rec.mode) |mode| st.mode = (st.mode & ~@as(u32, 0o7777)) | (mode & 0o7777);
+            if (rec.uid) |uid| st.uid = uid;
+            if (rec.gid) |gid| st.gid = gid;
+        }
+    }
+    return st;
+}
+
+fn statPathAs(io: std.Io, backend: Backend, path: []const u8, owner: Owner) !P9Stat {
     if (backend.isInfoRoot(path)) {
         return .{
             .qid = .{ .type = p9_qtdir, .path = 2 },
             .mode = p9_s_ifdir | 0o777,
-            .uid = uid,
-            .gid = uid,
+            .uid = owner.uid,
+            .gid = owner.gid,
             .nlink = 1,
             .size = 0,
             .blocks = 1,
@@ -944,8 +1068,8 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
         return .{
             .qid = .{ .type = 0, .path = 1 },
             .mode = p9_s_ifreg | 0o777,
-            .uid = uid,
-            .gid = uid,
+            .uid = owner.uid,
+            .gid = owner.gid,
             .size = size,
             .blocks = (size + 511) / 512,
         };
@@ -956,8 +1080,8 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
             return .{
                 .qid = .{ .type = p9_qtdir, .path = 2 },
                 .mode = p9_s_ifdir | 0o777,
-                .uid = uid,
-                .gid = uid,
+                .uid = owner.uid,
+                .gid = owner.gid,
                 .nlink = 1,
                 .size = 0,
                 .blocks = 1,
@@ -965,7 +1089,8 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, uid: u32) !P9Stat {
         }
         return P9Error.NoEnt;
     };
-    var p9_stat = p9StatFromHost(stat, uid);
+    var p9_stat = p9StatFromHost(stat, owner.uid);
+    p9_stat.gid = owner.gid;
     if (backend.workspaceModeGet(backend.workspaceRelPath(path))) |saved_mode| {
         p9_stat.mode = (p9_stat.mode & ~@as(u32, 0o777)) | (saved_mode & 0o777);
     }
@@ -1409,6 +1534,136 @@ fn appendDirEntry(
     try appendString(allocator, out, name);
 }
 
+const Owner = struct {
+    uid: u32,
+    gid: u32,
+};
+
+/// Host permissions for a guest mode under the mapped and none models: the
+/// guest's bits, plus read and write (and search, for directories) for the
+/// host user, so the host app can always read, change and delete what the
+/// guest makes.
+fn hostBitsFor(mode: u32, is_dir: bool) u32 {
+    return (mode & 0o777) | @as(u32, if (is_dir) 0o700 else 0o600);
+}
+
+fn setHostPermissions(io: std.Io, path: []const u8, bits: u32) !void {
+    if (builtin.target.os.tag == .wasi) return;
+    // By path (fchmodat): Linux takes no fchmod on an O_PATH descriptor.
+    // Callers never pass symlinks.
+    try std.Io.Dir.cwd().setFilePermissions(io, hostPath(path), permissionsFromMode(bits), .{});
+}
+
+/// What the mapped model keeps about a file beyond its host permissions,
+/// in the host file's `user.tinyarm.attr` extended attribute. Null fields
+/// follow the host permissions and the share's default owner.
+const AttrRecord = struct {
+    mode: ?u32 = null,
+    uid: ?u32 = null,
+    gid: ?u32 = null,
+
+    const xattr_name = "user.tinyarm.attr";
+    const size = 16;
+    const magic = "TA";
+    const version: u8 = 1;
+
+    fn isEmpty(self: AttrRecord) bool {
+        return self.mode == null and self.uid == null and self.gid == null;
+    }
+
+    fn encode(self: AttrRecord) [size]u8 {
+        var out: [size]u8 = @splat(0);
+        out[0..2].* = magic.*;
+        out[2] = version;
+        out[3] = @as(u8, @intFromBool(self.mode != null)) |
+            @as(u8, @intFromBool(self.uid != null)) << 1 |
+            @as(u8, @intFromBool(self.gid != null)) << 2;
+        std.mem.writeInt(u32, out[4..8], self.mode orelse 0, .little);
+        std.mem.writeInt(u32, out[8..12], self.uid orelse 0, .little);
+        std.mem.writeInt(u32, out[12..16], self.gid orelse 0, .little);
+        return out;
+    }
+
+    fn decode(bytes: []const u8) ?AttrRecord {
+        if (bytes.len != size or !std.mem.eql(u8, bytes[0..2], magic) or bytes[2] != version) return null;
+        const flags = bytes[3];
+        return .{
+            .mode = if (flags & 1 != 0) std.mem.readInt(u32, bytes[4..8], .little) & 0o7777 else null,
+            .uid = if (flags & 2 != 0) std.mem.readInt(u32, bytes[8..12], .little) else null,
+            .gid = if (flags & 4 != 0) std.mem.readInt(u32, bytes[12..16], .little) else null,
+        };
+    }
+};
+
+const xattr = struct {
+    const darwin = builtin.target.os.tag.isDarwin();
+    const linux = builtin.target.os.tag == .linux;
+    const supported = darwin or linux;
+    const xattr_nofollow: c_int = 1;
+
+    extern "c" fn getxattr(path: [*:0]const u8, name: [*:0]const u8, value: ?*anyopaque, size: usize, position: u32, options: c_int) isize;
+    extern "c" fn setxattr(path: [*:0]const u8, name: [*:0]const u8, value: ?*const anyopaque, size: usize, position: u32, options: c_int) c_int;
+    extern "c" fn removexattr(path: [*:0]const u8, name: [*:0]const u8, options: c_int) c_int;
+
+    /// Bytes read, or null (no attribute, or none can be read here).
+    fn get(path: [*:0]const u8, name: [*:0]const u8, buf: []u8) ?usize {
+        if (darwin) {
+            const rc = getxattr(path, name, buf.ptr, buf.len, 0, xattr_nofollow);
+            return if (rc < 0) null else @intCast(rc);
+        }
+        if (linux) {
+            const rc = std.os.linux.lgetxattr(path, name, buf.ptr, buf.len);
+            return if (std.os.linux.errno(rc) != .SUCCESS) null else rc;
+        }
+        return null;
+    }
+
+    fn set(path: [*:0]const u8, name: [*:0]const u8, value: []const u8) bool {
+        if (darwin) return setxattr(path, name, value.ptr, value.len, 0, xattr_nofollow) == 0;
+        if (linux) return std.os.linux.errno(std.os.linux.lsetxattr(path, name, value.ptr, value.len, 0)) == .SUCCESS;
+        return false;
+    }
+
+    fn remove(path: [*:0]const u8, name: [*:0]const u8) void {
+        if (darwin) _ = removexattr(path, name, xattr_nofollow);
+        if (linux) _ = std.os.linux.lremovexattr(path, name);
+    }
+};
+
+fn readAttrRecord(path: []const u8) ?AttrRecord {
+    if (!xattr.supported) return null;
+    const c_path = std.posix.toPosixPath(hostPath(path)) catch return null;
+    var buf: [AttrRecord.size]u8 = undefined;
+    const len = xattr.get(&c_path, AttrRecord.xattr_name, &buf) orelse return null;
+    return AttrRecord.decode(buf[0..len]);
+}
+
+/// Best effort: a host that keeps no extended attributes (or none on this
+/// kind of file) shows the host permissions and the default owner instead.
+fn writeAttrRecord(path: []const u8, rec: AttrRecord) void {
+    if (!xattr.supported) return;
+    const c_path = std.posix.toPosixPath(hostPath(path)) catch return;
+    if (rec.isEmpty()) {
+        xattr.remove(&c_path, AttrRecord.xattr_name);
+        return;
+    }
+    const bytes = rec.encode();
+    _ = xattr.set(&c_path, AttrRecord.xattr_name, &bytes);
+}
+
+/// Whether the host keeps extended attributes on files under `dir`.
+fn hostKeepsAttrs(io: std.Io, dir: []const u8) bool {
+    if (!xattr.supported) return false;
+    const probe = std.fs.path.join(std.heap.page_allocator, &.{ dir, ".tinyarm-xattr-probe" }) catch return false;
+    defer std.heap.page_allocator.free(probe);
+    var file = std.Io.Dir.cwd().createFile(io, probe, .{}) catch return false;
+    file.close(io);
+    defer std.Io.Dir.cwd().deleteFile(io, probe) catch {};
+    writeAttrRecord(probe, .{ .uid = 1 });
+    const rec = readAttrRecord(probe) orelse return false;
+    return rec.uid == 1;
+}
+
 test "9p backend serves synthetic info file" {
     const allocator = std.testing.allocator;
     var backend = Backend.init(".", "./info", "e: /bin/sh\n");
@@ -1654,4 +1909,306 @@ fn appendTestString(allocator: std.mem.Allocator, out: *std.ArrayList(u8), value
     std.mem.writeInt(u16, &len_buf, @intCast(value.len), .little);
     try out.appendSlice(allocator, &len_buf);
     try out.appendSlice(allocator, value);
+}
+
+const ShareTest = struct {
+    allocator: std.mem.Allocator,
+    tmp: std.testing.TmpDir,
+    root_path: []u8,
+    backend: Backend,
+    out: std.ArrayList(u8) = .empty,
+    attrs: bool,
+
+    const user_fid: u32 = 1;
+    const root_fid: u32 = 2;
+
+    fn init(allocator: std.mem.Allocator, share: config.Share) !ShareTest {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        const root_path = try testWorkspaceRoot(allocator, &tmp);
+        var t: ShareTest = .{
+            .allocator = allocator,
+            .tmp = tmp,
+            .root_path = root_path,
+            .backend = Backend.initWorkspace(root_path),
+            .attrs = hostKeepsAttrs(std.testing.io, root_path),
+        };
+        t.backend.configureShare(share);
+        return t;
+    }
+
+    fn deinit(self: *ShareTest) void {
+        self.out.deinit(self.allocator);
+        self.backend.deinit(self.allocator, std.testing.io);
+        self.allocator.free(self.root_path);
+        self.tmp.cleanup();
+    }
+
+    fn request(self: *ShareTest, id: u8, bytes: []const u8) !void {
+        self.out.clearRetainingCapacity();
+        var reader = P9Reader{ .data = bytes };
+        try handleRequest(self.allocator, std.testing.io, &self.backend, &reader, &self.out, id, null);
+    }
+
+    /// Tattach as `uid` (Linux's access=client attaches once per user).
+    fn attach(self: *ShareTest, fid: u32, uid: u32) !void {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, fid);
+        try appendTestU32(self.allocator, &req, std.math.maxInt(u32));
+        try appendTestString(self.allocator, &req, "");
+        try appendTestString(self.allocator, &req, "");
+        try appendTestU32(self.allocator, &req, uid);
+        try self.request(104, req.items);
+    }
+
+    /// Twalk from `fid` to `name` (empty: a clone of `fid`) as `newfid`.
+    fn walk(self: *ShareTest, fid: u32, newfid: u32, name: []const u8) !void {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, fid);
+        try appendTestU32(self.allocator, &req, newfid);
+        if (name.len == 0) {
+            try appendU16(self.allocator, &req, 0);
+        } else {
+            try appendU16(self.allocator, &req, 1);
+            try appendTestString(self.allocator, &req, name);
+        }
+        try self.request(110, req.items);
+        if (name.len != 0 and std.mem.readInt(u16, self.out.items[0..2], .little) != 1) return error.WalkFailed;
+    }
+
+    /// Tlcreate `name` in the directory `dir_fid` as the user that attached
+    /// it; `dir_fid` becomes the new file (a clone is walked first).
+    fn create(self: *ShareTest, dir_fid: u32, name: []const u8, mode: u32, gid: u32) !void {
+        const fid = dir_fid + 100;
+        try self.walk(dir_fid, fid, "");
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, fid);
+        try appendTestString(self.allocator, &req, name);
+        try appendTestU32(self.allocator, &req, p9_o_rdwr);
+        try appendTestU32(self.allocator, &req, mode);
+        try appendTestU32(self.allocator, &req, gid);
+        try self.request(14, req.items);
+        try self.request(120, std.mem.asBytes(&std.mem.nativeToLittle(u32, fid)));
+    }
+
+    fn mkdir(self: *ShareTest, dir_fid: u32, name: []const u8, mode: u32, gid: u32) !void {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, dir_fid);
+        try appendTestString(self.allocator, &req, name);
+        try appendTestU32(self.allocator, &req, mode);
+        try appendTestU32(self.allocator, &req, gid);
+        try self.request(72, req.items);
+    }
+
+    fn setattr(self: *ShareTest, fid: u32, mask: u32, mode: u32, uid: u32, gid: u32) !void {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, fid);
+        try appendTestU32(self.allocator, &req, mask);
+        try appendTestU32(self.allocator, &req, mode);
+        try appendTestU32(self.allocator, &req, uid);
+        try appendTestU32(self.allocator, &req, gid);
+        for (0..5) |_| try appendTestU64(self.allocator, &req, 0);
+        try self.request(26, req.items);
+    }
+
+    const Attr = struct { mode: u32, uid: u32, gid: u32 };
+
+    /// Tgetattr through `fid` walked to `name` from the attached root `from`.
+    fn getattr(self: *ShareTest, from: u32, name: []const u8) !Attr {
+        const fid = from + 200;
+        try self.walk(from, fid, name);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, fid);
+        try appendTestU64(self.allocator, &req, 0x7ff);
+        try self.request(24, req.items);
+        // valid[8] qid[13] mode[4] uid[4] gid[4]
+        const attr: Attr = .{
+            .mode = std.mem.readInt(u32, self.out.items[21..25], .little),
+            .uid = std.mem.readInt(u32, self.out.items[25..29], .little),
+            .gid = std.mem.readInt(u32, self.out.items[29..33], .little),
+        };
+        try self.request(120, std.mem.asBytes(&std.mem.nativeToLittle(u32, fid)));
+        return attr;
+    }
+
+    fn hostPath_(self: *ShareTest, name: []const u8) ![]u8 {
+        return std.fs.path.join(self.allocator, &.{ self.root_path, name });
+    }
+
+    fn hostBits(self: *ShareTest, name: []const u8) !u32 {
+        const path = try self.hostPath_(name);
+        defer self.allocator.free(path);
+        const stat = try statHost(std.testing.io, path);
+        return hostPermissionBits(stat.permissions);
+    }
+
+    fn record(self: *ShareTest, name: []const u8) !?AttrRecord {
+        const path = try self.hostPath_(name);
+        defer self.allocator.free(path);
+        return readAttrRecord(path);
+    }
+};
+
+test "attach model: the owner is whoever asks (default)" {
+    var t = try ShareTest.init(std.testing.allocator, .{});
+    defer t.deinit();
+    try t.attach(ShareTest.user_fid, 1000);
+    try t.attach(ShareTest.root_fid, 0);
+    try t.create(ShareTest.user_fid, "f", 0o644, 1000);
+    try std.testing.expectEqual(@as(u32, 1000), (try t.getattr(ShareTest.user_fid, "f")).uid);
+    try std.testing.expectEqual(@as(u32, 0), (try t.getattr(ShareTest.root_fid, "f")).uid);
+}
+
+test "mapped model: every user sees the configured owner" {
+    var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    try t.attach(ShareTest.user_fid, 1000);
+    try t.attach(ShareTest.root_fid, 0);
+
+    // The share's root and files the host made (the Files app, say).
+    const host_file = try t.hostPath_("from-host.txt");
+    defer t.allocator.free(host_file);
+    var f = try std.Io.Dir.cwd().createFile(std.testing.io, host_file, .{});
+    f.close(std.testing.io);
+    for ([_]u32{ ShareTest.user_fid, ShareTest.root_fid }) |fid| {
+        const root = try t.getattr(fid, "");
+        try std.testing.expectEqual(@as(u32, 1000), root.uid);
+        try std.testing.expectEqual(@as(u32, 1000), root.gid);
+        try std.testing.expect(root.mode & p9_s_ifdir != 0);
+        const host = try t.getattr(fid, "from-host.txt");
+        try std.testing.expectEqual(@as(u32, 1000), host.uid);
+        try std.testing.expectEqual(@as(u32, 1000), host.gid);
+    }
+
+    // Created by uid 1000: owned by 1000 for everyone, host file 0644, and
+    // nothing recorded (it is what the defaults already say).
+    try t.create(ShareTest.user_fid, "made-by-user", 0o644, 1000);
+    try t.mkdir(ShareTest.user_fid, "dir", 0o755, 1000);
+    for ([_]u32{ ShareTest.user_fid, ShareTest.root_fid }) |fid| {
+        const file_attr = try t.getattr(fid, "made-by-user");
+        try std.testing.expectEqual(ShareTest.Attr{ .mode = p9_s_ifreg | 0o644, .uid = 1000, .gid = 1000 }, file_attr);
+        const dir_attr = try t.getattr(fid, "dir");
+        try std.testing.expectEqual(ShareTest.Attr{ .mode = p9_s_ifdir | 0o755, .uid = 1000, .gid = 1000 }, dir_attr);
+    }
+    try std.testing.expectEqual(@as(u32, 0o644), try t.hostBits("made-by-user"));
+    try std.testing.expectEqual(@as(?AttrRecord, null), try t.record("made-by-user"));
+
+    // Modes that would lock the host app out stay on the host file with the
+    // owner's bits; the guest still sees its own.
+    try t.create(ShareTest.user_fid, "secret", 0o400, 1000);
+    try t.mkdir(ShareTest.user_fid, "locked", 0o500, 1000);
+    try std.testing.expectEqual(@as(u32, 0o600), try t.hostBits("secret"));
+    try std.testing.expectEqual(@as(u32, 0o700), try t.hostBits("locked"));
+    if (!t.attrs) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o400), (try t.getattr(ShareTest.user_fid, "secret")).mode);
+    try std.testing.expectEqual(@as(u32, p9_s_ifdir | 0o500), (try t.getattr(ShareTest.root_fid, "locked")).mode);
+
+    // Created by root: root's, for everyone.
+    try t.create(ShareTest.root_fid, "made-by-root", 0o644, 0);
+    for ([_]u32{ ShareTest.user_fid, ShareTest.root_fid }) |fid| {
+        const attr = try t.getattr(fid, "made-by-root");
+        try std.testing.expectEqual(ShareTest.Attr{ .mode = p9_s_ifreg | 0o644, .uid = 0, .gid = 0 }, attr);
+    }
+}
+
+test "mapped model: chmod and chown persist" {
+    var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    try t.attach(ShareTest.user_fid, 1000);
+    try t.create(ShareTest.user_fid, "tool", 0o644, 1000);
+    try t.walk(ShareTest.user_fid, 10, "tool");
+
+    // chmod +x: on the host file, nothing recorded.
+    try t.setattr(10, p9_setattr_mode, 0o755, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0o755), try t.hostBits("tool"));
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o755), (try t.getattr(ShareTest.user_fid, "tool")).mode);
+    if (!t.attrs) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(?AttrRecord, null), try t.record("tool"));
+
+    // chmod 0444 (git's objects): the host keeps write for its user.
+    try t.setattr(10, p9_setattr_mode, 0o444, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0o644), try t.hostBits("tool"));
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o444), (try t.getattr(ShareTest.user_fid, "tool")).mode);
+    // Setuid and sticky bits are the guest's alone.
+    try t.setattr(10, p9_setattr_mode, 0o4755, 0, 0);
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o4755), (try t.getattr(ShareTest.user_fid, "tool")).mode);
+
+    // chown root:wheel, then the group alone back.
+    try t.setattr(10, p9_setattr_uid | p9_setattr_gid, 0, 0, 10);
+    try std.testing.expectEqual(ShareTest.Attr{ .mode = p9_s_ifreg | 0o4755, .uid = 0, .gid = 10 }, try t.getattr(ShareTest.user_fid, "tool"));
+    try t.setattr(10, p9_setattr_gid, 0, 0, 1000);
+    try std.testing.expectEqual(ShareTest.Attr{ .mode = p9_s_ifreg | 0o4755, .uid = 0, .gid = 1000 }, try t.getattr(ShareTest.user_fid, "tool"));
+
+    // Back to the defaults: the record goes away.
+    try t.setattr(10, p9_setattr_mode | p9_setattr_uid, 0o755, 1000, 0);
+    try std.testing.expectEqual(@as(?AttrRecord, null), try t.record("tool"));
+
+    // A rename keeps what the file carries.
+    try t.setattr(10, p9_setattr_uid, 0, 0, 0);
+    var req: std.ArrayList(u8) = .empty;
+    defer req.deinit(t.allocator);
+    try appendTestU32(t.allocator, &req, ShareTest.user_fid);
+    try appendTestString(t.allocator, &req, "tool");
+    try appendTestU32(t.allocator, &req, ShareTest.user_fid);
+    try appendTestString(t.allocator, &req, "renamed");
+    try t.request(74, req.items);
+    try std.testing.expectEqual(@as(u32, 0), (try t.getattr(ShareTest.user_fid, "renamed")).uid);
+}
+
+test "none model: the configured owner, always" {
+    var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .none, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    try t.attach(ShareTest.user_fid, 1000);
+    try t.attach(ShareTest.root_fid, 0);
+    try t.create(ShareTest.root_fid, "f", 0o644, 0);
+    try std.testing.expectEqual(ShareTest.Attr{ .mode = p9_s_ifreg | 0o644, .uid = 1000, .gid = 1000 }, try t.getattr(ShareTest.root_fid, "f"));
+    try t.walk(ShareTest.root_fid, 10, "f");
+    try t.setattr(10, p9_setattr_uid | p9_setattr_gid, 0, 0, 0);
+    try std.testing.expectEqual(@as(u32, 1000), (try t.getattr(ShareTest.root_fid, "f")).uid);
+    try t.setattr(10, p9_setattr_mode, 0o755, 0, 0);
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o755), (try t.getattr(ShareTest.user_fid, "f")).mode);
+    // The host user's bits stay.
+    try t.setattr(10, p9_setattr_mode, 0o444, 0, 0);
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o644), (try t.getattr(ShareTest.user_fid, "f")).mode);
+    try std.testing.expectEqual(@as(?AttrRecord, null), try t.record("f"));
+}
+
+test "mapped model folds the attach model's mode file into the host files" {
+    const allocator = std.testing.allocator;
+    var t = try ShareTest.init(allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    for ([_][]const u8{ "run.sh", "ro" }) |name| {
+        const path = try t.hostPath_(name);
+        defer allocator.free(path);
+        var f = try std.Io.Dir.cwd().createFile(std.testing.io, path, .{});
+        f.close(std.testing.io);
+    }
+    const meta_dir = try t.hostPath_(workspace_meta_dir);
+    defer allocator.free(meta_dir);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, meta_dir);
+    const db_path = try std.fs.path.join(allocator, &.{ meta_dir, workspace_mode_db_file });
+    defer allocator.free(db_path);
+    var db = try std.Io.Dir.cwd().createFile(std.testing.io, db_path, .{});
+    try db.writeStreamingAll(std.testing.io, "755 run.sh\n444 ro\n644 gone\n");
+    db.close(std.testing.io);
+
+    try t.attach(ShareTest.user_fid, 1000);
+    try std.testing.expectEqual(@as(u32, 0o755), try t.hostBits("run.sh"));
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o755), (try t.getattr(ShareTest.user_fid, "run.sh")).mode);
+    try std.testing.expectEqual(@as(u32, 0o644), try t.hostBits("ro"));
+    try std.testing.expectError(error.FileNotFound, statHost(std.testing.io, meta_dir));
+    if (!t.attrs) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(u32, p9_s_ifreg | 0o444), (try t.getattr(ShareTest.user_fid, "ro")).mode);
+}
+
+test "attr records round-trip" {
+    const rec: AttrRecord = .{ .mode = 0o1777, .gid = 7 };
+    try std.testing.expectEqual(rec, AttrRecord.decode(&rec.encode()).?);
+    try std.testing.expectEqual(@as(?AttrRecord, null), AttrRecord.decode("TA\x02\x00"));
 }
