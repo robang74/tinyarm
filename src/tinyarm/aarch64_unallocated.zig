@@ -276,6 +276,7 @@ fn conversionGeneral(insn: u32) bool {
     const rmode = bits(insn, 20, 19);
     const opcode = bits(insn, 18, 16);
     if (ptype == 0b11) return true;
+    if (sf == 0 and ptype == 0b01 and rmode == 0b11 and opcode == 0b110) return false; // FJCVTZS (FEAT_JSCVT)
     if (opcode < 0b100 or opcode == 0b100 or opcode == 0b101) {
         if (ptype == 0b10) return true;
         if (opcode == 0b010 or opcode == 0b011) return rmode != 0; // SCVTF/UCVTF
@@ -321,7 +322,7 @@ test "unallocated encodings found by isa-diff" {
         0x2eedaff6, 0x0ee08442, 0x2ee03f20, // UMINP .2d, ADD .1d, CMHS .1d
         0x0ee0985e, // CMEQ #0 .1d
         0xd503be2a, 0xd5c0cc0f, 0xd50244ff, 0xd503307f, 0xd503363f, 0xd5062f7f, // system space
-        0x1e6a4127, 0x1e36c377, 0x1e7e414c, // FRINT32Z, FP dp1 opcode, FJCVTZS
+        0x1e6a4127, 0x1e36c377, 0x1e7e414c, // FRINT32Z, FP dp1 opcode, FJCVTZS with bits 15:10 set
     };
     for (unallocated) |insn| {
         if (!isUnallocated(insn)) {

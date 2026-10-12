@@ -2558,6 +2558,12 @@ pub const Cpu = struct {
         if (isHalfPrecisionScalarFp(insn)) return error.UnsupportedInstruction;
         if ((insn & 0xef00_0000) == 0x4e00_0000 and try self.tryExecuteCrypto(insn)) return;
         if ((insn & 0xff00_0000) == 0xce00_0000 and try self.tryExecuteCryptoSha512Sha3(insn)) return;
+        if ((insn & 0xffff_fc00) == 0x1e7e_0000) {
+            const converted = javascriptToInt32(@truncate(self.vregs[(insn >> 5) & 0x1f]), (self.fpcr >> 24) & 1 != 0);
+            self.writeReg(@intCast(insn & 0x1f), 32, converted.value);
+            self.nzcv = @as(u32, @intFromBool(converted.exact)) << 30;
+            return;
+        }
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
             self.wfi_wait = true;
             return;
@@ -11475,7 +11481,8 @@ pub const Cpu = struct {
             // SHA512), SHA3 = 1 (bits 35:32): TLS (AES-GCM, GHASH) and SHA
             // digests otherwise run bit-sliced software.
             sys_id_aa64isar0_el1 => 0x0000_0001_0021_2120,
-            sys_id_aa64isar1_el1 => 0,
+            // JSCVT (bits 15:12): FJCVTZS, JavaScript's double to int32.
+            sys_id_aa64isar1_el1 => 0x0000_0000_0000_1000,
             sys_id_aa64mmfr0_el1 => 0x0000_0000_0000_0005,
             sys_id_aa64mmfr1_el1 => 0,
             sys_currentel => @as(u64, self.current_el) << 2,
@@ -12960,6 +12967,34 @@ fn sha512ScheduleUpdate1(w: u128, x: u128, y: u128) u128 {
         hi64(w) +% sha512LowerSigma1(hi64(x)) +% hi64(y),
         lo64(w) +% sha512LowerSigma1(lo64(x)) +% lo64(y),
     );
+}
+
+/// FJCVTZS: the double truncated toward zero, modulo 2^32 (JavaScript's
+/// ToInt32); `exact` (the Z flag) when the double is an int32 exactly and not
+/// -0, a NaN or a subnormal; with FPCR.FZ a subnormal is first flushed to a
+/// zero of its sign (so +subnormal is exact).
+fn javascriptToInt32(bits: u64, flush_to_zero: bool) struct { value: u32, exact: bool } {
+    const negative = bits >> 63 != 0;
+    const biased: u11 = @truncate(bits >> 52);
+    var fraction = bits & ((@as(u64, 1) << 52) - 1);
+    if (biased == 0 and flush_to_zero) fraction = 0;
+    if (biased == 0x7ff) return .{ .value = 0, .exact = false };
+    if (biased < 1023) return .{ .value = 0, .exact = biased == 0 and fraction == 0 and !negative };
+    const mantissa = fraction | (@as(u64, 1) << 52);
+    const shift: i32 = @as(i32, biased) - 1075;
+    var magnitude: u64 = undefined;
+    var inexact = false;
+    if (shift >= 0) {
+        magnitude = if (shift >= 64) 0 else mantissa << @intCast(shift);
+    } else {
+        magnitude = mantissa >> @intCast(-shift);
+        inexact = mantissa & ((@as(u64, 1) << @intCast(-shift)) - 1) != 0;
+    }
+    const low: u32 = @truncate(magnitude);
+    const value = if (negative) 0 -% low else low;
+    const unbiased = @as(i32, biased) - 1023;
+    const in_range = unbiased < 31 or (unbiased == 31 and negative and fraction == 0);
+    return .{ .value = value, .exact = in_range and !inexact };
 }
 
 fn polynomialMultiply8(lhs: u8, rhs: u8) u64 {

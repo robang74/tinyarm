@@ -2,10 +2,10 @@
 """Generates tinyarm's golden AArch64 instruction tables from real hardware.
 
 Every instruction form below is assembled with GNU as for ARMv8.0-A plus
-the cryptographic extensions (`-march=armv8.2-a+crypto+sha3`, only
-ARMv8.0 forms plus AES/PMULL/SHA1/SHA2/SHA512/SHA3; the guest's
+the cryptographic extensions (`-march=armv8.3-a+crypto+sha3`, only
+ARMv8.0 forms plus AES/PMULL/SHA1/SHA2/SHA512/SHA3 and FJCVTZS; the guest's
 /proc/cpuinfo lists "fp asimd aes pmull sha1 sha2 crc32 atomics sha3
-sha512"), run on the host CPU over a fixed set of edge-case inputs by
+sha512 jscvt"), run on the host CPU over a fixed set of edge-case inputs by
 runner.c, and the resulting register state is written to
 src/tinyarm/aarch64_golden_cases.zig, which src/tinyarm/aarch64_golden.zig
 replays on the emulator.
@@ -489,6 +489,8 @@ for m in ["fcvtzs", "fcvtzu"]:
         for r in ["s", "d"]:
             for n in [1, width // 2, width]:
                 add(f"{m} {g}0, {r}1, #{n}", "f32" if r == "s" else "f64", sets=8, group="fp-gpr")
+# FJCVTZS (FEAT_JSCVT): JavaScript ToInt32, Z set when exact and in range.
+add("fjcvtzs w0, d1", "f64", sets=48, fpcrs=(0, 1 << 24), group="fp-gpr")
 for m in ["scvtf", "ucvtf"]:
     for g, width in [("w", 32), ("x", 64)]:
         for r in ["s", "d"]:
@@ -764,7 +766,7 @@ def h128(v):
 
 def main():
     lines = [line for form in FORMS for line in form.asm]
-    words = assemble(lines, "armv8.2-a+crypto+sha3")
+    words = assemble(lines, "armv8.3-a+crypto+sha3")
     at = 0
     for form in FORMS:
         form.words = words[at:at + len(form.asm)]

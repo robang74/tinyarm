@@ -178,8 +178,8 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
         24 => (if (r.int(u1) == 0) @as(u32, 0x9e67_0000) else 0x9e62_0000) | rn << 5 | vd,
         // FADD / FMUL Dd, Dn, Dm
         25 => (if (r.int(u1) == 0) @as(u32, 0x1e60_2800) else 0x1e60_0800) | vm << 16 | vn << 5 | vd,
-        // FCVTZS Xd, Dn / FMOV Xd, Dn
-        26 => (if (r.int(u1) == 0) @as(u32, 0x9e78_0000) else 0x9e66_0000) | vn << 5 | rd,
+        // FCVTZS Xd, Dn / FMOV Xd, Dn / FJCVTZS Wd, Dn
+        26 => (([_]u32{ 0x9e78_0000, 0x9e66_0000, 0x1e7e_0000 })[r.uintLessThan(u8, 3)]) | vn << 5 | rd,
         // CRC32{B,H,W,X} / CRC32C{B,H,W,X} (X only with 64-bit registers)
         27 => blk: {
             const size: u32 = r.uintLessThan(u8, 4);

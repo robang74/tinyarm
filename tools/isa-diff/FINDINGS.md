@@ -33,7 +33,7 @@ Corrections to the first sweep's write-up below: the single-structure
 `LD1-4`/`ST1-4` `.h` "spec UNDEFINED" cases were a fault of `asl.py`
 (fixed); tinyarm is right. Since the sweep, master gained full LSE atomics
 (CAS/CASP included), CRC32, AES/PMULL, SHA1/SHA2/SHA512 and SHA3, all advertised in
-`ID_AA64ISAR0_EL1`; the CAS and LSE items of #7 are resolved by that work,
+`ID_AA64ISAR0_EL1`, and FJCVTZS (JSCVT, `ID_AA64ISAR1_EL1`); the CAS and LSE items of #7 are resolved by that work,
 and the alignment rules of #6 apply to the atomics too.
 
 ## 9. Branch to 0xffff_ffff_ffff_ffff crashes the host (critical, found by the second sweep)
