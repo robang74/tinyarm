@@ -9226,7 +9226,10 @@ pub const Cpu = struct {
         if (size == 3) {
             const lhs = vectorElement(self.vregs[rn], @intFromBool(top), 64);
             const rhs = vectorElement(self.vregs[rm], @intFromBool(top), 64);
-            self.vregs[rd] = carrylessMultiply64(lhs, rhs);
+            self.vregs[rd] = if (host_crypto.aes)
+                host_crypto.op3("pmull %[d].1q, %[n].1d, %[m].1d", 0, lhs, rhs)
+            else
+                carrylessMultiply64(lhs, rhs);
             return;
         }
         if (size != 0) return error.UnsupportedInstruction;
@@ -9250,7 +9253,13 @@ pub const Cpu = struct {
         if ((insn & 0xffff_cc00) == 0x4e28_4800) {
             const d = self.vregs[rd];
             const n = self.vregs[rn];
-            self.vregs[rd] = switch (opcode) {
+            self.vregs[rd] = if (host_crypto.aes) switch (opcode) {
+                4 => host_crypto.op2("aese %[d].16b, %[n].16b", d, n),
+                5 => host_crypto.op2("aesd %[d].16b, %[n].16b", d, n),
+                6 => host_crypto.op2("aesmc %[d].16b, %[n].16b", d, n),
+                7 => host_crypto.op2("aesimc %[d].16b, %[n].16b", d, n),
+                else => unreachable,
+            } else switch (opcode) {
                 4 => aesSubBytes(aesShiftRows(d ^ n, false), &aes_sbox),
                 5 => aesSubBytes(aesShiftRows(d ^ n, true), &aes_inv_sbox),
                 6 => aesMixColumns(n, false),
@@ -9263,6 +9272,19 @@ pub const Cpu = struct {
             const d = self.vregs[rd];
             const n = self.vregs[rn];
             const m = self.vregs[rm];
+            if (host_crypto.sha2) {
+                self.vregs[rd] = switch (opcode) {
+                    0 => host_crypto.op3("sha1c %[d:q], %[n:s], %[m].4s", d, n, m),
+                    1 => host_crypto.op3("sha1p %[d:q], %[n:s], %[m].4s", d, n, m),
+                    2 => host_crypto.op3("sha1m %[d:q], %[n:s], %[m].4s", d, n, m),
+                    3 => host_crypto.op3("sha1su0 %[d].4s, %[n].4s, %[m].4s", d, n, m),
+                    4 => host_crypto.op3("sha256h %[d:q], %[n:q], %[m].4s", d, n, m),
+                    5 => host_crypto.op3("sha256h2 %[d:q], %[n:q], %[m].4s", d, n, m),
+                    6 => host_crypto.op3("sha256su1 %[d].4s, %[n].4s, %[m].4s", d, n, m),
+                    else => return error.UnsupportedInstruction,
+                };
+                return true;
+            }
             self.vregs[rd] = switch (opcode) {
                 0, 1, 2 => sha1Hash(d, @truncate(n), m, opcode),
                 3 => ((n << 64) | (d >> 64)) ^ d ^ m,
@@ -9276,7 +9298,12 @@ pub const Cpu = struct {
         if ((insn & 0xffff_cc00) == 0x5e28_0800) {
             const d = self.vregs[rd];
             const n = self.vregs[rn];
-            self.vregs[rd] = switch (opcode) {
+            self.vregs[rd] = if (host_crypto.sha2) switch (opcode) {
+                0 => std.math.rotl(u32, @truncate(n), 30),
+                1 => host_crypto.op2("sha1su1 %[d].4s, %[n].4s", d, n),
+                2 => host_crypto.op2("sha256su0 %[d].4s, %[n].4s", d, n),
+                else => return error.UnsupportedInstruction,
+            } else switch (opcode) {
                 0 => std.math.rotl(u32, @truncate(n), 30),
                 1 => sha1ScheduleUpdate1(d, n),
                 2 => sha256ScheduleUpdate0(d, n),
@@ -9298,7 +9325,12 @@ pub const Cpu = struct {
         const n = self.vregs[rn];
         const m = self.vregs[rm];
         if ((insn & 0xffe0_f000) == 0xce60_8000) {
-            self.vregs[rd] = switch ((insn >> 10) & 0x3) {
+            self.vregs[rd] = if (host_crypto.sha512()) switch ((insn >> 10) & 0x3) {
+                0 => host_crypto.op3("sha512h %[d:q], %[n:q], %[m].2d", d, n, m),
+                1 => host_crypto.op3("sha512h2 %[d:q], %[n:q], %[m].2d", d, n, m),
+                2 => host_crypto.op3("sha512su1 %[d].2d, %[n].2d, %[m].2d", d, n, m),
+                else => n ^ lanes64Map(m, rotl1),
+            } else switch ((insn >> 10) & 0x3) {
                 0 => sha512Hash(d, n, m),
                 1 => sha512Hash2(d, n, m),
                 2 => sha512ScheduleUpdate1(d, n, m),
@@ -9307,7 +9339,7 @@ pub const Cpu = struct {
             return true;
         }
         if ((insn & 0xffff_fc00) == 0xcec0_8000) {
-            self.vregs[rd] = sha512ScheduleUpdate0(d, n);
+            self.vregs[rd] = if (host_crypto.sha512()) host_crypto.op2("sha512su0 %[d].2d, %[n].2d", d, n) else sha512ScheduleUpdate0(d, n);
             return true;
         }
         if ((insn & 0xffe0_8000) == 0xce00_0000) {
@@ -12733,6 +12765,58 @@ fn convertToSingleRoundOdd(value: f64) u32 {
 }
 
 /// Carry-less (GF(2) polynomial) product of two bytes.
+/// The host's own cryptographic instructions, when the build target has
+/// them (an AArch64 host: Apple silicon Macs and iPhones): one guest crypto
+/// instruction runs as the same host instruction. The software versions
+/// below are the fallback and the specification.
+const host_crypto = struct {
+    const has = builtin.cpu.arch == .aarch64;
+    // Every Apple AArch64 CPU (A7 on) has AES, PMULL, SHA1 and SHA256, even
+    // when the build targets the baseline CPU (the iOS library does).
+    const apple = has and builtin.os.tag.isDarwin();
+    const aes = has and (apple or std.Target.aarch64.featureSetHas(builtin.cpu.features, .aes));
+    const sha2 = has and (apple or std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha2));
+    // SHA512 (with SHA3, A13/M1 on): known at build time, or asked of the
+    // kernel once on Apple hosts.
+    const sha512_static = has and std.Target.aarch64.featureSetHas(builtin.cpu.features, .sha3);
+    var sha512_probe = std.atomic.Value(u8).init(0); // 0 unknown, 1 no, 2 yes
+
+    inline fn sha512() bool {
+        if (sha512_static) return true;
+        if (!apple) return false;
+        const known = sha512_probe.load(.monotonic);
+        if (known != 0) return known == 2;
+        return probeSha512();
+    }
+
+    fn probeSha512() bool {
+        var value: i32 = 0;
+        var len: usize = @sizeOf(i32);
+        const ok = std.c.sysctlbyname("hw.optional.armv8_2_sha512", &value, &len, null, 0) == 0 and value != 0;
+        sha512_probe.store(if (ok) 2 else 1, .monotonic);
+        return ok;
+    }
+    const V = @Vector(2, u64);
+
+    /// `d` is both the destination and an input (the accumulator forms).
+    inline fn op2(comptime template: []const u8, d: u128, n: u128) u128 {
+        return @bitCast(asm (".arch_extension aes\n.arch_extension sha2\n.arch_extension sha3\n" ++ template
+            : [d] "=w" (-> V),
+            : [d_in] "0" (@as(V, @bitCast(d))),
+              [n] "w" (@as(V, @bitCast(n))),
+        ));
+    }
+
+    inline fn op3(comptime template: []const u8, d: u128, n: u128, m: u128) u128 {
+        return @bitCast(asm (".arch_extension aes\n.arch_extension sha2\n.arch_extension sha3\n" ++ template
+            : [d] "=w" (-> V),
+            : [d_in] "0" (@as(V, @bitCast(d))),
+              [n] "w" (@as(V, @bitCast(n))),
+              [m] "w" (@as(V, @bitCast(m))),
+        ));
+    }
+};
+
 fn carrylessMultiply64(lhs: u64, rhs: u64) u128 {
     var result: u128 = 0;
     var bits = rhs;
@@ -18464,4 +18548,34 @@ test "aarch64 LSE atomics compute the architectural results" {
     try std.testing.expectEqual(@as(u64, 4), std.mem.readInt(u64, fixture.ram[0x1008..][0..8], .little));
     try std.testing.expectEqual(@as(u64, 1), cpu.regs[4]);
     try std.testing.expectEqual(@as(u64, 2), cpu.regs[5]);
+}
+
+test "software crypto matches the host's crypto instructions" {
+    if (!host_crypto.aes or !host_crypto.sha2) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x5eed_c0de);
+    const r = prng.random();
+    for (0..2000) |_| {
+        const d = r.int(u128);
+        const n = r.int(u128);
+        const m = r.int(u128);
+        try std.testing.expectEqual(host_crypto.op2("aese %[d].16b, %[n].16b", d, n), aesSubBytes(aesShiftRows(d ^ n, false), &aes_sbox));
+        try std.testing.expectEqual(host_crypto.op2("aesd %[d].16b, %[n].16b", d, n), aesSubBytes(aesShiftRows(d ^ n, true), &aes_inv_sbox));
+        try std.testing.expectEqual(host_crypto.op2("aesmc %[d].16b, %[n].16b", d, n), aesMixColumns(n, false));
+        try std.testing.expectEqual(host_crypto.op2("aesimc %[d].16b, %[n].16b", d, n), aesMixColumns(n, true));
+        try std.testing.expectEqual(host_crypto.op3("pmull %[d].1q, %[n].1d, %[m].1d", 0, n, m), carrylessMultiply64(@truncate(n), @truncate(m)));
+        try std.testing.expectEqual(host_crypto.op3("sha1c %[d:q], %[n:s], %[m].4s", d, n, m), sha1Hash(d, @truncate(n), m, 0));
+        try std.testing.expectEqual(host_crypto.op3("sha1p %[d:q], %[n:s], %[m].4s", d, n, m), sha1Hash(d, @truncate(n), m, 1));
+        try std.testing.expectEqual(host_crypto.op3("sha1m %[d:q], %[n:s], %[m].4s", d, n, m), sha1Hash(d, @truncate(n), m, 2));
+        try std.testing.expectEqual(host_crypto.op2("sha1su1 %[d].4s, %[n].4s", d, n), sha1ScheduleUpdate1(d, n));
+        try std.testing.expectEqual(host_crypto.op3("sha256h %[d:q], %[n:q], %[m].4s", d, n, m), sha256Hash(d, n, m, true));
+        try std.testing.expectEqual(host_crypto.op3("sha256h2 %[d:q], %[n:q], %[m].4s", d, n, m), sha256Hash(n, d, m, false));
+        try std.testing.expectEqual(host_crypto.op2("sha256su0 %[d].4s, %[n].4s", d, n), sha256ScheduleUpdate0(d, n));
+        try std.testing.expectEqual(host_crypto.op3("sha256su1 %[d].4s, %[n].4s, %[m].4s", d, n, m), sha256ScheduleUpdate1(d, n, m));
+        if (host_crypto.sha512()) {
+            try std.testing.expectEqual(host_crypto.op3("sha512h %[d:q], %[n:q], %[m].2d", d, n, m), sha512Hash(d, n, m));
+            try std.testing.expectEqual(host_crypto.op3("sha512h2 %[d:q], %[n:q], %[m].2d", d, n, m), sha512Hash2(d, n, m));
+            try std.testing.expectEqual(host_crypto.op2("sha512su0 %[d].2d, %[n].2d", d, n), sha512ScheduleUpdate0(d, n));
+            try std.testing.expectEqual(host_crypto.op3("sha512su1 %[d].2d, %[n].2d, %[m].2d", d, n, m), sha512ScheduleUpdate1(d, n, m));
+        }
+    }
 }
