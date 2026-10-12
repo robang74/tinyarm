@@ -9,6 +9,9 @@
 //! are taken to EL1 (VBAR points at a page of `b .`), and the syndrome is
 //! turned into the signal Linux would deliver for it.
 //!
+//! Case files of version 2 hold instruction streams (see tools/isa-diff); the
+//! interpreter and threaded engines run them in whole blocks, as for a guest.
+//!
 //! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded] [--threads N]
 const std = @import("std");
 const boot = @import("boot.zig");
@@ -47,7 +50,10 @@ const pte_sh_inner: u64 = 3 << 8;
 const pte_pxn: u64 = 1 << 53;
 const pte_uxn: u64 = 1 << 54;
 
-const max_steps = 64;
+/// Instructions a case may retire, the exception entry included (streams are
+/// at most 256 words and branch forward only).
+const max_steps = 4096;
+const max_stream = 256;
 
 const State = extern struct {
     x: [31]u64,
@@ -61,6 +67,38 @@ const Case = extern struct {
     word: u32,
     state: u16,
     enc: u16,
+};
+
+/// Version 2 case files: instruction streams from a word pool.
+const Stream = extern struct {
+    word: u32,
+    state: u16,
+    nwords: u16,
+    offset: u32,
+};
+
+const CaseView = struct {
+    words: []align(1) const u32,
+    state: u16,
+};
+
+const Cases = union(enum) {
+    single: []align(1) const Case,
+    streams: struct { list: []align(1) const Stream, pool: []align(1) const u32 },
+
+    fn len(self: Cases) usize {
+        return switch (self) {
+            .single => |list| list.len,
+            .streams => |s| s.list.len,
+        };
+    }
+
+    fn get(self: Cases, i: usize) CaseView {
+        return switch (self) {
+            .single => |list| .{ .words = @as(*align(1) const [1]u32, @ptrCast(&list[i].word)), .state = list[i].state },
+            .streams => |s| .{ .words = s.pool[s.list[i].offset..][0..s.list[i].nwords], .state = s.list[i].state },
+        };
+    }
 };
 
 const Result = extern struct {
@@ -114,6 +152,8 @@ const Worker = struct {
     template: [data_size]u8,
     serial: u64 = 1,
     engine: Engine,
+    /// Words of the previous case still in the code page.
+    loaded: usize = 0,
 
     fn init(engine: Engine) !*Worker {
         const a = std.heap.page_allocator;
@@ -174,13 +214,16 @@ const Worker = struct {
         return @intCast((va >> 12) & 0x1ff);
     }
 
-    fn run(self: *Worker, case: Case, state: *const State, out: *Result) void {
+    fn run(self: *Worker, case: CaseView, state: *const State, out: *Result) void {
         out.* = std.mem.zeroes(Result);
-        out.word = case.word;
+        out.word = case.words[0];
         out.state = case.state;
         out.mem_first = 0xffff_ffff;
         out.mem_last = 0xffff_ffff;
-        std.mem.writeInt(u32, self.ram[code_off + 0x800 ..][0..4], case.word, .little);
+        // The stream, then UDF #0 (also over the previous, longer stream).
+        @memset(self.ram[code_off + 0x800 ..][0 .. self.loaded * 4], 0);
+        for (case.words, 0..) |word, i| std.mem.writeInt(u32, self.ram[code_off + 0x800 + i * 4 ..][0..4], word, .little);
+        self.loaded = case.words.len;
         @memcpy(self.ram[data_off..][0..data_size], &self.template);
 
         // A fresh CPU per case; epochs unique per case so no decoded block
@@ -226,15 +269,18 @@ const Worker = struct {
                 }
             },
             .interpreter, .threaded => {
-                var steps: usize = 0;
-                while (steps < max_steps and cpu.current_el == 0) : (steps += 1) {
-                    cpu.runFor(&self.mem, 1) catch |err| {
+                // Whole blocks at a time, as the emulator runs a guest: the
+                // exception lands on the `b .` vectors, which use up the
+                // rest of the budget without touching the syndrome.
+                while (cpu.insn_counter < max_steps and cpu.current_el == 0) {
+                    const before = cpu.insn_counter;
+                    cpu.runForWithHooks(&self.mem, max_steps - cpu.insn_counter, wfi_hooks) catch |err| {
                         err_name = @errorName(err);
                         break;
                     };
-                    // WFI/WFE: on hardware an event or interrupt ends the
-                    // wait; here nothing would.
+                    cpu.power_down = false;
                     cpu.wfi_wait = false;
+                    if (cpu.insn_counter == before) break;
                 }
             },
         }
@@ -296,7 +342,8 @@ const Worker = struct {
                     out.sig = 7;
                     out.code = 1;
                     // Linux reports the pc or sp that is misaligned.
-                    out.addr = if (ec == 0x22) cpu.far_el1 else cpu.sp_el0;
+                    const addr = if (ec == 0x22) cpu.far_el1 else cpu.sp_el0;
+                    out.addr = if ((addr >> 55) & 1 == 0) addr & 0x00ff_ffff_ffff_ffff else addr;
                 },
                 else => {
                     out.sig = 0;
@@ -308,7 +355,7 @@ const Worker = struct {
             // Report unexpected emulator errors in the code field's place.
             if (out.sig == 0 or cpu.current_el == 0) {
                 out.code = -1000 - @as(i32, @intCast(name.len));
-                std.log.debug("0x{x:0>8}: {s}", .{ case.word, name });
+                std.log.debug("0x{x:0>8}: {s}", .{ case.words[0], name });
             }
         }
         out.x = cpu.regs;
@@ -328,20 +375,35 @@ const Worker = struct {
     }
 };
 
-fn workerMain(engine: Engine, states: []const State, cases: []const Case, results: []Result, next: *std.atomic.Value(usize)) void {
+/// WFI/WFE: on hardware an event or the timer ends the wait at once; the run
+/// loop would sleep until an interrupt that never comes. The hook, which the
+/// loop calls on a wait (and, with this interval, at no other time), stops
+/// the run instead, and the caller resumes after the instruction.
+const wfi_hooks: Cpu.StepHooks = .{
+    .context = undefined,
+    .after_step = struct {
+        fn stop(_: *anyopaque, cpu: *Cpu, _: *memory.MachineMemory) anyerror!void {
+            if (cpu.wfi_wait) cpu.power_down = true;
+        }
+    }.stop,
+    .interval = std.math.maxInt(u64),
+};
+
+fn workerMain(engine: Engine, states: []const State, cases: Cases, results: []Result, next: *std.atomic.Value(usize)) void {
     const w = Worker.init(engine) catch @panic("worker init failed");
     const chunk = 256;
     while (true) {
         const start = next.fetchAdd(chunk, .monotonic);
-        if (start >= cases.len) break;
-        const end = @min(start + chunk, cases.len);
-        for (cases[start..end], results[start..end]) |case, *out| {
-            if (case.state >= states.len) {
-                out.* = std.mem.zeroes(Result);
-                out.word = case.word;
+        if (start >= cases.len()) break;
+        const end = @min(start + chunk, cases.len());
+        for (start..end) |i| {
+            const case = cases.get(i);
+            if (case.state >= states.len or case.words.len == 0 or case.words.len > max_stream) {
+                results[i] = std.mem.zeroes(Result);
+                if (case.words.len > 0) results[i].word = case.words[0];
                 continue;
             }
-            w.run(case, &states[case.state], out);
+            w.run(case, &states[case.state], &results[i]);
         }
     }
 }
@@ -376,14 +438,24 @@ pub fn main(init: std.process.Init) !void {
     if (npaths != 2) return usage();
 
     const file = try std.Io.Dir.cwd().readFileAllocOptions(io, paths[0], arena, .unlimited, .of(u128), null);
-    if (file.len < 16 or !std.mem.eql(u8, file[0..8], "ISADIFF1")) return error.NotACaseFile;
+    if (file.len < 16) return error.NotACaseFile;
+    const streams = std.mem.eql(u8, file[0..8], "ISADIFF2");
+    if (!streams and !std.mem.eql(u8, file[0..8], "ISADIFF1")) return error.NotACaseFile;
     const nstates = std.mem.readInt(u32, file[8..12], .little);
     const ncases = std.mem.readInt(u32, file[12..16], .little);
     // States start at offset 16, which is not 16-byte aligned: copy them.
     const states = try arena.alloc(State, nstates);
     @memcpy(std.mem.sliceAsBytes(states), file[16..][0 .. nstates * @sizeOf(State)]);
     const case_off = 16 + nstates * @sizeOf(State);
-    const cases = std.mem.bytesAsSlice(Case, @as([]align(4) const u8, @alignCast(file[case_off..][0 .. ncases * @sizeOf(Case)])));
+    const cases: Cases = if (streams) blk: {
+        const list_bytes = file[case_off..][0 .. ncases * @sizeOf(Stream)];
+        const pool_off = case_off + list_bytes.len;
+        const nwords = std.mem.readInt(u32, file[pool_off..][0..4], .little);
+        break :blk .{ .streams = .{
+            .list = std.mem.bytesAsSlice(Stream, list_bytes),
+            .pool = std.mem.bytesAsSlice(u32, file[pool_off + 4 ..][0 .. nwords * 4]),
+        } };
+    } else .{ .single = std.mem.bytesAsSlice(Case, file[case_off..][0 .. ncases * @sizeOf(Case)]) };
 
     const results = try arena.alloc(Result, ncases);
     var next: std.atomic.Value(usize) = .init(0);

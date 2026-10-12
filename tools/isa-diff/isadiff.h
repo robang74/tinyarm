@@ -18,6 +18,10 @@ typedef unsigned __int128 u128;
 #define ISADIFF_DATA_MID (ISADIFF_DATA_VA + 0x1000)
 
 #define ISADIFF_MAGIC "ISADIFF1"
+// Version 2: instruction streams. After the states come the cases
+// (struct isadiff_stream), then a u32 word count and the word pool.
+#define ISADIFF_MAGIC_STREAMS "ISADIFF2"
+#define ISADIFF_MAX_STREAM 256 // words from ISADIFF_INSN_VA, all inside the code page
 
 struct isadiff_header {
     char magic[8];
@@ -37,6 +41,13 @@ struct isadiff_case {
     uint32_t word;
     uint16_t state;
     uint16_t enc; // encoding index in the generator's table, 0xffff: none
+};
+
+struct isadiff_stream {
+    uint32_t word; // the first word (also in the pool)
+    uint16_t state;
+    uint16_t nwords;
+    uint32_t offset; // index of the first word in the pool
 };
 
 // Outcome signals (Linux numbering); 0 means the runner itself failed.
@@ -75,6 +86,7 @@ struct isadiff_result {
 
 _Static_assert(sizeof(struct isadiff_state) == 784, "state layout");
 _Static_assert(sizeof(struct isadiff_result) == 848, "result layout");
+_Static_assert(sizeof(struct isadiff_stream) == 12, "stream layout");
 
 static inline uint8_t isadiff_data_byte(uint64_t i) {
     return (uint8_t)((i * 37 + 11) ^ (i >> 8));

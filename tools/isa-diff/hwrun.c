@@ -11,6 +11,9 @@
 // calls made from the code page into SIGSYS, so tested SVCs never reach the
 // kernel. A periodic timer ends cases that do not finish (branch to self).
 //
+// Case files of version 2 hold instruction streams (up to 256 words from
+// the same address); the run ends at the first signal, as for one word.
+//
 // usage: hwrun <cases.bin> <results.bin> [workers] [--twice]
 #define _GNU_SOURCE
 #include <errno.h>
@@ -195,23 +198,49 @@ static void setup_worker(void) {
     install_seccomp();
 }
 
-static void flush_code(void) {
-    uint64_t rw = (uint64_t)(uintptr_t)&code_rw[0x800 / 4];
-    __asm__ volatile("dc cvau, %0\n dsb ish\n ic ivau, %1\n dsb ish\n isb" ::"r"(rw), "r"(ISADIFF_INSN_VA) : "memory");
+// Cases: version 1 (one word each) or version 2 (streams from a pool).
+static const struct isadiff_case *cases_v1;
+static const struct isadiff_stream *cases_v2;
+static const uint32_t *pool;
+
+struct case_view {
+    const uint32_t *words;
+    uint32_t nwords;
+    uint16_t state;
+};
+
+static struct case_view get_case(uint64_t i) {
+    if (cases_v2) return (struct case_view){pool + cases_v2[i].offset, cases_v2[i].nwords, cases_v2[i].state};
+    return (struct case_view){&cases_v1[i].word, 1, cases_v1[i].state};
 }
 
-static void run_case(const struct isadiff_case *c, struct isadiff_result *r) {
+static void flush_code(uint32_t nwords) {
+    for (uint32_t off = 0; off < nwords * 4; off += 64) {
+        uint64_t rw = (uint64_t)(uintptr_t)&code_rw[0x800 / 4] + off;
+        __asm__ volatile("dc cvau, %0" ::"r"(rw) : "memory");
+    }
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (uint32_t off = 0; off < nwords * 4; off += 64) __asm__ volatile("ic ivau, %0" ::"r"(ISADIFF_INSN_VA + off) : "memory");
+    __asm__ volatile("dsb ish\n isb" ::: "memory");
+}
+
+static uint32_t loaded_words; // words of the previous case still in the code page
+
+static void run_case(struct case_view c, struct isadiff_result *r) {
     memset(r, 0, sizeof(*r));
-    r->word = c->word;
-    r->state = c->state;
+    r->word = c.words[0];
+    r->state = c.state;
     r->mem_first = r->mem_last = 0xffffffffu;
-    if (c->state >= nstates) return;
-    if (code_rw[0x800 / 4] != c->word) {
-        code_rw[0x800 / 4] = c->word;
-        flush_code();
+    if (c.state >= nstates || c.nwords == 0 || c.nwords > ISADIFF_MAX_STREAM) return;
+    if (loaded_words != c.nwords || memcmp(&code_rw[0x800 / 4], c.words, c.nwords * 4) != 0) {
+        uint32_t span = loaded_words > c.nwords ? loaded_words : c.nwords;
+        memset(&code_rw[0x800 / 4], 0, span * 4); // udf #0 after the stream
+        memcpy(&code_rw[0x800 / 4], c.words, c.nwords * 4);
+        flush_code(span);
+        loaded_words = c.nwords;
     }
     memcpy(data_va, data_template, ISADIFF_DATA_SIZE);
-    cur_state = &states[c->state];
+    cur_state = &states[c.state];
     cur_result = r;
     case_serial++;
     if (sigsetjmp(done_jmp, 1) == 0) {
@@ -233,15 +262,14 @@ struct shared {
     volatile uint64_t next[512]; // per worker: index of the case in progress
 };
 
-static void worker(int id, int nworkers, const struct isadiff_case *cases, uint32_t ncases, struct isadiff_result *out,
-                   struct shared *sh, int twice) {
+static void worker(int id, int nworkers, uint32_t ncases, struct isadiff_result *out, struct shared *sh, int twice) {
     setup_worker();
     static struct isadiff_result again;
     for (uint64_t i = sh->next[id]; i < ncases; i += (uint64_t)nworkers) {
         sh->next[id] = i;
-        run_case(&cases[i], &out[i]);
+        run_case(get_case(i), &out[i]);
         if (twice) {
-            run_case(&cases[i], &again);
+            run_case(get_case(i), &again);
             if (memcmp(&again, &out[i], sizeof(again)) != 0) out[i].flags |= ISADIFF_FLAG_NONDET;
         }
     }
@@ -267,14 +295,21 @@ int main(int argc, char **argv) {
     }
     uint8_t *file = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, in, 0);
     const struct isadiff_header *h = (const void *)file;
-    if (file == MAP_FAILED || memcmp(h->magic, ISADIFF_MAGIC, 8) != 0) {
+    int streams = file != MAP_FAILED && memcmp(h->magic, ISADIFF_MAGIC_STREAMS, 8) == 0;
+    if (file == MAP_FAILED || (!streams && memcmp(h->magic, ISADIFF_MAGIC, 8) != 0)) {
         fprintf(stderr, "%s: not an isa-diff case file\n", argv[1]);
         return 1;
     }
     nstates = h->nstates;
     states = (const void *)(file + 16);
-    const struct isadiff_case *cases = (const void *)(file + 16 + (size_t)nstates * sizeof(struct isadiff_state));
+    const uint8_t *after_states = file + 16 + (size_t)nstates * sizeof(struct isadiff_state);
     uint32_t ncases = h->ncases;
+    if (streams) {
+        cases_v2 = (const void *)after_states;
+        pool = (const uint32_t *)(after_states + (size_t)ncases * sizeof(struct isadiff_stream) + 4);
+    } else {
+        cases_v1 = (const void *)after_states;
+    }
 
     int outfd = open(argv[2], O_RDWR | O_CREAT | O_TRUNC, 0644);
     size_t outsize = (size_t)ncases * sizeof(struct isadiff_result);
@@ -291,7 +326,7 @@ int main(int argc, char **argv) {
     pid_t pids[512];
     for (int i = 0; i < nworkers; i++) {
         pids[i] = fork();
-        if (pids[i] == 0) worker(i, nworkers, cases, ncases, out, sh, twice);
+        if (pids[i] == 0) worker(i, nworkers, ncases, out, sh, twice);
     }
     int alive = nworkers, crashes = 0;
     while (alive > 0) {
@@ -311,14 +346,14 @@ int main(int argc, char **argv) {
         crashes++;
         if (at < ncases) {
             memset(&out[at], 0, sizeof(out[at]));
-            out[at].word = cases[at].word;
-            out[at].state = cases[at].state;
+            out[at].word = get_case(at).words[0];
+            out[at].state = get_case(at).state;
             out[at].flags = ISADIFF_FLAG_CRASH;
             out[at].code = WIFSIGNALED(status) ? WTERMSIG(status) : -WEXITSTATUS(status);
             sh->next[id] = at + (uint64_t)nworkers;
         }
         pids[id] = fork();
-        if (pids[id] == 0) worker(id, nworkers, cases, ncases, out, sh, twice);
+        if (pids[id] == 0) worker(id, nworkers, ncases, out, sh, twice);
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
     double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;

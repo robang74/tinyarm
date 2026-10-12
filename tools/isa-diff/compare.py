@@ -40,6 +40,9 @@ Categories, first match wins:
   lse2-alignment     exclusive or acquire/release alignment fault that
                      FEAT_LSE2 hardware does not raise or orders differently
                      (ARMv8.0 requires it)
+  monitor-impdef     (streams) a store-exclusive's status differs because an
+                     ordinary store hit the monitored granule, which the
+                     architecture leaves IMPLEMENTATION DEFINED
   esr                same signal and address, different syndrome details
                      (fault level, IL bit, fault priority)
 """
@@ -64,7 +67,8 @@ INSN_VA = 0x1000000800
 SIGNAMES = {0: "NONE", 4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 11: "SIGSEGV", 14: "TIMEOUT", 31: "SIGSYS"}
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
 SYSTEM_MNEMONICS = {"MRS", "MSR", "SYS", "SYSL", "DC", "IC", "AT", "TLBI", "HINT", "CLREX", "DMB", "DSB", "ISB"}
-ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr", "hint-nop"}
+ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr", "hint-nop",
+           "monitor-impdef"}
 # Exclusives and acquire/release: ARMv8.0 requires natural alignment; FEAT_LSE2
 # hardware accepts misaligned accesses within 16 bytes and orders the alignment
 # check after translation.
@@ -149,7 +153,9 @@ def diff_fields(h, t):
     for k in range(32):
         if h["v"][k] != t["v"][k]:
             out.append(("vreg", f"v{k}", h["v"][k], t["v"][k]))
-    if h["fpcr"] != t["fpcr"]:
+    # FPCR.Len/Stride exist only for AArch32 (hardware keeps them, tinyarm,
+    # without AArch32, has them RES0).
+    if (h["fpcr"] ^ t["fpcr"]) & 0x07C0_0000:
         out.append(("fpcr", "fpcr", h["fpcr"], t["fpcr"]))
     if h["tpidr"] != t["tpidr"]:
         out.append(("tpidr", "tpidr_el0", h["tpidr"], t["tpidr"]))
@@ -256,7 +262,17 @@ def init_worker(args):
         head = f.read(16)
         nstates, ncases = struct.unpack_from("<II", head, 8)
         f.seek(16 + nstates * 784)
-        G["cases"] = f.read(ncases * 8)
+        G["streams"] = head[:8] == b"ISADIFF2"
+        if G["streams"]:
+            # Version 2: (word, state, nwords, offset) per case, then the pool,
+            # read from a shared mapping (unpacking it would cost every
+            # worker gigabytes for large sweeps).
+            cases_at = 16 + nstates * 784
+            G["file"] = open_map(args.cases)
+            G["cases"] = memoryview(G["file"])[cases_at:cases_at + ncases * 12]
+            G["pool_at"] = cases_at + ncases * 12 + 4
+        else:
+            G["cases"] = f.read(ncases * 8)
     G["hw"] = open_map(args.hw)
     G["emu"] = [open_map(p) for p in args.emu]
 
@@ -278,7 +294,93 @@ def verdict_of(word):
     return res
 
 
+def stream_words(i):
+    _, _, n, offset = struct.unpack_from("<IHHI", G["cases"], i * 12)
+    return struct.unpack_from(f"<{n}I", G["file"], G["pool_at"] + offset * 4)
+
+
+def classify_stream(h, t, words):
+    """Categories for instruction streams; the spec verdict does not apply
+    (every word is one the decode accepts)."""
+    if h["flags"]:
+        return "hw-unstable", None
+    # The instruction at which tinyarm stopped, when inside the stream.
+    stop = (t["pc"] - INSN_VA) // 4 if INSN_VA <= t["pc"] < INSN_VA + 4 * len(words) else None
+    at = words[stop] if stop is not None else None
+    idx = G["decoder"].decode(at) if at is not None else None
+    name = G["encs"][idx]["name"] if idx is not None else None
+    if (t["sig"] == 7 and (t["esr"] >> 26) in (0x24, 0x25) and (t["esr"] & 0x3F) == 0x21
+            and name and any(k in name for k in ALIGNED_ACCESS + ("memop", "comswap"))):
+        return "lse2-alignment", name
+    # A store-exclusive whose status differs: the local monitor's response to
+    # an ordinary store into the marked granule is IMPLEMENTATION DEFINED
+    # (hardware clears it, tinyarm keeps it).
+    for w in words:
+        if (w & 0x3F40_0000) == 0x0800_0000 and not (w >> 23) & 1:
+            rs = (w >> 16) & 0x1F
+            if rs != 31 and h["x"][rs] != t["x"][rs] and {h["x"][rs], t["x"][rs]} <= {0, 1}:
+                return "monitor-impdef", name
+    if h["sig"] != t["sig"]:
+        return "signal", name
+    if h["pc"] != t["pc"]:
+        return "pc", name
+    if h["sig"] in (7, 11) and (h["addr"] != t["addr"] or h["code"] != t["code"]):
+        return "fault", name
+    kinds = [d[0] for d in diff_fields(h, t)]
+    if not kinds:
+        if h["esr"] and t["esr"] and esr_class(h["esr"]) != esr_class(t["esr"]):
+            return "esr", name
+        return None, None
+    if all(k == "fpsr" for k in kinds):
+        return "fpsr-only", name
+    for k in ("gpr", "sp", "nzcv", "vreg", "fpcr", "tpidr", "memory"):
+        if k in kinds:
+            return k, name
+    return "other", name
+
+
+def work_streams(span):
+    start, end = span
+    args = G["args"]
+    hw, emu = G["hw"], G["emu"]
+    per = {}
+    divergence = {}
+    totals = collections.Counter()
+    for i in range(start, end):
+        off = i * REC_SIZE
+        hb = hw[off:off + REC_SIZE]
+        tb = emu[0][off:off + REC_SIZE]
+        totals["cases"] += 1
+        words = stream_words(i)
+        hexwords = [f"0x{w:08x}" for w in words]
+        for k in range(1, len(emu)):
+            ob = emu[k][off:off + REC_SIZE]
+            if ob != tb and len(divergence) < 2000:
+                a, b = parse(emu[0], i), parse(emu[k], i)
+                divergence[(k, i)] = {"word": hexwords[0], "words": hexwords, "case": i, "engine": args.emu[k],
+                                      "state": G["states"][a["state"]], "first": summary(a), "other": summary(b),
+                                      "diffs": [f"{n}: {fmt(x)} vs {fmt(y)}" for _, n, x, y in diff_fields(a, b)][:6]}
+        if hb == tb:
+            continue
+        h, t = parse(hw, i), parse(emu[0], i)
+        cat, name = classify_stream(h, t, words)
+        if cat is None:
+            continue
+        totals[cat] += 1
+        slot = per.setdefault((name or "(stream)", cat), [0, []])
+        slot[0] += 1
+        if len(slot[1]) < args.rows:
+            slot[1].append({
+                "word": hexwords[0], "words": hexwords, "case": i, "state": G["states"][h["state"]], "verdict": "stream",
+                "hw": summary(h), "tinyarm": summary(t),
+                "diffs": [f"{n}: hw={fmt(a)} tinyarm={fmt(b)}" for _, n, a, b in diff_fields(h, t)][:8],
+            })
+    return per, divergence, totals
+
+
 def work(span):
+    if G["streams"]:
+        return work_streams(span)
     start, end = span
     args = G["args"]
     hw, emu = G["hw"], G["emu"]
@@ -387,6 +489,8 @@ def main():
 
     encs = {e["name"]: e for e in json.load(open(args.encodings))}
     words = [int(x["word"], 16) for _, ex in per.values() for x in ex[:8]]
+    words += [int(w, 16) for _, ex in per.values() for x in ex[:8] for w in x.get("words", [])]
+    words += [int(w, 16) for v in list(divergence.values())[:200] for w in v.get("words", [])]
     words += [int(v["word"], 16) for v in list(divergence.values())[:2000]]
     dis = disassemble(words, args.objdump)
 
@@ -395,6 +499,8 @@ def main():
     for (name, cat), (n, ex) in per.items():
         for x in ex:
             x["asm"] = dis.get(int(x["word"], 16), "")
+            if "words" in x:
+                x["stream"] = [f"{w} {dis.get(int(w, 16), '')}" for w in x["words"]]
         by_enc[name][cat] = {"count": n, "examples": ex}
     report = []
     for name, cats in by_enc.items():
@@ -407,6 +513,8 @@ def main():
     report.sort(key=lambda r: -r["inconsistent"])
     for v in divergence.values():
         v["asm"] = dis.get(int(v["word"], 16), "")
+        if "words" in v:
+            v["stream"] = [f"{w} {dis.get(int(w, 16), '')}" for w in v["words"]]
     cat_totals = {k: v for k, v in totals.items() if k != "cases"}
     with open(os.path.join(args.out, "report.json"), "w") as f:
         json.dump({"cases": totals["cases"], "categories": cat_totals, "encodings": report,

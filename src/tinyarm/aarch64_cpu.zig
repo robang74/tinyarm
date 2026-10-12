@@ -75,6 +75,10 @@ const hot_kernel_preempt_wrapper_one_arg_insns = [_]u32{
 const esr_ec_unknown: u64 = 0x00;
 const esr_ec_fp_asimd: u64 = 0x07;
 const esr_il: u64 = 1 << 25;
+const fpcr_writable: u64 = 0x07c0_0000;
+/// The exclusives reservation granule, 2^ERG words with CTR_EL0.ERG = 4.
+const exclusive_granule_shift: u6 = 6;
+const fpsr_writable: u64 = 0x0800_009f;
 const esr_ec_svc64: u64 = 0x15;
 const esr_ec_sys64: u64 = 0x18;
 const esr_ec_sp_alignment: u64 = 0x26;
@@ -11589,8 +11593,11 @@ pub const Cpu = struct {
             sys_nzcv => self.nzcv = @truncate(value & (flag_n | flag_z | flag_c | flag_v)),
             sys_daif => self.daif = value & 0x3c0,
             sys_icc_pmr_el1 => self.icc_pmr_el1 = value & 0xff,
-            sys_fpcr => self.fpcr = value,
-            sys_fpsr => self.fpsr = value,
+            // Without AArch32, FP16 or FP exception traps only AHP, DN, FZ
+            // and RMode of FPCR, and QC and the cumulative flags of FPSR,
+            // exist; the other bits are RES0 (or RAZ/WI).
+            sys_fpcr => self.fpcr = value & fpcr_writable,
+            sys_fpsr => self.fpsr = value & fpsr_writable,
             sys_tpidr_el0 => self.tpidr_el0 = value,
             sys_tpidrro_el0 => self.tpidrro_el0 = value,
             sys_cntp_tval_el0 => {
@@ -12318,8 +12325,13 @@ pub const Cpu = struct {
         self.exclusive_size = 0;
     }
 
+    /// Whether a store-exclusive to `addr` passes the local monitor, which
+    /// marks the load-exclusive's reservation granule (64 bytes: CTR_EL0.ERG
+    /// reads 4). Another address or size in the granule is CONSTRAINED
+    /// UNPREDICTABLE; hardware lets the store succeed, and so does tinyarm.
     fn exclusiveMatches(self: *Cpu, addr: u64, size: u8) bool {
-        return self.exclusive_valid and self.exclusive_addr == addr and self.exclusive_size == size;
+        _ = size;
+        return self.exclusive_valid and (self.exclusive_addr >> exclusive_granule_shift) == (addr >> exclusive_granule_shift);
     }
 
     inline fn readReg(self: *Cpu, reg: u5, width: u8) u64 {
@@ -17145,6 +17157,35 @@ test "aarch64 exclusive acquire release load store" {
     try std.testing.expectEqual(@as(u64, 0x5555_6666_7777_8888), try fixture.mem.readInt(u64, data + 16, .read));
 }
 
+test "aarch64 store-exclusive in the monitored granule succeeds" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const data = boot.ram_base_addr + 0x2000;
+    writeInsn(fixture.ram, code, 0xc87f_0c22); // ldxp x2, x3, [x1]
+    writeInsn(fixture.ram, code + 4, 0xc800_7c24); // stxr w0, x4, [x1]
+    var cpu = Cpu.init(code, 0);
+    defer cpu.deinit();
+    cpu.regs[0] = 7;
+    cpu.regs[1] = data;
+    cpu.regs[4] = 0x1234;
+    try cpu.runFor(&fixture.mem, 2);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u64, 0x1234), try fixture.mem.readInt(u64, data, .read));
+
+    // Another address in the same 64-byte granule passes too; the next
+    // granule does not.
+    for ([_]struct { offset: u64, status: u64 }{ .{ .offset = 0x38, .status = 0 }, .{ .offset = 0x40, .status = 1 } }) |case| {
+        writeInsn(fixture.ram, code + 8, 0xc85f_7c22); // ldxr x2, [x1]
+        writeInsn(fixture.ram, code + 12, 0xc800_7ca4); // stxr w0, x4, [x5]
+        cpu.pc = code + 8;
+        cpu.regs[5] = data + case.offset;
+        try cpu.runFor(&fixture.mem, 2);
+        try std.testing.expectEqual(case.status, cpu.regs[0]);
+    }
+}
+
 test "aarch64 exclusive store fails after clrex" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
@@ -17517,6 +17558,24 @@ test "aarch64 branch to the empty-link pc does not follow an unset link" {
         try std.testing.expectEqual(esr_il | esr_ec_pc_alignment << 26, cpu.esr_el1);
         try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), cpu.elr_el1);
     }
+}
+
+test "aarch64 fpcr and fpsr keep only their implemented bits" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    writeInsn(fixture.ram, code, 0xd51b_4400); // msr fpcr, x0
+    writeInsn(fixture.ram, code + 4, 0xd51b_4420); // msr fpsr, x0
+    writeInsn(fixture.ram, code + 8, 0xd53b_4401); // mrs x1, fpcr
+    writeInsn(fixture.ram, code + 12, 0xd53b_4422); // mrs x2, fpsr
+    var cpu = Cpu.init(code, 0);
+    defer cpu.deinit();
+    cpu.cpacr_el1 = 3 << 20;
+    cpu.regs[0] = std.math.maxInt(u64);
+    try cpu.runFor(&fixture.mem, 4);
+    try std.testing.expectEqual(@as(u64, 0x07c0_0000), cpu.regs[1]);
+    try std.testing.expectEqual(@as(u64, 0x0800_009f), cpu.regs[2]);
 }
 
 test "aarch64 ldr literal into simd&fp registers" {
