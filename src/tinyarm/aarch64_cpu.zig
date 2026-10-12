@@ -1303,6 +1303,10 @@ pub const Cpu = struct {
     timer_start_ns: i96 = 0,
     timer_last_ns: i96 = 0,
     timer_start_insn: u64 = 0,
+    /// Host clock for counter reads between run-loop hooks (set by
+    /// updateTimer). Without it the counter only advances at hooks, every
+    /// 10K instructions, and guest code timing a short interval reads zero.
+    timer_io: ?std.Io = null,
     insn_profile: ?*profile.InsnProfile = null,
     profile_last_decoded_kind: u8 = 0,
     profile_has_last_decoded_kind: bool = false,
@@ -1384,6 +1388,7 @@ pub const Cpu = struct {
         const decoded_cache_allocator = self.decoded_cache_allocator;
         const insn_profile = self.insn_profile;
         const aot_profile = self.aot_profile;
+        const timer_io = self.timer_io;
         const threaded_enabled = self.threaded_enabled;
         const aot_enabled = self.aot_enabled;
         @memcpy(std.mem.asBytes(self), bytes);
@@ -1391,6 +1396,7 @@ pub const Cpu = struct {
         self.decoded_cache_allocator = decoded_cache_allocator;
         self.insn_profile = insn_profile;
         self.aot_profile = aot_profile;
+        self.timer_io = timer_io;
         self.threaded_enabled = threaded_enabled;
         self.aot_enabled = aot_enabled;
         self.threaded_error = error.Unexpected;
@@ -1463,6 +1469,7 @@ pub const Cpu = struct {
     }
 
     pub fn updateTimer(self: *Cpu, io: std.Io) void {
+        self.timer_io = io;
         const now_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
         if (!self.timer_started) {
             self.timer_started = true;
@@ -11200,6 +11207,10 @@ pub const Cpu = struct {
 
     fn genericTimerCounter(self: *Cpu) u64 {
         if (!self.timer_started) return self.insn_counter;
+        if (self.timer_io) |io| {
+            // The awake clock is monotonic, so the counter never goes back.
+            self.timer_last_ns = @max(self.timer_last_ns, std.Io.Timestamp.now(io, .awake).toNanoseconds());
+        }
         const elapsed_ns_signed = self.timer_last_ns - self.timer_start_ns;
         if (elapsed_ns_signed <= 0) return self.insn_counter;
 
@@ -17246,4 +17257,17 @@ test "aarch64 pre-decoded vector forms match the full decoder" {
         } else |err| try std.testing.expectError(err, fast_result);
         try std.testing.expectEqual(full.vregs, fast.vregs);
     };
+}
+
+test "aarch64 generic timer counter advances between run-loop hooks" {
+    const io = std.testing.io;
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.updateTimer(io);
+    const first = cpu.genericTimerCounter();
+    try io.sleep(.fromMilliseconds(2), .awake);
+    // No updateTimer in between, as inside a run between hooks.
+    const second = cpu.genericTimerCounter();
+    // 2 ms at 62.5 MHz is 125000 ticks.
+    try std.testing.expect(second - first >= 100_000);
 }
