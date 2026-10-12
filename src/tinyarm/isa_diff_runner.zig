@@ -1,0 +1,397 @@
+//! tinyarm side of isa-diff (tools/isa-diff): runs each test case's
+//! instruction word on the emulator at EL0 and writes the resulting state in
+//! the same format as the hardware runner (tools/isa-diff/hwrun.c), so the
+//! two result files compare record by record.
+//!
+//! The guest sees the same virtual layout as the hardware runner's process:
+//! a read-only executable code page filled with UDF #0 with the word in the
+//! middle, a read-write data region, nothing else mapped at EL0. Exceptions
+//! are taken to EL1 (VBAR points at a page of `b .`), and the syndrome is
+//! turned into the signal Linux would deliver for it.
+//!
+//! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded] [--threads N]
+const std = @import("std");
+const boot = @import("boot.zig");
+const memory = @import("memory.zig");
+const aarch64 = @import("aarch64_cpu.zig");
+const Cpu = aarch64.Cpu;
+
+const code_va: u64 = 0x0000_0010_0000_0000;
+const insn_va: u64 = code_va + 0x800;
+const data_va: u64 = 0x0000_0010_0001_0000;
+const data_size: usize = 0x2000;
+/// Far from the case's pages (own L1-L3 tables), so EL0 accesses near
+/// them fault as unmapped, as on hardware.
+const vec_va: u64 = 0x0000_7000_0000_0000;
+
+// Physical layout inside the RAM buffer (offsets from boot.ram_base_addr).
+const l0_off: usize = 0x0000;
+const l1_off: usize = 0x1000;
+const l2_off: usize = 0x2000;
+const l3_off: usize = 0x3000;
+const vec_l1_off: usize = 0x4000;
+const vec_l2_off: usize = 0x5000;
+const vec_l3_off: usize = 0x6000;
+const code_off: usize = 0x10000;
+const data_off: usize = 0x20000;
+const vec_off: usize = 0x30000;
+const ram_size: usize = 0x40000;
+
+const pte_valid: u64 = 1 << 0;
+const pte_table: u64 = 1 << 1;
+const pte_page: u64 = 1 << 1;
+const pte_ap_el0: u64 = 1 << 6;
+const pte_ap_ro: u64 = 1 << 7;
+const pte_af: u64 = 1 << 10;
+const pte_sh_inner: u64 = 3 << 8;
+const pte_pxn: u64 = 1 << 53;
+const pte_uxn: u64 = 1 << 54;
+
+const max_steps = 64;
+
+const State = extern struct {
+    x: [31]u64,
+    sp: u64,
+    nzcv: u64,
+    fpcr: u64,
+    v: [32]u128,
+};
+
+const Case = extern struct {
+    word: u32,
+    state: u16,
+    enc: u16,
+};
+
+const Result = extern struct {
+    word: u32,
+    state: u16,
+    sig: u8,
+    flags: u8,
+    code: i32,
+    fpsr: u32,
+    pc: u64,
+    addr: u64,
+    esr: u64,
+    x: [31]u64,
+    sp: u64,
+    nzcv: u64,
+    fpcr: u64,
+    tpidr: u64,
+    v: [32]u128,
+    data_hash: u64,
+    mem_first: u32,
+    mem_last: u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(State) == 784);
+    std.debug.assert(@sizeOf(Result) == 848);
+}
+
+const Engine = enum { reference, interpreter, threaded };
+
+fn dataByte(i: u64) u8 {
+    return @truncate((i *% 37 +% 11) ^ (i >> 8));
+}
+
+fn dataHash(data: []const u8) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    var i: usize = 0;
+    while (i < data.len) : (i += 8) {
+        h ^= std.mem.readInt(u64, data[i..][0..8], .little);
+        h *%= 0x100000001b3;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+const Worker = struct {
+    low: []u8,
+    ram: []u8,
+    mem: memory.MachineMemory,
+    decoded_cache: *aarch64.DecodedCacheStorage,
+    template: [data_size]u8,
+    serial: u64 = 1,
+    engine: Engine,
+
+    fn init(engine: Engine) !*Worker {
+        const a = std.heap.page_allocator;
+        const self = try a.create(Worker);
+        self.* = .{
+            .low = try a.alloc(u8, @intCast(boot.low_ram_size)),
+            .ram = try a.alloc(u8, ram_size),
+            .mem = undefined,
+            .decoded_cache = try a.create(aarch64.DecodedCacheStorage),
+            .template = undefined,
+            .engine = engine,
+        };
+        self.decoded_cache.* = .{};
+        @memset(self.low, 0);
+        @memset(self.ram, 0);
+        self.mem = .{ .low_ram = self.low, .ram = self.ram };
+        for (&self.template, 0..) |*b, i| b.* = dataByte(i);
+        self.buildPageTables();
+        // UDF #0 around the tested word; `b .` throughout the vector page.
+        @memset(self.ram[code_off..][0..0x1000], 0);
+        var off: usize = 0;
+        while (off < 0x1000) : (off += 4) std.mem.writeInt(u32, self.ram[vec_off + off ..][0..4], 0x1400_0000, .little);
+        return self;
+    }
+
+    fn pa(off: usize) u64 {
+        return boot.ram_base_addr + off;
+    }
+
+    fn put(self: *Worker, off: usize, value: u64) void {
+        std.mem.writeInt(u64, self.ram[off..][0..8], value, .little);
+    }
+
+    fn buildPageTables(self: *Worker) void {
+        // 4 KiB granule, 48-bit VA: L0[va>>39], L1[va>>30], L2[va>>21], L3[va>>12].
+        const l0i: usize = @intCast((code_va >> 39) & 0x1ff);
+        const l1i: usize = @intCast((code_va >> 30) & 0x1ff);
+        const l2i: usize = @intCast((code_va >> 21) & 0x1ff);
+        self.put(l0_off + l0i * 8, pa(l1_off) | pte_valid | pte_table);
+        self.put(l1_off + l1i * 8, pa(l2_off) | pte_valid | pte_table);
+        self.put(l2_off + l2i * 8, pa(l3_off) | pte_valid | pte_table);
+        const attrs = pte_valid | pte_page | pte_af | pte_sh_inner;
+        // Code: EL0 read-only, executable at EL0 only.
+        self.put(l3_off + l3Index(code_va) * 8, pa(code_off) | attrs | pte_ap_el0 | pte_ap_ro | pte_pxn);
+        // Data: EL0 read-write, never executable.
+        var page: usize = 0;
+        while (page < data_size / 0x1000) : (page += 1) {
+            self.put(l3_off + l3Index(data_va + page * 0x1000) * 8, pa(data_off + page * 0x1000) | attrs | pte_ap_el0 | pte_pxn | pte_uxn);
+        }
+        // Vectors: EL1 only.
+        self.put(l0_off + ((vec_va >> 39) & 0x1ff) * 8, pa(vec_l1_off) | pte_valid | pte_table);
+        self.put(vec_l1_off + ((vec_va >> 30) & 0x1ff) * 8, pa(vec_l2_off) | pte_valid | pte_table);
+        self.put(vec_l2_off + ((vec_va >> 21) & 0x1ff) * 8, pa(vec_l3_off) | pte_valid | pte_table);
+        self.put(vec_l3_off + l3Index(vec_va) * 8, pa(vec_off) | attrs | pte_ap_ro | pte_uxn);
+    }
+
+    fn l3Index(va: u64) usize {
+        return @intCast((va >> 12) & 0x1ff);
+    }
+
+    fn run(self: *Worker, case: Case, state: *const State, out: *Result) void {
+        out.* = std.mem.zeroes(Result);
+        out.word = case.word;
+        out.state = case.state;
+        out.mem_first = 0xffff_ffff;
+        out.mem_last = 0xffff_ffff;
+        std.mem.writeInt(u32, self.ram[code_off + 0x800 ..][0..4], case.word, .little);
+        @memcpy(self.ram[data_off..][0..data_size], &self.template);
+
+        // A fresh CPU per case; epochs unique per case so no decoded block
+        // from an earlier case (different word, same address) is reused.
+        self.serial += 1;
+        const s = self.serial;
+        var cpu: Cpu = .{ .pc = insn_va, .decoded_cache = self.decoded_cache };
+        cpu.cache_epoch = s;
+        cpu.decoded_epoch = s;
+        cpu.block_generation = s;
+        cpu.block_validity = s << 2;
+        self.decoded_cache.code_write_epoch[@intCast(((boot.ram_base_addr + code_off) >> 12) & 0xffff)] = s;
+        cpu.aot_enabled = false;
+        cpu.threaded_enabled = self.engine == .threaded;
+        cpu.current_el = 0;
+        cpu.daif = 0;
+        cpu.regs = state.x;
+        cpu.sp_el0 = state.sp;
+        cpu.sp = vec_va + 0x800;
+        cpu.nzcv = @truncate(state.nzcv & 0xf000_0000);
+        cpu.fpcr = state.fpcr;
+        cpu.fpsr = 0;
+        cpu.vregs = state.v;
+        cpu.tpidr_el0 = 0;
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.vbar_el1 = vec_va;
+        cpu.ttbr0_el1 = pa(l0_off);
+        // T0SZ=16, TG0=4K, EPD1, TBI0 (as Linux sets for EL0).
+        cpu.tcr_el1 = 16 | (1 << 23) | (1 << 37) | (5 << 32);
+        cpu.mair_el1 = 0xff;
+        // M, C, SA, SA0, I, DZE, UCT, nTWI, nTWE, UCI (Linux's EL0 view).
+        cpu.sctlr_el1 = 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26);
+
+        var err_name: ?[]const u8 = null;
+        switch (self.engine) {
+            .reference => {
+                var steps: usize = 0;
+                while (steps < max_steps and cpu.current_el == 0) : (steps += 1) {
+                    cpu.step(&self.mem) catch |err| {
+                        err_name = @errorName(err);
+                        break;
+                    };
+                }
+            },
+            .interpreter, .threaded => {
+                var steps: usize = 0;
+                while (steps < max_steps and cpu.current_el == 0) : (steps += 1) {
+                    cpu.runFor(&self.mem, 1) catch |err| {
+                        err_name = @errorName(err);
+                        break;
+                    };
+                    // WFI/WFE: on hardware an event or interrupt ends the
+                    // wait; here nothing would.
+                    cpu.wfi_wait = false;
+                }
+            },
+        }
+        if (cpu.current_el == 0) {
+            // Still at EL0: no exception within the budget, or the emulator
+            // returned an error without taking one.
+            out.pc = cpu.pc;
+            out.sig = if (err_name == null) 14 else 0;
+            out.code = if (err_name == null) 0 else -1;
+            out.nzcv = cpu.nzcv & 0xf000_0000;
+        } else {
+            const ec = (cpu.esr_el1 >> 26) & 0x3f;
+            const fsc = cpu.esr_el1 & 0x3f;
+            out.esr = cpu.esr_el1;
+            out.pc = cpu.elr_el1;
+            out.nzcv = cpu.spsr_el1 & 0xf000_0000;
+            switch (ec) {
+                0x00, 0x0e, 0x18 => {
+                    out.sig = 4;
+                    out.code = 1; // ILL_ILLOPC
+                },
+                0x15 => {
+                    out.sig = 31;
+                    out.code = 1; // SYS_SECCOMP
+                },
+                0x3c => {
+                    out.sig = 5;
+                    out.code = 1; // TRAP_BRKPT
+                },
+                0x20, 0x24 => {
+                    // Linux's untagged_addr(): the top byte is cleared
+                    // when bit 55 is clear, kept otherwise.
+                    out.addr = if ((cpu.far_el1 >> 55) & 1 == 0) cpu.far_el1 & 0x00ff_ffff_ffff_ffff else cpu.far_el1;
+                    switch (fsc) {
+                        0x04...0x07 => {
+                            out.sig = 11;
+                            out.code = 1; // SEGV_MAPERR
+                        },
+                        0x08...0x0f => {
+                            out.sig = 11;
+                            out.code = 2; // SEGV_ACCERR
+                        },
+                        0x00...0x03 => {
+                            out.sig = 11;
+                            out.code = 1;
+                        },
+                        0x21 => {
+                            out.sig = 7;
+                            out.code = 1; // BUS_ADRALN
+                        },
+                        else => {
+                            out.sig = 7;
+                            out.code = 3; // BUS_OBJERR
+                        },
+                    }
+                },
+                0x22, 0x26 => {
+                    out.sig = 7;
+                    out.code = 1;
+                    out.addr = if (ec == 0x22) cpu.far_el1 else 0;
+                },
+                else => {
+                    out.sig = 0;
+                    out.code = -@as(i32, @intCast(ec)) - 100;
+                },
+            }
+        }
+        if (err_name) |name| {
+            // Report unexpected emulator errors in the code field's place.
+            if (out.sig == 0 or cpu.current_el == 0) {
+                out.code = -1000 - @as(i32, @intCast(name.len));
+                std.log.debug("0x{x:0>8}: {s}", .{ case.word, name });
+            }
+        }
+        out.x = cpu.regs;
+        out.sp = cpu.sp_el0;
+        out.fpcr = cpu.fpcr;
+        out.fpsr = @truncate(cpu.fpsr);
+        out.tpidr = cpu.tpidr_el0;
+        out.v = cpu.vregs;
+        const data = self.ram[data_off..][0..data_size];
+        out.data_hash = dataHash(data);
+        for (data, self.template, 0..) |a, b, i| {
+            if (a != b) {
+                if (out.mem_first == 0xffff_ffff) out.mem_first = @intCast(i);
+                out.mem_last = @intCast(i);
+            }
+        }
+    }
+};
+
+fn workerMain(engine: Engine, states: []const State, cases: []const Case, results: []Result, next: *std.atomic.Value(usize)) void {
+    const w = Worker.init(engine) catch @panic("worker init failed");
+    const chunk = 256;
+    while (true) {
+        const start = next.fetchAdd(chunk, .monotonic);
+        if (start >= cases.len) break;
+        const end = @min(start + chunk, cases.len);
+        for (cases[start..end], results[start..end]) |case, *out| {
+            if (case.state >= states.len) {
+                out.* = std.mem.zeroes(Result);
+                out.word = case.word;
+                continue;
+            }
+            w.run(case, &states[case.state], out);
+        }
+    }
+}
+
+fn usage() error{Usage} {
+    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded] [--threads N]\n", .{});
+    return error.Usage;
+}
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+    var paths: [2][]const u8 = undefined;
+    var npaths: usize = 0;
+    var engine: Engine = .reference;
+    var threads: usize = std.Thread.getCpuCount() catch 1;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--engine") and i + 1 < args.len) {
+            i += 1;
+            engine = std.meta.stringToEnum(Engine, args[i]) orelse return usage();
+        } else if (std.mem.eql(u8, arg, "--threads") and i + 1 < args.len) {
+            i += 1;
+            threads = try std.fmt.parseUnsigned(usize, args[i], 10);
+        } else if (npaths < 2) {
+            paths[npaths] = arg;
+            npaths += 1;
+        } else return usage();
+    }
+    if (npaths != 2) return usage();
+
+    const file = try std.Io.Dir.cwd().readFileAllocOptions(io, paths[0], arena, .unlimited, .of(u128), null);
+    if (file.len < 16 or !std.mem.eql(u8, file[0..8], "ISADIFF1")) return error.NotACaseFile;
+    const nstates = std.mem.readInt(u32, file[8..12], .little);
+    const ncases = std.mem.readInt(u32, file[12..16], .little);
+    // States start at offset 16, which is not 16-byte aligned: copy them.
+    const states = try arena.alloc(State, nstates);
+    @memcpy(std.mem.sliceAsBytes(states), file[16..][0 .. nstates * @sizeOf(State)]);
+    const case_off = 16 + nstates * @sizeOf(State);
+    const cases = std.mem.bytesAsSlice(Case, @as([]align(4) const u8, @alignCast(file[case_off..][0 .. ncases * @sizeOf(Case)])));
+
+    const results = try arena.alloc(Result, ncases);
+    var next: std.atomic.Value(usize) = .init(0);
+    threads = @max(1, @min(threads, 256));
+    var pool: [256]std.Thread = undefined;
+    for (pool[0..threads]) |*t| t.* = try std.Thread.spawn(.{}, workerMain, .{ engine, states, cases, results, &next });
+    for (pool[0..threads]) |t| t.join();
+
+    var out = try std.Io.Dir.cwd().createFile(io, paths[1], .{ .truncate = true });
+    defer out.close(io);
+    try out.writeStreamingAll(io, std.mem.sliceAsBytes(results));
+    std.debug.print("isa-diff-runner: {d} cases, engine {t}, {d} threads\n", .{ ncases, engine, threads });
+}

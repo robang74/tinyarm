@@ -271,6 +271,25 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(fs_utils_tests).step);
     test_step.dependOn(&b.addRunArtifact(tinyarm_tests).step);
 
+    // Differential testing against hardware (tools/isa-diff): runs generated
+    // instruction cases on the emulator and writes the resulting states.
+    const isa_diff_runner = b.addExecutable(.{
+        .name = "isa-diff-runner",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/tinyarm/isa_diff_runner.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+            .imports = &.{
+                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+                .{ .name = "aot_blocks", .module = b.createModule(.{ .root_source_file = b.path("src/tinyarm/aot_blocks_none.zig") }) },
+                .{ .name = "aot_options", .module = aotOptionsModule(b, 0, -1) },
+            },
+        }),
+    });
+    const isa_diff_step = b.step("isa-diff", "Build the isa-diff emulator runner (tools/isa-diff)");
+    isa_diff_step.dependOn(&b.addInstallArtifact(isa_diff_runner, .{}).step);
+
     const simd_helper_bench = b.addExecutable(.{
         .name = "simd-helper-bench",
         .root_module = b.createModule(.{
