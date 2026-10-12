@@ -2557,6 +2557,7 @@ pub const Cpu = struct {
         if (self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         if (isHalfPrecisionScalarFp(insn)) return error.UnsupportedInstruction;
         if ((insn & 0xef00_0000) == 0x4e00_0000 and try self.tryExecuteCrypto(insn)) return;
+        if ((insn & 0xff00_0000) == 0xce00_0000 and try self.tryExecuteCryptoSha512Sha3(insn)) return;
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
             self.wfi_wait = true;
             return;
@@ -9280,6 +9281,48 @@ pub const Cpu = struct {
         return false;
     }
 
+    /// FEAT_SHA512 (SHA512H/H2/SU0/SU1) and FEAT_SHA3 (EOR3, BCAX, RAX1,
+    /// XAR). Returns false for anything else in the 0xce space.
+    fn tryExecuteCryptoSha512Sha3(self: *Cpu, insn: u32) !bool {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const ra: u5 = @intCast((insn >> 10) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const d = self.vregs[rd];
+        const n = self.vregs[rn];
+        const m = self.vregs[rm];
+        if ((insn & 0xffe0_f000) == 0xce60_8000) {
+            self.vregs[rd] = switch ((insn >> 10) & 0x3) {
+                0 => sha512Hash(d, n, m),
+                1 => sha512Hash2(d, n, m),
+                2 => sha512ScheduleUpdate1(d, n, m),
+                else => n ^ lanes64Map(m, rotl1),
+            };
+            return true;
+        }
+        if ((insn & 0xffff_fc00) == 0xcec0_8000) {
+            self.vregs[rd] = sha512ScheduleUpdate0(d, n);
+            return true;
+        }
+        if ((insn & 0xffe0_8000) == 0xce00_0000) {
+            self.vregs[rd] = n ^ m ^ self.vregs[ra];
+            return true;
+        }
+        if ((insn & 0xffe0_8000) == 0xce20_0000) {
+            self.vregs[rd] = n ^ (m & ~self.vregs[ra]);
+            return true;
+        }
+        if ((insn & 0xffe0_0000) == 0xce80_0000) {
+            const amount: u6 = @intCast((insn >> 10) & 0x3f);
+            const x = n ^ m;
+            const lo = std.math.rotr(u64, @truncate(x), amount);
+            const hi = std.math.rotr(u64, @truncate(x >> 64), amount);
+            self.vregs[rd] = (@as(u128, hi) << 64) | lo;
+            return true;
+        }
+        return false;
+    }
+
     /// PMUL (vector), 8-bit polynomial lanes; the low 8 bits of each product.
     fn execVectorPolynomialMultiply(self: *Cpu, insn: u32) !void {
         const rd: u5 = @intCast(insn & 0x1f);
@@ -11428,9 +11471,10 @@ pub const Cpu = struct {
             // table-free loops (Julia's crc32c, the kernel's ext4 checksums).
             // Atomic (bits 23:20, LSE): one instruction per atomic instead
             // of an exclusive load/store retry loop.
-            // AES = 2 (AES + 64-bit PMULL), SHA1 = 1, SHA2 = 1: TLS (AES-GCM,
-            // GHASH) and SHA digests otherwise run bit-sliced software.
-            sys_id_aa64isar0_el1 => 0x0000_0000_0021_1120,
+            // AES = 2 (AES + 64-bit PMULL), SHA1 = 1, SHA2 = 2 (SHA256 and
+            // SHA512), SHA3 = 1 (bits 35:32): TLS (AES-GCM, GHASH) and SHA
+            // digests otherwise run bit-sliced software.
+            sys_id_aa64isar0_el1 => 0x0000_0001_0021_2120,
             sys_id_aa64isar1_el1 => 0,
             sys_id_aa64mmfr0_el1 => 0x0000_0000_0000_0005,
             sys_id_aa64mmfr1_el1 => 0,
@@ -12845,6 +12889,77 @@ fn sha256ScheduleUpdate1(d: u128, n: u128, m: u128) u128 {
         result |= @as(u128, lane) << @intCast(index * 32);
     }
     return result;
+}
+
+fn rotl1(value: u64) u64 {
+    return std.math.rotl(u64, value, 1);
+}
+
+fn lanes64Map(value: u128, comptime f: fn (u64) u64) u128 {
+    return (@as(u128, f(@truncate(value >> 64))) << 64) | f(@truncate(value));
+}
+
+fn hi64(value: u128) u64 {
+    return @truncate(value >> 64);
+}
+
+fn lo64(value: u128) u64 {
+    return @truncate(value);
+}
+
+fn join64(hi: u64, lo: u64) u128 {
+    return (@as(u128, hi) << 64) | lo;
+}
+
+fn sha512Sigma1(x: u64) u64 {
+    return std.math.rotr(u64, x, 14) ^ std.math.rotr(u64, x, 18) ^ std.math.rotr(u64, x, 41);
+}
+
+fn sha512Sigma0(x: u64) u64 {
+    return std.math.rotr(u64, x, 28) ^ std.math.rotr(u64, x, 34) ^ std.math.rotr(u64, x, 39);
+}
+
+/// SHA512H Qd, Qn, Vm.2D: W = Vd, X = Vn, Y = Vm.
+fn sha512Hash(w: u128, x: u128, y: u128) u128 {
+    const y_hi = hi64(y);
+    var hi = (y_hi & lo64(x)) ^ (~y_hi & hi64(x));
+    hi = hi +% sha512Sigma1(y_hi) +% hi64(w);
+    const t = hi +% lo64(y);
+    var lo = (t & y_hi) ^ (~t & lo64(x));
+    lo = lo +% sha512Sigma1(t) +% lo64(w);
+    return join64(hi, lo);
+}
+
+/// SHA512H2 Qd, Qn, Vm.2D: W = Vd, X = Vn, Y = Vm.
+fn sha512Hash2(w: u128, x: u128, y: u128) u128 {
+    const y_hi = hi64(y);
+    const y_lo = lo64(y);
+    var hi = (lo64(x) & y_hi) ^ (lo64(x) & y_lo) ^ (y_hi & y_lo);
+    hi = hi +% sha512Sigma0(y_lo) +% hi64(w);
+    var lo = (hi & y_lo) ^ (hi & y_hi) ^ (y_hi & y_lo);
+    lo = lo +% sha512Sigma0(hi) +% lo64(w);
+    return join64(hi, lo);
+}
+
+fn sha512LowerSigma0(x: u64) u64 {
+    return std.math.rotr(u64, x, 1) ^ std.math.rotr(u64, x, 8) ^ (x >> 7);
+}
+
+fn sha512LowerSigma1(x: u64) u64 {
+    return std.math.rotr(u64, x, 19) ^ std.math.rotr(u64, x, 61) ^ (x >> 6);
+}
+
+/// SHA512SU0 Vd.2D, Vn.2D: W = Vd, X = Vn.
+fn sha512ScheduleUpdate0(w: u128, x: u128) u128 {
+    return join64(hi64(w) +% sha512LowerSigma0(lo64(x)), lo64(w) +% sha512LowerSigma0(hi64(w)));
+}
+
+/// SHA512SU1 Vd.2D, Vn.2D, Vm.2D: W = Vd, X = Vn, Y = Vm.
+fn sha512ScheduleUpdate1(w: u128, x: u128, y: u128) u128 {
+    return join64(
+        hi64(w) +% sha512LowerSigma1(hi64(x)) +% hi64(y),
+        lo64(w) +% sha512LowerSigma1(lo64(x)) +% lo64(y),
+    );
 }
 
 fn polynomialMultiply8(lhs: u8, rhs: u8) u64 {

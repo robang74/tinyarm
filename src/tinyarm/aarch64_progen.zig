@@ -199,11 +199,16 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
         else
             0x0820_7c00 | @as(u32, r.int(u1)) << 30 | @as(u32, r.int(u1)) << 22 | (rn & ~@as(u32, 1)) << 16 | @as(u32, r.int(u1)) << 15 | @as(u32, data_reg) << 5 | (rd & ~@as(u32, 1)),
         // Crypto: AESE/AESD/AESMC/AESIMC, SHA1/SHA256 three- and
-        // two-register forms, PMULL{2} 1Q
-        30 => switch (r.uintLessThan(u8, 4)) {
+        // two-register forms, SHA512/SHA3, PMULL{2} 1Q
+        30 => switch (r.uintLessThan(u8, 8)) {
             0 => 0x4e28_4800 | @as(u32, r.int(u2)) << 12 | vn << 5 | vd,
             1 => 0x5e00_0000 | @as(u32, r.uintLessThan(u8, 7)) << 12 | vm << 16 | vn << 5 | vd,
             2 => 0x5e28_0800 | @as(u32, r.uintLessThan(u8, 3)) << 12 | vn << 5 | vd,
+            // SHA512H/H2/SU1, RAX1; SHA512SU0; EOR3/BCAX (Va = vm); XAR
+            3 => 0xce60_8000 | @as(u32, r.int(u2)) << 10 | vm << 16 | vn << 5 | vd,
+            4 => 0xcec0_8000 | vn << 5 | vd,
+            5 => 0xce00_0000 | @as(u32, r.int(u1)) << 21 | vm << 16 | vn << 10 | vn << 5 | vd,
+            6 => 0xce80_0000 | vm << 16 | @as(u32, r.int(u6)) << 10 | vn << 5 | vd,
             else => 0x0ee0_e000 | @as(u32, r.int(u1)) << 30 | vm << 16 | vn << 5 | vd,
         },
         // CLZ / RBIT / REV (scalar data processing, 1 source)

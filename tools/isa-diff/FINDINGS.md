@@ -32,7 +32,7 @@ cache-maintenance bit (CM) in the syndrome of an IC IVAU abort.
 Corrections to the first sweep's write-up below: the single-structure
 `LD1-4`/`ST1-4` `.h` "spec UNDEFINED" cases were a fault of `asl.py`
 (fixed); tinyarm is right. Since the sweep, master gained full LSE atomics
-(CAS/CASP included), CRC32, AES/PMULL and SHA1/SHA2, all advertised in
+(CAS/CASP included), CRC32, AES/PMULL, SHA1/SHA2/SHA512 and SHA3, all advertised in
 `ID_AA64ISAR0_EL1`; the CAS and LSE items of #7 are resolved by that work,
 and the alignment rules of #6 apply to the atomics too.
 

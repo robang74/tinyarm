@@ -2,8 +2,10 @@
 """Generates tinyarm's golden AArch64 instruction tables from real hardware.
 
 Every instruction form below is assembled with GNU as for ARMv8.0-A plus
-the cryptographic extension (`-march=armv8-a+crypto`; the guest's
-/proc/cpuinfo lists "fp asimd aes pmull sha1 sha2 crc32 atomics"), run on the host CPU over a fixed set of edge-case inputs by
+the cryptographic extensions (`-march=armv8.2-a+crypto+sha3`, only
+ARMv8.0 forms plus AES/PMULL/SHA1/SHA2/SHA512/SHA3; the guest's
+/proc/cpuinfo lists "fp asimd aes pmull sha1 sha2 crc32 atomics sha3
+sha512"), run on the host CPU over a fixed set of edge-case inputs by
 runner.c, and the resulting register state is written to
 src/tinyarm/aarch64_golden_cases.zig, which src/tinyarm/aarch64_golden.zig
 replays on the emulator.
@@ -263,6 +265,11 @@ add("sha1su0 v0.4s, v1.4s, v2.4s", "s", sets=16, group="crypto")
 add("sha1su1 v0.4s, v1.4s", "s", sets=16, group="crypto")
 for m in ["sha256h q0, q1, v2.4s", "sha256h2 q0, q1, v2.4s", "sha256su1 v0.4s, v1.4s, v2.4s", "sha256su0 v0.4s, v1.4s"]:
     add(m, "s", sets=16, group="crypto")
+for m in ["sha512h q0, q1, v2.2d", "sha512h2 q0, q1, v2.2d", "sha512su1 v0.2d, v1.2d, v2.2d", "sha512su0 v0.2d, v1.2d",
+          "rax1 v0.2d, v1.2d, v2.2d", "eor3 v0.16b, v1.16b, v2.16b, v3.16b", "bcax v0.16b, v1.16b, v2.16b, v3.16b"]:
+    add(m, "d", sets=16, group="crypto")
+for amount in [0, 1, 17, 63]:
+    add(f"xar v0.2d, v1.2d, v2.2d, #{amount}", "d", sets=8, group="crypto")
 for m in ["saddw", "uaddw", "ssubw", "usubw"]:
     for wide, narrow, two in LONG:
         add(f"{m}{two} v0.{wide}, v1.{wide}, v2.{narrow}", ekind(narrow), group="int-three-different")
@@ -642,14 +649,14 @@ UNALLOCATED = [
     (0x0E011C20, "ins v0, w1 with Q = 0"),
     (0x2E30C820, "fmaxnmv with Q = 0"),
 ]
-# (2) forms of extensions the guest is not told about (FP16, SHA512, SHA3).
+# (2) forms of extensions the guest is not told about (FP16, SM3/SM4).
 NOT_ADVERTISED = [
     "fadd h0, h1, h2", "fsub h0, h1, h2", "fmul h0, h1, h2", "fdiv h0, h1, h2", "fmax h0, h1, h2",
     "fminnm h0, h1, h2", "fnmul h0, h1, h2", "fmadd h0, h1, h2, h3", "fabs h0, h1", "fneg h0, h1",
     "fsqrt h0, h1", "frintn h0, h1", "frintx h0, h1", "fcmp h1, h2", "fcmpe h1, #0.0", "fccmp h1, h2, #0, eq",
     "fcsel h0, h1, h2, eq", "fmov h0, h1", "fmov h0, #1.0", "fmov h0, w1", "fmov w0, h1", "fmov x0, h1",
     "scvtf h0, w1", "ucvtf h0, x1", "fcvtzs w0, h1", "fcvtzu x0, h1, #3", "fcvtns w0, h1", "fcvtas x0, h1",
-    "fadd v0.8h, v1.8h, v2.8h", "fabs v0.4h, v1.4h", "sha512h q0, q1, v2.2d", "eor3 v0.16b, v1.16b, v2.16b, v3.16b",
+    "fadd v0.8h, v1.8h, v2.8h", "fabs v0.4h, v1.4h", "sm3ss1 v0.4s, v1.4s, v2.4s, v3.4s", "sm4e v0.4s, v1.4s",
 ]
 
 # ---------------------------------------------------------------- assembling and running
@@ -757,12 +764,12 @@ def h128(v):
 
 def main():
     lines = [line for form in FORMS for line in form.asm]
-    words = assemble(lines, "armv8-a+crypto")
+    words = assemble(lines, "armv8.2-a+crypto+sha3")
     at = 0
     for form in FORMS:
         form.words = words[at:at + len(form.asm)]
         at += len(form.asm)
-    na_words = assemble(NOT_ADVERTISED, "armv8.2-a+fp16+sha3")
+    na_words = assemble(NOT_ADVERTISED, "armv8.2-a+fp16+sm4")
 
     jobs = []  # (form, input index, fpcr)
     for form in FORMS:
