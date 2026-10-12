@@ -1,4 +1,49 @@
-# isa-diff: first sweep (2026-10-12)
+# isa-diff findings (2026-10-12)
+
+## Status
+
+Every defect below is fixed on branch `insn-diff`, each with regression
+tests (unit tests in `aarch64_cpu.zig`, hardware-generated golden cases in
+`aarch64_golden_cases.zig`, `aarch64_fp.zig` and `aarch64_unallocated.zig`
+tests). A second sweep with a new seed and twice the budget (25.6M cases,
+`gen.py --budget 8000 --feature-budget 300 --random 16000000 --seed 3`)
+found one more defect (#9, fixed) and now reports no unexpected differences
+other than three post-ARMv8.0 system features the hardware has; see
+`results/2026-10-12-after-fixes/report.md`.
+
+| # | defect | fix |
+|---|---|---|
+| 1 | EL0 can use EL1 system state, HVC/SMC power off the VM | `55f6ab3` |
+| 2 | FPCR rounding, FZ, DN, AHP ignored | `b0f9a07` (`aarch64_fp.zig`) |
+| 3 | LDR (literal) to SIMD&FP writes a general register | `f223704` |
+| 4 | threaded engine reads past `regs` for XZR shifts | `707ac03` |
+| 5 | store-exclusive skips its checks | `f61ce53`, `81dee97` |
+| 6 | no SP / exclusive / acquire-release alignment faults | `f61ce53`, `81dee97` |
+| 7 | unallocated and UNDEFINED encodings execute; CAS/LSE without FEAT_LSE | `f61ce53`, `7d7ce21` |
+| 8 | branch target tags, PC alignment, DC/IC by VA, ESR IL and level, DC ZVA FAR | `81dee97`, `46ee251` |
+| 9 | branch to `0xffff_ffff_ffff_ffff` crashes the host (threaded engine) | `282168d` |
+
+Remaining, expected differences in the second sweep: post-ARMv8.0 features
+of the hardware (`feature-undef`, the FEAT_LSE2 alignment rules
+`lse2-alignment`, DIT, DC CVAP, a PMU), CONSTRAINED UNPREDICTABLE encodings,
+FPSR cumulative flags (not modelled), counter/ID register values, and the
+cache-maintenance bit (CM) in the syndrome of an IC IVAU abort.
+
+Corrections to the first sweep's write-up below: the single-structure
+`LD1-4`/`ST1-4` `.h` "spec UNDEFINED" cases were a fault of `asl.py`
+(fixed); tinyarm is right. CRC32, which tinyarm implements correctly, is now
+advertised in `ID_AA64ISAR0_EL1` instead of being rejected.
+
+## 9. Branch to 0xffff_ffff_ffff_ffff crashes the host (critical, found by the second sweep)
+
+Block links mark an unset successor with pc `0xffff_ffff_ffff_ffff` and an
+undefined block pointer. A guest branch to exactly that address (`br x0`
+with x0 = -1, from user space too) matched the unset link, and the threaded
+engine jumped through the garbage pointer: the tinyarm process crashed.
+
+---
+
+# First sweep
 
 The sweep compared tinyarm at `1dd026b` (engines `reference`, `interpreter` and `threaded`) with an AmpereOne-1a host (96 cores, Linux 7.0) and with the A64 spec (2023-03 XML).
 

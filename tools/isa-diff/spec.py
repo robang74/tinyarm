@@ -176,7 +176,8 @@ def parse_file(path):
                 "name": enc.get("name"),
                 "file": os.path.basename(path),
                 "iclass": iclass.get("id"),
-                "instr_class": docvar(enc, "instr-class") or docvar(iclass, "instr-class") or docvar(root, "instr-class"),
+                # A few encodings (LDRAA/LDRAB) carry no instr-class docvar.
+                "instr_class": docvar(enc, "instr-class") or docvar(iclass, "instr-class") or docvar(root, "instr-class") or "general",
                 "mnemonic": docvar(enc, "mnemonic") or docvar(root, "mnemonic"),
                 "feature": feature,
                 "mask": mask,

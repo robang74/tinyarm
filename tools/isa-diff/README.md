@@ -33,6 +33,9 @@ The XML is Arm's *A64 ISA XML*, for example
 - `unpredictable`, `sb-violation`: CONSTRAINED UNPREDICTABLE. The spec allows either behaviour.
 - `fpsr-only`: tinyarm does not model the cumulative FPSR exception flags. This is a known limitation.
 - `env-sysreg`, `hw-unstable`: counter frequency, cache geometry, RNDR and the ID registers Linux emulates.
+- `lse2-alignment`: FEAT_LSE2 hardware relaxes the alignment of exclusives and acquire/release accesses and orders the check after translation; ARMv8.0 requires the fault.
+- `hint-nop`: later features' hint-space encodings (PAC, BTI), which ARMv8.0 executes as NOPs.
+- `esr`: same signal and address, different syndrome details.
 
 Everything else is a difference that tinyarm should not have. See
 `FINDINGS.md` for the first sweep.
