@@ -13,15 +13,15 @@ other than three post-ARMv8.0 system features the hardware has; see
 
 | # | defect | fix |
 |---|---|---|
-| 1 | EL0 can use EL1 system state, HVC/SMC power off the VM | `55f6ab3` |
-| 2 | FPCR rounding, FZ, DN, AHP ignored | `b0f9a07` (`aarch64_fp.zig`) |
-| 3 | LDR (literal) to SIMD&FP writes a general register | `f223704` |
-| 4 | threaded engine reads past `regs` for XZR shifts | `707ac03` |
-| 5 | store-exclusive skips its checks | `f61ce53`, `81dee97` |
-| 6 | no SP / exclusive / acquire-release alignment faults | `f61ce53`, `81dee97` |
-| 7 | unallocated and UNDEFINED encodings execute; CAS/LSE without FEAT_LSE | `f61ce53`, `7d7ce21` |
-| 8 | branch target tags, PC alignment, DC/IC by VA, ESR IL and level, DC ZVA FAR | `81dee97`, `46ee251` |
-| 9 | branch to `0xffff_ffff_ffff_ffff` crashes the host (threaded engine) | `282168d` |
+| 1 | EL0 can use EL1 system state, HVC/SMC power off the VM | `b1eee05` |
+| 2 | FPCR rounding, FZ, DN, AHP ignored | `e1b27e5` (`aarch64_fp.zig`) |
+| 3 | LDR (literal) to SIMD&FP writes a general register | `64d8379` |
+| 4 | threaded engine reads past `regs` for XZR shifts | `0ebe541` |
+| 5 | store-exclusive skips its checks | `7a0baea`, `76ba239` |
+| 6 | no SP / exclusive / acquire-release alignment faults | `7a0baea`, `76ba239` |
+| 7 | unallocated and UNDEFINED encodings execute (CAS/LSE: see below) | `7a0baea`, `a13fde0` |
+| 8 | branch target tags, PC alignment, DC/IC by VA, ESR IL and level, DC ZVA FAR | `76ba239`, `6132814` |
+| 9 | branch to `0xffff_ffff_ffff_ffff` crashes the host (threaded engine) | `14d82db` |
 
 Remaining, expected differences in the second sweep: post-ARMv8.0 features
 of the hardware (`feature-undef`, the FEAT_LSE2 alignment rules
@@ -31,8 +31,10 @@ cache-maintenance bit (CM) in the syndrome of an IC IVAU abort.
 
 Corrections to the first sweep's write-up below: the single-structure
 `LD1-4`/`ST1-4` `.h` "spec UNDEFINED" cases were a fault of `asl.py`
-(fixed); tinyarm is right. CRC32, which tinyarm implements correctly, is now
-advertised in `ID_AA64ISAR0_EL1` instead of being rejected.
+(fixed); tinyarm is right. Since the sweep, master gained full LSE atomics
+(CAS/CASP included), CRC32, AES/PMULL and SHA1/SHA2, all advertised in
+`ID_AA64ISAR0_EL1`; the CAS and LSE items of #7 are resolved by that work,
+and the alignment rules of #6 apply to the atomics too.
 
 ## 9. Branch to 0xffff_ffff_ffff_ffff crashes the host (critical, found by the second sweep)
 
