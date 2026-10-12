@@ -21,6 +21,8 @@ Categories, first match wins:
   feature-undef      post-ARMv8.0 feature (or UNDEFINED in ARMv8.0): the
                      hardware runs it, tinyarm UNDEFs (expected, tinyarm is
                      an ARMv8.0 CPU)
+  hint-nop           a later feature's hint-space encoding (PAC, BTI), which
+                     ARMv8.0 executes as a NOP
   feature-exec       post-ARMv8.0 feature word that tinyarm does not UNDEF
   unalloc-exec       unallocated word (no encoding) that tinyarm executes
   hw-unalloc-exec    unallocated word the hardware executes (implementation
@@ -62,7 +64,7 @@ INSN_VA = 0x1000000800
 SIGNAMES = {0: "NONE", 4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 11: "SIGSEGV", 14: "TIMEOUT", 31: "SIGSYS"}
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
 SYSTEM_MNEMONICS = {"MRS", "MSR", "SYS", "SYSL", "DC", "IC", "AT", "TLBI", "HINT", "CLREX", "DMB", "DSB", "ISB"}
-ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr"}
+ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr", "hint-nop"}
 # Exclusives and acquire/release: ARMv8.0 requires natural alignment; FEAT_LSE2
 # hardware accepts misaligned accesses within 16 bytes and orders the alignment
 # check after translation.
@@ -180,6 +182,9 @@ def classify(h, t, verdict, group, mnemonic, enc_name=None):
     h_undef = h["sig"] == 4 and h["pc"] == INSN_VA
     t_undef = t["sig"] == 4 and t["pc"] == INSN_VA
     if verdict.startswith("FEATURE"):
+        # Hint-space encodings of later features (PAC, BTI) are NOPs in ARMv8.0.
+        if enc_name and enc_name.endswith("_hints") and t["sig"] == 4 and t["pc"] == INSN_VA + 4:
+            return "hint-nop"
         return "feature-undef" if t_undef else "feature-exec"
     if verdict == "UNALLOCATED":
         if h_undef and not t_undef:

@@ -7,6 +7,7 @@ const memory = @import("memory.zig");
 const profile = @import("profile.zig");
 const simd_bypass = @import("aarch64_simd_bypass.zig");
 const fp = @import("aarch64_fp.zig");
+const unallocated = @import("aarch64_unallocated.zig");
 
 const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
@@ -2539,6 +2540,8 @@ pub const Cpu = struct {
 
     inline fn execute(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         if (insn == 0xd503_201f or insn == 0xd503_203f or insn == 0xd503_209f) return;
+        // Encodings the decoders below would accept too loosely.
+        if (unallocated.isUnallocated(insn)) return error.UnsupportedInstruction;
         const major: u4 = @intCast((insn >> 25) & 0xf);
         switch (major) {
             0x4, 0xc => if (try self.tryExecuteScalarLoadStore(mem, insn, pc_before)) return,
@@ -4751,6 +4754,8 @@ pub const Cpu = struct {
     inline fn classifyDecodedInsn(insn: u32) DecodedKind {
         if (insn == 0xd503_205f or insn == 0xd503_207f) return .wfi;
         if ((insn & 0xffff_f01f) == 0xd503_201f) return .nop;
+        // Unallocated encodings take the generic path, which rejects them.
+        if (unallocated.isUnallocated(insn)) return .generic;
 
         const major: u4 = @intCast((insn >> 25) & 0xf);
         switch (major) {
@@ -18126,6 +18131,14 @@ test "aarch64 pre-decoded vector forms match the full decoder" {
     for (forms) |form| for (0..4000) |_| {
         const insn = form.value | (r.int(u32) & ~form.mask);
         const decoded = Cpu.decodeInsnPayload(insn);
+        if (unallocated.isUnallocated(insn)) {
+            // Reserved arrangements (.1d) stay generic, and are undefined.
+            try std.testing.expect(decoded.kind() == .generic);
+            var cpu = Cpu.init(boot.ram_base_addr, 0);
+            defer cpu.deinit();
+            try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, insn, boot.ram_base_addr));
+            continue;
+        }
         try std.testing.expect(decoded.kind() != .generic and decoded.kind() != .generic_inline);
         var full = Cpu.init(boot.ram_base_addr, 0);
         defer full.deinit();

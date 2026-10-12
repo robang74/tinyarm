@@ -810,7 +810,9 @@ def word_fields(enc, word):
     """Field name -> Bits for a word of an encoding (fields as in spec.py),
     plus every named box of the diagram."""
     out = {}
-    for f in enc.get("named", []) + enc["fields"]:
+    # Variable fields first, then the named boxes: a named field with fixed
+    # bits (size = 'x0') must be seen whole, not as its variable part.
+    for f in enc["fields"] + enc.get("named", []):
         lo = f["hi"] - f["width"] + 1
         out[f["name"]] = Bits(f["width"], word >> lo)
     return out
