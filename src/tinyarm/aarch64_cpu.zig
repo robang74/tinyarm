@@ -1131,8 +1131,12 @@ fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const Deco
 /// lookup. Owned by a DecodedBlock, or by a block inside an AOT region.
 const BlockLinks = struct {
     pc: [2]u64 = @splat(tlb_invalid_tag),
-    block: [2]*DecodedBlock = undefined,
+    /// An unset link points at `no_decoded_block`, which is never valid:
+    /// guest code can branch to any address, the empty-link pc included.
+    block: [2]*DecodedBlock = @splat(&no_decoded_block),
 };
+
+var no_decoded_block: DecodedBlock = .{};
 
 pub const DecodedCacheStorage = struct {
     blocks: [decoded_block_cache_size]DecodedBlock = @splat(.{}),
@@ -17248,6 +17252,36 @@ test "aarch64 register branches: tagged and misaligned targets" {
             try std.testing.expectEqual(target + 2, misaligned.elr_el1);
             try std.testing.expectEqual(target + 2, misaligned.far_el1);
         }
+    }
+}
+
+test "aarch64 branch to the empty-link pc does not follow an unset link" {
+    // Block links mark an unset entry with pc 0xffff_ffff_ffff_ffff; a
+    // guest branch to exactly that address once followed the unset block
+    // pointer in the threaded engine.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    writeInsn(fixture.ram, code, 0xd61f_0020); // br x1
+    for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+        var cpu = Cpu.init(code, 0);
+        defer cpu.deinit();
+        cpu.aot_enabled = false;
+        cpu.threaded_enabled = engine == .threaded;
+        cpu.current_el = 0;
+        cpu.daif = 0;
+        cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+        cpu.regs[1] = std.math.maxInt(u64);
+        switch (engine) {
+            .step => {
+                try cpu.step(&fixture.mem);
+                try cpu.step(&fixture.mem);
+            },
+            .interpreter, .threaded => try cpu.runFor(&fixture.mem, 2),
+        }
+        try std.testing.expectEqual(esr_il | esr_ec_pc_alignment << 26, cpu.esr_el1);
+        try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), cpu.elr_el1);
     }
 }
 
