@@ -4822,7 +4822,7 @@ pub const Cpu = struct {
                 };
             },
             0x28, 0x29 => return classifyLoadStorePair(insn),
-            0x18, 0x19 => return if ((insn & 0x3b00_0000) == 0x1800_0000) .load_literal else .generic,
+            0x18, 0x19 => return if ((insn & 0x3f00_0000) == 0x1800_0000) .load_literal else .generic,
             0x08 => return .load_store_exclusive,
             else => return .generic,
         }
@@ -4901,7 +4901,7 @@ pub const Cpu = struct {
         if ((insn & 0x3f20_0000) == 0x3c00_0000) return .vector_load_store_unscaled;
         if ((insn & 0x3f00_0000) == 0x0800_0000) return .load_store_exclusive;
         if ((insn & 0x3b20_0c00) == 0x3820_0000) return .atomic_memory;
-        if ((insn & 0x3b00_0000) == 0x1800_0000) return .load_literal;
+        if ((insn & 0x3f00_0000) == 0x1800_0000) return .load_literal; // SIMD&FP literals take the generic path
         if ((insn & 0x3b00_0000) == 0x3900_0000) return classifyLoadStoreUnsigned(insn);
         if ((insn & 0x3b20_0c00) == 0x3800_0000) return .load_store_indexed;
         if ((insn & 0x3b20_0c00) == 0x3800_0400) return .load_store_indexed;
@@ -7143,9 +7143,19 @@ pub const Cpu = struct {
 
     fn execLoadLiteral(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         const opc = (insn >> 30) & 0x3;
-        if (opc == 3) return;
         const rt: u5 = @intCast(insn & 0x1f);
         const addr = pc_before +% signExtend(@as(u64, (insn >> 5) & 0x7_ffff) << 2, 21);
+        if ((insn & (1 << 26)) != 0) {
+            // LDR (literal, SIMD&FP): S, D or Q; opc 11 is unallocated.
+            self.vregs[rt] = switch (opc) {
+                0 => try self.load(mem, u32, addr, .read),
+                1 => try self.load(mem, u64, addr, .read),
+                2 => try self.loadVector128(mem, addr),
+                else => return error.UnsupportedInstruction,
+            };
+            return;
+        }
+        if (opc == 3) return; // PRFM (literal)
         const value = switch (opc) {
             0 => try self.load(mem, u32, addr, .read),
             1 => try self.load(mem, u64, addr, .read),
@@ -16871,6 +16881,46 @@ fn runAtEl0(fixture: anytype, insn: u32, engine: El0Engine, sctlr: u64) !struct 
         esr_ec_sys64 => .{ .outcome = .trap, .cpu = cpu },
         else => error.UnexpectedException,
     };
+}
+
+test "aarch64 ldr literal into simd&fp registers" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const literal = code + 0x100;
+    try fixture.mem.writeInt(u64, literal, 0x1122_3344_5566_7788);
+    try fixture.mem.writeInt(u64, literal + 8, 0x99aa_bbcc_ddee_ff00);
+    // imm19 = 0x100 / 4 from the instruction at `code`.
+    const cases = [_]struct { insn: u32, value: u128 }{
+        .{ .insn = 0x1c00_0805, .value = 0x5566_7788 }, // ldr s5, #0x100
+        .{ .insn = 0x5c00_0805, .value = 0x1122_3344_5566_7788 }, // ldr d5, #0x100
+        .{ .insn = 0x9c00_0805, .value = 0x99aa_bbcc_ddee_ff00_1122_3344_5566_7788 }, // ldr q5, #0x100
+    };
+    for (cases) |case| {
+        for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+            writeInsn(fixture.ram, code, case.insn);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine == .threaded;
+            cpu.cpacr_el1 = 3 << 20;
+            cpu.regs[5] = 0xdead;
+            cpu.vregs[5] = std.math.maxInt(u128);
+            switch (engine) {
+                .step => try cpu.step(&fixture.mem),
+                .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
+            }
+            try std.testing.expectEqual(case.value, cpu.vregs[5]);
+            try std.testing.expectEqual(@as(u64, 0xdead), cpu.regs[5]);
+        }
+    }
+    // opc = 11 with V = 1 is unallocated (with V = 0 it is PRFM).
+    writeInsn(fixture.ram, code, 0xdc00_0805);
+    var cpu = Cpu.init(code, 0);
+    defer cpu.deinit();
+    cpu.cpacr_el1 = 3 << 20;
+    try std.testing.expectError(error.UnsupportedInstruction, cpu.step(&fixture.mem));
 }
 
 test "aarch64 el0 cannot use el1 system state" {
