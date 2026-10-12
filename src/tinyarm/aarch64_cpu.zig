@@ -4554,7 +4554,11 @@ pub const Cpu = struct {
                 const imms = (insn >> 10) & 0x3f;
                 const rn = (insn >> 5) & 0x1f;
                 const rd = insn & 0x1f;
-                if (width64 != 0 and n != 0 and opc == 2 and imms + 1 == immr) {
+                // The shift forms read regs[rn] directly: XZR (rn = 31) keeps
+                // the general bitfield path.
+                if (rn == 31) {
+                    // general form
+                } else if (width64 != 0 and n != 0 and opc == 2 and imms + 1 == immr) {
                     decoded.op0 = 64 - immr;
                     decoded.op1 = packDecodedOp1(.lsl_imm64, rd | (rn << 5));
                 } else if (width64 != 0 and n != 0 and opc == 2 and imms == 63) {
@@ -16881,6 +16885,36 @@ fn runAtEl0(fixture: anytype, insn: u32, engine: El0Engine, sctlr: u64) !struct 
         esr_ec_sys64 => .{ .outcome = .trap, .cpu = cpu },
         else => error.UnexpectedException,
     };
+}
+
+test "aarch64 shift immediates of xzr on every engine" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const words = [_]u32{
+        0xd340_ffe2, // lsr x2, xzr, #0
+        0xd355_ffe2, // lsr x2, xzr, #21
+        0x936e_ffe2, // asr x2, xzr, #46
+        0xd37a_e7e2, // lsl x2, xzr, #6
+    };
+    for (words) |word| {
+        for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+            writeInsn(fixture.ram, code, word);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine == .threaded;
+            cpu.current_el = 0;
+            cpu.sp_el0 = 0x1234_5678;
+            cpu.regs[2] = 0xdead;
+            switch (engine) {
+                .step => try cpu.step(&fixture.mem),
+                .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
+            }
+            try std.testing.expectEqual(@as(u64, 0), cpu.regs[2]);
+        }
+    }
 }
 
 test "aarch64 ldr literal into simd&fp registers" {
