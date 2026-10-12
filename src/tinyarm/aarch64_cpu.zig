@@ -74,6 +74,7 @@ const hot_kernel_preempt_wrapper_one_arg_insns = [_]u32{
 };
 const esr_ec_unknown: u64 = 0x00;
 const esr_ec_fp_asimd: u64 = 0x07;
+const esr_il: u64 = 1 << 25;
 const esr_ec_svc64: u64 = 0x15;
 const esr_ec_sys64: u64 = 0x18;
 const esr_ec_sp_alignment: u64 = 0x26;
@@ -6498,7 +6499,8 @@ pub const Cpu = struct {
             else => return false,
         };
         self.clearExclusive();
-        self.esr_el1 = (syndrome.ec << 26) | syndrome.iss;
+        // IL (bit 25): every A64 instruction is 32 bits.
+        self.esr_el1 = (syndrome.ec << 26) | esr_il | syndrome.iss;
         self.far_el1 = syndrome.far;
         self.elr_el1 = syndrome.elr;
         if (cpu_profile_options.runtime_debug_trace_enabled and from_el0 and syndrome.ec == esr_ec_svc64 and self.debug_trace_syscalls) {
@@ -12014,8 +12016,9 @@ pub const Cpu = struct {
         mem.countMmuTranslation();
         if ((self.sctlr_el1 & sctlr_m) == 0) return vaddr;
         const params = self.translationParams(vaddr, access) orelse return error.AddressSizeFault;
-        if (params.epd) return error.TranslationFault;
-        if (!validVaForRegion(vaddr, params.input_bits, params.addr_bits, params.select)) {
+        if (params.epd or !validVaForRegion(vaddr, params.input_bits, params.addr_bits, params.select)) {
+            // A level 0 translation fault (no walk).
+            self.debug_pt_level = 0;
             return error.TranslationFault;
         }
         if (self.lookupTlb(vaddr, access)) |paddr| {
@@ -17068,7 +17071,7 @@ test "aarch64 svc from el0 vectors to lower-el sync slot" {
     try cpu.runFor(&fixture.mem, 1);
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(boot.ram_base_addr + 4, cpu.elr_el1);
-    try std.testing.expectEqual(@as(u64, esr_ec_svc64 << 26), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u64, esr_il | esr_ec_svc64 << 26), cpu.esr_el1);
     try std.testing.expectEqual(@as(u64, 0), cpu.spsr_el1 & 0xf);
     try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
 }
@@ -17187,7 +17190,7 @@ test "aarch64 alignment faults: sp base, exclusives, atomics, acquire/release" {
                 .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
             }
             if (case.esr) |esr| {
-                if (cpu.current_el != 1 or cpu.esr_el1 != esr or cpu.elr_el1 != code) {
+                if (cpu.current_el != 1 or cpu.esr_el1 != esr | esr_il or cpu.elr_el1 != code) {
                     std.debug.print("0x{x:0>8} ({t}): el {d}, esr 0x{x}, expected 0x{x}\n", .{ case.insn, engine, cpu.current_el, cpu.esr_el1, esr });
                     return error.TestUnexpectedResult;
                 }
@@ -17241,7 +17244,7 @@ test "aarch64 register branches: tagged and misaligned targets" {
                 .interpreter, .threaded => try misaligned.runFor(&fixture.mem, 2),
             }
             try std.testing.expectEqual(@as(u2, 1), misaligned.current_el);
-            try std.testing.expectEqual(esr_ec_pc_alignment << 26, misaligned.esr_el1);
+            try std.testing.expectEqual(esr_il | esr_ec_pc_alignment << 26, misaligned.esr_el1);
             try std.testing.expectEqual(target + 2, misaligned.elr_el1);
             try std.testing.expectEqual(target + 2, misaligned.far_el1);
         }
@@ -17380,7 +17383,7 @@ test "aarch64 el0 system access traps carry the access in esr" {
     for (cases) |case| {
         const result = try runAtEl0(&fixture, case.insn, .step, 0);
         try std.testing.expectEqual(El0Outcome.trap, result.outcome);
-        try std.testing.expectEqual((esr_ec_sys64 << 26) | case.iss, result.cpu.esr_el1);
+        try std.testing.expectEqual(esr_il | (esr_ec_sys64 << 26) | case.iss, result.cpu.esr_el1);
     }
 }
 
@@ -17396,7 +17399,7 @@ test "aarch64 undefined instruction from el0 vectors to lower-el sync slot" {
     try cpu.runFor(&fixture.mem, 1);
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(boot.ram_base_addr, cpu.elr_el1);
-    try std.testing.expectEqual(@as(u64, esr_ec_unknown << 26), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u64, esr_il | esr_ec_unknown << 26), cpu.esr_el1);
     try std.testing.expectEqual(@as(u64, 0), cpu.spsr_el1 & 0xf);
     try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
 }
@@ -17413,7 +17416,7 @@ test "aarch64 brk from el0 vectors to lower-el sync slot" {
     try cpu.runFor(&fixture.mem, 1);
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(boot.ram_base_addr, cpu.elr_el1);
-    try std.testing.expectEqual(@as(u64, (esr_ec_brk64 << 26) | 0xc471), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u64, esr_il | (esr_ec_brk64 << 26) | 0xc471), cpu.esr_el1);
     try std.testing.expectEqual(@as(u64, 0), cpu.spsr_el1 & 0xf);
     try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
 }
@@ -17431,7 +17434,7 @@ test "aarch64 synchronous data abort vectors to vbar" {
     try std.testing.expectEqual(boot.ram_base_addr + 0xa00, cpu.pc);
     try std.testing.expectEqual(boot.ram_base_addr, cpu.elr_el1);
     try std.testing.expectEqual(boot.ram_base_addr - 8, cpu.far_el1);
-    try std.testing.expectEqual(@as(u64, esr_ec_dabort_current_el << 26 | 0x10), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u64, esr_il | esr_ec_dabort_current_el << 26 | 0x10), cpu.esr_el1);
 }
 
 test "aarch64 el0 write to readonly user page faults" {
@@ -17455,7 +17458,7 @@ test "aarch64 el0 write to readonly user page faults" {
 
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(@as(u64, 0x300), cpu.far_el1);
-    try std.testing.expectEqual(@as(u64, esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u64, esr_il | esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
 }
 
 test "aarch64 store to a code page invalidates its decoded blocks" {
@@ -17556,7 +17559,7 @@ test "aarch64 fault inside a user block stops at the faulting instruction" {
     try std.testing.expectEqual(@as(u64, 0x204), cpu.elr_el1);
     try expectAotUsed(&cpu);
     try std.testing.expectEqual(@as(u64, 0x300), cpu.far_el1);
-    try std.testing.expectEqual(@as(u64, esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
+    try std.testing.expectEqual(@as(u64, esr_il | esr_ec_dabort_lower_el << 26 | 0x4c), cpu.esr_el1);
     try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     // add + faulting store, then the vector's `b .` twice.

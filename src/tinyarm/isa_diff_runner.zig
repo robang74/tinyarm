@@ -248,7 +248,8 @@ const Worker = struct {
         } else {
             const ec = (cpu.esr_el1 >> 26) & 0x3f;
             const fsc = cpu.esr_el1 & 0x3f;
-            out.esr = cpu.esr_el1;
+            // Linux reports the syndrome with memory faults only.
+            out.esr = if (ec == 0x20 or ec == 0x24 or ec == 0x22 or ec == 0x26) cpu.esr_el1 else 0;
             out.pc = cpu.elr_el1;
             out.nzcv = cpu.spsr_el1 & 0xf000_0000;
             switch (ec) {
