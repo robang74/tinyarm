@@ -7054,6 +7054,10 @@ pub const Cpu = struct {
         const rt2: u5 = @intCast((insn >> 10) & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
+        // CAS (o2 = o1 = 1) and CASP (o2 = 0, o1 = 1, bit 31 clear) share
+        // this group with the exclusive and acquire/release forms.
+        if (op == 5 or op == 7) return self.execCompareAndSwap(mem, insn);
+        if ((op == 1 or op == 3) and (insn >> 31) == 0) return self.execCompareAndSwapPair(mem, insn);
         const addr = self.readRegOrSp(rn, 64);
         if (!is_exclusive) {
             try self.loadStore(mem, addr, rt, size, if (is_load) 1 else 0);
@@ -7098,28 +7102,90 @@ pub const Cpu = struct {
         }
     }
 
+    /// Loads/stores of 1 << size bytes, for the LSE atomics.
+    fn loadSized(self: *Cpu, mem: *memory.MachineMemory, size: u2, addr: u64) !u64 {
+        return switch (size) {
+            0 => try self.load(mem, u8, addr, .read),
+            1 => try self.load(mem, u16, addr, .read),
+            2 => try self.load(mem, u32, addr, .read),
+            3 => try self.load(mem, u64, addr, .read),
+        };
+    }
+
+    fn storeSized(self: *Cpu, mem: *memory.MachineMemory, size: u2, addr: u64, value: u64) !void {
+        switch (size) {
+            0 => try self.store(mem, u8, addr, value),
+            1 => try self.store(mem, u16, addr, value),
+            2 => try self.store(mem, u32, addr, value),
+            3 => try self.store(mem, u64, addr, value),
+        }
+    }
+
+    /// ARMv8.1 atomic memory operations (LSE): LD<op> and SWP, any size,
+    /// any ordering (a single CPU sees them in program order anyway). The ST<op>
+    /// aliases are these with Rt = ZR.
     fn execAtomicMemory(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
-        const size: u3 = @intCast((insn >> 30) & 0x3);
-        if (size != 2 and size != 3) return error.UnsupportedInstruction;
-        const width: u8 = if (size == 3) 64 else 32;
+        const size: u2 = @intCast((insn >> 30) & 0x3);
+        const bits: u7 = @as(u7, 8) << size;
+        const mask = maskForBits(bits);
         const rs: u5 = @intCast((insn >> 16) & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
-        const op = (insn >> 12) & 0xf;
+        const o3 = (insn >> 15) & 1;
+        const opc: u3 = @intCast((insn >> 12) & 0x7);
+        if (o3 == 1 and opc != 0) return error.UnsupportedInstruction; // LDAPR and unallocated
+        if ((insn & 0x3f20_0c00) != 0x3820_0000) return error.UnsupportedInstruction;
         const addr = self.readRegOrSp(rn, 64);
-        const source = self.readReg(rs, width);
-        const old = if (width == 64) try self.load(mem, u64, addr, .read) else try self.load(mem, u32, addr, .read);
-        const new_value = switch (op) {
-            0 => old +% source,
-            8 => source,
-            else => return error.UnsupportedInstruction,
+        const source = self.readReg(rs, 64) & mask;
+        const old = try self.loadSized(mem, size, addr);
+        const new_value: u64 = if (o3 == 1) source else switch (opc) {
+            0 => (old +% source) & mask,
+            1 => old & ~source,
+            2 => old ^ source,
+            3 => old | source,
+            4 => if (signedInt(old, bits) >= signedInt(source, bits)) old else source,
+            5 => if (signedInt(old, bits) <= signedInt(source, bits)) old else source,
+            6 => @max(old, source),
+            7 => @min(old, source),
         };
-        if (width == 64) {
-            try self.store(mem, u64, addr, new_value);
-        } else {
-            try self.store(mem, u32, addr, new_value);
+        try self.storeSized(mem, size, addr, new_value);
+        self.writeReg(rt, if (size == 3) 64 else 32, old);
+    }
+
+    /// CAS{A,L,AL}{,B,H}: compare Rs with memory, store Rt if equal; Rs gets
+    /// the old value either way.
+    fn execCompareAndSwap(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+        const size: u2 = @intCast((insn >> 30) & 0x3);
+        const mask = maskForBits(@as(u7, 8) << size);
+        const rs: u5 = @intCast((insn >> 16) & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rt: u5 = @intCast(insn & 0x1f);
+        const addr = self.readRegOrSp(rn, 64);
+        const expected = self.readReg(rs, 64) & mask;
+        const old = try self.loadSized(mem, size, addr);
+        if (old == expected) try self.storeSized(mem, size, addr, self.readReg(rt, 64) & mask);
+        self.writeReg(rs, if (size == 3) 64 else 32, old);
+    }
+
+    /// CASP{A,L,AL}: compare-and-swap of a register pair (Rs, Rs+1) / (Rt, Rt+1).
+    fn execCompareAndSwapPair(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+        const wide = ((insn >> 30) & 1) != 0;
+        const rs: u5 = @intCast((insn >> 16) & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rt: u5 = @intCast(insn & 0x1f);
+        if (rs & 1 != 0 or rt & 1 != 0) return error.UnsupportedInstruction;
+        const size: u2 = if (wide) 3 else 2;
+        const width: u8 = if (wide) 64 else 32;
+        const stride: u64 = if (wide) 8 else 4;
+        const addr = self.readRegOrSp(rn, 64);
+        const old_lo = try self.loadSized(mem, size, addr);
+        const old_hi = try self.loadSized(mem, size, addr +% stride);
+        if (old_lo == self.readReg(rs, width) and old_hi == self.readReg(rs + 1, width)) {
+            try self.storeSized(mem, size, addr, self.readReg(rt, width));
+            try self.storeSized(mem, size, addr +% stride, self.readReg(rt + 1, width));
         }
-        self.writeReg(rt, width, old);
+        self.writeReg(rs, width, old_lo);
+        self.writeReg(rs + 1, width, old_hi);
     }
 
     fn execLoadLiteral(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
@@ -11103,7 +11169,9 @@ pub const Cpu = struct {
             sys_id_aa64dfr0_el1 => 0x0000_0000_0000_0006,
             // CRC32 (bits 19:16): software otherwise falls back to slow
             // table-free loops (Julia's crc32c, the kernel's ext4 checksums).
-            sys_id_aa64isar0_el1 => 0x0000_0000_0001_0000,
+            // Atomic (bits 23:20, LSE): one instruction per atomic instead
+            // of an exclusive load/store retry loop.
+            sys_id_aa64isar0_el1 => 0x0000_0000_0021_0000,
             sys_id_aa64isar1_el1 => 0,
             sys_id_aa64mmfr0_el1 => 0x0000_0000_0000_0005,
             sys_id_aa64mmfr1_el1 => 0,
@@ -17309,4 +17377,68 @@ test "aarch64 crc32 instructions match known check values" {
         }
         try std.testing.expectEqual(case.check, ~crc);
     }
+}
+
+test "aarch64 LSE atomics compute the architectural results" {
+    @setEvalBranchQuota(200_000);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    const addr = boot.ram_base_addr + 0x1000;
+    cpu.regs[2] = addr;
+    const Case = struct { insn: u32, mem: u64, rs: u64, mem_after: u64, rt_after: u64 };
+    for ([_]Case{
+        // ldaddal x1, x3, [x2]
+        .{ .insn = 0xf8e1_0043, .mem = 40, .rs = 2, .mem_after = 42, .rt_after = 40 },
+        // ldclr w1, w3, [x2]: mem & ~w1
+        .{ .insn = 0xb821_1043, .mem = 0xff, .rs = 0x0f, .mem_after = 0xf0, .rt_after = 0xff },
+        // ldeorh w1, w3, [x2]
+        .{ .insn = 0x7821_2043, .mem = 0xffff_00f0, .rs = 0x0ff0, .mem_after = 0xffff_0f00, .rt_after = 0x00f0 },
+        // ldsetb w1, w3, [x2]
+        .{ .insn = 0x3821_3043, .mem = 0x1201, .rs = 0x80, .mem_after = 0x1281, .rt_after = 0x01 },
+        // ldsmax w1, w3, [x2]: -1 vs 5 -> 5
+        .{ .insn = 0xb821_4043, .mem = 0xffff_ffff, .rs = 5, .mem_after = 5, .rt_after = 0xffff_ffff },
+        // ldsminb w1, w3, [x2]: 0x80 (-128) vs 3 -> 0x80
+        .{ .insn = 0x3821_5043, .mem = 0x80, .rs = 3, .mem_after = 0x80, .rt_after = 0x80 },
+        // ldumax x1, x3, [x2]
+        .{ .insn = 0xf821_6043, .mem = 7, .rs = 0xffff_ffff_ffff_fff0, .mem_after = 0xffff_ffff_ffff_fff0, .rt_after = 7 },
+        // lduminh w1, w3, [x2]
+        .{ .insn = 0x7821_7043, .mem = 0x9000, .rs = 0x8000, .mem_after = 0x8000, .rt_after = 0x9000 },
+        // swpb w1, w3, [x2]
+        .{ .insn = 0x3821_8043, .mem = 0x5566, .rs = 0x77, .mem_after = 0x5577, .rt_after = 0x66 },
+    }) |case| {
+        std.mem.writeInt(u64, fixture.ram[0x1000..][0..8], case.mem, .little);
+        cpu.regs[1] = case.rs;
+        try cpu.execute(&fixture.mem, case.insn, boot.ram_base_addr);
+        try std.testing.expectEqual(case.mem_after, std.mem.readInt(u64, fixture.ram[0x1000..][0..8], .little));
+        try std.testing.expectEqual(case.rt_after, cpu.regs[3]);
+    }
+
+    // casal x1, x3, [x2]: equal -> stores x3; x1 gets the old value.
+    std.mem.writeInt(u64, fixture.ram[0x1000..][0..8], 10, .little);
+    cpu.regs[1] = 10;
+    cpu.regs[3] = 99;
+    try cpu.execute(&fixture.mem, 0xc8e1_fc43, boot.ram_base_addr);
+    try std.testing.expectEqual(@as(u64, 99), std.mem.readInt(u64, fixture.ram[0x1000..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 10), cpu.regs[1]);
+    // casb w1, w3, [x2]: different -> no store, w1 gets the old byte.
+    cpu.regs[1] = 1;
+    cpu.regs[3] = 7;
+    try cpu.execute(&fixture.mem, 0x08a1_7c43, boot.ram_base_addr);
+    try std.testing.expectEqual(@as(u64, 99), std.mem.readInt(u64, fixture.ram[0x1000..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 99), cpu.regs[1]);
+    // casp x4, x5, x6, x7, [x2]: pair equal -> stores x6:x7.
+    std.mem.writeInt(u64, fixture.ram[0x1000..][0..8], 1, .little);
+    std.mem.writeInt(u64, fixture.ram[0x1008..][0..8], 2, .little);
+    cpu.regs[4] = 1;
+    cpu.regs[5] = 2;
+    cpu.regs[6] = 3;
+    cpu.regs[7] = 4;
+    try cpu.execute(&fixture.mem, 0x4824_7c46, boot.ram_base_addr);
+    try std.testing.expectEqual(@as(u64, 3), std.mem.readInt(u64, fixture.ram[0x1000..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 4), std.mem.readInt(u64, fixture.ram[0x1008..][0..8], .little));
+    try std.testing.expectEqual(@as(u64, 1), cpu.regs[4]);
+    try std.testing.expectEqual(@as(u64, 2), cpu.regs[5]);
 }
