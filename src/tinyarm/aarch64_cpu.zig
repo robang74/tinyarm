@@ -76,6 +76,7 @@ const esr_ec_fp_asimd: u64 = 0x07;
 const esr_ec_svc64: u64 = 0x15;
 const esr_ec_sys64: u64 = 0x18;
 const esr_ec_sp_alignment: u64 = 0x26;
+const esr_ec_pc_alignment: u64 = 0x22;
 const esr_ec_iabort_current_el: u64 = 0x21;
 const esr_ec_iabort_lower_el: u64 = 0x20;
 const esr_ec_dabort_current_el: u64 = 0x25;
@@ -1362,6 +1363,7 @@ pub const Cpu = struct {
         error.SystemAccessTrap,
         error.AlignmentFault,
         error.SpAlignmentFault,
+        error.PcAlignmentFault,
     };
 
     inline fn setThreadedError(self: *Cpu, err: anyerror) void {
@@ -2522,7 +2524,7 @@ pub const Cpu = struct {
     fn execDecodedTraceReturn(self: *Cpu, decoded: DecodedInsn, pc_before: u64) void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        self.branchTo(pc_before, decoded.insn, self.readReg(@intCast(decoded.op1 & 0x1f), 64));
+        self.branchTo(pc_before, decoded.insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64)));
         self.insn_counter +%= 1;
     }
 
@@ -2567,17 +2569,17 @@ pub const Cpu = struct {
             if (try self.tryExecuteLoadStore(mem, insn, pc_before)) return;
         }
         if ((insn & 0xffff_fc1f) == 0xd61f_0000) {
-            self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+            self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64)));
             return;
         }
         if ((insn & 0xffff_fc1f) == 0xd63f_0000) {
-            const target = self.readReg(@intCast((insn >> 5) & 0x1f), 64);
+            const target = self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64));
             self.writeReg(30, 64, self.pc);
             self.branchTo(pc_before, insn, target);
             return;
         }
         if ((insn & 0xffff_fc1f) == 0xd65f_0000) {
-            self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+            self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64)));
             return;
         }
         if (insn == 0xd69f_03e0) {
@@ -5267,9 +5269,9 @@ pub const Cpu = struct {
                 const bit_set = ((self.readReg(rt, 64) >> bit_index) & 1) != 0;
                 if (bit_set == is_nonzero) self.branchTo(pc_before, insn, pc_before +% decoded.op0);
             },
-            .branch_register, .branch_return => self.branchTo(pc_before, insn, self.readReg(@intCast(decoded.op1 & 0x1f), 64)),
+            .branch_register, .branch_return => self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64))),
             .branch_link_register => {
-                const target = self.readReg(@intCast(decoded.op1 & 0x1f), 64);
+                const target = self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64));
                 self.writeReg(30, 64, self.pc);
                 self.branchTo(pc_before, insn, target);
             },
@@ -5501,9 +5503,9 @@ pub const Cpu = struct {
                 const bit_set = ((self.readReg(rt, 64) >> bit_index) & 1) != 0;
                 if (bit_set == is_nonzero) self.branchTo(pc_before, insn, pc_before +% decoded.op0);
             },
-            .branch_register, .branch_return => self.branchTo(pc_before, insn, self.readReg(@intCast(decoded.op1 & 0x1f), 64)),
+            .branch_register, .branch_return => self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64))),
             .branch_link_register => {
-                const target = self.readReg(@intCast(decoded.op1 & 0x1f), 64);
+                const target = self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64));
                 self.writeReg(30, 64, self.pc);
                 self.branchTo(pc_before, insn, target);
             },
@@ -5881,15 +5883,15 @@ pub const Cpu = struct {
         switch (top) {
             0xd6 => {
                 if ((insn & 0xffff_fc1f) == 0xd65f_0000) {
-                    self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+                    self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64)));
                     return true;
                 }
                 if ((insn & 0xffff_fc1f) == 0xd61f_0000) {
-                    self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+                    self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64)));
                     return true;
                 }
                 if ((insn & 0xffff_fc1f) == 0xd63f_0000) {
-                    const target = self.readReg(@intCast((insn >> 5) & 0x1f), 64);
+                    const target = self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64));
                     self.writeReg(30, 64, self.pc);
                     self.branchTo(pc_before, insn, target);
                     return true;
@@ -5966,15 +5968,15 @@ pub const Cpu = struct {
             return true;
         }
         if ((insn & 0xffff_fc1f) == 0xd65f_0000) {
-            self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+            self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64)));
             return true;
         }
         if ((insn & 0xffff_fc1f) == 0xd61f_0000) {
-            self.branchTo(pc_before, insn, self.readReg(@intCast((insn >> 5) & 0x1f), 64));
+            self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64)));
             return true;
         }
         if ((insn & 0xffff_fc1f) == 0xd63f_0000) {
-            const target = self.readReg(@intCast((insn >> 5) & 0x1f), 64);
+            const target = self.branchTarget(self.readReg(@intCast((insn >> 5) & 0x1f), 64));
             self.writeReg(30, 64, self.pc);
             self.branchTo(pc_before, insn, target);
             return true;
@@ -6202,6 +6204,16 @@ pub const Cpu = struct {
         return false;
     }
 
+    /// AArch64.BranchAddr: with top-byte-ignore (TCR_EL1.TBI0/TBI1 for the
+    /// half of the address space bit 55 selects) the target's top byte is
+    /// the sign extension of bit 55.
+    inline fn branchTarget(self: *const Cpu, target: u64) u64 {
+        const canonical: u64 = @bitCast(@as(i64, @bitCast(target << 8)) >> 8);
+        if (canonical == target) return target;
+        const tbi_bit: u6 = if ((target >> 55) & 1 == 0) 37 else 38;
+        return if ((self.tcr_el1 >> tbi_bit) & 1 != 0) canonical else target;
+    }
+
     inline fn branchTo(self: *Cpu, pc_before: u64, insn: u32, target: u64) void {
         if (!cpu_profile_options.runtime_debug_trace_enabled or !self.debug_user_trace_enabled) {
             @branchHint(.likely);
@@ -6324,6 +6336,18 @@ pub const Cpu = struct {
             try self.dataCacheZeroByVa(mem, self.readReg(rt, 64));
             return;
         }
+
+        // DC CVAC/CVAU/CIVAC, IC IVAU: no cache to maintain, but the address
+        // must translate (a data abort, reported as a read).
+        if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 11 or crm == 14)) {
+            const vaddr = self.readReg(rt, 64);
+            _ = self.translateAddress(mem, vaddr, .read) catch |err| {
+                self.debug_fault_addr = vaddr;
+                self.debug_fault_access = .read;
+                return err;
+            };
+            return;
+        }
     }
 
     fn addressTranslate(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) !void {
@@ -6342,6 +6366,14 @@ pub const Cpu = struct {
     }
 
     fn dataCacheZeroByVa(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) !void {
+        self.dataCacheZeroBlock(mem, vaddr) catch |err| {
+            // The fault address is Xt, not the block's.
+            self.debug_fault_addr = vaddr;
+            return err;
+        };
+    }
+
+    fn dataCacheZeroBlock(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) !void {
         const block_size: u64 = 64;
         const base = vaddr & ~(block_size - 1);
         if (try self.zeroCacheBlockFast(mem, base)) return;
@@ -6373,7 +6405,7 @@ pub const Cpu = struct {
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             var count_offset: u64 = 0;
             while (count_offset < block_size) : (count_offset += @sizeOf(u64)) {
-                mem.countPhysicalAccess(paddr + count_offset, .write);
+                mem.countPhysicalAccess(paddr + count_offset, .write, false);
             }
         }
         const offset: usize = @intCast(paddr & min_page_mask);
@@ -6425,6 +6457,12 @@ pub const Cpu = struct {
                 .elr = pc_before,
                 .far = self.far_el1,
             } else return false,
+            error.PcAlignmentFault => .{
+                .ec = esr_ec_pc_alignment,
+                .iss = 0,
+                .elr = pc_before,
+                .far = self.debug_fault_addr,
+            },
             error.SpAlignmentFault => .{
                 .ec = esr_ec_sp_alignment,
                 .iss = 0,
@@ -7017,9 +7055,9 @@ pub const Cpu = struct {
     /// Load/store exclusive (o2 = 0) and load-acquire/store-release (o2 = 1),
     /// and the LSE CAS/CASP that share the group. LDLAR/STLLR (o2 = 1,
     /// o0 = 0; FEAT_LOR) are not implemented. Every access must be aligned
-    /// to its size; a store-exclusive checks that before the monitor, and
-    /// when the monitor fails it neither stores nor translates the address
-    /// (the translation check is IMPLEMENTATION DEFINED).
+    /// to its size. A store-exclusive checks the alignment and translates its
+    /// address before the monitor, so it faults even when the monitor fails
+    /// (which the architecture leaves IMPLEMENTATION DEFINED; hardware does).
     fn execLoadStoreExclusive(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const size: u3 = @intCast((insn >> 30) & 0x3);
         const o2 = (insn >> 23) & 1;
@@ -7038,7 +7076,7 @@ pub const Cpu = struct {
         if (o2 == 1) {
             if (o0 == 0) return error.UnsupportedInstruction; // LDLAR/STLLR (FEAT_LOR)
             const addr = try self.addressBase(rn);
-            try self.checkAlignment(addr, @as(u8, 1) << size, access);
+            try self.checkAlignment(mem, addr, @as(u8, 1) << size, access, false);
             try self.loadStore(mem, addr, rt, size, if (is_load) 1 else 0);
             return;
         }
@@ -7048,7 +7086,7 @@ pub const Cpu = struct {
             const stride: u64 = if (width == 64) 8 else 4;
             const bytes: u8 = @intCast(stride * 2);
             const addr = try self.addressBase(rn);
-            try self.checkAlignment(addr, bytes, access);
+            try self.checkAlignment(mem, addr, bytes, access, !is_load);
             if (is_load) {
                 const a = if (width == 64) try self.load(mem, u64, addr, .read) else try self.load(mem, u32, addr, .read);
                 const b = if (width == 64) try self.load(mem, u64, addr +% stride, .read) else try self.load(mem, u32, addr +% stride, .read);
@@ -7073,7 +7111,7 @@ pub const Cpu = struct {
         }
         const bytes: u8 = @as(u8, 1) << size;
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(addr, bytes, access);
+        try self.checkAlignment(mem, addr, bytes, access, !is_load);
         if (is_load) {
             try self.loadStore(mem, addr, rt, size, 1);
             self.setExclusive(addr, bytes);
@@ -7119,7 +7157,7 @@ pub const Cpu = struct {
         if (o3 == 1 and opc != 0) return error.UnsupportedInstruction; // LDAPR and unallocated
         if ((insn & 0x3f20_0c00) != 0x3820_0000) return error.UnsupportedInstruction;
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(addr, @as(u8, 1) << size, .write);
+        try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
         const source = self.readReg(rs, 64) & mask;
         const old = try self.loadSized(mem, size, addr);
         const new_value: u64 = if (o3 == 1) source else switch (opc) {
@@ -7145,7 +7183,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(addr, @as(u8, 1) << size, .write);
+        try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
         const expected = self.readReg(rs, 64) & mask;
         const old = try self.loadSized(mem, size, addr);
         if (old == expected) try self.storeSized(mem, size, addr, self.readReg(rt, 64) & mask);
@@ -7163,7 +7201,7 @@ pub const Cpu = struct {
         const width: u8 = if (wide) 64 else 32;
         const stride: u64 = if (wide) 8 else 4;
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(addr, @intCast(stride * 2), .write);
+        try self.checkAlignment(mem, addr, @intCast(stride * 2), .write, false);
         const old_lo = try self.loadSized(mem, size, addr);
         const old_hi = try self.loadSized(mem, size, addr +% stride);
         if (old_lo == self.readReg(rs, width) and old_hi == self.readReg(rs + 1, width)) {
@@ -7229,7 +7267,7 @@ pub const Cpu = struct {
         const size: u3 = @intCast((operand >> 10) & 0x3);
         const opc = (operand >> 12) & 0x3;
         const mode = (operand >> 14) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = if (size == 3 and opc == 2) self.readRegOrSp(rn, 64) else try self.addressBase(rn); // PRFUM: no SP check
         const addr = if (mode == 1) base else base +% decoded.op0;
         try self.loadStore(mem, addr, rt, size, opc);
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -11113,8 +11151,8 @@ pub const Cpu = struct {
                 const paddr = entry.paddr_base + (addr & min_page_mask);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
-                    mem.countPhysicalAccess(paddr, .write);
-                    mem.countPhysicalAccess(paddr + 8, .write);
+                    mem.countPhysicalAccess(paddr, .write, false);
+                    mem.countPhysicalAccess(paddr + 8, .write, false);
                 }
                 const offset: usize = @intCast(addr & min_page_mask);
                 writeVector128(entry.page_ptr[offset..][0..16], value);
@@ -11129,8 +11167,8 @@ pub const Cpu = struct {
                 const paddr = entry.paddr_base + (addr & min_page_mask);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
-                    mem.countPhysicalAccess(paddr, .write);
-                    mem.countPhysicalAccess(paddr + 8, .write);
+                    mem.countPhysicalAccess(paddr, .write, false);
+                    mem.countPhysicalAccess(paddr + 8, .write, false);
                 }
                 const offset: usize = @intCast(addr & min_page_mask);
                 writeVector128(entry.page_ptr[offset..][0..16], value);
@@ -11156,8 +11194,8 @@ pub const Cpu = struct {
                 self.rememberWriteFastEntry(new_entry);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
-                    mem.countPhysicalAccess(paddr, .write);
-                    mem.countPhysicalAccess(paddr + 8, .write);
+                    mem.countPhysicalAccess(paddr, .write, false);
+                    mem.countPhysicalAccess(paddr + 8, .write, false);
                 }
                 const offset: usize = @intCast(paddr & min_page_mask);
                 writeVector128(page_ptr[offset..][0..16], value);
@@ -11179,10 +11217,10 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write);
-                mem.countPhysicalAccess(paddr + 8, .write);
-                mem.countPhysicalAccess(paddr + 16, .write);
-                mem.countPhysicalAccess(paddr + 24, .write);
+                mem.countPhysicalAccess(paddr, .write, false);
+                mem.countPhysicalAccess(paddr + 8, .write, false);
+                mem.countPhysicalAccess(paddr + 16, .write, false);
+                mem.countPhysicalAccess(paddr + 24, .write, false);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             writeVector128(entry.page_ptr[offset..][0..16], first);
@@ -11197,10 +11235,10 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write);
-                mem.countPhysicalAccess(paddr + 8, .write);
-                mem.countPhysicalAccess(paddr + 16, .write);
-                mem.countPhysicalAccess(paddr + 24, .write);
+                mem.countPhysicalAccess(paddr, .write, false);
+                mem.countPhysicalAccess(paddr + 8, .write, false);
+                mem.countPhysicalAccess(paddr + 16, .write, false);
+                mem.countPhysicalAccess(paddr + 24, .write, false);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             writeVector128(entry.page_ptr[offset..][0..16], first);
@@ -11226,10 +11264,10 @@ pub const Cpu = struct {
         self.rememberWriteFastEntry(new_entry);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
-            mem.countPhysicalAccess(paddr, .write);
-            mem.countPhysicalAccess(paddr + 8, .write);
-            mem.countPhysicalAccess(paddr + 16, .write);
-            mem.countPhysicalAccess(paddr + 24, .write);
+            mem.countPhysicalAccess(paddr, .write, false);
+            mem.countPhysicalAccess(paddr + 8, .write, false);
+            mem.countPhysicalAccess(paddr + 16, .write, false);
+            mem.countPhysicalAccess(paddr + 24, .write, false);
         }
         const offset: usize = @intCast(paddr & min_page_mask);
         writeVector128(page_ptr[offset..][0..16], first);
@@ -11349,7 +11387,7 @@ pub const Cpu = struct {
     /// ERET: UNDEFINED at EL0.
     fn execEret(self: *Cpu, mem: *memory.MachineMemory) !void {
         if (self.current_el == 0) return error.UnsupportedInstruction;
-        self.pc = self.elr_el1;
+        self.pc = self.branchTarget(self.elr_el1);
         self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
         self.daif = self.spsr_el1 & 0x3c0;
         self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
@@ -11501,6 +11539,12 @@ pub const Cpu = struct {
     }
 
     inline fn fetchCodeWord(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u32 {
+        if ((addr & 3) != 0) {
+            // BR/BLR/RET/ERET to a misaligned address: PC alignment fault.
+            @branchHint(.cold);
+            self.debug_fault_addr = addr;
+            return error.PcAlignmentFault;
+        }
         const vtag = self.pageCacheTag(addr);
         const page_offset = addr & min_page_mask;
         if (self.code_cache_vtag == vtag) {
@@ -11663,7 +11707,7 @@ pub const Cpu = struct {
             self.rememberWriteFastEntry(entry);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr, .write, false);
             }
             const offset: usize = @intCast(paddr & min_page_mask);
             std.mem.writeInt(T, page_ptr[offset..][0..@sizeOf(T)], @truncate(value), .little);
@@ -11774,8 +11818,8 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write);
-                mem.countPhysicalAccess(paddr + stride, .write);
+                mem.countPhysicalAccess(paddr, .write, false);
+                mem.countPhysicalAccess(paddr + stride, .write, false);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             std.mem.writeInt(T, entry.page_ptr[offset..][0..stride], @truncate(a), .little);
@@ -11791,8 +11835,8 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write);
-                mem.countPhysicalAccess(paddr + stride, .write);
+                mem.countPhysicalAccess(paddr, .write, false);
+                mem.countPhysicalAccess(paddr + stride, .write, false);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             std.mem.writeInt(T, entry.page_ptr[offset..][0..stride], @truncate(a), .little);
@@ -11820,8 +11864,8 @@ pub const Cpu = struct {
         self.rememberWriteFastEntry(new_entry);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
-            mem.countPhysicalAccess(paddr, .write);
-            mem.countPhysicalAccess(paddr + stride, .write);
+            mem.countPhysicalAccess(paddr, .write, false);
+            mem.countPhysicalAccess(paddr + stride, .write, false);
         }
         const offset: usize = @intCast(paddr & min_page_mask);
         std.mem.writeInt(T, page_ptr[offset..][0..stride], @truncate(a), .little);
@@ -11864,7 +11908,7 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr, .write, false);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             std.mem.writeInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], value, .little);
@@ -11880,7 +11924,7 @@ pub const Cpu = struct {
         const paddr = entry.paddr_base + (addr & min_page_mask);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
-            mem.countPhysicalAccess(paddr, .write);
+            mem.countPhysicalAccess(paddr, .write, false);
         }
         const offset: usize = @intCast(addr & min_page_mask);
         std.mem.writeInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], value, .little);
@@ -12202,12 +12246,21 @@ pub const Cpu = struct {
     }
 
     /// Load/store exclusive, load-acquire/store-release: the address must be
-    /// aligned to the size of the access.
-    inline fn checkAlignment(self: *Cpu, addr: u64, bytes: u8, access: memory.Access) !void {
-        if ((addr & (bytes - 1)) == 0) return;
-        self.debug_fault_addr = addr;
-        self.debug_fault_access = access;
-        return error.AlignmentFault;
+    /// aligned to the size of the access (checked before translation, as in
+    /// ARMv8.0's Mem[]). A store-exclusive also translates its address, so it
+    /// faults even when the monitor then fails.
+    inline fn checkAlignment(self: *Cpu, mem: *memory.MachineMemory, addr: u64, bytes: u8, access: memory.Access, store_exclusive: bool) !void {
+        if ((addr & (bytes - 1)) != 0) {
+            self.debug_fault_addr = addr;
+            self.debug_fault_access = access;
+            return error.AlignmentFault;
+        }
+        if (!store_exclusive) return;
+        _ = self.translateAddress(mem, addr, access) catch |err| {
+            self.debug_fault_addr = addr;
+            self.debug_fault_access = access;
+            return err;
+        };
     }
 
     inline fn readRegOrSp(self: *Cpu, reg: u5, width: u8) u64 {
@@ -17137,6 +17190,55 @@ test "aarch64 alignment faults: sp base, exclusives, atomics, acquire/release" {
                 std.debug.print("0x{x:0>8} ({t}): trapped with esr 0x{x}\n", .{ case.insn, engine, cpu.esr_el1 });
                 return error.TestUnexpectedResult;
             }
+        }
+    }
+}
+
+test "aarch64 register branches: tagged and misaligned targets" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const target = code + 0x100;
+    writeInsn(fixture.ram, target, 0xd503_201f); // nop
+    for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+        for ([_]u32{ 0xd61f_0020, 0xd63f_0020, 0xd65f_0020 }) |insn| { // br x1, blr x1, ret x1
+            writeInsn(fixture.ram, code, insn);
+            // With TBI0 the top byte of a branch target is bit 55 extended.
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine == .threaded;
+            cpu.current_el = 0;
+            cpu.tcr_el1 = 1 << 37;
+            cpu.regs[1] = (@as(u64, 0x5a) << 56) | target;
+            switch (engine) {
+                .step => try cpu.step(&fixture.mem),
+                .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
+            }
+            try std.testing.expectEqual(target, cpu.pc);
+
+            // A misaligned target faults when it is fetched (EC 0x22, FAR =
+            // the target).
+            var misaligned = Cpu.init(code, 0);
+            defer misaligned.deinit();
+            misaligned.aot_enabled = false;
+            misaligned.threaded_enabled = engine == .threaded;
+            misaligned.current_el = 0;
+            misaligned.daif = 0;
+            misaligned.vbar_el1 = boot.ram_base_addr + 0x800;
+            misaligned.regs[1] = target + 2;
+            switch (engine) {
+                .step => {
+                    try misaligned.step(&fixture.mem);
+                    try misaligned.step(&fixture.mem);
+                },
+                .interpreter, .threaded => try misaligned.runFor(&fixture.mem, 2),
+            }
+            try std.testing.expectEqual(@as(u2, 1), misaligned.current_el);
+            try std.testing.expectEqual(esr_ec_pc_alignment << 26, misaligned.esr_el1);
+            try std.testing.expectEqual(target + 2, misaligned.elr_el1);
+            try std.testing.expectEqual(target + 2, misaligned.far_el1);
         }
     }
 }

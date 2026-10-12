@@ -35,6 +35,11 @@ Categories, first match wins:
   gpr / sp / nzcv / vreg / fpcr / tpidr / memory
                      register or memory state differs
   fpsr-only          only the cumulative FP exception flags differ
+  lse2-alignment     exclusive or acquire/release alignment fault that
+                     FEAT_LSE2 hardware does not raise or orders differently
+                     (ARMv8.0 requires it)
+  esr                same signal and address, different syndrome details
+                     (fault level, IL bit, fault priority)
 """
 import argparse
 import collections
@@ -57,7 +62,11 @@ INSN_VA = 0x1000000800
 SIGNAMES = {0: "NONE", 4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 11: "SIGSEGV", 14: "TIMEOUT", 31: "SIGSYS"}
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
 SYSTEM_MNEMONICS = {"MRS", "MSR", "SYS", "SYSL", "DC", "IC", "AT", "TLBI", "HINT", "CLREX", "DMB", "DSB", "ISB"}
-ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg"}
+ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr"}
+# Exclusives and acquire/release: ARMv8.0 requires natural alignment; FEAT_LSE2
+# hardware accepts misaligned accesses within 16 bytes and orders the alignment
+# check after translation.
+ALIGNED_ACCESS = ("ldstexcl", "ldstord")
 # System registers readable at EL0 whose values describe the machine rather
 # than the instruction (op0:op1:CRn:CRm:op2 of MRS bits 20:5): counter and
 # timer frequency, cache geometry, the ID registers Linux emulates, RNDR.
@@ -156,7 +165,7 @@ def esr_class(esr):
     return (ec,)
 
 
-def classify(h, t, verdict, group, mnemonic):
+def classify(h, t, verdict, group, mnemonic, enc_name=None):
     if h["flags"]:
         return "hw-unstable"
     word = h["word"]
@@ -188,6 +197,9 @@ def classify(h, t, verdict, group, mnemonic):
         if mnemonic in SYSTEM_MNEMONICS:
             return "sysreg-access"
         return "hw-undef"
+    if (t["sig"] == 7 and (t["esr"] >> 26) in (0x24, 0x25) and (t["esr"] & 0x3F) == 0x21
+            and enc_name and any(k in enc_name for k in ALIGNED_ACCESS)):
+        return "lse2-alignment"
     if h["sig"] != t["sig"]:
         return "signal"
     if h["pc"] != t["pc"]:
@@ -290,7 +302,7 @@ def work(span):
         idx, verdict = verdict_of(word)
         h, t = parse(hw, i), parse(emu[0], i)
         enc = encs[idx] if idx is not None else None
-        cat = classify(h, t, verdict, G["groups"].get(word, 3), enc["mnemonic"] if enc else None)
+        cat = classify(h, t, verdict, G["groups"].get(word, 3), enc["mnemonic"] if enc else None, enc["name"] if enc else None)
         if cat is None:
             continue
         totals[cat] += 1

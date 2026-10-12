@@ -294,7 +294,8 @@ const Worker = struct {
                 0x22, 0x26 => {
                     out.sig = 7;
                     out.code = 1;
-                    out.addr = if (ec == 0x22) cpu.far_el1 else 0;
+                    // Linux reports the pc or sp that is misaligned.
+                    out.addr = if (ec == 0x22) cpu.far_el1 else cpu.sp_el0;
                 },
                 else => {
                     out.sig = 0;

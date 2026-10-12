@@ -435,6 +435,8 @@ pub fn convertRoundOdd(env: Env, bits: u64) u32 {
     const truncated = round(f32, env.withRounding(.zero), x.neg, x.sig, x.exp);
     // Inexact when converting back gives another value; then the lowest bit
     // is set, which turns a zero into the smallest denormal.
+    // A result flushed to zero by FZ stays zero.
+    if (env.fz and isZero(f32, truncated)) return @intCast(truncated);
     const back = convert(f32, f64, Env.fromFpcr(0), truncated);
     return @intCast(truncated | @intFromBool(back != a));
 }
