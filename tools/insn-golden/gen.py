@@ -567,6 +567,58 @@ for r in ["s", "d"]:
     for m in ["frecps", "frsqrts"]:
         add(f"{m} {r}0, {r}1, {r}2", k, sets=6, group="fp-fma")
 
+# Every FPCR mode bit (rounding modes, FZ, DN, AHP), each on its own and
+# combined, through the arithmetic, conversions, compares and estimates.
+FPCR_MODES = (1 << 22, 2 << 22, 3 << 22, 1 << 24, 1 << 25, (1 << 25) | (1 << 24) | (1 << 22), (1 << 26) | (3 << 22))
+for r, k in [("s", "f32"), ("d", "f64")]:
+    for m in ["fadd", "fsub", "fmul", "fdiv", "fnmul", "fmax", "fmin", "fmaxnm", "fminnm", "fmulx", "fabd", "frecps",
+              "frsqrts", "fcmeq", "fcmge", "facgt"]:
+        add(f"{m} {r}0, {r}1, {r}2", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["fsqrt", "frintn", "frintm", "frintx", "frinti", "frecpe", "frsqrte", "frecpx", "scvtf", "ucvtf"]:
+        add(f"{m} {r}0, {r}1", k if m[-2:] != "tf" else r, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["fmadd", "fmsub", "fnmadd", "fnmsub"]:
+        add(f"{m} {r}0, {r}1, {r}2, {r}3", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+        add(f"{m} {r}0, {r}1, {r}2, {r}3", k + "-fma", sets=2, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["fcmp", "fcmpe"]:
+        add(f"{m} {r}1, {r}2", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fcmp {r}1, #0.0", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fccmp {r}1, {r}2, #4, ne", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fcmgt {r}0, {r}1, #0.0", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fmla {r}0, {r}1, v2.{r}[1]", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fmul {r}0, {r}1, v2.{r}[1]", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    for g in ["w", "x"]:
+        for m in ["fcvtzs", "fcvtms", "fcvtnu"]:
+            add(f"{m} {g}0, {r}1", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+        add(f"fcvtzs {g}0, {r}1, #3", k, sets=3, fpcrs=FPCR_MODES, group="fpcr")
+        for m in ["scvtf", "ucvtf"]:
+            add(f"{m} {r}0, {g}1", "d", sets=3, fpcrs=FPCR_MODES, group="fpcr")
+            add(f"{m} {r}0, {g}1, #7", "d", sets=3, fpcrs=FPCR_MODES, group="fpcr")
+for dst, src in [("h", "s"), ("h", "d"), ("s", "h"), ("d", "h"), ("s", "d"), ("d", "s")]:
+    add(f"fcvt {dst}0, {src}1", fkind(src), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fcvt {dst}0, {src}1", fkind(src) + "-nan", sets=2, fpcrs=FPCR_MODES, group="fpcr")
+for t in ["4s", "2d"]:
+    for m in ["fadd", "fsub", "fmul", "fdiv", "fabd", "fmulx", "fmla", "fmls", "frecps", "frsqrts", "fmax", "fminnm",
+              "faddp", "fmaxp", "fminnmp", "fcmeq", "fcmge", "facge"]:
+        add(f"{m} v0.{t}, v1.{t}, v2.{t}", fkind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["fmla", "fmls"]:
+        add(f"{m} v0.{t}, v1.{t}, v2.{t}", fkind(t) + "-fma", sets=2, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["fmul", "fmla", "fmulx"]:
+        add(f"{m} v0.{t}, v1.{t}, v2.{t[-1]}[1]", fkind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["fsqrt", "frecpe", "frsqrte", "frintx", "frinta", "fcvtzs", "fcvtnu"]:
+        add(f"{m} v0.{t}, v1.{t}", fkind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fcmlt v0.{t}, v1.{t}, #0.0", fkind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fcvtzs v0.{t}, v1.{t}, #5", fkind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    for m in ["scvtf", "ucvtf"]:
+        add(f"{m} v0.{t}, v1.{t}", ekind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+        add(f"{m} v0.{t}, v1.{t}, #9", ekind(t), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+for wide, narrow, two in [("4s", "4h", ""), ("4s", "8h", "2"), ("2d", "2s", ""), ("2d", "4s", "2")]:
+    add(f"fcvtl{two} v0.{wide}, v1.{narrow}", fkind(narrow), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+    add(f"fcvtn{two} v0.{narrow}, v1.{wide}", fkind(wide), sets=3, fpcrs=FPCR_MODES, group="fpcr")
+add("fcvtxn v0.2s, v1.2d", "f64", sets=3, fpcrs=FPCR_MODES, group="fpcr")
+add("fcvtxn s0, d1", "f64", sets=3, fpcrs=FPCR_MODES, group="fpcr")
+for m in ["fmaxv", "fminnmv"]:
+    add(f"{m} s0, v1.4s", "f32", sets=3, fpcrs=FPCR_MODES, group="fpcr")
+
 # Encodings tinyarm must reject (undefined instruction), from two sources:
 # (1) unallocated encodings, confirmed by SIGILL on the hardware;
 UNALLOCATED = [

@@ -9,6 +9,7 @@ test {
     _ = @import("memory.zig");
     _ = @import("profile.zig");
     _ = @import("aarch64_cpu.zig");
+    _ = @import("aarch64_fp.zig");
     _ = @import("aarch64_difftest.zig");
     _ = @import("aarch64_golden.zig");
     _ = @import("info.zig");
