@@ -40,9 +40,9 @@ Categories, first match wins:
   lse2-alignment     exclusive or acquire/release alignment fault that
                      FEAT_LSE2 hardware does not raise or orders differently
                      (ARMv8.0 requires it)
-  monitor-impdef     (streams) a store-exclusive's status differs because an
-                     ordinary store hit the monitored granule, which the
-                     architecture leaves IMPLEMENTATION DEFINED
+  monitor-impdef     (streams) a load-exclusive, an ordinary store, then a
+                     store-exclusive: whether the store clears the monitor is
+                     IMPLEMENTATION DEFINED
   esr                same signal and address, different syndrome details
                      (fault level, IL bit, fault priority)
 """
@@ -299,6 +299,38 @@ def stream_words(i):
     return struct.unpack_from(f"<{n}I", G["file"], G["pool_at"] + offset * 4)
 
 
+def is_store(w):
+    """An ordinary (non-exclusive) store: STR/STUR/STTR, STP/STNP, ST1-4."""
+    if (w & 0x0A00_0000) != 0x0800_0000:
+        return False
+    if (w & 0x3F00_0000) == 0x0800_0000:  # exclusives / ordered: STLR only
+        return (w >> 23) & 1 == 1 and (w >> 22) & 1 == 0
+    if (w & 0x3A00_0000) == 0x2800_0000:  # pairs
+        return (w >> 22) & 1 == 0
+    if (w & 0x3B00_0000) in (0x3800_0000, 0x3900_0000):  # single register
+        opc = (w >> 22) & 3
+        return opc == 0 or ((w >> 26) & 1 == 1 and opc == 2)  # STR Q is opc 10
+    if (w & 0xBF00_0000) in (0x0C00_0000, 0x0D00_0000):  # SIMD structures
+        return (w >> 22) & 1 == 0
+    return False
+
+
+def monitor_sensitive(words):
+    """A load-exclusive, an ordinary store, then a store-exclusive: whether
+    the store clears the monitor is IMPLEMENTATION DEFINED (hardware clears
+    it when it hits the marked granule, tinyarm does not)."""
+    state = 0
+    for w in words:
+        exclusive = (w & 0x3F00_0000) == 0x0800_0000 and (w >> 23) & 1 == 0
+        if exclusive and (w >> 22) & 1:
+            state = 1
+        elif state == 1 and is_store(w):
+            state = 2
+        elif state == 2 and exclusive:
+            return True
+    return False
+
+
 def classify_stream(h, t, words):
     """Categories for instruction streams; the spec verdict does not apply
     (every word is one the decode accepts)."""
@@ -315,11 +347,8 @@ def classify_stream(h, t, words):
     # A store-exclusive whose status differs: the local monitor's response to
     # an ordinary store into the marked granule is IMPLEMENTATION DEFINED
     # (hardware clears it, tinyarm keeps it).
-    for w in words:
-        if (w & 0x3F40_0000) == 0x0800_0000 and not (w >> 23) & 1:
-            rs = (w >> 16) & 0x1F
-            if rs != 31 and h["x"][rs] != t["x"][rs] and {h["x"][rs], t["x"][rs]} <= {0, 1}:
-                return "monitor-impdef", name
+    if monitor_sensitive(words[:stop + 1] if stop is not None else words):
+        return "monitor-impdef", name
     if h["sig"] != t["sig"]:
         return "signal", name
     if h["pc"] != t["pc"]:
