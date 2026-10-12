@@ -13,6 +13,11 @@ const flag_c: u32 = 1 << 29;
 const flag_v: u32 = 1 << 28;
 const hot_chunk_limit: u64 = 4096;
 const sctlr_m: u64 = 1 << 0;
+// EL0 access controls (Linux sets DZE, UCT and UCI and leaves UMA clear).
+const sctlr_uma: u64 = 1 << 9;
+const sctlr_dze: u64 = 1 << 14;
+const sctlr_uct: u64 = 1 << 15;
+const sctlr_uci: u64 = 1 << 26;
 const pte_valid: u64 = 1 << 0;
 const pte_table: u64 = 1 << 1;
 const pte_ap_unprivileged: u64 = 1 << 6;
@@ -66,6 +71,7 @@ const hot_kernel_preempt_wrapper_one_arg_insns = [_]u32{
 const esr_ec_unknown: u64 = 0x00;
 const esr_ec_fp_asimd: u64 = 0x07;
 const esr_ec_svc64: u64 = 0x15;
+const esr_ec_sys64: u64 = 0x18;
 const esr_ec_iabort_current_el: u64 = 0x21;
 const esr_ec_iabort_lower_el: u64 = 0x20;
 const esr_ec_dabort_current_el: u64 = 0x25;
@@ -1349,6 +1355,7 @@ pub const Cpu = struct {
         error.UnsupportedInstruction,
         error.FpAccessTrap,
         error.Breakpoint,
+        error.SystemAccessTrap,
     };
 
     inline fn setThreadedError(self: *Cpu, err: anyerror) void {
@@ -2242,6 +2249,8 @@ pub const Cpu = struct {
     }
 
     fn runDecodedKernelPrologue15(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock) !u64 {
+        // Reads SP_EL0 and TPIDR_EL1 without the EL0 check.
+        if (self.current_el == 0) return 0;
         var pc = start_pc;
         self.execDecodedTraceNop(block.insns[0], pc);
         pc +%= 4;
@@ -2566,23 +2575,7 @@ pub const Cpu = struct {
             return;
         }
         if (insn == 0xd69f_03e0) {
-            self.pc = self.elr_el1;
-            self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
-            self.daif = self.spsr_el1 & 0x3c0;
-            self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
-                0 => 0,
-                else => 1,
-            });
-            if (cpu_profile_options.runtime_debug_trace_enabled and self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
-                self.debug_trace_pending_execve -= 1;
-                if (self.debugUserEntryLooksPlausible(mem)) {
-                    self.debug_trace_pending_execve = 0;
-                    self.debugTraceUserEntry(mem);
-                }
-            }
-            if (cpu_profile_options.runtime_debug_trace_enabled and self.current_el == 0 and self.debug_trace_pending_syscall) {
-                self.debugTraceSyscallReturn();
-            }
+            try self.execEret(mem);
             return;
         }
         if ((insn & 0x7c00_0000) == 0x1400_0000) {
@@ -4071,17 +4064,11 @@ pub const Cpu = struct {
             return;
         }
         if ((insn & 0xfff0_0000) == 0xd530_0000) {
-            const rt: u5 = @intCast(insn & 0x1f);
-            const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
-            self.recordDebugSysreg(sysreg);
-            self.writeReg(rt, 64, self.readSysReg(sysreg));
+            try self.execMrs(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
             return;
         }
         if ((insn & 0xfff0_0000) == 0xd510_0000) {
-            const rt: u5 = @intCast(insn & 0x1f);
-            const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
-            self.recordDebugSysreg(sysreg);
-            self.writeSysReg(sysreg, self.readReg(rt, 64));
+            try self.execMsr(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
             return;
         }
         if ((insn & 0xff00_0000) == 0xd500_0000) {
@@ -5282,28 +5269,20 @@ pub const Cpu = struct {
             .psci_call => try self.handlePsciCall(),
             .supervisor_call => return error.SupervisorCall,
             .breakpoint => return error.Breakpoint,
-            .sysreg_read => {
-                const rt: u5 = @intCast(decoded.op1 & 0x1f);
-                const sysreg: u16 = @intCast(decoded.op0);
-                self.recordDebugSysreg(sysreg);
-                self.writeReg(rt, 64, self.readSysReg(sysreg));
-            },
+            .sysreg_read => try self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
             .sysreg_read_sp_el0 => {
+                if (self.current_el == 0) return error.UnsupportedInstruction;
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
                 self.recordDebugSysreg(sys_sp_el0);
                 self.writeReg(rt, 64, self.sp_el0);
             },
             .sysreg_read_tpidr_el1 => {
+                if (self.current_el == 0) return error.UnsupportedInstruction;
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
                 self.recordDebugSysreg(sys_tpidr_el1);
                 self.writeReg(rt, 64, self.tpidr_el1);
             },
-            .sysreg_write => {
-                const rt: u5 = @intCast(decoded.op1 & 0x1f);
-                const sysreg: u16 = @intCast(decoded.op0);
-                self.recordDebugSysreg(sysreg);
-                self.writeSysReg(sysreg, self.readReg(rt, 64));
-            },
+            .sysreg_write => try self.execMsr(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
             .system_instruction => try self.execSystemInstruction(mem, insn),
             .vector_multiple_structure => try self.execVectorMultipleStructure(mem, insn),
             .vector_single_structure => try self.execVectorSingleStructure(mem, insn),
@@ -5906,23 +5885,7 @@ pub const Cpu = struct {
                     return true;
                 }
                 if (insn == 0xd69f_03e0) {
-                    self.pc = self.elr_el1;
-                    self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
-                    self.daif = self.spsr_el1 & 0x3c0;
-                    self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
-                        0 => 0,
-                        else => 1,
-                    });
-                    if (cpu_profile_options.runtime_debug_trace_enabled and self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
-                        self.debug_trace_pending_execve -= 1;
-                        if (self.debugUserEntryLooksPlausible(mem)) {
-                            self.debug_trace_pending_execve = 0;
-                            self.debugTraceUserEntry(mem);
-                        }
-                    }
-                    if (cpu_profile_options.runtime_debug_trace_enabled and self.current_el == 0 and self.debug_trace_pending_syscall) {
-                        self.debugTraceSyscallReturn();
-                    }
+                    try self.execEret(mem);
                     return true;
                 }
                 return false;
@@ -5938,17 +5901,11 @@ pub const Cpu = struct {
                 }
                 if (isBarrier(insn)) return true;
                 if ((insn & 0xfff0_0000) == 0xd530_0000) {
-                    const rt: u5 = @intCast(insn & 0x1f);
-                    const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
-                    self.recordDebugSysreg(sysreg);
-                    self.writeReg(rt, 64, self.readSysReg(sysreg));
+                    try self.execMrs(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
                     return true;
                 }
                 if ((insn & 0xfff0_0000) == 0xd510_0000) {
-                    const rt: u5 = @intCast(insn & 0x1f);
-                    const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
-                    self.recordDebugSysreg(sysreg);
-                    self.writeSysReg(sysreg, self.readReg(rt, 64));
+                    try self.execMsr(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
                     return true;
                 }
                 if ((insn & 0xff00_0000) == 0xd500_0000) {
@@ -6013,23 +5970,7 @@ pub const Cpu = struct {
             return true;
         }
         if (insn == 0xd69f_03e0) {
-            self.pc = self.elr_el1;
-            self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
-            self.daif = self.spsr_el1 & 0x3c0;
-            self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
-                0 => 0,
-                else => 1,
-            });
-            if (cpu_profile_options.runtime_debug_trace_enabled and self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
-                self.debug_trace_pending_execve -= 1;
-                if (self.debugUserEntryLooksPlausible(mem)) {
-                    self.debug_trace_pending_execve = 0;
-                    self.debugTraceUserEntry(mem);
-                }
-            }
-            if (cpu_profile_options.runtime_debug_trace_enabled and self.current_el == 0 and self.debug_trace_pending_syscall) {
-                self.debugTraceSyscallReturn();
-            }
+            try self.execEret(mem);
             return true;
         }
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
@@ -6048,17 +5989,11 @@ pub const Cpu = struct {
         if ((insn & 0xffe0_001f) == 0xd400_0001) return error.SupervisorCall;
         if ((insn & 0xffe0_001f) == 0xd420_0000) return error.Breakpoint;
         if ((insn & 0xfff0_0000) == 0xd530_0000) {
-            const rt: u5 = @intCast(insn & 0x1f);
-            const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
-            self.recordDebugSysreg(sysreg);
-            self.writeReg(rt, 64, self.readSysReg(sysreg));
+            try self.execMrs(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
             return true;
         }
         if ((insn & 0xfff0_0000) == 0xd510_0000) {
-            const rt: u5 = @intCast(insn & 0x1f);
-            const sysreg: u16 = @intCast((insn >> 5) & 0xffff);
-            self.recordDebugSysreg(sysreg);
-            self.writeSysReg(sysreg, self.readReg(rt, 64));
+            try self.execMsr(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
             return true;
         }
         if ((insn & 0xff00_0000) == 0xd500_0000) {
@@ -6352,6 +6287,7 @@ pub const Cpu = struct {
         const crm = (insn >> 8) & 0xf;
         const op2 = (insn >> 5) & 0x7;
         const rt: u5 = @intCast(insn & 0x1f);
+        if (self.current_el == 0) try self.checkEl0SystemInstruction(insn);
 
         if (op0 == 0 and op1 == 3 and crn == 4 and rt == 31 and (op2 == 6 or op2 == 7)) {
             const mask = (crm << 6) & 0x3c0;
@@ -6484,6 +6420,15 @@ pub const Cpu = struct {
                 .elr = pc_before,
                 .far = self.far_el1,
             },
+            // An EL0 access to a system register or instruction that EL1
+            // controls (SCTLR_EL1.UMA/UCT/DZE/UCI, the counter): the syndrome
+            // describes the access, so the kernel can emulate it.
+            error.SystemAccessTrap => if (from_el0) .{
+                .ec = esr_ec_sys64,
+                .iss = sysTrapIss(self.debug_insn),
+                .elr = pc_before,
+                .far = self.far_el1,
+            } else return false,
             error.Breakpoint => if (from_el0) .{
                 .ec = esr_ec_brk64,
                 .iss = @as(u64, (self.debug_insn >> 5) & 0xffff),
@@ -11206,7 +11151,9 @@ pub const Cpu = struct {
         bytes.* = vector;
     }
 
+    /// HVC/SMC, handled as PSCI firmware calls. Both are UNDEFINED at EL0.
     fn handlePsciCall(self: *Cpu) !void {
+        if (self.current_el == 0) return error.UnsupportedInstruction;
         const function_id: u32 = @truncate(self.regs[0]);
         switch (function_id) {
             0x8400_0000 => self.regs[0] = 0x0001_0000,
@@ -11216,6 +11163,101 @@ pub const Cpu = struct {
                 self.power_down = true;
             },
             else => self.regs[0] = @bitCast(@as(i64, -1)),
+        }
+    }
+
+    inline fn execMrs(self: *Cpu, rt: u5, sysreg: u16) !void {
+        if (self.current_el == 0) try self.checkEl0SysregAccess(sysreg, false);
+        self.recordDebugSysreg(sysreg);
+        self.writeReg(rt, 64, self.readSysReg(sysreg));
+    }
+
+    inline fn execMsr(self: *Cpu, rt: u5, sysreg: u16) !void {
+        if (self.current_el == 0) try self.checkEl0SysregAccess(sysreg, true);
+        self.recordDebugSysreg(sysreg);
+        self.writeSysReg(sysreg, self.readReg(rt, 64));
+    }
+
+    /// The registers EL0 may access, with Linux's EL0 controls: NZCV, FPCR,
+    /// FPSR and TPIDR_EL0 always; DAIF with SCTLR_EL1.UMA; CTR_EL0 with UCT;
+    /// the virtual counter and its frequency (CNTKCTL_EL1.EL0VCTEN, which
+    /// Linux sets and tinyarm does not model) but not the physical counter or
+    /// the timers. A disabled control traps to EL1 (EC 0x18); every other
+    /// register is UNDEFINED at EL0. Reading the ID registers is UNDEFINED
+    /// too, and the kernel emulates it.
+    fn checkEl0SysregAccess(self: *const Cpu, sysreg: u16, write: bool) !void {
+        switch (sysreg) {
+            sys_nzcv, sys_fpcr, sys_fpsr, sys_tpidr_el0 => return,
+            sys_tpidrro_el0, sys_dczid_el0, sys_cntfrq_el0, sys_cntvct_el0 => if (!write) return,
+            sys_daif => return if ((self.sctlr_el1 & sctlr_uma) != 0) {} else error.SystemAccessTrap,
+            sys_ctr_el0 => if (!write) return if ((self.sctlr_el1 & sctlr_uct) != 0) {} else error.SystemAccessTrap,
+            sys_cntpct_el0 => if (!write) return error.SystemAccessTrap,
+            sys_cntp_tval_el0, sys_cntp_ctl_el0, sys_cntp_cval_el0, sys_cntv_tval_el0, sys_cntv_ctl_el0, sys_cntv_cval_el0 => return error.SystemAccessTrap,
+            else => {},
+        }
+        return error.UnsupportedInstruction;
+    }
+
+    /// SYS/SYSL and MSR (immediate) at EL0: cache maintenance by VA to the
+    /// point of coherency/unification with SCTLR_EL1.UCI, DC ZVA with DZE,
+    /// MSR DAIFSet/DAIFClr with UMA (trapping to EL1 when the control is
+    /// clear). Hints and barriers execute. Everything else is UNDEFINED.
+    fn checkEl0SystemInstruction(self: *const Cpu, insn: u32) !void {
+        const l = (insn >> 21) & 1;
+        const op0 = (insn >> 19) & 0x3;
+        const op1 = (insn >> 16) & 0x7;
+        const crn = (insn >> 12) & 0xf;
+        const crm = (insn >> 8) & 0xf;
+        const op2 = (insn >> 5) & 0x7;
+        if (l == 0 and op0 == 0) {
+            if (crn != 4) return; // hints, barriers, CLREX
+            if (op1 == 3 and (op2 == 6 or op2 == 7)) {
+                return if ((self.sctlr_el1 & sctlr_uma) != 0) {} else error.SystemAccessTrap;
+            }
+            return error.UnsupportedInstruction;
+        }
+        if (l == 0 and op0 == 1 and op1 == 3 and crn == 7 and op2 == 1) {
+            switch (crm) {
+                4 => return if ((self.sctlr_el1 & sctlr_dze) != 0) {} else error.SystemAccessTrap, // DC ZVA
+                5, 10, 11, 14 => return if ((self.sctlr_el1 & sctlr_uci) != 0) {} else error.SystemAccessTrap, // IC IVAU, DC CVAC/CVAU/CIVAC
+                else => {},
+            }
+        }
+        return error.UnsupportedInstruction;
+    }
+
+    /// ESR_ELx.ISS of a trapped MSR/MRS/SYS (EC 0x18): Op0, Op2, Op1, CRn,
+    /// Rt, CRm and the direction (1: read).
+    fn sysTrapIss(insn: u32) u64 {
+        const op0: u64 = (insn >> 19) & 0x3;
+        const op1: u64 = (insn >> 16) & 0x7;
+        const crn: u64 = (insn >> 12) & 0xf;
+        const crm: u64 = (insn >> 8) & 0xf;
+        const op2: u64 = (insn >> 5) & 0x7;
+        const rt: u64 = insn & 0x1f;
+        const read: u64 = (insn >> 21) & 1;
+        return (op0 << 20) | (op2 << 17) | (op1 << 14) | (crn << 10) | (rt << 5) | (crm << 1) | read;
+    }
+
+    /// ERET: UNDEFINED at EL0.
+    fn execEret(self: *Cpu, mem: *memory.MachineMemory) !void {
+        if (self.current_el == 0) return error.UnsupportedInstruction;
+        self.pc = self.elr_el1;
+        self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
+        self.daif = self.spsr_el1 & 0x3c0;
+        self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
+            0 => 0,
+            else => 1,
+        });
+        if (cpu_profile_options.runtime_debug_trace_enabled and self.debug_trace_execve and self.current_el == 0 and self.debug_trace_pending_execve > 0) {
+            self.debug_trace_pending_execve -= 1;
+            if (self.debugUserEntryLooksPlausible(mem)) {
+                self.debug_trace_pending_execve = 0;
+                self.debugTraceUserEntry(mem);
+            }
+        }
+        if (cpu_profile_options.runtime_debug_trace_enabled and self.current_el == 0 and self.debug_trace_pending_syscall) {
+            self.debugTraceSyscallReturn();
         }
     }
 
@@ -16795,6 +16837,136 @@ test "aarch64 svc from el0 vectors to lower-el sync slot" {
     try std.testing.expectEqual(@as(u64, esr_ec_svc64 << 26), cpu.esr_el1);
     try std.testing.expectEqual(@as(u64, 0), cpu.spsr_el1 & 0xf);
     try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+}
+
+const El0Outcome = enum { executes, undefined, trap };
+const El0Engine = enum { step, interpreter, threaded };
+
+/// Runs `insn` once at EL0 (MMU off, Linux's EL0 controls in SCTLR_EL1
+/// unless `sctlr` is given) on `engine` and reports what happened.
+fn runAtEl0(fixture: anytype, insn: u32, engine: El0Engine, sctlr: u64) !struct { outcome: El0Outcome, cpu: Cpu } {
+    const code = boot.ram_base_addr;
+    writeInsn(fixture.ram, code, insn);
+    var cpu = Cpu.init(code, 0);
+    cpu.aot_enabled = false;
+    cpu.threaded_enabled = engine == .threaded;
+    cpu.current_el = 0;
+    cpu.daif = 0;
+    cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+    cpu.sctlr_el1 = sctlr;
+    cpu.cpacr_el1 = 3 << 20;
+    cpu.regs[0] = boot.ram_base_addr + 0x2000;
+    switch (engine) {
+        .step => try cpu.step(&fixture.mem),
+        .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
+    }
+    defer cpu.deinit();
+    if (cpu.current_el == 0) {
+        try std.testing.expectEqual(code + 4, cpu.pc);
+        return .{ .outcome = .executes, .cpu = cpu };
+    }
+    try std.testing.expectEqual(code, cpu.elr_el1);
+    return switch (cpu.esr_el1 >> 26) {
+        esr_ec_unknown => .{ .outcome = .undefined, .cpu = cpu },
+        esr_ec_sys64 => .{ .outcome = .trap, .cpu = cpu },
+        else => error.UnexpectedException,
+    };
+}
+
+test "aarch64 el0 cannot use el1 system state" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const linux_sctlr = sctlr_dze | sctlr_uct | sctlr_uci;
+    const cases = [_]struct { insn: u32, outcome: El0Outcome }{
+        // EL1 registers, read and written.
+        .{ .insn = 0xd518_2000, .outcome = .undefined }, // msr ttbr0_el1, x0
+        .{ .insn = 0xd518_1000, .outcome = .undefined }, // msr sctlr_el1, x0
+        .{ .insn = 0xd518_c000, .outcome = .undefined }, // msr vbar_el1, x0
+        .{ .insn = 0xd518_2040, .outcome = .undefined }, // msr tcr_el1, x0
+        .{ .insn = 0xd518_a200, .outcome = .undefined }, // msr mair_el1, x0
+        .{ .insn = 0xd518_4000, .outcome = .undefined }, // msr spsr_el1, x0
+        .{ .insn = 0xd518_4020, .outcome = .undefined }, // msr elr_el1, x0
+        .{ .insn = 0xd518_4100, .outcome = .undefined }, // msr sp_el0, x0
+        .{ .insn = 0xd518_d080, .outcome = .undefined }, // msr tpidr_el1, x0
+        .{ .insn = 0xd538_1000, .outcome = .undefined }, // mrs x0, sctlr_el1
+        .{ .insn = 0xd538_2000, .outcome = .undefined }, // mrs x0, ttbr0_el1
+        .{ .insn = 0xd538_c000, .outcome = .undefined }, // mrs x0, vbar_el1
+        .{ .insn = 0xd538_4000, .outcome = .undefined }, // mrs x0, spsr_el1
+        .{ .insn = 0xd538_d080, .outcome = .undefined }, // mrs x0, tpidr_el1 (decoded fast form)
+        .{ .insn = 0xd538_4100, .outcome = .undefined }, // mrs x0, sp_el0 (decoded fast form)
+        .{ .insn = 0xd538_4240, .outcome = .undefined }, // mrs x0, currentel
+        .{ .insn = 0xd538_0000, .outcome = .undefined }, // mrs x0, midr_el1 (the kernel emulates)
+        .{ .insn = 0xd51b_d060, .outcome = .undefined }, // msr tpidrro_el0, x0 (read-only at EL0)
+        .{ .insn = 0xd51b_e000, .outcome = .undefined }, // msr cntfrq_el0, x0
+        // Exception return, hypervisor and secure monitor calls.
+        .{ .insn = 0xd69f_03e0, .outcome = .undefined }, // eret
+        .{ .insn = 0xd400_0002, .outcome = .undefined }, // hvc #0
+        .{ .insn = 0xd400_0003, .outcome = .undefined }, // smc #0
+        // EL1 system instructions and PSTATE fields.
+        .{ .insn = 0xd508_871f, .outcome = .undefined }, // tlbi vmalle1is
+        .{ .insn = 0xd508_751f, .outcome = .undefined }, // ic iallu
+        .{ .insn = 0xd508_7620, .outcome = .undefined }, // dc ivac, x0
+        .{ .insn = 0xd508_7800, .outcome = .undefined }, // at s1e1r, x0
+        .{ .insn = 0xd503_40bf, .outcome = .undefined }, // msr spsel, #0
+        .{ .insn = 0xd52b_0000, .outcome = .undefined }, // sysl x0, #3, c0, c0, #0
+        // Controls Linux leaves clear: SCTLR_EL1.UMA, CNTKCTL_EL1.EL0PCTEN/EL0[PV]TEN.
+        .{ .insn = 0xd503_43df, .outcome = .trap }, // msr daifclr, #3
+        .{ .insn = 0xd503_42df, .outcome = .trap }, // msr daifset, #2
+        .{ .insn = 0xd53b_4220, .outcome = .trap }, // mrs x0, daif
+        .{ .insn = 0xd51b_4220, .outcome = .trap }, // msr daif, x0
+        .{ .insn = 0xd53b_e020, .outcome = .trap }, // mrs x0, cntpct_el0
+        .{ .insn = 0xd53b_e220, .outcome = .trap }, // mrs x0, cntp_ctl_el0
+        .{ .insn = 0xd51b_e300, .outcome = .trap }, // msr cntv_tval_el0, x0
+        // What EL0 may use.
+        .{ .insn = 0xd53b_d040, .outcome = .executes }, // mrs x0, tpidr_el0
+        .{ .insn = 0xd51b_d040, .outcome = .executes }, // msr tpidr_el0, x0
+        .{ .insn = 0xd53b_d060, .outcome = .executes }, // mrs x0, tpidrro_el0
+        .{ .insn = 0xd53b_4200, .outcome = .executes }, // mrs x0, nzcv
+        .{ .insn = 0xd51b_4200, .outcome = .executes }, // msr nzcv, x0
+        .{ .insn = 0xd53b_4400, .outcome = .executes }, // mrs x0, fpcr
+        .{ .insn = 0xd51b_4420, .outcome = .executes }, // msr fpsr, x0
+        .{ .insn = 0xd53b_0020, .outcome = .executes }, // mrs x0, ctr_el0 (UCT)
+        .{ .insn = 0xd53b_00e0, .outcome = .executes }, // mrs x0, dczid_el0
+        .{ .insn = 0xd53b_e000, .outcome = .executes }, // mrs x0, cntfrq_el0
+        .{ .insn = 0xd53b_e040, .outcome = .executes }, // mrs x0, cntvct_el0
+        .{ .insn = 0xd50b_7420, .outcome = .executes }, // dc zva, x0 (DZE)
+        .{ .insn = 0xd50b_7520, .outcome = .executes }, // ic ivau, x0 (UCI)
+        .{ .insn = 0xd50b_7a20, .outcome = .executes }, // dc cvac, x0
+        .{ .insn = 0xd50b_7b20, .outcome = .executes }, // dc cvau, x0
+        .{ .insn = 0xd50b_7e20, .outcome = .executes }, // dc civac, x0
+        .{ .insn = 0xd503_201f, .outcome = .executes }, // nop
+        .{ .insn = 0xd503_3fdf, .outcome = .executes }, // isb
+        .{ .insn = 0xd503_3bbf, .outcome = .executes }, // dmb ish
+        .{ .insn = 0xd503_305f, .outcome = .executes }, // clrex
+    };
+    for (cases) |case| {
+        for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+            const result = try runAtEl0(&fixture, case.insn, engine, linux_sctlr);
+            if (result.outcome != case.outcome) {
+                std.debug.print("0x{x:0>8} ({t}): {t}, expected {t}\n", .{ case.insn, engine, result.outcome, case.outcome });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+}
+
+test "aarch64 el0 system access traps carry the access in esr" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    // With UCT, DZE and UCI clear, CTR_EL0 reads and EL0 cache maintenance
+    // trap to EL1 (EC 0x18) with Op0/Op2/Op1/CRn/Rt/CRm/direction.
+    const cases = [_]struct { insn: u32, iss: u64 }{
+        .{ .insn = 0xd53b_0021, .iss = (3 << 20) | (1 << 17) | (3 << 14) | (0 << 10) | (1 << 5) | (0 << 1) | 1 }, // mrs x1, ctr_el0
+        .{ .insn = 0xd50b_7422, .iss = (1 << 20) | (1 << 17) | (3 << 14) | (7 << 10) | (2 << 5) | (4 << 1) }, // dc zva, x2
+        .{ .insn = 0xd50b_7523, .iss = (1 << 20) | (1 << 17) | (3 << 14) | (7 << 10) | (3 << 5) | (5 << 1) }, // ic ivau, x3
+    };
+    for (cases) |case| {
+        const result = try runAtEl0(&fixture, case.insn, .step, 0);
+        try std.testing.expectEqual(El0Outcome.trap, result.outcome);
+        try std.testing.expectEqual((esr_ec_sys64 << 26) | case.iss, result.cpu.esr_el1);
+    }
 }
 
 test "aarch64 undefined instruction from el0 vectors to lower-el sync slot" {
