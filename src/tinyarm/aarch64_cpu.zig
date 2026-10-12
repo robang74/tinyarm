@@ -15,6 +15,8 @@ const flag_v: u32 = 1 << 28;
 const hot_chunk_limit: u64 = 4096;
 const sctlr_m: u64 = 1 << 0;
 // EL0 access controls (Linux sets DZE, UCT and UCI and leaves UMA clear).
+const sctlr_sa: u64 = 1 << 3;
+const sctlr_sa0: u64 = 1 << 4;
 const sctlr_uma: u64 = 1 << 9;
 const sctlr_dze: u64 = 1 << 14;
 const sctlr_uct: u64 = 1 << 15;
@@ -73,6 +75,7 @@ const esr_ec_unknown: u64 = 0x00;
 const esr_ec_fp_asimd: u64 = 0x07;
 const esr_ec_svc64: u64 = 0x15;
 const esr_ec_sys64: u64 = 0x18;
+const esr_ec_sp_alignment: u64 = 0x26;
 const esr_ec_iabort_current_el: u64 = 0x21;
 const esr_ec_iabort_lower_el: u64 = 0x20;
 const esr_ec_dabort_current_el: u64 = 0x25;
@@ -1357,6 +1360,8 @@ pub const Cpu = struct {
         error.FpAccessTrap,
         error.Breakpoint,
         error.SystemAccessTrap,
+        error.AlignmentFault,
+        error.SpAlignmentFault,
     };
 
     inline fn setThreadedError(self: *Cpu, err: anyerror) void {
@@ -5778,7 +5783,7 @@ pub const Cpu = struct {
         _ = size;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
-        const addr = self.readRegOrSp(rn, 64) +% decoded.op0;
+        const addr = (try self.addressBase(rn)) +% decoded.op0;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
         try self.storeVia(path, mem, T, addr, value);
     }
@@ -5794,7 +5799,7 @@ pub const Cpu = struct {
         _ = size;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
-        const addr = self.readRegOrSp(rn, 64) +% decoded.op0;
+        const addr = (try self.addressBase(rn)) +% decoded.op0;
         const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
@@ -5813,7 +5818,7 @@ pub const Cpu = struct {
         const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
         const scaled = (decoded.op1 & (1 << 18)) != 0;
         const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
-        const addr = self.readRegOrSp(rn, 64) +% offset;
+        const addr = (try self.addressBase(rn)) +% offset;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
         try self.storeVia(path, mem, T, addr, value);
     }
@@ -5832,7 +5837,7 @@ pub const Cpu = struct {
         const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
         const scaled = (decoded.op1 & (1 << 18)) != 0;
         const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
-        const addr = self.readRegOrSp(rn, 64) +% offset;
+        const addr = (try self.addressBase(rn)) +% offset;
         const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
@@ -5843,7 +5848,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
         const mode = (decoded.op1 >> 15) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         const a = self.readReg(rt, width);
         const b = self.readReg(rt2, width);
@@ -5860,7 +5865,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
         const mode = (decoded.op1 >> 15) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         const pair = (try self.loadPairFast(path, mem, T, addr)) orelse .{
             try self.loadVia(path, mem, T, addr),
@@ -6391,8 +6396,9 @@ pub const Cpu = struct {
                 .elr = self.pc,
                 .far = self.far_el1,
             },
-            error.AddressSizeFault, error.TranslationFault, error.AccessFlagFault, error.PermissionFault, error.UnmappedAddress, error.AccessCrossesRange => blk: {
+            error.AddressSizeFault, error.TranslationFault, error.AccessFlagFault, error.PermissionFault, error.UnmappedAddress, error.AccessCrossesRange, error.AlignmentFault => blk: {
                 var iss = switch (err) {
+                    error.AlignmentFault => 0x21,
                     error.AddressSizeFault => self.faultStatus(0x00),
                     error.TranslationFault => self.faultStatus(0x04),
                     error.AccessFlagFault => self.faultStatus(0x08),
@@ -6419,6 +6425,12 @@ pub const Cpu = struct {
                 .elr = pc_before,
                 .far = self.far_el1,
             } else return false,
+            error.SpAlignmentFault => .{
+                .ec = esr_ec_sp_alignment,
+                .iss = 0,
+                .elr = pc_before,
+                .far = self.far_el1,
+            },
             error.FpAccessTrap => .{
                 .ec = esr_ec_fp_asimd,
                 .iss = 0,
@@ -7002,30 +7014,41 @@ pub const Cpu = struct {
         if (is_sub) self.setSubFlags(lhs, rhs, result, width) else self.setAddFlags(lhs, rhs, result, width);
     }
 
+    /// Load/store exclusive (o2 = 0) and load-acquire/store-release (o2 = 1),
+    /// and the LSE CAS/CASP that share the group. LDLAR/STLLR (o2 = 1,
+    /// o0 = 0; FEAT_LOR) are not implemented. Every access must be aligned
+    /// to its size; a store-exclusive checks that before the monitor, and
+    /// when the monitor fails it neither stores nor translates the address
+    /// (the translation check is IMPLEMENTATION DEFINED).
     fn execLoadStoreExclusive(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const size: u3 = @intCast((insn >> 30) & 0x3);
-        const op = (insn >> 21) & 0x7;
-        const is_load = op == 2 or op == 3 or op == 6;
-        const is_pair = op == 1 or op == 3;
-        const is_exclusive = op <= 3;
+        const o2 = (insn >> 23) & 1;
+        const is_load = ((insn >> 22) & 1) != 0;
+        const o1 = (insn >> 21) & 1;
+        const o0 = (insn >> 15) & 1;
         const rs: u5 = @intCast((insn >> 16) & 0x1f);
         const rt2: u5 = @intCast((insn >> 10) & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
-        // CAS (o2 = o1 = 1) and CASP (o2 = 0, o1 = 1, bit 31 clear) share
-        // this group with the exclusive and acquire/release forms.
-        if (op == 5 or op == 7) return self.execCompareAndSwap(mem, insn);
-        if ((op == 1 or op == 3) and (insn >> 31) == 0) return self.execCompareAndSwapPair(mem, insn);
-        const addr = self.readRegOrSp(rn, 64);
-        if (!is_exclusive) {
+        // CAS (o2 = o1 = 1) and CASP (o2 = 0, o1 = 1, size 0x): FEAT_LSE.
+        if (o1 == 1 and (o2 == 1 or size < 2)) {
+            return if (o2 == 1) self.execCompareAndSwap(mem, insn) else self.execCompareAndSwapPair(mem, insn);
+        }
+        const access: memory.Access = if (is_load) .read else .write;
+        if (o2 == 1) {
+            if (o0 == 0) return error.UnsupportedInstruction; // LDLAR/STLLR (FEAT_LOR)
+            const addr = try self.addressBase(rn);
+            try self.checkAlignment(addr, @as(u8, 1) << size, access);
             try self.loadStore(mem, addr, rt, size, if (is_load) 1 else 0);
             return;
         }
-        if (is_pair) {
+        if (o1 == 1) {
             if (size != 2 and size != 3) return error.UnsupportedInstruction;
             const width: u8 = if (size == 3) 64 else 32;
             const stride: u64 = if (width == 64) 8 else 4;
             const bytes: u8 = @intCast(stride * 2);
+            const addr = try self.addressBase(rn);
+            try self.checkAlignment(addr, bytes, access);
             if (is_load) {
                 const a = if (width == 64) try self.load(mem, u64, addr, .read) else try self.load(mem, u32, addr, .read);
                 const b = if (width == 64) try self.load(mem, u64, addr +% stride, .read) else try self.load(mem, u32, addr +% stride, .read);
@@ -7049,6 +7072,8 @@ pub const Cpu = struct {
             return;
         }
         const bytes: u8 = @as(u8, 1) << size;
+        const addr = try self.addressBase(rn);
+        try self.checkAlignment(addr, bytes, access);
         if (is_load) {
             try self.loadStore(mem, addr, rt, size, 1);
             self.setExclusive(addr, bytes);
@@ -7093,7 +7118,8 @@ pub const Cpu = struct {
         const opc: u3 = @intCast((insn >> 12) & 0x7);
         if (o3 == 1 and opc != 0) return error.UnsupportedInstruction; // LDAPR and unallocated
         if ((insn & 0x3f20_0c00) != 0x3820_0000) return error.UnsupportedInstruction;
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = try self.addressBase(rn);
+        try self.checkAlignment(addr, @as(u8, 1) << size, .write);
         const source = self.readReg(rs, 64) & mask;
         const old = try self.loadSized(mem, size, addr);
         const new_value: u64 = if (o3 == 1) source else switch (opc) {
@@ -7118,7 +7144,8 @@ pub const Cpu = struct {
         const rs: u5 = @intCast((insn >> 16) & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = try self.addressBase(rn);
+        try self.checkAlignment(addr, @as(u8, 1) << size, .write);
         const expected = self.readReg(rs, 64) & mask;
         const old = try self.loadSized(mem, size, addr);
         if (old == expected) try self.storeSized(mem, size, addr, self.readReg(rt, 64) & mask);
@@ -7135,7 +7162,8 @@ pub const Cpu = struct {
         const size: u2 = if (wide) 3 else 2;
         const width: u8 = if (wide) 64 else 32;
         const stride: u64 = if (wide) 8 else 4;
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = try self.addressBase(rn);
+        try self.checkAlignment(addr, @intCast(stride * 2), .write);
         const old_lo = try self.loadSized(mem, size, addr);
         const old_hi = try self.loadSized(mem, size, addr +% stride);
         if (old_lo == self.readReg(rs, width) and old_hi == self.readReg(rs + 1, width)) {
@@ -7176,7 +7204,7 @@ pub const Cpu = struct {
         const imm12 = (insn >> 10) & 0xfff;
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
-        const addr = self.readRegOrSp(rn, 64) +% (@as(u64, imm12) << size);
+        const addr = (if (size == 3 and opc == 2) self.readRegOrSp(rn, 64) else try self.addressBase(rn)) +% (@as(u64, imm12) << size);
         try self.loadStore(mem, addr, rt, size, opc);
     }
 
@@ -7187,7 +7215,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(insn & 0x1f);
         const offset = signExtend((insn >> 12) & 0x1ff, 9);
         const mode = (insn >> 10) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (if (size == 3 and opc == 2) self.readRegOrSp(rn, 64) else try self.addressBase(rn));
         const writeback = mode == 1 or mode == 3;
         const addr = if (mode == 1) base else base +% offset;
         try self.loadStore(mem, addr, rt, size, opc);
@@ -7201,7 +7229,7 @@ pub const Cpu = struct {
         const size: u3 = @intCast((operand >> 10) & 0x3);
         const opc = (operand >> 12) & 0x3;
         const mode = (operand >> 14) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         try self.loadStore(mem, addr, rt, size, opc);
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -7211,7 +7239,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         self.writeReg(rt, 64, try self.loadVia(path, mem, u64, addr));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -7221,7 +7249,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         try self.storeVia(path, mem, u64, addr, self.readReg(rt, 64));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -7231,7 +7259,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         self.writeReg(rt, 32, try self.loadVia(path, mem, u8, addr));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -7241,7 +7269,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         const value = try self.loadVia(path, mem, u32, addr);
         self.writeReg(rt, 64, signExtend(value, 32));
@@ -7257,7 +7285,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
         const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
-        const addr = self.readRegOrSp(rn, 64) +% offset;
+        const addr = (if (size == 3 and opc == 2) self.readRegOrSp(rn, 64) else try self.addressBase(rn)) +% offset;
         try self.loadStore(mem, addr, rt, size, opc);
     }
 
@@ -7274,7 +7302,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt2: u5 = @intCast((insn >> 10) & 0x1f);
         const imm = signExtend((insn >> 15) & 0x7f, 7) << scale;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% imm;
         if (is_load) {
             if (opc == 1) {
@@ -7964,7 +7992,7 @@ pub const Cpu = struct {
     fn execVectorLd1(self: *Cpu, mem: *memory.MachineMemory, insn: u32, count: u8, post_index: bool) !void {
         const rt: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = (try self.addressBase(rn));
         if (count == 2) {
             if (try self.loadVectorPair128(mem, addr)) |pair| {
                 self.vregs[rt] = pair[0];
@@ -7987,7 +8015,7 @@ pub const Cpu = struct {
         const size: u3 = @intCast((insn >> 10) & 0x3);
         const elem_bits: u7 = @as(u7, 8) << size;
         const elem_bytes: u64 = @as(u64, 1) << size;
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = (try self.addressBase(rn));
         var index: u8 = 0;
         while (index < 4) : (index += 1) {
             const elem = switch (size) {
@@ -8016,7 +8044,7 @@ pub const Cpu = struct {
         const size: u3 = @intCast((insn >> 10) & 0x3);
         const q = ((insn >> 30) & 1) != 0;
         const elem_bits: u7 = @as(u7, 8) << size;
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = (try self.addressBase(rn));
         const elem = switch (size) {
             0 => try self.load(mem, u8, addr, .read),
             1 => try self.load(mem, u16, addr, .read),
@@ -8073,7 +8101,7 @@ pub const Cpu = struct {
         }
         const elem_bits: u7 = @as(u7, 8) << scale;
         const elem_bytes: u64 = @as(u64, 1) << scale;
-        const addr = self.readRegOrSp(rn, 64);
+        const addr = (try self.addressBase(rn));
         var reg = rt;
         for (0..selem) |element| {
             const elem_addr = addr +% @as(u64, element) * elem_bytes;
@@ -8132,7 +8160,7 @@ pub const Cpu = struct {
         const elem_bytes: u64 = @as(u64, 1) << size;
         const vector_bytes: u8 = if (q) 16 else 8;
         const elements: u8 = vector_bytes / (@as(u8, 1) << size);
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         if (counts.selem == 1) {
             var index: u8 = 0;
             while (index < counts.rpt) : (index += 1) {
@@ -10843,7 +10871,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const imm12 = (insn >> 10) & 0xfff;
         const scale: u6 = @intCast(std.math.log2_int(u8, bytes));
-        const addr = self.readRegOrSp(rn, 64) +% (@as(u64, imm12) << scale);
+        const addr = (try self.addressBase(rn)) +% (@as(u64, imm12) << scale);
         try self.vectorLoadStoreSized(mem, rt, addr, bytes, vectorLoadStoreIsLoad(size, opc));
     }
 
@@ -10856,7 +10884,7 @@ pub const Cpu = struct {
         const offset = signExtend((insn >> 12) & 0x1ff, 9);
         const mode = (insn >> 10) & 0x3;
         if (mode == 2) return error.UnsupportedInstruction;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% offset;
         try self.vectorLoadStoreSized(mem, rt, addr, bytes, vectorLoadStoreIsLoad(size, opc));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% offset);
@@ -10873,7 +10901,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(insn & 0x1f);
         const scale: u3 = @intCast(std.math.log2_int(u8, bytes));
         const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) scale else 0) orelse return error.UnsupportedInstruction;
-        const addr = self.readRegOrSp(rn, 64) +% offset;
+        const addr = (try self.addressBase(rn)) +% offset;
         try self.vectorLoadStoreSized(mem, rt, addr, bytes, vectorLoadStoreIsLoad(size, opc));
     }
 
@@ -10898,7 +10926,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt2: u5 = @intCast((insn >> 10) & 0x1f);
         const imm = signExtend((insn >> 15) & 0x7f, 7) << scale;
-        const base = self.readRegOrSp(rn, 64);
+        const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% imm;
         if (width_bytes == 16) {
             if (is_load) {
@@ -12158,6 +12186,28 @@ pub const Cpu = struct {
     inline fn readReg(self: *Cpu, reg: u5, width: u8) u64 {
         if (reg == 31) return 0;
         return self.regs[reg] & maskForWidth(width);
+    }
+
+    /// The base register of a load or store. With SCTLR_EL1.SA0 (EL0) or SA
+    /// (EL1) set, an SP base must be 16-byte aligned.
+    inline fn addressBase(self: *Cpu, rn: u5) !u64 {
+        if (rn != 31) return self.regs[rn];
+        const sp = self.currentSp();
+        if ((sp & 0xf) != 0) {
+            @branchHint(.unlikely);
+            const check: u64 = if (self.current_el == 0) sctlr_sa0 else sctlr_sa;
+            if ((self.sctlr_el1 & check) != 0) return error.SpAlignmentFault;
+        }
+        return sp;
+    }
+
+    /// Load/store exclusive, load-acquire/store-release: the address must be
+    /// aligned to the size of the access.
+    inline fn checkAlignment(self: *Cpu, addr: u64, bytes: u8, access: memory.Access) !void {
+        if ((addr & (bytes - 1)) == 0) return;
+        self.debug_fault_addr = addr;
+        self.debug_fault_access = access;
+        return error.AlignmentFault;
     }
 
     inline fn readRegOrSp(self: *Cpu, reg: u5, width: u8) u64 {
@@ -16815,25 +16865,6 @@ test "aarch64 exclusive store fails after clrex" {
     try std.testing.expectEqual(@as(u64, 0xabcd), try fixture.mem.readInt(u64, data, .read));
 }
 
-test "aarch64 lse atomic swap and add" {
-    var fixture = try testMemory();
-    defer std.testing.allocator.free(fixture.low);
-    defer std.testing.allocator.free(fixture.ram);
-    const data = boot.ram_base_addr + 0x700;
-    var cpu = Cpu.init(boot.ram_base_addr, 0);
-    cpu.regs[0] = 0x1234_5678;
-    cpu.regs[1] = data;
-    try fixture.mem.writeInt(u64, data, 0xdead_beef);
-
-    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0xb860_8020);
-    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0xd280_00a0);
-    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0xf8a0_0020);
-    try cpu.runFor(&fixture.mem, 3);
-
-    try std.testing.expectEqual(@as(u64, 0x1234_5678), cpu.regs[0]);
-    try std.testing.expectEqual(@as(u64, 0x1234_567d), try fixture.mem.readInt(u64, data, .read));
-}
-
 test "aarch64 logical immediate and psci hvc" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
@@ -17044,6 +17075,68 @@ test "aarch64 shift immediates of xzr on every engine" {
                 .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
             }
             try std.testing.expectEqual(@as(u64, 0), cpu.regs[2]);
+        }
+    }
+}
+
+test "aarch64 alignment faults: sp base, exclusives, atomics, acquire/release" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const data = boot.ram_base_addr + 0x2000;
+    const cases = [_]struct { insn: u32, sp: u64 = data, x1: u64 = data, esr: ?u64 }{
+        // SP not 16-byte aligned with SCTLR_EL1.SA0: SP alignment fault.
+        .{ .insn = 0xf94003e0, .sp = data + 8, .esr = esr_ec_sp_alignment << 26 }, // ldr x0, [sp]
+        .{ .insn = 0xa9007fff, .sp = data + 4, .esr = esr_ec_sp_alignment << 26 }, // stp xzr, xzr, [sp]
+        .{ .insn = 0x3dc003e0, .sp = data + 1, .esr = esr_ec_sp_alignment << 26 }, // ldr q0, [sp]
+        .{ .insn = 0xf98003e0, .sp = data + 8, .esr = null }, // prfm pldl1keep, [sp] (no check)
+        .{ .insn = 0xf94003e0, .sp = data + 16, .esr = null }, // ldr x0, [sp], aligned
+        .{ .insn = 0xf9400020, .x1 = data + 1, .esr = null }, // ldr x0, [x1], unaligned is fine
+        // Exclusives and acquire/release need natural alignment (DFSC 0x21).
+        .{ .insn = 0xc85f7c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldxr x0, [x1]
+        .{ .insn = 0xc8027c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stxr w2, x0, [x1]
+        .{ .insn = 0xc87f0820, .x1 = data + 8, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldxp x0, x2, [x1]
+        .{ .insn = 0x88dffc20, .x1 = data + 2, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldar w0, [x1]
+        .{ .insn = 0x889ffc20, .x1 = data + 2, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stlr w0, [x1]
+        .{ .insn = 0xc85f7c20, .x1 = data + 8, .esr = null }, // ldxr x0, [x1], aligned
+        // LSE atomics, CAS and CASP need natural alignment too.
+        .{ .insn = 0xf8200020, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // ldadd x0, x0, [x1]
+        .{ .insn = 0xf8a08020, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // swpa x0, x0, [x1]
+        .{ .insn = 0xc8a07c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // cas x0, x0, [x1]
+        .{ .insn = 0x48207c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // casp w0, w1, w0, w1, [x1]
+        .{ .insn = 0xf8200020, .esr = null }, // ldadd x0, x0, [x1], aligned
+        .{ .insn = 0x48207c20, .esr = null }, // casp, aligned
+        // No LORegions.
+        .{ .insn = 0xc8df7c20, .esr = esr_ec_unknown << 26 }, // ldlar x0, [x1]
+    };
+    for (cases) |case| {
+        for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+            writeInsn(fixture.ram, code, case.insn);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine == .threaded;
+            cpu.current_el = 0;
+            cpu.daif = 0;
+            cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+            cpu.sctlr_el1 = sctlr_sa | sctlr_sa0;
+            cpu.cpacr_el1 = 3 << 20;
+            cpu.sp_el0 = case.sp;
+            cpu.regs[1] = case.x1;
+            switch (engine) {
+                .step => try cpu.step(&fixture.mem),
+                .interpreter, .threaded => try cpu.runFor(&fixture.mem, 1),
+            }
+            if (case.esr) |esr| {
+                if (cpu.current_el != 1 or cpu.esr_el1 != esr or cpu.elr_el1 != code) {
+                    std.debug.print("0x{x:0>8} ({t}): el {d}, esr 0x{x}, expected 0x{x}\n", .{ case.insn, engine, cpu.current_el, cpu.esr_el1, esr });
+                    return error.TestUnexpectedResult;
+                }
+            } else if (cpu.current_el != 0 or cpu.pc != code + 4) {
+                std.debug.print("0x{x:0>8} ({t}): trapped with esr 0x{x}\n", .{ case.insn, engine, cpu.esr_el1 });
+                return error.TestUnexpectedResult;
+            }
         }
     }
 }
@@ -17986,6 +18079,25 @@ test "aarch64 crc32 instructions match known check values" {
         }
         try std.testing.expectEqual(case.check, ~crc);
     }
+}
+
+test "aarch64 lse atomic swap and add" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const data = boot.ram_base_addr + 0x700;
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.regs[0] = 0x1234_5678;
+    cpu.regs[1] = data;
+    try fixture.mem.writeInt(u64, data, 0xdead_beef);
+
+    writeInsn(fixture.ram, boot.ram_base_addr + 0, 0xb860_8020);
+    writeInsn(fixture.ram, boot.ram_base_addr + 4, 0xd280_00a0);
+    writeInsn(fixture.ram, boot.ram_base_addr + 8, 0xf8a0_0020);
+    try cpu.runFor(&fixture.mem, 3);
+
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u64, 0x1234_567d), try fixture.mem.readInt(u64, data, .read));
 }
 
 test "aarch64 LSE atomics compute the architectural results" {
