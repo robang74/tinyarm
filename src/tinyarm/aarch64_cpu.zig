@@ -918,10 +918,17 @@ pub const aot_abi_hash: u64 = blk: {
     break :blk hasher.final();
 };
 
+/// Entries in shard k's table: its blocks, plus one unused entry so that no
+/// table is zero-sized (an empty shard, or a build without regions).
+fn aotShardTableLen(comptime k: usize) usize {
+    return aot_shard_first_block[k + 1] - aot_shard_first_block[k] + 1;
+}
+
 /// Shard k's exported table: entry points of its blocks in global order.
-pub fn aotShardTable(comptime k: usize) [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers {
+pub fn aotShardTable(comptime k: usize) [aotShardTableLen(k)]AotHandlers {
     @setEvalBranchQuota(100_000_000);
-    var out: [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers = undefined;
+    var out: [aotShardTableLen(k)]AotHandlers = undefined;
+    out[out.len - 1] = .{ .region = @ptrCast(&threadedUnreachable), .standalone = @ptrCast(&threadedUnreachable) };
     for (aot_source.regions, 0..) |region, i| {
         if (aotShardOfRegion(i) != k) continue;
         const first = aot_region_first_block[i];
@@ -947,8 +954,8 @@ const aot_inline_handlers: [if (aot_sharded) 0 else aot_block_count]AotHandlers 
     break :blk out;
 };
 
-fn aotShardTablePtr(comptime k: usize) *const [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers {
-    return @extern(*const [aot_shard_first_block[k + 1] - aot_shard_first_block[k]]AotHandlers, .{ .name = aotShardSymbol(k) });
+fn aotShardTablePtr(comptime k: usize) *const [aotShardTableLen(k)]AotHandlers {
+    return @extern(*const [aotShardTableLen(k)]AotHandlers, .{ .name = aotShardSymbol(k) });
 }
 
 fn aotShardAbiPtr(comptime k: usize) *const u64 {
