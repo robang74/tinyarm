@@ -36,6 +36,50 @@ Corrections to the first sweep's write-up below: the single-structure
 `ID_AA64ISAR0_EL1`, and FJCVTZS (JSCVT, `ID_AA64ISAR1_EL1`); the CAS and LSE items of #7 are resolved by that work,
 and the alignment rules of #6 apply to the atomics too.
 
+## Execution sweeps: instruction streams and master at 49782ef
+
+Single-instruction cases already compare every register, flag and the data
+memory after execution; what they cannot see is behaviour across
+instructions. `streams.py` runs streams of 2-48 instructions (values,
+flags and FPCR flowing between them, the exclusive monitor, forward
+branches, loads and stores through computed registers), and the tinyarm
+runner drives its engines a whole block at a time, as for a guest.
+
+| sweep | cases | unexpected | engine divergences |
+|---|---:|---:|---:|
+| streams, seed 11 | 4M (46M instructions) | 2 defects, fixed | 0 |
+| streams, seed 23 | 12M (138M instructions) | 0 | 0 |
+| single instructions, seed 3, master 49782ef (SHA512/SHA3, JSCVT, host crypto) | 25.6M | 2 defects, fixed | 0 |
+| streams, seed 41, same master, with SHA512/SHA3/JSCVT | 12M (138M instructions) | 0 | 0 |
+
+Defects found and fixed:
+
+- **FPCR/FPSR kept every bit written.** Without AArch32, FP16 or FP traps,
+  only AHP/DN/FZ/RMode and QC plus the cumulative flags exist; the rest are
+  RES0 (streams).
+- **Store-exclusives compared the exact address and size.** The monitor
+  marks the 64-byte reservation granule tinyarm advertises in CTR_EL0.ERG;
+  hardware, like tinyarm now, lets a store-exclusive anywhere in it pass
+  (streams).
+- **CAS/CASP with Rt2 != 11111 ran as CAS.** Those words are unallocated
+  (single instructions, after the LSE work).
+- **SHA three-register encodings with size != 00 ran as SHA1/SHA256.**
+  The host-crypto path decoded `insn & 0xff208c00 == 0x5e000000` without
+  the size field; those words are unallocated, many of them FP16 encodings
+  (single instructions, master 49782ef).
+
+Expected differences these sweeps keep reporting: `monitor-impdef` (a
+load-exclusive, an ordinary store, then a store-exclusive, or a
+store-exclusive through another base: hardware clears the monitor on such a
+store, tinyarm does not, and the architecture leaves it IMPLEMENTATION
+DEFINED), `lse2-alignment`, `fpsr-only`, and the hardware's DIT, DC CVAP
+and PMU registers. Streams leave out WFI/WFE (whether an interrupt clears
+the monitor meanwhile depends on the host), BR/BLR/RET, and reads of FPSR
+and FPCR.
+
+Results: `results/2026-10-12-streams/` (seed 41 streams) and
+`results/2026-10-12-master-49782ef/` (single instructions).
+
 ## 9. Branch to 0xffff_ffff_ffff_ffff crashes the host (critical, found by the second sweep)
 
 Block links mark an unset successor with pc `0xffff_ffff_ffff_ffff` and an

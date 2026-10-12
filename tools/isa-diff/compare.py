@@ -23,7 +23,6 @@ Categories, first match wins:
                      an ARMv8.0 CPU)
   hint-nop           a later feature's hint-space encoding (PAC, BTI), which
                      ARMv8.0 executes as a NOP
-  feature-exec       post-ARMv8.0 feature word that tinyarm does not UNDEF
   unalloc-exec       unallocated word (no encoding) that tinyarm executes
   hw-unalloc-exec    unallocated word the hardware executes (implementation
                      defined; tinyarm UNDEFs)
@@ -72,7 +71,7 @@ ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fps
 # Exclusives and acquire/release: ARMv8.0 requires natural alignment; FEAT_LSE2
 # hardware accepts misaligned accesses within 16 bytes and orders the alignment
 # check after translation.
-ALIGNED_ACCESS = ("ldstexcl", "ldstord")
+ALIGNED_ACCESS = ("ldstexcl", "ldstord", "memop", "comswap")
 # System registers readable at EL0 whose values describe the machine rather
 # than the instruction (op0:op1:CRn:CRm:op2 of MRS bits 20:5): counter and
 # timer frequency, cache geometry, the ID registers Linux emulates, RNDR.
@@ -191,8 +190,10 @@ def classify(h, t, verdict, group, mnemonic, enc_name=None):
         # Hint-space encodings of later features (PAC, BTI) are NOPs in ARMv8.0.
         if enc_name and enc_name.endswith("_hints") and t["sig"] == 4 and t["pc"] == INSN_VA + 4:
             return "hint-nop"
-        return "feature-undef" if t_undef else "feature-exec"
-    if verdict == "UNALLOCATED":
+        if t_undef:
+            return "feature-undef"
+        # An extension tinyarm implements: compare like any other word.
+    elif verdict == "UNALLOCATED":
         if h_undef and not t_undef:
             return "unalloc-exec"
         if t_undef and not h_undef:
@@ -318,15 +319,20 @@ def is_store(w):
 def monitor_sensitive(words):
     """A load-exclusive, an ordinary store, then a store-exclusive: whether
     the store clears the monitor is IMPLEMENTATION DEFINED (hardware clears
-    it when it hits the marked granule, tinyarm does not)."""
+    it when it hits the marked granule, tinyarm does not); likewise a
+    store-exclusive to another address."""
     state = 0
+    base = None
     for w in words:
         exclusive = (w & 0x3F00_0000) == 0x0800_0000 and (w >> 23) & 1 == 0
         if exclusive and (w >> 22) & 1:
-            state = 1
+            state, base = 1, (w >> 5) & 0x1F
         elif state == 1 and is_store(w):
             state = 2
-        elif state == 2 and exclusive:
+        elif state >= 1 and exclusive and (state == 2 or (w >> 5) & 0x1F != base):
+            # Also a store-exclusive through another base register: an
+            # address other than the load-exclusive's (CONSTRAINED
+            # UNPREDICTABLE within the granule).
             return True
     return False
 

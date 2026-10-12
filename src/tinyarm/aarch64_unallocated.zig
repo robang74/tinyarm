@@ -158,6 +158,12 @@ fn loadStore(insn: u32) bool {
     const v = bit(insn, 26);
     const class = bits(insn, 29, 27);
     _ = op0;
+    if (bits(insn, 29, 24) == 0b001000) {
+        // CAS (o2 = o1 = 1) and CASP (o2 = 0, o1 = 1, size 0x): Rt2 is 11111.
+        const casp = bit(insn, 23) == 0 and bits(insn, 31, 30) < 2;
+        if (bit(insn, 21) == 1 and (bit(insn, 23) == 1 or casp)) return bits(insn, 14, 10) != 0b11111;
+        return false;
+    }
     if (class == 0b101) {
         // Load/store pair (all addressing forms): opc 11 is unallocated;
         // without V, opc 01 is only LDPSW (no STGP, no non-temporal LDPSW).
@@ -190,6 +196,9 @@ fn loadStore(insn: u32) bool {
 }
 
 fn simdFp(insn: u32) bool {
+    // Cryptographic three-register SHA: size (bits 23:22) is 00, opcode 111
+    // is unallocated. Other sizes are not SHA instructions at all.
+    if ((insn & 0xff20_8c00) == 0x5e00_0000) return bits(insn, 23, 22) != 0 or bits(insn, 14, 12) == 0b111;
     // Scalar floating point (bit 30 clear, bits 28:24 = 11110, bit 21 set).
     if ((insn & 0x5f20_0000) == 0x1e20_0000) return scalarFloat(insn);
     if ((insn & 0x5f20_0000) == 0x1e00_0000) return fixedConversion(insn);
@@ -322,6 +331,8 @@ test "unallocated encodings found by isa-diff" {
         0x2eedaff6, 0x0ee08442, 0x2ee03f20, // UMINP .2d, ADD .1d, CMHS .1d
         0x0ee0985e, // CMEQ #0 .1d
         0xd503be2a, 0xd5c0cc0f, 0xd50244ff, 0xd503307f, 0xd503363f, 0xd5062f7f, // system space
+        0x08a1a1c3, 0x88e7a59e, 0x48207820, // CAS/CASAL/CASP with Rt2 != 11111
+        0x5e8663c2, 0x5eca0101, 0x5e4c20de, // SHA three-register with size != 00
         0x1e6a4127, 0x1e36c377, 0x1e7e414c, // FRINT32Z, FP dp1 opcode, FJCVTZS with bits 15:10 set
     };
     for (unallocated) |insn| {
@@ -342,6 +353,8 @@ test "unallocated encodings found by isa-diff" {
         0xb9800020, 0x3dc00020, 0xfc400420, 0x3cc00420, // ldrsw, ldr q, ldr d post, ldr q post
         0x7f400420, 0x5f400420, 0x4ee08420, 0x0ea08420, 0x6ee03420, // ushr d, sshr d, add .2d, add .2s, cmhi .2d
         0x0d404020, 0x4d405820, 0x0d408020, 0x0d408420, // ld1 .h lanes, ld1 .s, ld1 .d
+        0x08a07c20, 0xc8e0fc20, 0x48207c20, // casb, casal, casp
+        0x5e020020, 0x5e026020, 0x5e280820, // sha1c, sha256su1, sha1h
         0xd503201f, 0xd503233f, 0xd5033fdf, 0xd5033bbf, 0xd503305f, 0xd50040bf, 0xd50343df, // hints, isb, dmb, clrex, msr spsel/daifclr
         0xd4000001, 0xd4200000, 0xd4400000, 0xd4a00001, // svc, brk, hlt, dcps1
         0x1e202820, 0x1e602820, 0x1e214020, 0x1ee24020, 0x1e624020, 0x1e204020, 0x1e27c020, // fadd s/d, fneg, fcvt s<-h, fcvt s<-d, fmov, frinti

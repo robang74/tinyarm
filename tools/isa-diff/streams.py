@@ -9,7 +9,7 @@ forward branches, and, on tinyarm, the block-level engines (decoded blocks,
 threaded code, block chaining) that run several instructions at a time.
 
 Each stream is 2-48 instruction words drawn from the A64 encodings the
-emulator implements (ARMv8.0 plus the advertised CRC32, LSE, AES and SHA
+emulator implements (ARMv8.0 plus the advertised CRC32, LSE, AES, SHA1/SHA2/SHA512/SHA3 and JSCVT
 extensions), every word one the decode pseudocode accepts (asl.py: neither
 UNDEFINED nor CONSTRAINED UNPREDICTABLE). The register fields are
 constrained so that most streams keep going:
@@ -44,7 +44,7 @@ import asl  # noqa: E402
 import gen  # noqa: E402
 
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
-FEATURES = {"ARMv8.0", "FEAT_LSE", "FEAT_CRC32", "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256"}
+FEATURES = {"ARMv8.0", "FEAT_LSE", "FEAT_CRC32", "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3", "FEAT_JSCVT"}
 POINTERS = (24, 25, 26, 27)
 INDEXES = (9, 10, 11)
 PROTECTED = set(POINTERS) | set(INDEXES)
@@ -91,6 +91,12 @@ def place(enc, values, base):
     return word
 
 
+def is_wait(word):
+    """WFE/WFI in the hint space: how long they wait, and whether an
+    interrupt meanwhile clears the exclusive monitor, depends on the host."""
+    return (word & 0xffff_f01f) == 0xd503_201f and ((word >> 5) & 0x7f) in (2, 3)
+
+
 def make_word(enc, rng, tries=40):
     memory = bool(MEMORY.search(enc["name"]))
     base = enc["value"] | enc["sb_value"]
@@ -99,7 +105,7 @@ def make_word(enc, rng, tries=40):
         word = place(enc, values, base)
         if not gen.matches(enc, word):
             continue
-        if asl.evaluate(enc["decode"], asl.word_fields(enc, word)) != "OK":
+        if asl.evaluate(enc["decode"], asl.word_fields(enc, word)) != "OK" or is_wait(word):
             continue
         return word
     return None
