@@ -8,6 +8,14 @@ const end_node: u32 = 2;
 const prop: u32 = 3;
 const end: u32 = 9;
 
+/// The emulated CPU's name, as the guest sees it in the device tree (the
+/// root and cpu node `compatible`, and `model`). ARMv8.0-A: the ID registers
+/// (aarch64_cpu.zig, readSysReg) advertise the v8.0 base plus a few optional
+/// extensions (CRC32, AES/PMULL/SHA1/SHA2/SHA3/SHA512, LSE atomics from v8.1,
+/// JSCVT from v8.3), not a later level: there is no PAN, RDM, LOR or VHE
+/// (v8.1), no PAuth, FCMA or LRCPC (v8.3).
+pub const cpu_name = "tinyarm64-v8a";
+
 pub const Params = struct {
     ram_size: u64,
     kernel_addr: u64,
@@ -44,8 +52,13 @@ const Builder = struct {
         try self.beginNode("");
         try self.propU32("#address-cells", 2);
         try self.propU32("#size-cells", 2);
-        try self.propStrings("compatible", &.{ "tinyarm,virt", "linux,dummy-virt" });
-        try self.propString("model", "TinyARM AArch64 virt");
+        // Board, then SoC: tools that name the CPU from the device tree
+        // (fastfetch, neofetch) take the last "vendor,model" entry. No
+        // "linux,dummy-virt" (QEMU virt's): arm64 Linux does no machine
+        // matching and nothing in the kernel looks for it, and as the last
+        // entry it named the CPU "dummy-virt".
+        try self.propStrings("compatible", &.{ "tinyarm,virt", "tinyarm," ++ cpu_name });
+        try self.propString("model", "TinyARM " ++ cpu_name);
 
         try self.beginNode("cpus");
         try self.propU32("#address-cells", 2);
@@ -53,7 +66,8 @@ const Builder = struct {
 
         try self.beginNodeNum("cpu", 0);
         try self.propString("device_type", "cpu");
-        try self.propString("compatible", "arm,arm-v8");
+        // "arm,armv8": the generic binding for software models.
+        try self.propStrings("compatible", &.{ "tinyarm," ++ cpu_name, "arm,armv8" });
         try self.propString("enable-method", "psci");
         try self.propU64("reg", 0);
         try self.endNode();
@@ -297,6 +311,24 @@ test "builds an arm64 virt FDT" {
     defer allocator.free(blob);
 
     try std.testing.expectEqual(@as(u32, 0xd00dfeed), std.mem.readInt(u32, blob[0..4], .big));
-    try std.testing.expect(std.mem.indexOf(u8, blob, "arm,arm-v8") != null);
     try std.testing.expect(std.mem.indexOf(u8, blob, "virtio,mmio") != null);
+}
+
+test "names the machine and the CPU tinyarm64-v8a" {
+    const allocator = std.testing.allocator;
+    const blob = try build(allocator, .{
+        .ram_size = 128 * 1024 * 1024,
+        .kernel_addr = boot.kernel_load_addr,
+        .kernel_size = 4096,
+        .cmdline = "console=hvc0",
+        .virtio_count = 1,
+    });
+    defer allocator.free(blob);
+
+    // Property values are NUL-terminated (string lists NUL-separated).
+    const root_compatible = "tinyarm,virt\x00tinyarm,tinyarm64-v8a\x00";
+    try std.testing.expect(std.mem.indexOf(u8, blob, root_compatible) != null);
+    try std.testing.expect(std.mem.indexOf(u8, blob, "TinyARM tinyarm64-v8a\x00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, blob, "tinyarm,tinyarm64-v8a\x00arm,armv8\x00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, blob, "dummy-virt") == null);
 }
