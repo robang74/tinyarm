@@ -24,6 +24,39 @@ This writes:
 the exit status instead of exiting the host process. Cross-compile it with
 `-Dtarget`, e.g. `-Dtarget=aarch64-ios`.
 
+## Multi-core
+
+By default tinyarm emulates one core on one host thread. `-smp N` emulates a
+chip with N cores (up to 64), each on its own host thread, sharing guest RAM;
+the guest sees one socket with N cores. Embedders pass the same flag in
+`tinyarm_main`'s argv.
+
+```sh
+tinyarm -smp 10 -config pack/config -- nproc
+```
+
+A multi-core machine gets a GICv3 (GICv2 addresses at most 8 cores), PSCI
+CPU_ON/CPU_OFF (CPU hotplug works) and per-core timers. Guest atomics, both
+LSE and exclusive load/store loops, run as host atomics, and barriers as host
+barriers. Broadcast TLB invalidations reach the other cores, and code that
+one core writes is seen by the others after an ISB, as on hardware.
+Snapshots need a single-core machine.
+
+- `-host-qos interactive|initiated|default|utility|background` sets the Darwin
+  QoS class of the core threads. iOS and macOS offer no CPU affinity, so this
+  is the only control over performance and efficiency cores: `background`
+  keeps threads on the efficiency cores, and the higher classes prefer the
+  performance cores.
+- `TINYARM_SMP_STATS=1` prints per-core statistics at exit: instructions,
+  busy time, interrupts, TLB shootdowns and waits, and which host CPUs ran
+  each core's thread.
+
+`guest-probes/smp-torture.c` (built by `guest-probes/build-smp-torture.sh`)
+checks the guest-visible guarantees: atomics, memory ordering, TLB
+shootdown, cross-modifying code and fork under load. `smp-stress.sh` runs
+stress-ng with `--verify`, and `smp-bench.sh` runs thread-scaling
+benchmarks. `TINYARM_SMP=N` runs the acceptance gates multi-core.
+
 ## Image Packs
 
 Build the AArch64 microterm image pack:
