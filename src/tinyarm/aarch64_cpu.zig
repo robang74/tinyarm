@@ -1074,21 +1074,42 @@ pub const AotProfile = struct {
         @memset(&self.entries, .{});
     }
 
-    fn slotFor(self: *AotProfile, block: *const DecodedBlock) u32 {
+    /// `shared`: cores of a multi-core machine profile into one table, so
+    /// a slot is claimed by compare-and-swap of its hash (never 0) and
+    /// published by its length.
+    fn slotFor(self: *AotProfile, block: *const DecodedBlock, shared: bool) u32 {
         var words: [decoded_block_max_insns]u32 = undefined;
         for (block.insns[0..block.len], 0..) |decoded, i| words[i] = decoded.insn;
         const user = block.dispatch == .user_scalar;
-        const hash = aotHash(words[0..block.len]) ^ (@as(u64, block.current_el) << 1 | @intFromBool(user));
+        const hash = (aotHash(words[0..block.len]) ^ (@as(u64, block.current_el) << 1 | @intFromBool(user))) | (1 << 63);
         var slot: usize = @intCast(hash & (capacity - 1));
         for (0..64) |_| {
             if (slot == 0) slot = 1;
             const entry = &self.entries[slot];
-            if (entry.len == 0) {
-                entry.* = .{ .hash = hash, .pc = block.tag, .len = block.len, .el = block.current_el, .user = user, .words = words };
-                return @intCast(slot);
+            if (shared) {
+                const claimed = @cmpxchgStrong(u64, &entry.hash, 0, hash, .acq_rel, .acquire);
+                if (claimed == null) {
+                    entry.pc = block.tag;
+                    entry.el = block.current_el;
+                    entry.user = user;
+                    entry.words = words;
+                    @atomicStore(u8, &entry.len, block.len, .release);
+                    return @intCast(slot);
+                }
+                if (claimed.? == hash) {
+                    // Claimed by another core: wait for it to publish.
+                    while (@atomicLoad(u8, &entry.len, .acquire) == 0) std.atomic.spinLoopHint();
+                    if (entry.len == block.len and entry.el == block.current_el and entry.user == user and
+                        std.mem.eql(u32, entry.words[0..entry.len], words[0..block.len])) return @intCast(slot);
+                }
+            } else {
+                if (entry.len == 0) {
+                    entry.* = .{ .hash = hash, .pc = block.tag, .len = block.len, .el = block.current_el, .user = user, .words = words };
+                    return @intCast(slot);
+                }
+                if (entry.hash == hash and entry.len == block.len and entry.el == block.current_el and entry.user == user and
+                    std.mem.eql(u32, entry.words[0..entry.len], words[0..block.len])) return @intCast(slot);
             }
-            if (entry.hash == hash and entry.len == block.len and entry.el == block.current_el and entry.user == user and
-                std.mem.eql(u32, entry.words[0..entry.len], words[0..block.len])) return @intCast(slot);
             slot = (slot + 1) & (capacity - 1);
         }
         return 0;
@@ -1108,7 +1129,10 @@ pub const AotProfile = struct {
 
 inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
     if (!aot_profile_enabled) return;
-    if (cpu.aot_profile) |counts| counts.entries[block.profile_slot].count += 1;
+    if (cpu.aot_profile) |counts| {
+        const count = &counts.entries[block.profile_slot].count;
+        if (cpu.smp != null) _ = @atomicRmw(u64, count, .Add, 1, .monotonic) else count.* += 1;
+    }
 }
 
 /// Block-end handler: the block ran off its end without a branch.
@@ -4242,7 +4266,7 @@ pub const Cpu = struct {
             }
             block.handlers[block.len] = &threadedBlockEnd;
             if (aot_profile_enabled) if (self.aot_profile) |counts| {
-                block.profile_slot = counts.slotFor(block);
+                block.profile_slot = counts.slotFor(block, self.smp != null);
             };
             // The region check reads the block's code page, so the code cache
             // must still point at it.
@@ -12562,6 +12586,8 @@ pub const Cpu = struct {
         self.code_write_epoch = boot_cpu.code_write_epoch;
         self.threaded_enabled = boot_cpu.threaded_enabled;
         self.aot_enabled = boot_cpu.aot_enabled;
+        // AOT block profiling (-Daot-profile): all cores count into one table.
+        self.aot_profile = boot_cpu.aot_profile;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
         self.bumpPageCacheEpoch();
     }
