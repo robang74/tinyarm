@@ -67,6 +67,9 @@ pub const PerCpu = struct {
     tlb_done: std.atomic.Value(u64) = .init(0),
     /// TTBR0_EL1's ASID: a TLBI for another ASID's user addresses skips it.
     asid: std.atomic.Value(u64) = .init(0),
+    /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
+    /// the boot core waits on hostwake's global waker instead.
+    waker: hostwake.Waker = .{},
     /// Futex word, bumped to wake the core from WFI or power-off.
     wake: std.atomic.Value(u32) = .init(0),
     /// CPU_ON arguments, published by `power` = on_pending.
@@ -154,6 +157,8 @@ pub const Shared = struct {
             self.cpus[created] = cpu;
         }
         for (self.cpus[0..cpu_count], 0..) |cpu, index| cpu.attachSmp(self, @intCast(index));
+        // Without a waker a core falls back to the futex wait.
+        for (per_cpu[1..]) |*per| _ = per.waker.open();
         per_cpu[0].power.store(.on, .release);
         per_cpu[0].running.store(1, .release);
         bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu });
@@ -186,6 +191,7 @@ pub const Shared = struct {
             self.allocator.destroy(cpu);
         }
         self.cpus[0].detachSmp();
+        for (self.per_cpu[1..]) |*per| per.waker.close();
         self.allocator.free(self.per_cpu);
         self.allocator.destroy(self);
     }
@@ -217,9 +223,16 @@ pub const Shared = struct {
         const per = &self.per_cpu[index];
         _ = per.wake.fetchAdd(1, .seq_cst);
         if (per.running.load(.seq_cst) == 0) {
-            self.io.futexWake(u32, &per.wake.raw, 1);
-            // The boot core waits in hostwake (it also watches host input).
-            if (index == 0) hostwake.kick();
+            // Idle waits are on wakers (the boot core's also watches host
+            // input); power-off, and cores without a waker, on the futex.
+            if (index == 0) {
+                hostwake.kick();
+                if (per.power.load(.acquire) != .on) self.io.futexWake(u32, &per.wake.raw, 1);
+            } else if (per.power.load(.acquire) == .on and per.waker.ready.load(.acquire)) {
+                per.waker.kick();
+            } else {
+                self.io.futexWake(u32, &per.wake.raw, 1);
+            }
         }
     }
 
@@ -313,6 +326,9 @@ pub const Shared = struct {
             // on host input; `kick` reaches it through hostwake.
             if (idle_wait) |wait| {
                 wait(hooks.?.context, cpu, self.mem, max_ns);
+            } else if (per.waker.ready.load(.acquire)) {
+                var fds: [1]std.posix.pollfd = undefined;
+                per.waker.wait(max_ns, &fds);
             } else {
                 self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(max_ns), .clock = .awake } }) catch {};
             }
@@ -496,8 +512,15 @@ const darwin_qos = struct {
     extern "c" fn pthread_cpu_number_np(cpu_number_out: *usize) c_int;
 };
 
-/// Applies `qos` to the calling thread (Darwin; elsewhere a no-op).
+/// Prepares the calling thread to run a core: `qos` on Darwin, the minimum
+/// timer slack on Linux.
 pub fn applyHostQos(qos: HostQos) void {
+    if (comptime builtin.target.os.tag == .linux) {
+        // Linux delays timeouts by the thread's timer slack (50 us by
+        // default); guest high-resolution timers want them on time.
+        _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
+        return;
+    }
     if (comptime !builtin.target.os.tag.isDarwin()) return;
     const class: c_uint = switch (qos) {
         .default => return,
