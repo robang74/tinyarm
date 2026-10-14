@@ -1416,6 +1416,8 @@ pub const Cpu = struct {
     /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
     smp_timer_levels: u2 = 0,
     smp_wfe_count: u32 = 0,
+    /// WFI passes that found a timer due but no interrupt (see the run loop).
+    wfi_due_checks: u8 = 0,
     smp_chunks: u32 = 0,
     /// The value(s) the load-exclusive read, for the store-exclusive's
     /// compare-and-swap on SMP machines.
@@ -1617,18 +1619,31 @@ pub const Cpu = struct {
                 if (self.power_down) return;
                 if (self.hasPendingIrq(mem)) {
                     self.wfi_wait = false;
+                    self.wfi_due_checks = 0;
                     continue;
                 }
 
                 const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
+                const max_ns = if (self.smpShared() != null or idle_wait != null) hostwake.max_idle_ns else wfi_poll_sleep_max_ns;
+                var sleep_ns = self.wfiSleepNanos(max_ns);
+                if (sleep_ns == 0) {
+                    // A timer became due: check its interrupt again at once.
+                    // One that stays undelivered (its line disabled in the
+                    // GIC) must not keep the core spinning.
+                    self.wfi_due_checks +|= 1;
+                    if (self.wfi_due_checks <= 2) continue;
+                    sleep_ns = @min(max_ns, std.time.ns_per_ms);
+                } else {
+                    self.wfi_due_checks = 0;
+                }
                 if (self.smpShared()) |shared| {
                     // Until the next timer, a kick (interrupt, notify) or,
                     // for the boot core, host input.
-                    shared.idle(self, self.wfiSleepNanos(hostwake.max_idle_ns), hooks);
+                    shared.idle(self, sleep_ns, hooks);
                 } else if (idle_wait) |wait| {
-                    wait(hooks.?.context, self, mem, self.wfiSleepNanos(hostwake.max_idle_ns));
+                    wait(hooks.?.context, self, mem, sleep_ns);
                 } else {
-                    hostSleepNanos(self.wfiSleepNanos(wfi_poll_sleep_max_ns));
+                    hostSleepNanos(sleep_ns);
                 }
                 steps +%= 1;
                 continue;
@@ -6420,14 +6435,13 @@ pub const Cpu = struct {
         return bus.hasPendingGicIrq();
     }
 
+    /// How long WFI may sleep: until the earlier enabled timer is due, at
+    /// most `max_ns`. A timer that became due since the interrupt check
+    /// gives 0 (the run loop takes its interrupt), not `max_ns`.
     fn wfiSleepNanos(self: *Cpu, max_ns: u64) u64 {
         var sleep_ns = max_ns;
-        if (self.timerSleepNanos(self.cntp_ctl_el0, self.cntp_cval_el0)) |timer_ns| {
-            if (timer_ns != 0) sleep_ns = @min(sleep_ns, timer_ns);
-        }
-        if (self.timerSleepNanos(self.cntv_ctl_el0, self.cntv_cval_el0)) |timer_ns| {
-            if (timer_ns != 0) sleep_ns = @min(sleep_ns, timer_ns);
-        }
+        if (self.timerSleepNanos(self.cntp_ctl_el0, self.cntp_cval_el0)) |timer_ns| sleep_ns = @min(sleep_ns, timer_ns);
+        if (self.timerSleepNanos(self.cntv_ctl_el0, self.cntv_cval_el0)) |timer_ns| sleep_ns = @min(sleep_ns, timer_ns);
         return sleep_ns;
     }
 
