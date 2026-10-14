@@ -1260,11 +1260,15 @@ pub const Cpu = struct {
     aot_profile: ?*AotProfile = null,
     power_down: bool = false,
     wfi_wait: bool = false,
-    /// Multi-core machines: an instruction unmasked IRQs, so execution
-    /// returns to the run loop, which takes a pending one. (Without it a
-    /// short unmasked window between two chunk boundaries, like the idle
-    /// loop's, never sees the interrupt another core sent.)
+    /// An instruction unmasked IRQs while one is pending, so execution
+    /// returns to the run loop, which takes it. Without it a short unmasked
+    /// window between two chunk boundaries, like the idle loop's, misses the
+    /// interrupt: an IPI forever, a timer until a boundary happens to land
+    /// in such a window (hundreds of microseconds late).
     irq_window: bool = false,
+    /// The device bus of the running machine (set by runForWithHooks), for
+    /// that pending check on single-core machines.
+    irq_bus: ?*devices.DeviceBus = null,
     debug_insn: u32 = 0,
     debug_fault_addr: u64 = 0,
     debug_fault_access: memory.Access = .execute,
@@ -1514,6 +1518,7 @@ pub const Cpu = struct {
         self.code_page_bits = code_page_bits;
         self.code_write_epoch = code_write_epoch;
         self.smp = null;
+        self.irq_bus = null;
         self.decoded_cache = decoded_cache;
         self.decoded_cache_allocator = decoded_cache_allocator;
         self.insn_profile = insn_profile;
@@ -1605,6 +1610,7 @@ pub const Cpu = struct {
 
     pub fn runForWithHooks(self: *Cpu, mem: *memory.MachineMemory, max_steps: u64, hooks: ?StepHooks) !void {
         self.refreshBlockValidity();
+        self.irq_bus = mem.devices;
         var steps: u64 = 0;
         var next_hook_step: u64 = if (hooks) |step_hooks|
             if (step_hooks.interval <= 1) 1 else step_hooks.interval
@@ -12925,7 +12931,15 @@ pub const Cpu = struct {
 
     /// Before DAIF becomes `new_daif`: an IRQ unmask ends the block.
     inline fn noteIrqUnmask(self: *Cpu, new_daif: u64) void {
-        if (self.smpShared() != null and (self.daif & 0x80) != 0 and (new_daif & 0x80) == 0) self.irq_window = true;
+        if ((self.daif & 0x80) != 0 and (new_daif & 0x80) == 0 and self.irqPendingNow()) self.irq_window = true;
+    }
+
+    /// Whether the interrupt controller signals an IRQ to this core now
+    /// (timer levels as of the last refresh).
+    fn irqPendingNow(self: *const Cpu) bool {
+        if (self.smpShared()) |shared| return shared.gic.signal[self.cpu_index].load(.monotonic) < self.icc_pmr_el1;
+        const bus = self.irq_bus orelse return false;
+        return self.icc_pmr_el1 > @as(u64, gic_default_irq_priority) and bus.hasPendingGicIrq();
     }
 
     fn setExclusive(self: *Cpu, addr: u64, size: u8) void {

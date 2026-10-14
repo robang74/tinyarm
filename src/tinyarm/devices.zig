@@ -849,7 +849,7 @@ pub const DeviceBus = struct {
         self.gic.setIrq(intid, state);
     }
 
-    pub fn hasPendingGicIrq(self: DeviceBus) bool {
+    pub fn hasPendingGicIrq(self: *const DeviceBus) bool {
         return self.gic.hasPendingEnabled();
     }
 
