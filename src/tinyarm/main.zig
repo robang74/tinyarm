@@ -460,7 +460,7 @@ pub fn run(init: std.process.Init) !u8 {
         .after_step = virtio_runtime.Runtime.stepHook,
         .interval = runtime_hook_interval,
     };
-    const machine_smp: ?*smp.Shared = if (options.smp > 1) try smp.Shared.create(allocator, io, options.smp, &cpu, &mem, &device_bus) else null;
+    const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (options.smp > 1) try smp.Shared.create(allocator, io, options.smp, &cpu, &mem, &device_bus) else null;
     defer if (machine_smp) |shared| shared.destroy();
     var smp_hooks: smp.Shared.HookContext = undefined;
     if (machine_smp) |shared| {
@@ -1109,6 +1109,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             if (i >= args.len) return error.MissingOptionValue;
             options.smp = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidCoreCount;
             if (options.smp < 1 or options.smp > smp.max_cpus) return error.InvalidCoreCount;
+            if (options.smp > 1 and !smp.enabled) return error.MultiCoreUnsupported;
             continue;
         }
         if (std.mem.eql(u8, arg, "--host-qos") or std.mem.eql(u8, arg, "-host-qos")) {

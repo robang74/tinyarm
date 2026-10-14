@@ -1096,7 +1096,7 @@ pub const AotProfile = struct {
         for (0..64) |_| {
             if (slot == 0) slot = 1;
             const entry = &self.entries[slot];
-            if (shared) {
+            if (smp.enabled and shared) {
                 const claimed = @cmpxchgStrong(u64, &entry.hash, 0, hash, .acq_rel, .acquire);
                 if (claimed == null) {
                     entry.pc = block.tag;
@@ -1141,7 +1141,7 @@ inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
     if (!aot_profile_enabled) return;
     if (cpu.aot_profile) |counts| {
         const count = &counts.entries[block.profile_slot].count;
-        if (cpu.smp != null) _ = @atomicRmw(u64, count, .Add, 1, .monotonic) else count.* += 1;
+        if (cpu.smpShared() != null) _ = @atomicRmw(u64, count, .Add, 1, .monotonic) else count.* += 1;
     }
 }
 
@@ -1604,7 +1604,7 @@ pub const Cpu = struct {
             std.math.maxInt(u64);
 
         while (steps < max_steps) {
-            if (self.smp != null) try self.smpService(hooks);
+            if (self.smpShared() != null) try self.smpService(hooks);
             if (self.power_down) return;
             if (self.wfi_wait) {
                 if (hooks) |step_hooks| try step_hooks.after_step(step_hooks.context, self, mem);
@@ -1614,7 +1614,7 @@ pub const Cpu = struct {
                     continue;
                 }
 
-                if (self.smp) |shared| {
+                if (self.smpShared()) |shared| {
                     // The boot core polls its devices (network, console)
                     // every millisecond; the others sleep until kicked.
                     const max_ns: u64 = if (hooks != null) std.time.ns_per_ms else 50 * std.time.ns_per_ms;
@@ -4276,7 +4276,7 @@ pub const Cpu = struct {
             }
             block.handlers[block.len] = &threadedBlockEnd;
             if (aot_profile_enabled) if (self.aot_profile) |counts| {
-                block.profile_slot = counts.slotFor(block, self.smp != null);
+                block.profile_slot = counts.slotFor(block, self.smpShared() != null);
             };
             // The region check reads the block's code page, so the code cache
             // must still point at it.
@@ -4290,7 +4290,7 @@ pub const Cpu = struct {
         // Only keep blocks whose code page is tracked, so stores invalidate them.
         if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
             block.tag = tlb_invalid_tag;
-        } else if (self.smp != null) {
+        } else if (self.smpShared() != null) {
             // Another CPU may have stored to the code between the fetch and
             // the tracking bit: read it again now that the bit is set.
             const page = self.code_cache_page_ptr;
@@ -6389,7 +6389,7 @@ pub const Cpu = struct {
     }
 
     fn tryTakeIrq(self: *Cpu, mem: *memory.MachineMemory) bool {
-        if (self.smp) |shared| return self.smpTryTakeIrq(shared);
+        if (self.smpShared()) |shared| return self.smpTryTakeIrq(shared);
         const bus = mem.devices orelse return false;
         self.refreshTimerInterrupts(bus);
         if (self.vbar_el1 == 0 or !bus.hasPendingGicIrq() or !self.irqUnmasked()) return false;
@@ -6403,7 +6403,7 @@ pub const Cpu = struct {
     }
 
     fn hasPendingIrq(self: *Cpu, mem: *memory.MachineMemory) bool {
-        if (self.smp) |shared| {
+        if (self.smpShared()) |shared| {
             self.smpRefreshTimers(shared);
             return shared.gic.signal[self.cpu_index].load(.seq_cst) < self.icc_pmr_el1;
         }
@@ -6471,14 +6471,14 @@ pub const Cpu = struct {
 
         if (op0 == 1 and crn == 8) {
             self.flushTlb();
-            if (self.smp) |shared| self.smpBroadcastTlbi(shared, op1, crm, op2, self.readReg(rt, 64));
+            if (self.smpShared()) |shared| self.smpBroadcastTlbi(shared, op1, crm, op2, self.readReg(rt, 64));
             return;
         }
 
         // IC IALLUIS / IC IALLU: on multi-core machines every decoded block
         // goes (single-core machines track code stores exactly).
         if (op0 == 1 and op1 == 0 and crn == 7 and (crm == 1 or crm == 5) and op2 == 0) {
-            if (self.smp != null) self.smpInvalidateAllDecoded();
+            if (self.smpShared() != null) self.smpInvalidateAllDecoded();
             return;
         }
 
@@ -6498,7 +6498,7 @@ pub const Cpu = struct {
             };
             // IC IVAU on a multi-core machine: code another core decoded may
             // have changed under a store that missed the tracking bit.
-            if (self.smp != null and crm == 5) self.smpInvalidateDecodedAt(paddr);
+            if (self.smpShared() != null and crm == 5) self.smpInvalidateDecodedAt(paddr);
             return;
         }
     }
@@ -7231,9 +7231,9 @@ pub const Cpu = struct {
             if (o0 == 0) return error.UnsupportedInstruction; // LDLAR/STLLR (FEAT_LOR)
             const addr = try self.addressBase(rn);
             try self.checkAlignment(mem, addr, @as(u8, 1) << size, access, false);
-            if (self.smp != null and !is_load) smp.fenceRelease();
+            if (self.smpShared() != null and !is_load) smp.fenceRelease();
             try self.loadStore(mem, addr, rt, size, if (is_load) 1 else 0);
-            if (self.smp != null) {
+            if (self.smpShared() != null) {
                 // Acquire; and a store-release is not reordered with a later
                 // load-acquire (RCsc).
                 if (is_load) smp.fenceAcquire() else smp.fenceFull();
@@ -7255,8 +7255,8 @@ pub const Cpu = struct {
                 self.setExclusive(addr, bytes);
                 self.exclusive_value = a;
                 self.exclusive_value_hi = b;
-                if (self.smp != null and o0 == 1) smp.fenceAcquire();
-            } else if (self.smp != null) {
+                if (self.smpShared() != null and o0 == 1) smp.fenceAcquire();
+            } else if (self.smpShared() != null) {
                 const matches = self.exclusiveMatches(addr, bytes);
                 self.clearExclusive();
                 const success = matches and try self.smpStoreExclusivePair(mem, addr, width, self.readReg(rt, width), self.readReg(rt2, width));
@@ -7280,7 +7280,7 @@ pub const Cpu = struct {
         const bytes: u8 = @as(u8, 1) << size;
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, bytes, access, !is_load);
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             // Store-exclusive is a compare-and-swap against the value the
             // load-exclusive read: it fails if another core changed it.
             if (is_load) {
@@ -7345,7 +7345,7 @@ pub const Cpu = struct {
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
         const source = self.readReg(rs, 64) & mask;
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             if (try self.smpAtomicPtr(mem, addr)) |target| {
                 const old = smpAtomicRmw(target, size, if (o3 == 1) null else opc, source);
                 self.invalidateDecodedForStore(target.paddr);
@@ -7379,7 +7379,7 @@ pub const Cpu = struct {
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
         const expected = self.readReg(rs, 64) & mask;
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             const old = try self.smpCompareAndSwap(mem, size, addr, expected, self.readReg(rt, 64) & mask);
             self.writeReg(rs, if (size == 3) 64 else 32, old);
             return;
@@ -7401,7 +7401,7 @@ pub const Cpu = struct {
         const stride: u64 = if (wide) 8 else 4;
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, @intCast(stride * 2), .write, false);
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             if (try self.smpAtomicPtr(mem, addr)) |target| {
                 self.invalidateDecodedForStore(target.paddr);
                 const old = smpCasPair(target, wide, self.readReg(rs, width), self.readReg(rs + 1, width), self.readReg(rt, width), self.readReg(rt + 1, width));
@@ -11582,7 +11582,7 @@ pub const Cpu = struct {
     fn handlePsciCall(self: *Cpu) !void {
         if (self.current_el == 0) return error.UnsupportedInstruction;
         const function_id: u32 = @truncate(self.regs[0]);
-        if (self.smp) |shared| return self.smpPsciCall(shared, function_id);
+        if (self.smpShared()) |shared| return self.smpPsciCall(shared, function_id);
         switch (function_id) {
             0x8400_0000 => self.regs[0] = 0x0001_0000,
             0x8400_000a => self.regs[0] = 0,
@@ -11694,10 +11694,10 @@ pub const Cpu = struct {
         return switch (sysreg) {
             sys_midr_el1 => 0x410f_d034,
             // Multi-core: bit 31 (RES1) and the core's affinity in one cluster.
-            sys_mpidr_el1 => if (self.smp != null) 0x8000_0000 | gicv3.affinity(self.cpu_index) else 0,
+            sys_mpidr_el1 => if (self.smpShared() != null) 0x8000_0000 | gicv3.affinity(self.cpu_index) else 0,
             // GIC (bits 27:24) = 1 on multi-core machines: the GICv3 system
             // register interface.
-            sys_id_aa64pfr0_el1 => if (self.smp != null) 0x0000_0000_0100_0011 else 0x0000_0000_0000_0011,
+            sys_id_aa64pfr0_el1 => if (self.smpShared() != null) 0x0000_0000_0100_0011 else 0x0000_0000_0000_0011,
             sys_id_aa64pfr1_el1 => 0,
             sys_id_aa64dfr0_el1 => 0x0000_0000_0000_0006,
             // CRC32 (bits 19:16): software otherwise falls back to slow
@@ -11734,7 +11734,7 @@ pub const Cpu = struct {
             sys_nzcv => self.nzcv,
             sys_daif => self.daif,
             sys_icc_pmr_el1 => self.icc_pmr_el1,
-            sys_icc_iar1_el1 => if (self.smp) |shared| blk: {
+            sys_icc_iar1_el1 => if (self.smpShared()) |shared| blk: {
                 const intid = shared.gic.acknowledge(self.cpu_index, self.icc_pmr_el1);
                 const stats = &shared.per_cpu[self.cpu_index].stats;
                 stats.acks += 1;
@@ -11742,13 +11742,13 @@ pub const Cpu = struct {
                 if (intid == gicv3.spurious) stats.spurious_acks += 1;
                 break :blk intid;
             } else 0,
-            sys_icc_hppir1_el1 => if (self.smp) |shared| shared.gic.highestPendingId(self.cpu_index) else 0,
-            sys_icc_rpr_el1 => if (self.smp) |shared| shared.gic.runningPriority(self.cpu_index) else 0,
-            sys_icc_ctlr_el1 => if (self.smp) |shared| shared.gic.readCpuRegister(self.cpu_index, .ctlr) else 0,
-            sys_icc_igrpen1_el1 => if (self.smp) |shared| shared.gic.readCpuRegister(self.cpu_index, .igrpen1) else 0,
-            sys_icc_bpr1_el1 => if (self.smp) |shared| shared.gic.readCpuRegister(self.cpu_index, .bpr1) else 0,
+            sys_icc_hppir1_el1 => if (self.smpShared()) |shared| shared.gic.highestPendingId(self.cpu_index) else 0,
+            sys_icc_rpr_el1 => if (self.smpShared()) |shared| shared.gic.runningPriority(self.cpu_index) else 0,
+            sys_icc_ctlr_el1 => if (self.smpShared()) |shared| shared.gic.readCpuRegister(self.cpu_index, .ctlr) else 0,
+            sys_icc_igrpen1_el1 => if (self.smpShared()) |shared| shared.gic.readCpuRegister(self.cpu_index, .igrpen1) else 0,
+            sys_icc_bpr1_el1 => if (self.smpShared()) |shared| shared.gic.readCpuRegister(self.cpu_index, .bpr1) else 0,
             // SRE, DFB, DIB: system registers only.
-            sys_icc_sre_el1 => if (self.smp != null) 0x7 else 0,
+            sys_icc_sre_el1 => if (self.smpShared() != null) 0x7 else 0,
             sys_fpcr => self.fpcr,
             sys_fpsr => self.fpsr,
             sys_tpidr_el0 => self.tpidr_el0,
@@ -11824,12 +11824,12 @@ pub const Cpu = struct {
             },
             sys_cntv_ctl_el0 => self.cntv_ctl_el0 = @truncate(value & 0x3),
             sys_cntv_cval_el0 => self.cntv_cval_el0 = value,
-            sys_icc_eoir1_el1 => if (self.smp) |shared| shared.gic.endOfInterrupt(self.cpu_index, value),
-            sys_icc_dir_el1 => if (self.smp) |shared| shared.gic.deactivate(self.cpu_index, value),
-            sys_icc_sgi1r_el1 => if (self.smp) |shared| shared.gic.sendSgi(self.cpu_index, value),
-            sys_icc_ctlr_el1 => if (self.smp) |shared| shared.gic.writeCpuRegister(self.cpu_index, .ctlr, value),
-            sys_icc_igrpen1_el1 => if (self.smp) |shared| shared.gic.writeCpuRegister(self.cpu_index, .igrpen1, value),
-            sys_icc_bpr1_el1 => if (self.smp) |shared| shared.gic.writeCpuRegister(self.cpu_index, .bpr1, value),
+            sys_icc_eoir1_el1 => if (self.smpShared()) |shared| shared.gic.endOfInterrupt(self.cpu_index, value),
+            sys_icc_dir_el1 => if (self.smpShared()) |shared| shared.gic.deactivate(self.cpu_index, value),
+            sys_icc_sgi1r_el1 => if (self.smpShared()) |shared| shared.gic.sendSgi(self.cpu_index, value),
+            sys_icc_ctlr_el1 => if (self.smpShared()) |shared| shared.gic.writeCpuRegister(self.cpu_index, .ctlr, value),
+            sys_icc_igrpen1_el1 => if (self.smpShared()) |shared| shared.gic.writeCpuRegister(self.cpu_index, .igrpen1, value),
+            sys_icc_bpr1_el1 => if (self.smpShared()) |shared| shared.gic.writeCpuRegister(self.cpu_index, .bpr1, value),
             else => {},
         }
     }
@@ -12338,6 +12338,8 @@ pub const Cpu = struct {
             return paddr;
         }
         mem.countTlb(access, false);
+        // Multi-core: a walk that lost a race for a descriptor walks again.
+        if (comptime !smp.enabled) return self.walkTranslation(mem, vaddr, access, params);
         while (true) {
             return self.walkTranslation(mem, vaddr, access, params) catch |err| switch (err) {
                 error.DescriptorChanged => continue,
@@ -12459,7 +12461,7 @@ pub const Cpu = struct {
         if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
         const word = &self.code_page_bits[@intCast(page / 64)];
         const bit = @as(u64, 1) << @intCast(page % 64);
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             // Other CPUs clear bits concurrently. Set before the caller
             // re-reads the code (fillDecodedBlock), so a store either lands
             // before that read or sees the bit.
@@ -12482,7 +12484,7 @@ pub const Cpu = struct {
             self.decoded_last_non_code_store_page = tag;
             return;
         }
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             // Only the CPU that clears the bit invalidates.
             @branchHint(.unlikely);
             if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
@@ -12497,7 +12499,7 @@ pub const Cpu = struct {
     /// now are stale (on every CPU, once it syncs its decoded epoch).
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
         self.bumpDecodedEpoch();
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, self.decoded_epoch, .seq_cst);
         } else {
             self.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
@@ -12506,7 +12508,7 @@ pub const Cpu = struct {
 
     inline fn bumpDecodedEpoch(self: *Cpu) void {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        if (self.smp) |shared| {
+        if (self.smpShared()) |shared| {
             self.decoded_epoch = shared.decoded_epoch.fetchAdd(1, .seq_cst) + 1;
         } else {
             self.decoded_epoch +%= 1;
@@ -12550,7 +12552,7 @@ pub const Cpu = struct {
 
     fn markAccessFlag(self: *Cpu, mem: *memory.MachineMemory, desc_addr: u64, desc: *u64) !void {
         if ((desc.* & pte_af) != 0) return;
-        if (self.smp != null) {
+        if (self.smpShared() != null) {
             // Another core (the kernel) may be changing the descriptor: set
             // AF only if it is still the one walked, else walk again.
             if (mem.physicalPagePtr(desc_addr)) |page| {
@@ -12584,6 +12586,13 @@ pub const Cpu = struct {
     // Everything below runs only when `smp` is set; single-core machines keep
     // the original paths (one pointer test).
 
+    /// The SMP machine, or null; comptime null where multi-core is not
+    /// built (smp.enabled), so its code is not even compiled there.
+    inline fn smpShared(self: *const Cpu) ?*smp.Shared {
+        if (comptime !smp.enabled) return null;
+        return self.smp;
+    }
+
     pub fn attachSmp(self: *Cpu, shared: *smp.Shared, index: u32) void {
         self.smp = shared;
         self.cpu_index = index;
@@ -12611,7 +12620,7 @@ pub const Cpu = struct {
     /// the MMU off, entering `entry` with `context` in x0. Host-side state
     /// (caches, links to the machine) and the shared clock carry over.
     pub fn powerOnReset(self: *Cpu, entry: u64, context: u64) void {
-        const shared = self.smp.?;
+        const shared = self.smpShared().?;
         const boot_cpu = shared.cpus[0];
         const saved = .{
             .decoded_cache = self.decoded_cache,
@@ -12656,7 +12665,7 @@ pub const Cpu = struct {
     /// Between chunks: TLB requests, code other cores changed, machine stop,
     /// power-off.
     fn smpService(self: *Cpu, hooks: ?StepHooks) !void {
-        const shared = self.smp.?;
+        const shared = self.smpShared().?;
         self.smpServiceTlb();
         self.smpSyncDecodedEpoch();
         // The page another core may since have decoded code from.
@@ -12675,7 +12684,7 @@ pub const Cpu = struct {
 
     /// Acts on TLB flush requests from other cores' broadcast TLBIs.
     pub fn smpServiceTlb(self: *Cpu) void {
-        const shared = self.smp.?;
+        const shared = self.smpShared().?;
         const per = &shared.per_cpu[self.cpu_index];
         const request = per.tlb_request.load(.seq_cst);
         if (request == self.smp_tlb_done) return;
@@ -12688,7 +12697,7 @@ pub const Cpu = struct {
     /// Takes the newest decoded epoch: blocks decoded from code changed since
     /// are refetched or revalidated on their next use.
     fn smpSyncDecodedEpoch(self: *Cpu) void {
-        const epoch = self.smp.?.decoded_epoch.load(.seq_cst);
+        const epoch = self.smpShared().?.decoded_epoch.load(.seq_cst);
         if (epoch == self.decoded_epoch) return;
         self.decoded_epoch = epoch;
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
@@ -12728,7 +12737,7 @@ pub const Cpu = struct {
     /// (another core's store to a monitored address, SEV) are not modeled,
     /// and waiting for an interrupt instead would stall spinlocks for a tick.
     inline fn waitHint(self: *Cpu, insn: u32) void {
-        if (self.smp != null and insn == 0xd503_205f) {
+        if (self.smpShared() != null and insn == 0xd503_205f) {
             self.smp_wfe_count +%= 1;
             if (self.smp_wfe_count % 128 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
             return;
@@ -12740,7 +12749,7 @@ pub const Cpu = struct {
     /// barriers become host barriers, DSB completes broadcast TLBIs and ISB
     /// picks up code other cores changed.
     inline fn execBarrier(self: *Cpu, insn: u32) void {
-        if (self.smp == null) return;
+        if (self.smpShared() == null) return;
         self.smpBarrier(insn);
     }
 
@@ -12751,7 +12760,7 @@ pub const Cpu = struct {
             4 => {
                 smp.fenceFull();
                 if (self.smp_tlbi_targets != 0) {
-                    self.smp.?.waitTlbFlush(self, self.smp_tlbi_generation, self.smp_tlbi_targets);
+                    self.smpShared().?.waitTlbFlush(self, self.smp_tlbi_generation, self.smp_tlbi_targets);
                     self.smp_tlbi_targets = 0;
                 }
             },
@@ -12885,7 +12894,7 @@ pub const Cpu = struct {
 
     /// Tells TLB shootdowns which ASID this core's TLB holds entries for.
     inline fn smpPublishAsid(self: *Cpu) void {
-        const shared = self.smp orelse return;
+        const shared = self.smpShared() orelse return;
         shared.per_cpu[self.cpu_index].asid.store(self.currentAsid(), .seq_cst);
         // Shootdowns read the ASID before the issuer's page table stores
         // become visible; this core's walks must read them after it.
@@ -12894,7 +12903,7 @@ pub const Cpu = struct {
 
     /// Before DAIF becomes `new_daif`: an IRQ unmask ends the block.
     inline fn noteIrqUnmask(self: *Cpu, new_daif: u64) void {
-        if (self.smp != null and (self.daif & 0x80) != 0 and (new_daif & 0x80) == 0) self.irq_window = true;
+        if (self.smpShared() != null and (self.daif & 0x80) != 0 and (new_daif & 0x80) == 0) self.irq_window = true;
     }
 
     fn setExclusive(self: *Cpu, addr: u64, size: u8) void {

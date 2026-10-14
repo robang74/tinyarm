@@ -29,6 +29,9 @@ const gicv3 = @import("gicv3.zig");
 
 pub const max_cpus = gicv3.max_cpus;
 
+/// Multi-core machines need host threads and 64-bit atomics (not wasm32).
+pub const enabled = !builtin.single_threaded and !builtin.target.cpu.arch.isWasm();
+
 pub const PowerState = enum(u32) { off, on_pending, on };
 
 /// Host thread scheduling class (Darwin QoS). On Apple silicon it is the only
