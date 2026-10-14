@@ -26,6 +26,7 @@ const aarch64_cpu = @import("aarch64_cpu.zig");
 const memory = @import("memory.zig");
 const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
+const hostwake = @import("hostwake.zig");
 
 pub const max_cpus = gicv3.max_cpus;
 
@@ -215,7 +216,11 @@ pub const Shared = struct {
     pub fn kick(self: *Shared, index: u32) void {
         const per = &self.per_cpu[index];
         _ = per.wake.fetchAdd(1, .seq_cst);
-        if (per.running.load(.seq_cst) == 0) self.io.futexWake(u32, &per.wake.raw, 1);
+        if (per.running.load(.seq_cst) == 0) {
+            self.io.futexWake(u32, &per.wake.raw, 1);
+            // The boot core waits in hostwake (it also watches host input).
+            if (index == 0) hostwake.kick();
+        }
     }
 
     fn kickFromGic(context: *anyopaque, index: u32) void {
@@ -292,13 +297,25 @@ pub const Shared = struct {
     // -- Sleeping --------------------------------------------------------------
 
     /// WFI with nothing pending: sleeps up to `max_ns` or until kicked.
-    pub fn idle(self: *Shared, cpu: *aarch64_cpu.Cpu, max_ns: u64) void {
+    pub fn idle(self: *Shared, cpu: *aarch64_cpu.Cpu, max_ns: u64, hooks: ?aarch64_cpu.Cpu.StepHooks) void {
         const per = &self.per_cpu[cpu.cpu_index];
         const began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
         per.running.store(0, .seq_cst);
         const seq = per.wake.load(.seq_cst);
-        if (!self.stop.load(.seq_cst) and self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1) {
-            self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(max_ns), .clock = .awake } }) catch {};
+        const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
+        // Seq-cst loads after the store above: whoever changes these and
+        // then kicks sees this core not running, or this core sees the change.
+        const nothing_pending = !self.stop.load(.seq_cst) and
+            self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1 and
+            (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
+        if (nothing_pending) {
+            // The boot core waits through its hooks, which also end the wait
+            // on host input; `kick` reaches it through hostwake.
+            if (idle_wait) |wait| {
+                wait(hooks.?.context, cpu, self.mem, max_ns);
+            } else {
+                self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(max_ns), .clock = .awake } }) catch {};
+            }
             per.stats.wfi_sleeps += 1;
         }
         per.running.store(1, .seq_cst);
@@ -382,7 +399,19 @@ pub const Shared = struct {
         inner: aarch64_cpu.Cpu.StepHooks,
 
         pub fn hooks(self: *HookContext) aarch64_cpu.Cpu.StepHooks {
-            return .{ .context = self, .after_step = afterStep, .interval = self.inner.interval };
+            return .{
+                .context = self,
+                .after_step = afterStep,
+                .interval = self.inner.interval,
+                .idle_wait = if (self.inner.idle_wait != null) idleWait else null,
+            };
+        }
+
+        /// Not under the device lock: the wait reads queue state other cores
+        /// may change, which only decides whether to wake.
+        fn idleWait(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, max_ns: u64) void {
+            const self: *HookContext = @ptrCast(@alignCast(context));
+            self.inner.idle_wait.?(self.inner.context, cpu, mem, max_ns);
         }
 
         fn afterStep(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) anyerror!void {

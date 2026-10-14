@@ -14,6 +14,7 @@ const runtime_info = @import("info.zig");
 const snapshot = @import("snapshot.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
 const smp = @import("smp.zig");
+const hostwake = @import("hostwake.zig");
 
 const default_config_path = "/pack/config";
 
@@ -150,6 +151,7 @@ const SnapshotState = struct {
             .context = &self.runtime,
             .after_step = virtio_runtime.Runtime.prebootStepHook,
             .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
         });
         if (!self.runtime.initHandshakeStarted()) {
             if (result) |_| return error.WizerPrebootHandshakeNotReached else |err| return err;
@@ -207,6 +209,7 @@ const SnapshotState = struct {
             .context = &self.runtime,
             .after_step = virtio_runtime.Runtime.stepHook,
             .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
         });
         if (self.runtime.acceptanceComplete() or self.cpu.power_down or self.device_bus.htif.power_down) return;
         if (result) |_| return error.VmStoppedBeforePowerDown else |err| return err;
@@ -214,6 +217,10 @@ const SnapshotState = struct {
 };
 
 const runtime_hook_interval = 10_000;
+/// Idle cores wait for host input instead of polling (hostwake.zig); WASI
+/// keeps the timed poll.
+const runtime_idle_wait: ?*const fn (*anyopaque, *aarch64_cpu.Cpu, *memory.MachineMemory, u64) void =
+    if (hostwake.supported) virtio_runtime.Runtime.idleWait else null;
 
 pub fn main(init: std.process.Init) !u8 {
     if (snapshot_state) |state| {
@@ -250,6 +257,7 @@ pub const exit_vm_stopped: u8 = 78;
 /// status. Embedders (see lib.zig) call this instead of `main`.
 pub fn run(init: std.process.Init) !u8 {
     const io = init.io;
+    hostwake.open();
     const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TINYARM_PROFILE");
     const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TINYARM_INSN_PROFILE");
     const trace_execve_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_EXECVE");
@@ -418,6 +426,7 @@ pub fn run(init: std.process.Init) !u8 {
             .context = &runtime,
             .after_step = virtio_runtime.Runtime.prebootStepHook,
             .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
         });
         if (runtime.stopped) return exit_vm_stopped;
         if (!runtime.initHandshakeStarted()) {
@@ -444,6 +453,7 @@ pub fn run(init: std.process.Init) !u8 {
                 .context = &runtime,
                 .after_step = virtio_runtime.Runtime.prebootStepHook,
                 .interval = runtime_hook_interval,
+                .idle_wait = runtime_idle_wait,
             });
             if (runtime.stopped) return exit_vm_stopped;
             if (runtime.rearm_handshake or !runtime.initHandshakeStarted() or runtime.initHandshakeDone()) {
@@ -459,6 +469,7 @@ pub fn run(init: std.process.Init) !u8 {
         .context = &runtime,
         .after_step = virtio_runtime.Runtime.stepHook,
         .interval = runtime_hook_interval,
+        .idle_wait = runtime_idle_wait,
     };
     const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (options.smp > 1) try smp.Shared.create(allocator, io, options.smp, &cpu, &mem, &device_bus) else null;
     defer if (machine_smp) |shared| shared.destroy();

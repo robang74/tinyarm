@@ -217,6 +217,24 @@ pub const Backend = union(enum) {
         };
     }
 
+    /// For an idle wait (hostwake.zig): the socket and the events that need
+    /// attention. Input only matters when the guest has receive buffers
+    /// (`rx_room`); otherwise readable data would end every wait, unread.
+    pub fn idlePollFd(self: *Backend, rx_room: bool) ?std.posix.pollfd {
+        return switch (self.*) {
+            .wsproxy => |*wsproxy| wsproxy.idlePollFd(rx_room),
+            else => null,
+        };
+    }
+
+    /// A whole packet already read from the socket, waiting for the guest.
+    pub fn hasQueuedPacket(self: *const Backend) bool {
+        return switch (self.*) {
+            .wsproxy => |*wsproxy| wsproxy.hasQueuedPacket(),
+            else => false,
+        };
+    }
+
     pub fn flush(self: *Backend) !void {
         switch (self.*) {
             .none => {},
@@ -478,6 +496,21 @@ pub const WsProxyBackend = struct {
         }
 
         return null;
+    }
+
+    fn idlePollFd(self: *WsProxyBackend, rx_room: bool) ?std.posix.pollfd {
+        if (!self.connected) return null;
+        var events: i16 = 0;
+        if (rx_room) events |= std.posix.POLL.IN;
+        if (self.ws_tx_pending.items.len > 0) events |= std.posix.POLL.OUT;
+        if (events == 0) return null;
+        return .{ .fd = self.stream.socket.handle, .events = events, .revents = 0 };
+    }
+
+    fn hasQueuedPacket(self: *const WsProxyBackend) bool {
+        if (self.qemu_rx.items.len < 4) return false;
+        const packet_len = std.mem.readInt(u32, self.qemu_rx.items[0..4], .big);
+        return self.qemu_rx.items.len >= 4 + @as(usize, packet_len);
     }
 
     fn takeQueuedPacket(self: *WsProxyBackend, allocator: std.mem.Allocator) !?[]u8 {

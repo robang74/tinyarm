@@ -22,4 +22,5 @@ test {
     _ = @import("virtio_runtime.zig");
     _ = @import("gicv3.zig");
     _ = @import("smp.zig");
+    _ = @import("hostwake.zig");
 }

@@ -9,6 +9,7 @@ const simd_bypass = @import("aarch64_simd_bypass.zig");
 const fp = @import("aarch64_fp.zig");
 const unallocated = @import("aarch64_unallocated.zig");
 const smp = @import("smp.zig");
+const hostwake = @import("hostwake.zig");
 const gicv3 = @import("gicv3.zig");
 
 const flag_n: u32 = 1 << 31;
@@ -189,10 +190,10 @@ fn hostSleepNanos(ns: u64) void {
     }
 }
 
-/// Longest WFI sleep before the run loop polls its devices again (network,
-/// console input). Darwin hosts used to busy-poll (hostSleepNanos had no
-/// Darwin sleep), so they keep latency close to that with 1 ms, as the boot
-/// core of a multi-core machine does.
+/// Longest WFI sleep before the run loop polls its devices again, for hooks
+/// without an idle_wait (event-driven waits take hostwake.max_idle_ns).
+/// Darwin hosts used to busy-poll (hostSleepNanos had no Darwin sleep), so
+/// they keep latency close to that with 1 ms.
 const wfi_poll_sleep_max_ns = if (builtin.target.os.tag.isDarwin()) std.time.ns_per_ms else 10 * std.time.ns_per_ms;
 
 const FloatToIntRound = enum {
@@ -1425,6 +1426,11 @@ pub const Cpu = struct {
         context: *anyopaque,
         after_step: *const fn (*anyopaque, *Cpu, *memory.MachineMemory) anyerror!void,
         interval: u64 = 1,
+        /// Sleeps an idle core up to the given nanoseconds (its next timer),
+        /// returning early when the devices behind the hooks have input
+        /// (see hostwake.zig). Without it the core wakes every few
+        /// milliseconds to run `after_step`.
+        idle_wait: ?*const fn (*anyopaque, *Cpu, *memory.MachineMemory, u64) void = null,
     };
 
     pub fn init(kernel_addr: u64, fdt_addr: u64) Cpu {
@@ -1614,11 +1620,13 @@ pub const Cpu = struct {
                     continue;
                 }
 
+                const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
                 if (self.smpShared()) |shared| {
-                    // The boot core polls its devices (network, console)
-                    // every millisecond; the others sleep until kicked.
-                    const max_ns: u64 = if (hooks != null) std.time.ns_per_ms else 50 * std.time.ns_per_ms;
-                    shared.idle(self, self.wfiSleepNanos(max_ns));
+                    // Until the next timer, a kick (interrupt, notify) or,
+                    // for the boot core, host input.
+                    shared.idle(self, self.wfiSleepNanos(hostwake.max_idle_ns), hooks);
+                } else if (idle_wait) |wait| {
+                    wait(hooks.?.context, self, mem, self.wfiSleepNanos(hostwake.max_idle_ns));
                 } else {
                     hostSleepNanos(self.wfiSleepNanos(wfi_poll_sleep_max_ns));
                 }
