@@ -161,6 +161,12 @@ fn hostSleepNanos(ns: u64) void {
             .nsec = @intCast(nsec),
         };
         _ = std.os.linux.nanosleep(&req, null);
+    } else if (comptime builtin.target.os.tag.isDarwin()) {
+        var req: std.c.timespec = .{
+            .sec = @intCast(ns / std.time.ns_per_s),
+            .nsec = @intCast(ns % std.time.ns_per_s),
+        };
+        _ = std.c.nanosleep(&req, null);
     } else if (builtin.target.os.tag == .wasi) {
         const wasi = std.os.wasi;
         var subscription: wasi.subscription_t = .{
@@ -183,7 +189,11 @@ fn hostSleepNanos(ns: u64) void {
     }
 }
 
-const wfi_poll_sleep_max_ns = 10 * std.time.ns_per_ms;
+/// Longest WFI sleep before the run loop polls its devices again (network,
+/// console input). Darwin hosts used to busy-poll (hostSleepNanos had no
+/// Darwin sleep), so they keep latency close to that with 1 ms, as the boot
+/// core of a multi-core machine does.
+const wfi_poll_sleep_max_ns = if (builtin.target.os.tag.isDarwin()) std.time.ns_per_ms else 10 * std.time.ns_per_ms;
 
 const FloatToIntRound = enum {
     nearest_even,
