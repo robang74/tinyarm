@@ -2,6 +2,7 @@ const std = @import("std");
 const boot = @import("boot.zig");
 const devices = @import("devices.zig");
 const memory = @import("memory.zig");
+const smp = @import("smp.zig");
 
 pub const desc_f_next: u16 = 1;
 pub const desc_f_write: u16 = 2;
@@ -32,6 +33,9 @@ pub fn nextAvailable(mem: *memory.MachineMemory, queue: *devices.VirtioDevice.Qu
     if (queue.ready == 0) return null;
     const avail_idx = try mem.readInt(u16, queue.avail_addr + 2, .read);
     if (queue.last_avail_idx == avail_idx) return null;
+    // The driver may run on another core: read the ring entry and its
+    // descriptors only after the index that publishes them.
+    smp.fenceAcquire();
     const ring_index = queue.last_avail_idx & @as(u16, @truncate(queue.num - 1));
     return try mem.readInt(u16, queue.avail_addr + 4 + @as(u64, ring_index) * 2, .read);
 }
@@ -142,6 +146,8 @@ pub fn consume(mem: *memory.MachineMemory, queue: *devices.VirtioDevice.Queue, d
     const elem = queue.used_addr + 4 + @as(u64, ring_index) * 8;
     try mem.writeInt(u32, elem + 0, desc_index);
     try mem.writeInt(u32, elem + 4, len);
+    // Publish the used element before the index.
+    smp.fenceRelease();
     try mem.writeInt(u16, queue.used_addr + 2, used_idx +% 1);
     queue.last_avail_idx +%= 1;
 }

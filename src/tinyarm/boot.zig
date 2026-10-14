@@ -20,6 +20,8 @@ pub const virtio_size: u64 = 0x1000;
 pub const virtio_irq: u32 = 16;
 pub const gic_dist_base_addr: u64 = 0x0800_0000;
 pub const gic_cpu_base_addr: u64 = 0x0801_0000;
+/// GICv3 redistributors (SMP machines), 128 KiB per CPU, as on QEMU virt.
+pub const gic_redist_base_addr: u64 = 0x080a_0000;
 pub const arch_timer_freq: u32 = 62_500_000;
 pub const devram_page_size: u64 = 4096;
 
@@ -28,6 +30,8 @@ pub const RuntimeDevices = struct {
     drive_count: u8 = 0,
     fs_count: u8 = 3,
     eth_count: u8 = 0,
+    /// CPUs in the device tree; more than one selects the GICv3.
+    cpu_count: u8 = 1,
 
     pub fn fromConfig(cfg: config.Config) RuntimeDevices {
         return .{
@@ -157,6 +161,7 @@ pub fn loadRawImages(
         .initrd_addr = layout.initrd_addr,
         .initrd_size = layout.initrd_size,
         .virtio_count = layout.virtio_count,
+        .cpu_count = devices.cpu_count,
     });
     defer allocator.free(fdt_bytes);
 

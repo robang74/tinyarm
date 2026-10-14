@@ -20,4 +20,6 @@ test {
     _ = @import("simd.zig");
     _ = @import("virtio_queue.zig");
     _ = @import("virtio_runtime.zig");
+    _ = @import("gicv3.zig");
+    _ = @import("smp.zig");
 }

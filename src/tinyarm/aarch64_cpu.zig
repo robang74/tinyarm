@@ -8,6 +8,8 @@ const profile = @import("profile.zig");
 const simd_bypass = @import("aarch64_simd_bypass.zig");
 const fp = @import("aarch64_fp.zig");
 const unallocated = @import("aarch64_unallocated.zig");
+const smp = @import("smp.zig");
+const gicv3 = @import("gicv3.zig");
 
 const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
@@ -124,6 +126,17 @@ const sys_dczid_el0: u16 = 0xd807;
 const sys_nzcv: u16 = 0xda10;
 const sys_daif: u16 = 0xda11;
 const sys_icc_pmr_el1: u16 = 0xc230;
+// GICv3 CPU interface (multi-core machines).
+const sys_icc_iar1_el1: u16 = 0xc660;
+const sys_icc_eoir1_el1: u16 = 0xc661;
+const sys_icc_hppir1_el1: u16 = 0xc662;
+const sys_icc_bpr1_el1: u16 = 0xc663;
+const sys_icc_ctlr_el1: u16 = 0xc664;
+const sys_icc_sre_el1: u16 = 0xc665;
+const sys_icc_igrpen1_el1: u16 = 0xc667;
+const sys_icc_dir_el1: u16 = 0xc659;
+const sys_icc_rpr_el1: u16 = 0xc65b;
+const sys_icc_sgi1r_el1: u16 = 0xc65d;
 const sys_fpcr: u16 = 0xda20;
 const sys_fpsr: u16 = 0xda21;
 const sys_tpidr_el0: u16 = 0xde82;
@@ -544,7 +557,7 @@ fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath
                 return threadedFault(cpu, block, err, index, left);
             };
             if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, false);
-            if (cpu.power_down or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
+            if (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
                 return threadedDone(cpu, &block.links, index + 1, left);
             }
             return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1, left });
@@ -759,7 +772,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                                 return aotFault(cpu, err, pc_before, decoded.insn, i, left);
                             };
                             if (!terminates and
-                                (cpu.power_down or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
+                                (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
                                 return threadedDone(cpu, &entry.links, i + 1, left);
                             }
@@ -778,7 +791,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                         if (!standalone and cpu.pc == base +% @as(u64, layout.offsets[next]) * 4) {
                             if (layout.lens[next] + len <= left and
                                 cpu.decoded_epoch == entry.decoded_epoch and
-                                (user or (!cpu.power_down and !cpu.wfi_wait and cpu.cache_epoch == entry.cache_epoch)))
+                                (user or (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.cache_epoch == entry.cache_epoch)))
                             {
                                 left -= len;
                                 continue :blocks next;
@@ -1115,7 +1128,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const
     const next = links.block[slot];
     if ((next.dispatch != .user_scalar and next.dispatch != .general) or
         @as(u32, next.len) + completed > left or
-        (!from_user and (cpu.power_down or cpu.wfi_wait)) or
+        (!from_user and (cpu.power_down or cpu.wfi_wait or cpu.irq_window)) or
         !cpu.decodedBlockValid(next, pc))
     {
         return threadedDone(cpu, links, completed, left);
@@ -1212,6 +1225,11 @@ pub const Cpu = struct {
     aot_profile: ?*AotProfile = null,
     power_down: bool = false,
     wfi_wait: bool = false,
+    /// Multi-core machines: an instruction unmasked IRQs, so execution
+    /// returns to the run loop, which takes a pending one. (Without it a
+    /// short unmasked window between two chunk boundaries, like the idle
+    /// loop's, never sees the interrupt another core sent.)
+    irq_window: bool = false,
     debug_insn: u32 = 0,
     debug_fault_addr: u64 = 0,
     debug_fault_access: memory.Access = .execute,
@@ -1345,6 +1363,29 @@ pub const Cpu = struct {
     debug_trace_pending_syscall_nr: u64 = 0,
     debug_trace_pending_execve: u8 = 0,
     debug_trace_execve_ttbr0: u64 = 0,
+    /// The decoded-code tables: this CPU's own (in decoded_cache), or on an
+    /// SMP machine the boot CPU's, shared by all.
+    code_page_bits: *[decoded_code_page_limit / 64]u64 = &fallback_decoded_cache_storage.code_page_bits,
+    code_write_epoch: *[decoded_code_write_slots]u64 = &fallback_decoded_cache_storage.code_write_epoch,
+    /// The SMP machine (smp.zig) this CPU belongs to; null on a single-CPU
+    /// machine, which keeps the original single-threaded paths.
+    smp: ?*smp.Shared = null,
+    cpu_index: u32 = 0,
+    /// Powered off (PSCI CPU_OFF, or a secondary before CPU_ON).
+    smp_parked: bool = false,
+    /// The TLB request generation this CPU last acted on.
+    smp_tlb_done: u64 = 0,
+    /// Broadcast TLBIs since the last DSB: generation and target CPUs.
+    smp_tlbi_generation: u64 = 0,
+    smp_tlbi_targets: u64 = 0,
+    /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
+    smp_timer_levels: u2 = 0,
+    smp_wfe_count: u32 = 0,
+    smp_chunks: u32 = 0,
+    /// The value(s) the load-exclusive read, for the store-exclusive's
+    /// compare-and-swap on SMP machines.
+    exclusive_value: u64 = 0,
+    exclusive_value_hi: u64 = 0,
 
     pub const StepHooks = struct {
         context: *anyopaque,
@@ -1401,6 +1442,8 @@ pub const Cpu = struct {
             .pc = kernel_addr,
             .decoded_cache = decoded_cache,
             .decoded_cache_allocator = allocator,
+            .code_page_bits = &decoded_cache.code_page_bits,
+            .code_write_epoch = &decoded_cache.code_write_epoch,
         };
         cpu.regs[0] = fdt_addr;
         if (!aotShardsMatch()) {
@@ -1423,7 +1466,12 @@ pub const Cpu = struct {
         const timer_io = self.timer_io;
         const threaded_enabled = self.threaded_enabled;
         const aot_enabled = self.aot_enabled;
+        const code_page_bits = self.code_page_bits;
+        const code_write_epoch = self.code_write_epoch;
         @memcpy(std.mem.asBytes(self), bytes);
+        self.code_page_bits = code_page_bits;
+        self.code_write_epoch = code_write_epoch;
+        self.smp = null;
         self.decoded_cache = decoded_cache;
         self.decoded_cache_allocator = decoded_cache_allocator;
         self.insn_profile = insn_profile;
@@ -1462,6 +1510,8 @@ pub const Cpu = struct {
         if (self.decoded_cache_allocator) |allocator| {
             allocator.destroy(self.decoded_cache);
             self.decoded_cache = &fallback_decoded_cache_storage;
+            self.code_page_bits = &fallback_decoded_cache_storage.code_page_bits;
+            self.code_write_epoch = &fallback_decoded_cache_storage.code_write_epoch;
             self.decoded_cache_allocator = null;
         }
     }
@@ -1520,6 +1570,7 @@ pub const Cpu = struct {
             std.math.maxInt(u64);
 
         while (steps < max_steps) {
+            if (self.smp != null) try self.smpService(hooks);
             if (self.power_down) return;
             if (self.wfi_wait) {
                 if (hooks) |step_hooks| try step_hooks.after_step(step_hooks.context, self, mem);
@@ -1529,11 +1580,19 @@ pub const Cpu = struct {
                     continue;
                 }
 
-                hostSleepNanos(self.wfiSleepNanos(wfi_poll_sleep_max_ns));
+                if (self.smp) |shared| {
+                    // The boot core polls its devices (network, console)
+                    // every millisecond; the others sleep until kicked.
+                    const max_ns: u64 = if (hooks != null) std.time.ns_per_ms else 50 * std.time.ns_per_ms;
+                    shared.idle(self, self.wfiSleepNanos(max_ns));
+                } else {
+                    hostSleepNanos(self.wfiSleepNanos(wfi_poll_sleep_max_ns));
+                }
                 steps +%= 1;
                 continue;
             }
 
+            self.irq_window = false;
             if (self.stepIrq(mem)) {
                 steps +%= 1;
                 if (hooks) |step_hooks| {
@@ -1562,7 +1621,7 @@ pub const Cpu = struct {
                     try self.stepInstructionHot(mem);
                     chunk_steps += 1;
                 }
-                if (self.wfi_wait) break;
+                if (self.wfi_wait or self.irq_window) break;
             }
             steps +%= chunk_steps;
 
@@ -1632,7 +1691,7 @@ pub const Cpu = struct {
 
         var total_steps: u32 = 0;
         var prev: ?*BlockLinks = null;
-        while (total_steps < max_steps and !self.power_down and !self.wfi_wait) {
+        while (total_steps < max_steps and !self.power_down and !self.wfi_wait and !self.irq_window) {
             const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev);
             if (block_steps == 0) break;
             total_steps += @intCast(block_steps);
@@ -1706,7 +1765,7 @@ pub const Cpu = struct {
         // per block; a per-instruction increment through memory serializes.
         defer self.insn_counter +%= steps;
         var pc = start_pc;
-        while (steps < step_limit and !self.power_down) {
+        while (steps < step_limit and !self.power_down and !self.irq_window) {
             const decoded = block.insns[steps];
             const pc_before = pc;
 
@@ -2569,14 +2628,14 @@ pub const Cpu = struct {
             return;
         }
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
-            self.wfi_wait = true;
+            self.waitHint(insn);
             return;
         }
         if ((insn & 0xffff_f0ff) == 0xd503_305f) {
             self.clearExclusive();
             return;
         }
-        if (isBarrier(insn)) return;
+        if (isBarrier(insn)) return self.execBarrier(insn);
         if ((insn & 0xffe0_001f) == 0xd400_0002 or (insn & 0xffe0_001f) == 0xd400_0003) {
             try self.handlePsciCall();
             return;
@@ -4116,7 +4175,7 @@ pub const Cpu = struct {
             if (entry.tag == pc and
                 (entry.validity == self.block_validity or
                     (entry.current_el == self.current_el and
-                        cache.code_write_epoch[codeWriteSlot(entry.paddr)] <= entry.decoded_epoch and
+                        self.code_write_epoch[codeWriteSlot(entry.paddr)] <= entry.decoded_epoch and
                         self.revalidateDecodedBlock(mem, entry, pc))))
             {
                 if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
@@ -4197,6 +4256,17 @@ pub const Cpu = struct {
         // Only keep blocks whose code page is tracked, so stores invalidate them.
         if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
             block.tag = tlb_invalid_tag;
+        } else if (self.smp != null) {
+            // Another CPU may have stored to the code between the fetch and
+            // the tracking bit: read it again now that the bit is set.
+            const page = self.code_cache_page_ptr;
+            for (block.insns[0..block.len], 0..) |decoded, i| {
+                const offset = page_offset + i * 4;
+                if (std.mem.readInt(u32, page[offset..][0..4], .little) != decoded.insn) {
+                    block.tag = tlb_invalid_tag;
+                    break;
+                }
+            }
         }
         block.paddr = self.code_cache_paddr_base | (pc & min_page_mask);
     }
@@ -5296,9 +5366,9 @@ pub const Cpu = struct {
                 self.writeReg(30, 64, self.pc);
                 self.branchTo(pc_before, insn, target);
             },
-            .wfi => self.wfi_wait = true,
+            .wfi => self.waitHint(insn),
             .clear_exclusive_monitor => self.clearExclusive(),
-            .barrier => {},
+            .barrier => self.execBarrier(insn),
             .psci_call => try self.handlePsciCall(),
             .supervisor_call => return error.SupervisorCall,
             .breakpoint => return error.Breakpoint,
@@ -5531,7 +5601,12 @@ pub const Cpu = struct {
                 self.branchTo(pc_before, insn, target);
             },
             .clear_exclusive_monitor => self.clearExclusive(),
-            .barrier => {},
+            .barrier => {
+                // ISB picks up code other cores changed.
+                const decoded_epoch_before = self.decoded_epoch;
+                self.execBarrier(insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
             else => unreachable,
         }
         return false;
@@ -5925,14 +6000,17 @@ pub const Cpu = struct {
             },
             0xd5 => {
                 if (insn == 0xd503_205f or insn == 0xd503_207f) {
-                    self.wfi_wait = true;
+                    self.waitHint(insn);
                     return true;
                 }
                 if ((insn & 0xffff_f0ff) == 0xd503_305f) {
                     self.clearExclusive();
                     return true;
                 }
-                if (isBarrier(insn)) return true;
+                if (isBarrier(insn)) {
+                    self.execBarrier(insn);
+                    return true;
+                }
                 if ((insn & 0xfff0_0000) == 0xd530_0000) {
                     try self.execMrs(@intCast(insn & 0x1f), @intCast((insn >> 5) & 0xffff));
                     return true;
@@ -6007,14 +6085,17 @@ pub const Cpu = struct {
             return true;
         }
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
-            self.wfi_wait = true;
+            self.waitHint(insn);
             return true;
         }
         if ((insn & 0xffff_f0ff) == 0xd503_305f) {
             self.clearExclusive();
             return true;
         }
-        if (isBarrier(insn)) return true;
+        if (isBarrier(insn)) {
+            self.execBarrier(insn);
+            return true;
+        }
         if ((insn & 0xffe0_001f) == 0xd400_0002 or (insn & 0xffe0_001f) == 0xd400_0003) {
             try self.handlePsciCall();
             return true;
@@ -6274,6 +6355,7 @@ pub const Cpu = struct {
     }
 
     fn tryTakeIrq(self: *Cpu, mem: *memory.MachineMemory) bool {
+        if (self.smp) |shared| return self.smpTryTakeIrq(shared);
         const bus = mem.devices orelse return false;
         self.refreshTimerInterrupts(bus);
         if (self.vbar_el1 == 0 or !bus.hasPendingGicIrq() or !self.irqUnmasked()) return false;
@@ -6287,6 +6369,10 @@ pub const Cpu = struct {
     }
 
     fn hasPendingIrq(self: *Cpu, mem: *memory.MachineMemory) bool {
+        if (self.smp) |shared| {
+            self.smpRefreshTimers(shared);
+            return shared.gic.signal[self.cpu_index].load(.seq_cst) < self.icc_pmr_el1;
+        }
         const bus = mem.devices orelse return false;
         self.refreshTimerInterrupts(bus);
         return bus.hasPendingGicIrq();
@@ -6337,6 +6423,7 @@ pub const Cpu = struct {
             if (op2 == 6) {
                 self.daif |= mask;
             } else {
+                self.noteIrqUnmask(self.daif & ~mask);
                 self.daif &= ~mask;
             }
             return;
@@ -6350,6 +6437,14 @@ pub const Cpu = struct {
 
         if (op0 == 1 and crn == 8) {
             self.flushTlb();
+            if (self.smp) |shared| self.smpBroadcastTlbi(shared, op1, crm, op2, self.readReg(rt, 64));
+            return;
+        }
+
+        // IC IALLUIS / IC IALLU: on multi-core machines every decoded block
+        // goes (single-core machines track code stores exactly).
+        if (op0 == 1 and op1 == 0 and crn == 7 and (crm == 1 or crm == 5) and op2 == 0) {
+            if (self.smp != null) self.smpInvalidateAllDecoded();
             return;
         }
 
@@ -6362,11 +6457,14 @@ pub const Cpu = struct {
         // must translate (a data abort, reported as a read).
         if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 11 or crm == 14)) {
             const vaddr = self.readReg(rt, 64);
-            _ = self.translateAddress(mem, vaddr, .read) catch |err| {
+            const paddr = self.translateAddress(mem, vaddr, .read) catch |err| {
                 self.debug_fault_addr = vaddr;
                 self.debug_fault_access = .read;
                 return err;
             };
+            // IC IVAU on a multi-core machine: code another core decoded may
+            // have changed under a store that missed the tracking bit.
+            if (self.smp != null and crm == 5) self.smpInvalidateDecodedAt(paddr);
             return;
         }
     }
@@ -7099,7 +7197,13 @@ pub const Cpu = struct {
             if (o0 == 0) return error.UnsupportedInstruction; // LDLAR/STLLR (FEAT_LOR)
             const addr = try self.addressBase(rn);
             try self.checkAlignment(mem, addr, @as(u8, 1) << size, access, false);
+            if (self.smp != null and !is_load) smp.fenceRelease();
             try self.loadStore(mem, addr, rt, size, if (is_load) 1 else 0);
+            if (self.smp != null) {
+                // Acquire; and a store-release is not reordered with a later
+                // load-acquire (RCsc).
+                if (is_load) smp.fenceAcquire() else smp.fenceFull();
+            }
             return;
         }
         if (o1 == 1) {
@@ -7115,6 +7219,14 @@ pub const Cpu = struct {
                 self.writeReg(rt, width, a);
                 self.writeReg(rt2, width, b);
                 self.setExclusive(addr, bytes);
+                self.exclusive_value = a;
+                self.exclusive_value_hi = b;
+                if (self.smp != null and o0 == 1) smp.fenceAcquire();
+            } else if (self.smp != null) {
+                const matches = self.exclusiveMatches(addr, bytes);
+                self.clearExclusive();
+                const success = matches and try self.smpStoreExclusivePair(mem, addr, width, self.readReg(rt, width), self.readReg(rt2, width));
+                self.writeReg(rs, 32, if (success) 0 else 1);
             } else {
                 const success = self.exclusiveMatches(addr, bytes);
                 self.clearExclusive();
@@ -7134,6 +7246,24 @@ pub const Cpu = struct {
         const bytes: u8 = @as(u8, 1) << size;
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, bytes, access, !is_load);
+        if (self.smp != null) {
+            // Store-exclusive is a compare-and-swap against the value the
+            // load-exclusive read: it fails if another core changed it.
+            if (is_load) {
+                const value = try self.loadSized(mem, @intCast(size), addr);
+                self.writeReg(rt, if (size == 3) 64 else 32, value);
+                self.setExclusive(addr, bytes);
+                self.exclusive_value = value;
+                if (o0 == 1) smp.fenceAcquire();
+            } else {
+                const matches = self.exclusiveMatches(addr, bytes);
+                const expected = self.exclusive_value;
+                self.clearExclusive();
+                const success = matches and try self.smpCompareAndSwap(mem, @intCast(size), addr, expected, self.readReg(rt, 64)) == expected;
+                self.writeReg(rs, 32, if (success) 0 else 1);
+            }
+            return;
+        }
         if (is_load) {
             try self.loadStore(mem, addr, rt, size, 1);
             self.setExclusive(addr, bytes);
@@ -7181,6 +7311,14 @@ pub const Cpu = struct {
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
         const source = self.readReg(rs, 64) & mask;
+        if (self.smp != null) {
+            if (try self.smpAtomicPtr(mem, addr)) |target| {
+                const old = smpAtomicRmw(target, size, if (o3 == 1) null else opc, source);
+                self.invalidateDecodedForStore(target.paddr);
+                self.writeReg(rt, if (size == 3) 64 else 32, old);
+                return;
+            }
+        }
         const old = try self.loadSized(mem, size, addr);
         const new_value: u64 = if (o3 == 1) source else switch (opc) {
             0 => (old +% source) & mask,
@@ -7207,6 +7345,11 @@ pub const Cpu = struct {
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
         const expected = self.readReg(rs, 64) & mask;
+        if (self.smp != null) {
+            const old = try self.smpCompareAndSwap(mem, size, addr, expected, self.readReg(rt, 64) & mask);
+            self.writeReg(rs, if (size == 3) 64 else 32, old);
+            return;
+        }
         const old = try self.loadSized(mem, size, addr);
         if (old == expected) try self.storeSized(mem, size, addr, self.readReg(rt, 64) & mask);
         self.writeReg(rs, if (size == 3) 64 else 32, old);
@@ -7224,6 +7367,15 @@ pub const Cpu = struct {
         const stride: u64 = if (wide) 8 else 4;
         const addr = try self.addressBase(rn);
         try self.checkAlignment(mem, addr, @intCast(stride * 2), .write, false);
+        if (self.smp != null) {
+            if (try self.smpAtomicPtr(mem, addr)) |target| {
+                self.invalidateDecodedForStore(target.paddr);
+                const old = smpCasPair(target, wide, self.readReg(rs, width), self.readReg(rs + 1, width), self.readReg(rt, width), self.readReg(rt + 1, width));
+                self.writeReg(rs, width, old[0]);
+                self.writeReg(rs + 1, width, old[1]);
+                return;
+            }
+        }
         const old_lo = try self.loadSized(mem, size, addr);
         const old_hi = try self.loadSized(mem, size, addr +% stride);
         if (old_lo == self.readReg(rs, width) and old_hi == self.readReg(rs + 1, width)) {
@@ -11396,6 +11548,7 @@ pub const Cpu = struct {
     fn handlePsciCall(self: *Cpu) !void {
         if (self.current_el == 0) return error.UnsupportedInstruction;
         const function_id: u32 = @truncate(self.regs[0]);
+        if (self.smp) |shared| return self.smpPsciCall(shared, function_id);
         switch (function_id) {
             0x8400_0000 => self.regs[0] = 0x0001_0000,
             0x8400_000a => self.regs[0] = 0,
@@ -11485,6 +11638,7 @@ pub const Cpu = struct {
         if (self.current_el == 0) return error.UnsupportedInstruction;
         self.pc = self.branchTarget(self.elr_el1);
         self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
+        self.noteIrqUnmask(self.spsr_el1 & 0x3c0);
         self.daif = self.spsr_el1 & 0x3c0;
         self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
             0 => 0,
@@ -11505,8 +11659,11 @@ pub const Cpu = struct {
     fn readSysReg(self: *Cpu, sysreg: u16) u64 {
         return switch (sysreg) {
             sys_midr_el1 => 0x410f_d034,
-            sys_mpidr_el1 => 0,
-            sys_id_aa64pfr0_el1 => 0x0000_0000_0000_0011,
+            // Multi-core: bit 31 (RES1) and the core's affinity in one cluster.
+            sys_mpidr_el1 => if (self.smp != null) 0x8000_0000 | gicv3.affinity(self.cpu_index) else 0,
+            // GIC (bits 27:24) = 1 on multi-core machines: the GICv3 system
+            // register interface.
+            sys_id_aa64pfr0_el1 => if (self.smp != null) 0x0000_0000_0100_0011 else 0x0000_0000_0000_0011,
             sys_id_aa64pfr1_el1 => 0,
             sys_id_aa64dfr0_el1 => 0x0000_0000_0000_0006,
             // CRC32 (bits 19:16): software otherwise falls back to slow
@@ -11543,6 +11700,21 @@ pub const Cpu = struct {
             sys_nzcv => self.nzcv,
             sys_daif => self.daif,
             sys_icc_pmr_el1 => self.icc_pmr_el1,
+            sys_icc_iar1_el1 => if (self.smp) |shared| blk: {
+                const intid = shared.gic.acknowledge(self.cpu_index, self.icc_pmr_el1);
+                const stats = &shared.per_cpu[self.cpu_index].stats;
+                stats.acks += 1;
+                stats.last_ack = intid;
+                if (intid == gicv3.spurious) stats.spurious_acks += 1;
+                break :blk intid;
+            } else 0,
+            sys_icc_hppir1_el1 => if (self.smp) |shared| shared.gic.highestPendingId(self.cpu_index) else 0,
+            sys_icc_rpr_el1 => if (self.smp) |shared| shared.gic.runningPriority(self.cpu_index) else 0,
+            sys_icc_ctlr_el1 => if (self.smp) |shared| shared.gic.readCpuRegister(self.cpu_index, .ctlr) else 0,
+            sys_icc_igrpen1_el1 => if (self.smp) |shared| shared.gic.readCpuRegister(self.cpu_index, .igrpen1) else 0,
+            sys_icc_bpr1_el1 => if (self.smp) |shared| shared.gic.readCpuRegister(self.cpu_index, .bpr1) else 0,
+            // SRE, DFB, DIB: system registers only.
+            sys_icc_sre_el1 => if (self.smp != null) 0x7 else 0,
             sys_fpcr => self.fpcr,
             sys_fpsr => self.fpsr,
             sys_tpidr_el0 => self.tpidr_el0,
@@ -11572,14 +11744,17 @@ pub const Cpu = struct {
             sys_ttbr0_el1 => {
                 if (self.ttbr0_el1 != value) self.flushTlb();
                 self.ttbr0_el1 = value;
+                self.smpPublishAsid();
             },
             sys_ttbr1_el1 => {
                 if (self.ttbr1_el1 != value) self.flushTlb();
                 self.ttbr1_el1 = value;
+                self.smpPublishAsid();
             },
             sys_tcr_el1 => {
                 if (self.tcr_el1 != value) self.flushTlb();
                 self.tcr_el1 = value;
+                self.smpPublishAsid();
             },
             sys_esr_el1 => self.esr_el1 = value,
             sys_far_el1 => self.far_el1 = value,
@@ -11591,7 +11766,10 @@ pub const Cpu = struct {
             sys_cpacr_el1 => self.cpacr_el1 = value,
             sys_csselr_el1 => self.csselr_el1 = value,
             sys_nzcv => self.nzcv = @truncate(value & (flag_n | flag_z | flag_c | flag_v)),
-            sys_daif => self.daif = value & 0x3c0,
+            sys_daif => {
+                self.noteIrqUnmask(value & 0x3c0);
+                self.daif = value & 0x3c0;
+            },
             sys_icc_pmr_el1 => self.icc_pmr_el1 = value & 0xff,
             // Without AArch32, FP16 or FP exception traps only AHP, DN, FZ
             // and RMode of FPCR, and QC and the cumulative flags of FPSR,
@@ -11612,6 +11790,12 @@ pub const Cpu = struct {
             },
             sys_cntv_ctl_el0 => self.cntv_ctl_el0 = @truncate(value & 0x3),
             sys_cntv_cval_el0 => self.cntv_cval_el0 = value,
+            sys_icc_eoir1_el1 => if (self.smp) |shared| shared.gic.endOfInterrupt(self.cpu_index, value),
+            sys_icc_dir_el1 => if (self.smp) |shared| shared.gic.deactivate(self.cpu_index, value),
+            sys_icc_sgi1r_el1 => if (self.smp) |shared| shared.gic.sendSgi(self.cpu_index, value),
+            sys_icc_ctlr_el1 => if (self.smp) |shared| shared.gic.writeCpuRegister(self.cpu_index, .ctlr, value),
+            sys_icc_igrpen1_el1 => if (self.smp) |shared| shared.gic.writeCpuRegister(self.cpu_index, .igrpen1, value),
+            sys_icc_bpr1_el1 => if (self.smp) |shared| shared.gic.writeCpuRegister(self.cpu_index, .bpr1, value),
             else => {},
         }
     }
@@ -12120,7 +12304,15 @@ pub const Cpu = struct {
             return paddr;
         }
         mem.countTlb(access, false);
+        while (true) {
+            return self.walkTranslation(mem, vaddr, access, params) catch |err| switch (err) {
+                error.DescriptorChanged => continue,
+                else => |e| return e,
+            };
+        }
+    }
 
+    fn walkTranslation(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access, params: TranslationParams) !u64 {
         var level = translationStartLevel(params.input_bits, params.stride) orelse return error.TranslationFault;
         const grain_index_mask = maskForBits(@intCast(params.stride + 3));
         var index_mask = maskForBits(@intCast(params.input_bits - params.stride * (4 - level)));
@@ -12231,7 +12423,16 @@ pub const Cpu = struct {
         const page = paddr_base >> page_shift;
         if (page >= decoded_code_page_limit) return false;
         if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        self.decoded_cache.code_page_bits[@intCast(page / 64)] |= @as(u64, 1) << @intCast(page % 64);
+        const word = &self.code_page_bits[@intCast(page / 64)];
+        const bit = @as(u64, 1) << @intCast(page % 64);
+        if (self.smp != null) {
+            // Other CPUs clear bits concurrently. Set before the caller
+            // re-reads the code (fillDecodedBlock), so a store either lands
+            // before that read or sees the bit.
+            _ = @atomicRmw(u64, word, .Or, bit, .seq_cst);
+        } else {
+            word.* |= bit;
+        }
         return true;
     }
 
@@ -12241,22 +12442,42 @@ pub const Cpu = struct {
         if (self.decoded_last_non_code_store_page == tag) return;
         const page = paddr >> page_shift;
         if (page >= decoded_code_page_limit) return;
-        const word = &self.decoded_cache.code_page_bits[@intCast(page / 64)];
+        const word = &self.code_page_bits[@intCast(page / 64)];
         const bit = @as(u64, 1) << @intCast(page % 64);
         if (word.* & bit == 0) {
             self.decoded_last_non_code_store_page = tag;
             return;
         }
-        word.* &= ~bit;
+        if (self.smp != null) {
+            // Only the CPU that clears the bit invalidates.
+            @branchHint(.unlikely);
+            if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
+        } else {
+            word.* &= ~bit;
+        }
         self.decoded_code_writes +%= 1;
+        self.invalidateDecodedPage(paddr);
+    }
+
+    /// Code in physical page `paddr` changed: blocks decoded from it before
+    /// now are stale (on every CPU, once it syncs its decoded epoch).
+    fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
         self.bumpDecodedEpoch();
-        self.decoded_cache.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
+        if (self.smp != null) {
+            _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, self.decoded_epoch, .seq_cst);
+        } else {
+            self.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
+        }
     }
 
     inline fn bumpDecodedEpoch(self: *Cpu) void {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        self.decoded_epoch +%= 1;
-        if (self.decoded_epoch == 0) self.decoded_epoch = 1;
+        if (self.smp) |shared| {
+            self.decoded_epoch = shared.decoded_epoch.fetchAdd(1, .seq_cst) + 1;
+        } else {
+            self.decoded_epoch +%= 1;
+            if (self.decoded_epoch == 0) self.decoded_epoch = 1;
+        }
         self.block_generation +%= 1;
         self.refreshBlockValidity();
     }
@@ -12295,6 +12516,17 @@ pub const Cpu = struct {
 
     fn markAccessFlag(self: *Cpu, mem: *memory.MachineMemory, desc_addr: u64, desc: *u64) !void {
         if ((desc.* & pte_af) != 0) return;
+        if (self.smp != null) {
+            // Another core (the kernel) may be changing the descriptor: set
+            // AF only if it is still the one walked, else walk again.
+            if (mem.physicalPagePtr(desc_addr)) |page| {
+                const ptr: *u64 = @ptrCast(@alignCast(page + (desc_addr & min_page_mask)));
+                mem.countMmuAdUpdate();
+                if (@cmpxchgStrong(u64, ptr, desc.*, desc.* | pte_af, .seq_cst, .seq_cst) != null) return error.DescriptorChanged;
+                desc.* |= pte_af;
+                return;
+            }
+        }
         desc.* |= pte_af;
         mem.countMmuAdUpdate();
         mem.writeInt(u64, desc_addr, desc.*) catch |err| {
@@ -12311,6 +12543,322 @@ pub const Cpu = struct {
             if (self.current_el == 0 and (desc & pte_uxn) != 0) return error.PermissionFault;
             if (self.current_el != 0 and (desc & pte_pxn) != 0) return error.PermissionFault;
         }
+    }
+
+    // -- Multi-core machines (smp.zig) -------------------------------------
+    //
+    // Everything below runs only when `smp` is set; single-core machines keep
+    // the original paths (one pointer test).
+
+    pub fn attachSmp(self: *Cpu, shared: *smp.Shared, index: u32) void {
+        self.smp = shared;
+        self.cpu_index = index;
+        if (index == 0) {
+            shared.decoded_epoch.store(self.decoded_epoch, .seq_cst);
+            return;
+        }
+        const boot_cpu = shared.cpus[0];
+        self.code_page_bits = boot_cpu.code_page_bits;
+        self.code_write_epoch = boot_cpu.code_write_epoch;
+        self.threaded_enabled = boot_cpu.threaded_enabled;
+        self.aot_enabled = boot_cpu.aot_enabled;
+        self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
+        self.bumpPageCacheEpoch();
+    }
+
+    pub fn detachSmp(self: *Cpu) void {
+        self.smp = null;
+        self.cpu_index = 0;
+    }
+
+    /// PSCI CPU_ON: the core's architectural state from reset, at EL1 with
+    /// the MMU off, entering `entry` with `context` in x0. Host-side state
+    /// (caches, links to the machine) and the shared clock carry over.
+    pub fn powerOnReset(self: *Cpu, entry: u64, context: u64) void {
+        const shared = self.smp.?;
+        const boot_cpu = shared.cpus[0];
+        const saved = .{
+            .decoded_cache = self.decoded_cache,
+            .decoded_cache_allocator = self.decoded_cache_allocator,
+            .code_page_bits = self.code_page_bits,
+            .code_write_epoch = self.code_write_epoch,
+            .cpu_index = self.cpu_index,
+            .threaded_enabled = self.threaded_enabled,
+            .aot_enabled = self.aot_enabled,
+            .aot_profile = self.aot_profile,
+            .insn_profile = self.insn_profile,
+            .insn_counter = self.insn_counter,
+            .aot_blocks_installed = self.aot_blocks_installed,
+            .decoded_fills = self.decoded_fills,
+            .decoded_conflicts = self.decoded_conflicts,
+            .decoded_revalidations = self.decoded_revalidations,
+            .decoded_code_writes = self.decoded_code_writes,
+            // Blocks and page cache entries of an earlier power-on carry
+            // older values, so these must only grow.
+            .block_generation = self.block_generation,
+            .cache_epoch = self.cache_epoch,
+        };
+        self.* = .{};
+        inline for (@typeInfo(@TypeOf(saved)).@"struct".field_names) |name| @field(self, name) = @field(saved, name);
+        self.smp = shared;
+        self.pc = entry;
+        self.regs[0] = context;
+        self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
+        self.bumpPageCacheEpoch();
+        // One clock for the machine: the boot core's.
+        self.timer_started = boot_cpu.timer_started;
+        self.timer_start_ns = boot_cpu.timer_start_ns;
+        self.timer_start_insn = boot_cpu.timer_start_insn;
+        self.timer_last_ns = boot_cpu.timer_last_ns;
+        self.timer_io = boot_cpu.timer_io orelse shared.io;
+        const per = &shared.per_cpu[self.cpu_index];
+        self.smp_tlb_done = per.tlb_request.load(.seq_cst);
+        per.tlb_done.store(self.smp_tlb_done, .seq_cst);
+        per.asid.store(0, .seq_cst);
+    }
+
+    /// Between chunks: TLB requests, code other cores changed, machine stop,
+    /// power-off.
+    fn smpService(self: *Cpu, hooks: ?StepHooks) !void {
+        const shared = self.smp.?;
+        self.smpServiceTlb();
+        self.smpSyncDecodedEpoch();
+        // The page another core may since have decoded code from.
+        self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        if (shared.stop.load(.monotonic)) {
+            self.power_down = true;
+            return;
+        }
+        if (self.smp_parked) {
+            try shared.park(self, hooks);
+            return;
+        }
+        self.smp_chunks +%= 1;
+        if (self.smp_chunks % 256 == 0) shared.sampleHostCpu(self.cpu_index);
+    }
+
+    /// Acts on TLB flush requests from other cores' broadcast TLBIs.
+    pub fn smpServiceTlb(self: *Cpu) void {
+        const shared = self.smp.?;
+        const per = &shared.per_cpu[self.cpu_index];
+        const request = per.tlb_request.load(.seq_cst);
+        if (request == self.smp_tlb_done) return;
+        self.flushTlb();
+        self.smp_tlb_done = request;
+        per.tlb_done.store(request, .seq_cst);
+        per.stats.tlb_flushes += 1;
+    }
+
+    /// Takes the newest decoded epoch: blocks decoded from code changed since
+    /// are refetched or revalidated on their next use.
+    fn smpSyncDecodedEpoch(self: *Cpu) void {
+        const epoch = self.smp.?.decoded_epoch.load(.seq_cst);
+        if (epoch == self.decoded_epoch) return;
+        self.decoded_epoch = epoch;
+        self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        self.block_generation +%= 1;
+        self.refreshBlockValidity();
+    }
+
+    fn smpTryTakeIrq(self: *Cpu, shared: *smp.Shared) bool {
+        self.smpRefreshTimers(shared);
+        if (self.vbar_el1 == 0 or (self.daif & 0x80) != 0) return false;
+        if (shared.gic.signal[self.cpu_index].load(.monotonic) >= self.icc_pmr_el1) return false;
+        const vector_offset: u64 = if (self.current_el == 0) 0x480 else 0x280;
+        self.elr_el1 = self.pc;
+        self.spsr_el1 = self.currentPstate();
+        self.daif |= 0x3c0;
+        self.pc = self.vbar_el1 + vector_offset;
+        self.setCurrentEl(1);
+        // Exception entry is context synchronizing (IPIs that ask for it,
+        // like membarrier's, rely on that).
+        self.smpSyncDecodedEpoch();
+        shared.per_cpu[self.cpu_index].stats.irqs_taken += 1;
+        return true;
+    }
+
+    /// The generic timers drive this core's PPIs; the GIC only hears changes.
+    fn smpRefreshTimers(self: *Cpu, shared: *smp.Shared) void {
+        const levels: u2 = @as(u2, @intFromBool(self.timerDue(self.cntp_ctl_el0, self.cntp_cval_el0))) |
+            (@as(u2, @intFromBool(self.timerDue(self.cntv_ctl_el0, self.cntv_cval_el0))) << 1);
+        const changed = levels ^ self.smp_timer_levels;
+        if (changed == 0) return;
+        self.smp_timer_levels = levels;
+        if (changed & 1 != 0) shared.gic.setPpiLevel(self.cpu_index, gic_intid_phys_timer, levels & 1 != 0);
+        if (changed & 2 != 0) shared.gic.setPpiLevel(self.cpu_index, gic_intid_virt_timer, levels & 2 != 0);
+    }
+
+    /// WFI, or WFE. On a multi-core machine WFE spins: the events that end it
+    /// (another core's store to a monitored address, SEV) are not modeled,
+    /// and waiting for an interrupt instead would stall spinlocks for a tick.
+    inline fn waitHint(self: *Cpu, insn: u32) void {
+        if (self.smp != null and insn == 0xd503_205f) {
+            self.smp_wfe_count +%= 1;
+            if (self.smp_wfe_count % 128 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            return;
+        }
+        self.wfi_wait = true;
+    }
+
+    /// DMB, DSB and ISB: no-ops on a single core. With several, memory
+    /// barriers become host barriers, DSB completes broadcast TLBIs and ISB
+    /// picks up code other cores changed.
+    inline fn execBarrier(self: *Cpu, insn: u32) void {
+        if (self.smp == null) return;
+        self.smpBarrier(insn);
+    }
+
+    fn smpBarrier(self: *Cpu, insn: u32) void {
+        const op2 = (insn >> 5) & 0x7;
+        const option = (insn >> 8) & 0x3;
+        switch (op2) {
+            4 => {
+                smp.fenceFull();
+                if (self.smp_tlbi_targets != 0) {
+                    self.smp.?.waitTlbFlush(self, self.smp_tlbi_generation, self.smp_tlbi_targets);
+                    self.smp_tlbi_targets = 0;
+                }
+            },
+            5 => switch (option) {
+                1 => smp.fenceAcquire(),
+                2 => smp.fenceStore(),
+                else => smp.fenceFull(),
+            },
+            6 => self.smpSyncDecodedEpoch(),
+            else => {},
+        }
+    }
+
+    /// TLBI (already done locally): the broadcast forms reach the other
+    /// cores. Encodings: CRm 3 inner shareable, 1 outer shareable, 2 and 5
+    /// their range forms; 6 and 7 are local.
+    fn smpBroadcastTlbi(self: *Cpu, shared: *smp.Shared, op1: u32, crm: u32, op2: u32, xt: u64) void {
+        if (op1 != 0) return;
+        if (crm != 1 and crm != 2 and crm != 3 and crm != 5) return;
+        // ASID-tagged operations on user addresses (VA[55], Xt bit 43, clear)
+        // only concern cores running that ASID.
+        const has_asid = op2 == 1 or op2 == 2 or op2 == 5;
+        const user_va = op2 == 2 or (xt >> 43) & 1 == 0;
+        const asid_mask: u16 = if ((self.tcr_el1 >> 36) & 1 != 0) 0xffff else 0xff;
+        const scope: smp.Shared.TlbScope = if (has_asid and user_va) .{ .asid = @as(u16, @truncate(xt >> 48)) & asid_mask } else .all;
+        const request = shared.requestTlbFlush(self.cpu_index, scope);
+        self.smp_tlbi_generation = request.generation;
+        self.smp_tlbi_targets |= request.targets;
+    }
+
+    fn smpInvalidateAllDecoded(self: *Cpu) void {
+        self.bumpDecodedEpoch();
+        for (self.code_write_epoch) |*slot| @atomicStore(u64, slot, self.decoded_epoch, .monotonic);
+    }
+
+    fn smpInvalidateDecodedAt(self: *Cpu, paddr: u64) void {
+        const page = paddr >> page_shift;
+        if (page >= decoded_code_page_limit) return;
+        const word = &self.code_page_bits[@intCast(page / 64)];
+        const bit = @as(u64, 1) << @intCast(page % 64);
+        if (@atomicLoad(u64, word, .monotonic) & bit == 0) return;
+        if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
+        self.decoded_code_writes +%= 1;
+        self.invalidateDecodedPage(paddr);
+    }
+
+    fn smpPsciCall(self: *Cpu, shared: *smp.Shared, function_id: u32) void {
+        switch (function_id) {
+            0x8400_0000 => self.regs[0] = 0x0001_0000,
+            0x8400_000a => {
+                const queried: u32 = @truncate(self.regs[1]);
+                self.regs[0] = switch (queried) {
+                    0x8400_0000, 0x8400_0002, 0x8400_0003, 0xc400_0003, 0x8400_0004, 0xc400_0004, 0x8400_0006, 0x8400_0008, 0x8400_0009, 0x8400_000a => 0,
+                    else => @bitCast(@as(i64, -1)),
+                };
+            },
+            // CPU_OFF: does not return. Leave the block; the run loop parks.
+            0x8400_0002 => {
+                self.smp_parked = true;
+                self.wfi_wait = true;
+            },
+            0x8400_0003, 0xc400_0003 => self.regs[0] = shared.cpuOn(self.regs[1], self.regs[2], self.regs[3]),
+            0x8400_0004, 0xc400_0004 => self.regs[0] = shared.affinityInfo(self.regs[1], self.regs[2]),
+            // MIGRATE_INFO_TYPE: no trusted OS to migrate.
+            0x8400_0006 => self.regs[0] = 2,
+            0x8400_0008, 0x8400_0009 => {
+                self.regs[0] = 0;
+                self.power_down = true;
+                shared.systemOff();
+            },
+            else => self.regs[0] = @bitCast(@as(i64, -1)),
+        }
+    }
+
+    const SmpAtomicTarget = struct { ptr: [*]u8, paddr: u64 };
+
+    /// Host memory for an atomic access to `addr` (aligned, translated for
+    /// write), or null for MMIO, which takes the ordinary path.
+    fn smpAtomicPtr(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !?SmpAtomicTarget {
+        const paddr = self.translateAddress(mem, addr, .write) catch |err| {
+            self.debug_fault_addr = addr;
+            self.debug_fault_access = .write;
+            return err;
+        };
+        const page = mem.physicalPagePtr(paddr) orelse return null;
+        return .{ .ptr = page + @as(usize, @intCast(paddr & min_page_mask)), .paddr = paddr };
+    }
+
+    /// Compare-and-swap of 1 << size bytes; returns the old value.
+    fn smpCompareAndSwap(self: *Cpu, mem: *memory.MachineMemory, size: u2, addr: u64, expected: u64, new: u64) !u64 {
+        const target = try self.smpAtomicPtr(mem, addr) orelse {
+            const old = try self.loadSized(mem, size, addr);
+            if (old == expected) try self.storeSized(mem, size, addr, new);
+            return old;
+        };
+        const old: u64 = switch (size) {
+            inline else => |s| blk: {
+                const T = @Int(.unsigned, @as(u16, 8) << s);
+                const ptr: *T = @ptrCast(@alignCast(target.ptr));
+                break :blk @cmpxchgStrong(T, ptr, @truncate(expected), @truncate(new), .seq_cst, .seq_cst) orelse @as(T, @truncate(expected));
+            },
+        };
+        if (old == expected) self.invalidateDecodedForStore(target.paddr);
+        return old;
+    }
+
+    fn smpStoreExclusivePair(self: *Cpu, mem: *memory.MachineMemory, addr: u64, width: u8, lo: u64, hi: u64) !bool {
+        const target = try self.smpAtomicPtr(mem, addr) orelse {
+            if (width == 64) {
+                try self.store(mem, u64, addr, lo);
+                try self.store(mem, u64, addr +% 8, hi);
+            } else {
+                try self.store(mem, u32, addr, lo);
+                try self.store(mem, u32, addr +% 4, hi);
+            }
+            return true;
+        };
+        const old = smpCasPair(target, width == 64, self.exclusive_value, self.exclusive_value_hi, lo, hi);
+        const success = old[0] == self.exclusive_value and old[1] == self.exclusive_value_hi;
+        if (success) self.invalidateDecodedForStore(target.paddr);
+        return success;
+    }
+
+    /// The current ASID: from TTBR1 with TCR_EL1.A1 (as Linux sets it), else
+    /// TTBR0; 8 bits unless TCR_EL1.AS.
+    fn currentAsid(self: *const Cpu) u16 {
+        const ttbr = if ((self.tcr_el1 >> 22) & 1 != 0) self.ttbr1_el1 else self.ttbr0_el1;
+        const mask: u16 = if ((self.tcr_el1 >> 36) & 1 != 0) 0xffff else 0xff;
+        return @as(u16, @truncate(ttbr >> 48)) & mask;
+    }
+
+    /// Tells TLB shootdowns which ASID this core's TLB holds entries for.
+    inline fn smpPublishAsid(self: *Cpu) void {
+        const shared = self.smp orelse return;
+        shared.per_cpu[self.cpu_index].asid.store(self.currentAsid(), .seq_cst);
+        // Shootdowns read the ASID before the issuer's page table stores
+        // become visible; this core's walks must read them after it.
+        smp.fenceFull();
+    }
+
+    /// Before DAIF becomes `new_daif`: an IRQ unmask ends the block.
+    inline fn noteIrqUnmask(self: *Cpu, new_daif: u64) void {
+        if (self.smp != null and (self.daif & 0x80) != 0 and (new_daif & 0x80) == 0) self.irq_window = true;
     }
 
     fn setExclusive(self: *Cpu, addr: u64, size: u8) void {
@@ -12511,6 +13059,47 @@ pub const Cpu = struct {
         };
     }
 };
+
+/// LSE LD<op>/SWP (`opc` null) as one host atomic; returns the old value.
+fn smpAtomicRmw(target: Cpu.SmpAtomicTarget, size: u2, opc: ?u3, source: u64) u64 {
+    switch (size) {
+        inline else => |s| {
+            const bits = @as(u16, 8) << s;
+            const U = @Int(.unsigned, bits);
+            const I = @Int(.signed, bits);
+            const ptr: *U = @ptrCast(@alignCast(target.ptr));
+            const src: U = @truncate(source);
+            const old: U = if (opc) |op| switch (op) {
+                0 => @atomicRmw(U, ptr, .Add, src, .seq_cst),
+                1 => @atomicRmw(U, ptr, .And, ~src, .seq_cst),
+                2 => @atomicRmw(U, ptr, .Xor, src, .seq_cst),
+                3 => @atomicRmw(U, ptr, .Or, src, .seq_cst),
+                4 => @bitCast(@atomicRmw(I, @as(*I, @ptrCast(ptr)), .Max, @bitCast(src), .seq_cst)),
+                5 => @bitCast(@atomicRmw(I, @as(*I, @ptrCast(ptr)), .Min, @bitCast(src), .seq_cst)),
+                6 => @atomicRmw(U, ptr, .Max, src, .seq_cst),
+                7 => @atomicRmw(U, ptr, .Min, src, .seq_cst),
+            } else @atomicRmw(U, ptr, .Xchg, src, .seq_cst);
+            return old;
+        },
+    }
+}
+
+/// Compare-and-swap of a register pair (CASP, store-exclusive pair): 2 x 64
+/// bits as one 128-bit operation, 2 x 32 as one 64-bit. Returns the old pair.
+fn smpCasPair(target: Cpu.SmpAtomicTarget, wide: bool, expected_lo: u64, expected_hi: u64, new_lo: u64, new_hi: u64) [2]u64 {
+    if (wide) {
+        const ptr: *u128 = @ptrCast(@alignCast(target.ptr));
+        const expected = (@as(u128, expected_hi) << 64) | expected_lo;
+        const new = (@as(u128, new_hi) << 64) | new_lo;
+        const old = @cmpxchgStrong(u128, ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
+        return .{ @truncate(old), @truncate(old >> 64) };
+    }
+    const ptr: *u64 = @ptrCast(@alignCast(target.ptr));
+    const expected = (expected_hi << 32) | (expected_lo & 0xffff_ffff);
+    const new = (new_hi << 32) | (new_lo & 0xffff_ffff);
+    const old = @cmpxchgStrong(u64, ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
+    return .{ old & 0xffff_ffff, old >> 32 };
+}
 
 fn isBarrier(insn: u32) bool {
     return (insn & 0xffff_f0ff) == 0xd503_309f or
