@@ -4,6 +4,7 @@
 //! with nothing set the VM keeps its stdio behavior (MTMUX frames on stdout,
 //! host stdin polled for input).
 const std = @import("std");
+const hostwake = @import("hostwake.zig");
 
 pub const max_channels = @import("config.zig").max_console_devices;
 /// Bytes a channel's input queue holds before tinyarm_console_input refuses more.
@@ -103,6 +104,7 @@ pub fn queueInput(channel: usize, data: []const u8) usize {
         queue.len += chunk;
         written += chunk;
     }
+    if (count > 0) hostwake.kick();
     return count;
 }
 
@@ -132,6 +134,7 @@ pub fn resetInput() void {
 /// Thread-safe. Asks the running VM to stop; a no-op when none runs.
 pub fn requestStop() void {
     if (vm_running.load(.acquire)) stop_requested.store(true, .release);
+    hostwake.kick();
 }
 
 pub fn stopRequested() bool {
@@ -151,6 +154,7 @@ pub fn requestSnapshot(path: []const u8, stop: bool, done: ?SnapshotDoneFn, ctx:
     snapshot_request.done = done;
     snapshot_request.ctx = ctx;
     snapshot_pending.store(true, .release);
+    hostwake.kick();
 }
 
 /// Cheap check for the VM's step hook.

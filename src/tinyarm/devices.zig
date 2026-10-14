@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const config = @import("config.zig");
+const gicv3 = @import("gicv3.zig");
 
 pub const mip_ssip: u32 = 1 << 1;
 pub const mip_msip: u32 = 1 << 3;
@@ -697,6 +698,13 @@ pub const DeviceBus = struct {
     pending_notifies: [64]VirtioNotify = @splat(.{ .virtio_index = 0, .queue_index = 0 }),
     pending_notify_head: usize = 0,
     pending_notify_len: usize = 0,
+    /// Multi-core machines (smp.zig): the GICv3 replaces `gic`, MMIO from
+    /// any core and the device runtime take `device_mutex`, and a virtqueue
+    /// notify wakes the boot core, which services the devices.
+    gic3: ?*gicv3.Gic3 = null,
+    smp_io: ?std.Io = null,
+    device_mutex: std.Io.Mutex = .init,
+    notify_kick: ?gicv3.Kick = null,
 
     pub fn init(allocator: std.mem.Allocator, drive_sizes: []const u64, net_devices: []const NetDeviceSpec) !DeviceBus {
         var devices: std.ArrayList(VirtioDevice) = .empty;
@@ -731,7 +739,53 @@ pub const DeviceBus = struct {
         allocator.free(self.virtio);
     }
 
+    pub fn attachSmp(self: *DeviceBus, gic: *gicv3.Gic3, io: std.Io, notify_kick: gicv3.Kick) void {
+        self.gic3 = gic;
+        self.smp_io = io;
+        self.notify_kick = notify_kick;
+    }
+
+    pub fn detachSmp(self: *DeviceBus) void {
+        self.gic3 = null;
+        self.smp_io = null;
+        self.notify_kick = null;
+    }
+
+    pub fn lockDevices(self: *DeviceBus) void {
+        if (self.smp_io) |io| self.device_mutex.lockUncancelable(io);
+    }
+
+    pub fn unlockDevices(self: *DeviceBus) void {
+        if (self.smp_io) |io| self.device_mutex.unlock(io);
+    }
+
     pub fn read(self: *DeviceBus, addr: u64, size: AccessSize) ?u64 {
+        if (self.gic3) |gic| {
+            if (gic.claims(addr)) return gic.read(addr, size);
+            self.lockDevices();
+            defer self.unlockDevices();
+            return self.readDevice(addr, size);
+        }
+        return self.readDevice(addr, size);
+    }
+
+    pub fn write(self: *DeviceBus, addr: u64, value: u64, size: AccessSize) ?u32 {
+        if (self.gic3) |gic| {
+            if (gic.claims(addr)) {
+                gic.write(addr, value, size);
+                return 0;
+            }
+            self.lockDevices();
+            const result = self.writeDevice(addr, value, size);
+            const notified = self.pending_notify_len != 0;
+            self.unlockDevices();
+            if (notified) if (self.notify_kick) |kick| kick.func(kick.context, 0);
+            return result;
+        }
+        return self.writeDevice(addr, value, size);
+    }
+
+    fn readDevice(self: *DeviceBus, addr: u64, size: AccessSize) ?u64 {
         if (addr >= boot.default_htif_base_addr and addr < boot.default_htif_base_addr + 16) {
             return self.htif.read(addr - boot.default_htif_base_addr, size);
         }
@@ -753,7 +807,7 @@ pub const DeviceBus = struct {
         return null;
     }
 
-    pub fn write(self: *DeviceBus, addr: u64, value: u64, size: AccessSize) ?u32 {
+    fn writeDevice(self: *DeviceBus, addr: u64, value: u64, size: AccessSize) ?u32 {
         if (addr >= boot.default_htif_base_addr and addr < boot.default_htif_base_addr + 16) {
             self.htif.write(addr - boot.default_htif_base_addr, value, size);
             return 0;
@@ -795,7 +849,7 @@ pub const DeviceBus = struct {
         self.gic.setIrq(intid, state);
     }
 
-    pub fn hasPendingGicIrq(self: DeviceBus) bool {
+    pub fn hasPendingGicIrq(self: *const DeviceBus) bool {
         return self.gic.hasPendingEnabled();
     }
 
@@ -835,6 +889,7 @@ pub const DeviceBus = struct {
     }
 
     fn syncVirtioGicIrq(self: *DeviceBus, dev: *VirtioDevice) void {
+        if (self.gic3) |gic| return gic.setSpiLevel(32 + dev.irq_num, dev.int_status != 0);
         self.gic.setIrq(32 + dev.irq_num, dev.int_status != 0);
     }
 

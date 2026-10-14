@@ -4,6 +4,7 @@ const boot = @import("boot.zig");
 const cpu_profile_options = @import("cpu_profile_options");
 const devices = @import("devices.zig");
 const embed = @import("embed.zig");
+const hostwake = @import("hostwake.zig");
 const embedded_pack = @import("embedded_pack");
 const memory = @import("memory.zig");
 const network = @import("network.zig");
@@ -333,6 +334,42 @@ pub const Runtime = struct {
             cpu.power_down = true;
             return;
         }
+    }
+
+    /// Idle wait of the core that runs these hooks (Cpu.StepHooks.idle_wait):
+    /// up to `max_ns` (its next guest timer), ended early by host input:
+    /// stdin, the network socket, or a kick (hostwake.zig).
+    pub fn idleWait(context: *anyopaque, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, max_ns: u64) void {
+        _ = cpu;
+        const self: *Runtime = @ptrCast(@alignCast(context));
+        if (embed.stopRequested() or embed.snapshotRequested()) return;
+        var fds: [3]std.posix.pollfd = undefined;
+        var count: usize = 1; // fds[0]: the wake pipe
+        if (hostwake.supported) {
+            // Stdin is read into the console queues whether or not the guest
+            // has buffers, so readable stdin never ends waits unread.
+            if (self.console.host_stdin and !self.console.host_stdin_eof and !embed.hostConsole()) {
+                fds[count] = .{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 };
+                count += 1;
+            }
+            if (self.net) |*backend| {
+                const rx_room = netRxRoom(mem);
+                // Packets read but not yet delivered: deliver them now.
+                if (rx_room and backend.hasQueuedPacket()) return;
+                if (backend.idlePollFd(rx_room)) |pfd| {
+                    fds[count] = pfd;
+                    count += 1;
+                }
+            }
+        }
+        hostwake.wait(max_ns, fds[0..count]);
+    }
+
+    /// Whether the guest posted network receive buffers.
+    fn netRxRoom(mem: *memory.MachineMemory) bool {
+        const bus = mem.devices orelse return false;
+        const virtio_index = netDeviceIndex(bus) orelse return false;
+        return virtq.hasAvailable(mem, &bus.virtio[virtio_index].queues[0]) catch false;
     }
 
     fn checkStopRequest(self: *Runtime, cpu: *aarch64_cpu.Cpu) bool {

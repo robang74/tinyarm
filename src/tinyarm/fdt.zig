@@ -1,5 +1,6 @@
 const std = @import("std");
 const boot = @import("boot.zig");
+const gicv3 = @import("gicv3.zig");
 
 const magic: u32 = 0xd00d_feed;
 const version: u32 = 17;
@@ -24,6 +25,8 @@ pub const Params = struct {
     initrd_addr: u64 = 0,
     initrd_size: u64 = 0,
     virtio_count: u8,
+    /// Cores of the emulated chip; more than one selects the GICv3.
+    cpu_count: u8 = 1,
 };
 
 pub fn build(allocator: std.mem.Allocator, params: Params) ![]u8 {
@@ -48,6 +51,8 @@ const Builder = struct {
 
     fn buildMachine(self: *Builder, params: Params) !void {
         var phandle: u32 = 1;
+        // Core phandles, for the cpu-map; other phandles count up from 1.
+        const cpu_phandle_base: u32 = 0x100;
 
         try self.beginNode("");
         try self.propU32("#address-cells", 2);
@@ -64,13 +69,35 @@ const Builder = struct {
         try self.propU32("#address-cells", 2);
         try self.propU32("#size-cells", 0);
 
-        try self.beginNodeNum("cpu", 0);
-        try self.propString("device_type", "cpu");
-        // "arm,armv8": the generic binding for software models.
-        try self.propStrings("compatible", &.{ "tinyarm," ++ cpu_name, "arm,armv8" });
-        try self.propString("enable-method", "psci");
-        try self.propU64("reg", 0);
-        try self.endNode();
+        for (0..params.cpu_count) |index| {
+            // reg: the CPU's MPIDR_EL1 affinity.
+            const reg = gicv3.affinity(@intCast(index));
+            try self.beginNodeNum("cpu", reg);
+            try self.propString("device_type", "cpu");
+            // "arm,armv8": the generic binding for software models.
+            try self.propStrings("compatible", &.{ "tinyarm," ++ cpu_name, "arm,armv8" });
+            try self.propString("enable-method", "psci");
+            try self.propU64("reg", reg);
+            try self.propU32("phandle", cpu_phandle_base + @as(u32, @intCast(index)));
+            try self.endNode();
+        }
+        if (params.cpu_count > 1) {
+            // One chip: a single socket and cluster holding every core, so
+            // the guest reports N cores, not N packages.
+            try self.beginNode("cpu-map");
+            try self.beginNode("socket0");
+            try self.beginNode("cluster0");
+            for (0..params.cpu_count) |index| {
+                var name_buf: [16]u8 = undefined;
+                const name = try std.fmt.bufPrint(&name_buf, "core{d}", .{index});
+                try self.beginNode(name);
+                try self.propU32("cpu", cpu_phandle_base + @as(u32, @intCast(index)));
+                try self.endNode();
+            }
+            try self.endNode();
+            try self.endNode();
+            try self.endNode();
+        }
         try self.endNode();
 
         try self.beginNodeNum("memory", boot.ram_base_addr);
@@ -91,13 +118,24 @@ const Builder = struct {
         try self.beginNodeNum("intc", boot.gic_dist_base_addr);
         try self.propU32("#interrupt-cells", 3);
         try self.propEmpty("interrupt-controller");
-        try self.propStrings("compatible", &.{ "arm,cortex-a15-gic", "arm,cortex-a9-gic" });
-        try self.propU64List("reg", &.{
-            boot.gic_dist_base_addr,
-            0x0001_0000,
-            boot.gic_cpu_base_addr,
-            0x0001_0000,
-        });
+        if (params.cpu_count > 1) {
+            try self.propString("compatible", "arm,gic-v3");
+            try self.propU32("#redistributor-regions", 1);
+            try self.propU64List("reg", &.{
+                boot.gic_dist_base_addr,
+                gicv3.dist_size,
+                boot.gic_redist_base_addr,
+                gicv3.redist_stride * params.cpu_count,
+            });
+        } else {
+            try self.propStrings("compatible", &.{ "arm,cortex-a15-gic", "arm,cortex-a9-gic" });
+            try self.propU64List("reg", &.{
+                boot.gic_dist_base_addr,
+                0x0001_0000,
+                boot.gic_cpu_base_addr,
+                0x0001_0000,
+            });
+        }
         const gic_phandle = phandle;
         phandle += 1;
         try self.propU32("phandle", gic_phandle);

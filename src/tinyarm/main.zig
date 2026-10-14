@@ -13,6 +13,8 @@ const aarch64_cpu = @import("aarch64_cpu.zig");
 const runtime_info = @import("info.zig");
 const snapshot = @import("snapshot.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
+const smp = @import("smp.zig");
+const hostwake = @import("hostwake.zig");
 
 const default_config_path = "/pack/config";
 
@@ -43,6 +45,10 @@ const CliOptions = struct {
     snapshot_warmup: ?[]const u8 = null,
     /// Run the command without a container runtime (see info.zig).
     direct: bool = false,
+    /// Cores of the emulated chip, one host thread each (see smp.zig).
+    smp: u32 = 1,
+    /// Scheduling class of the host threads that run the cores.
+    host_qos: smp.HostQos = .default,
 };
 
 const DriveRuntime = struct {
@@ -145,6 +151,7 @@ const SnapshotState = struct {
             .context = &self.runtime,
             .after_step = virtio_runtime.Runtime.prebootStepHook,
             .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
         });
         if (!self.runtime.initHandshakeStarted()) {
             if (result) |_| return error.WizerPrebootHandshakeNotReached else |err| return err;
@@ -202,6 +209,7 @@ const SnapshotState = struct {
             .context = &self.runtime,
             .after_step = virtio_runtime.Runtime.stepHook,
             .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
         });
         if (self.runtime.acceptanceComplete() or self.cpu.power_down or self.device_bus.htif.power_down) return;
         if (result) |_| return error.VmStoppedBeforePowerDown else |err| return err;
@@ -209,6 +217,10 @@ const SnapshotState = struct {
 };
 
 const runtime_hook_interval = 10_000;
+/// Idle cores wait for host input instead of polling (hostwake.zig); WASI
+/// keeps the timed poll.
+const runtime_idle_wait: ?*const fn (*anyopaque, *aarch64_cpu.Cpu, *memory.MachineMemory, u64) void =
+    if (hostwake.supported) virtio_runtime.Runtime.idleWait else null;
 
 pub fn main(init: std.process.Init) !u8 {
     if (snapshot_state) |state| {
@@ -245,6 +257,7 @@ pub const exit_vm_stopped: u8 = 78;
 /// status. Embedders (see lib.zig) call this instead of `main`.
 pub fn run(init: std.process.Init) !u8 {
     const io = init.io;
+    hostwake.open();
     const profile_enabled = cpu_profile_options.runtime_profile_enabled and try containsUnemptyEnv(init, "TINYARM_PROFILE");
     const insn_profile_enabled = cpu_profile_options.enabled and try containsUnemptyEnv(init, "TINYARM_INSN_PROFILE");
     const trace_execve_enabled = cpu_profile_options.runtime_debug_trace_enabled and try containsUnemptyEnv(init, "TINYARM_TRACE_EXECVE");
@@ -280,6 +293,9 @@ pub fn run(init: std.process.Init) !u8 {
 
     var runtime_devices = loaded.devices;
     runtime_devices.eth_count = @intCast(network_config.devices.len);
+    if (options.smp > 1 and (options.snapshot != null or options.snapshot_save != null)) return error.SnapshotNeedsSingleCore;
+    runtime_devices.cpu_count = @intCast(options.smp);
+    smp.applyHostQos(options.host_qos);
 
     var effective_mac_buf: [17]u8 = undefined;
     const effective_network_enabled = network_config.devices.len > 0;
@@ -410,6 +426,7 @@ pub fn run(init: std.process.Init) !u8 {
             .context = &runtime,
             .after_step = virtio_runtime.Runtime.prebootStepHook,
             .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
         });
         if (runtime.stopped) return exit_vm_stopped;
         if (!runtime.initHandshakeStarted()) {
@@ -436,6 +453,7 @@ pub fn run(init: std.process.Init) !u8 {
                 .context = &runtime,
                 .after_step = virtio_runtime.Runtime.prebootStepHook,
                 .interval = runtime_hook_interval,
+                .idle_wait = runtime_idle_wait,
             });
             if (runtime.stopped) return exit_vm_stopped;
             if (runtime.rearm_handshake or !runtime.initHandshakeStarted() or runtime.initHandshakeDone()) {
@@ -447,16 +465,35 @@ pub fn run(init: std.process.Init) !u8 {
         return 0;
     }
     const bios_start_counter = cpu.insn_counter;
-    var bios_result = cpu.runForWithHooks(&mem, max_steps, .{
+    var run_hooks: aarch64_cpu.Cpu.StepHooks = .{
         .context = &runtime,
         .after_step = virtio_runtime.Runtime.stepHook,
         .interval = runtime_hook_interval,
-    });
+        .idle_wait = runtime_idle_wait,
+    };
+    const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (options.smp > 1) try smp.Shared.create(allocator, io, options.smp, &cpu, &mem, &device_bus) else null;
+    defer if (machine_smp) |shared| shared.destroy();
+    var smp_hooks: smp.Shared.HookContext = undefined;
+    if (machine_smp) |shared| {
+        shared.host_qos = options.host_qos;
+        smp_hooks = .{ .shared = shared, .inner = run_hooks };
+        run_hooks = smp_hooks.hooks();
+        try shared.start();
+    }
+    var bios_result = cpu.runForWithHooks(&mem, max_steps, run_hooks);
     // Live snapshots (tinyarm_snapshot_request): the step hook paused the
     // machine between two steps; save it, then go on or stop.
     while (runtime.snapshot_pending and !runtime.stopped) {
         runtime.snapshot_pending = false;
         const request = embed.takeSnapshotRequest() orelse break;
+        if (machine_smp != null) {
+            // Snapshots hold one core.
+            std.log.err("tinyarm: live snapshots need a single-core machine", .{});
+            request.finish(-1);
+            cpu.power_down = false;
+            bios_result = cpu.runForWithHooks(&mem, max_steps, run_hooks);
+            continue;
+        }
         const status: c_int = if (saveLive(allocator, io, request.path(), machine, loaded.identity)) 0 else |err| blk: {
             std.log.err("tinyarm: live snapshot to {s} failed: {t}", .{ request.path(), err });
             break :blk -1;
@@ -465,11 +502,15 @@ pub fn run(init: std.process.Init) !u8 {
         request.finish(status);
         if (request.stop and status == 0) return 0;
         cpu.power_down = false;
-        bios_result = cpu.runForWithHooks(&mem, max_steps, .{
-            .context = &runtime,
-            .after_step = virtio_runtime.Runtime.stepHook,
-            .interval = runtime_hook_interval,
-        });
+        bios_result = cpu.runForWithHooks(&mem, max_steps, run_hooks);
+    }
+    var smp_failure_cpu: ?u32 = null;
+    if (machine_smp) |shared| {
+        shared.stopAll();
+        if (shared.takeFailure()) |failure| {
+            smp_failure_cpu = failure.cpu;
+            if (bios_result) |_| bios_result = failure.err else |_| {}
+        }
     }
 
     // Stopped on the host's request (tinyarm_request_stop): not a fault.
@@ -477,6 +518,14 @@ pub fn run(init: std.process.Init) !u8 {
 
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
+    if (machine_smp) |shared| {
+        if (try containsUnemptyEnv(init, "TINYARM_SMP_STATS")) try shared.printStats(&stderr.interface);
+        if (smp_failure_cpu) |index| {
+            const failed = shared.cpus[index];
+            try stderr.interface.print("tinyarm: core {d} failed at pc=0x{x} insn=0x{x} el={d}.\n", .{ index, failed.pc, failed.debug_insn, failed.current_el });
+            try printExtendedCpuState(&stderr.interface, failed.*);
+        }
+    }
     if (runtime.acceptanceComplete() or cpu.power_down or device_bus.htif.power_down) {
         if (dump_exit_enabled) {
             try stderr.interface.print(
@@ -1066,6 +1115,20 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.snapshot_save = args[i];
             continue;
         }
+        if (std.mem.eql(u8, arg, "--smp") or std.mem.eql(u8, arg, "-smp")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.smp = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidCoreCount;
+            if (options.smp < 1 or options.smp > smp.max_cpus) return error.InvalidCoreCount;
+            if (options.smp > 1 and !smp.enabled) return error.MultiCoreUnsupported;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--host-qos") or std.mem.eql(u8, arg, "-host-qos")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.host_qos = smp.HostQos.parse(args[i]) orelse return error.InvalidHostQos;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--direct") or std.mem.eql(u8, arg, "-direct")) {
             options.direct = true;
             continue;
@@ -1120,6 +1183,10 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -snapshot-warmup <command> with -snapshot-save: run <command> in the guest first,
         \\                             so its files are cached in the snapshot
         \\  -snapshot <file>           resume the machine saved in <file> instead of booting
+        \\  -smp <n>                   emulate <n> cores, each on its own host thread (default: 1;
+        \\                             more than 1 needs a fresh boot, not a snapshot)
+        \\  -host-qos <class>          host thread class: default, interactive, initiated, utility,
+        \\                             background (Darwin: background keeps to efficiency cores)
         \\
     ;
     switch (target) {
