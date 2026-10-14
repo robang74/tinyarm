@@ -47,6 +47,8 @@ const CliOptions = struct {
     direct: bool = false,
     /// Cores of the emulated chip, one host thread each (see smp.zig).
     smp: u32 = 1,
+    /// -smp was given (a resumed snapshot must then have that many cores).
+    smp_given: bool = false,
     /// Scheduling class of the host threads that run the cores.
     host_qos: smp.HostQos = .default,
 };
@@ -293,7 +295,6 @@ pub fn run(init: std.process.Init) !u8 {
 
     var runtime_devices = loaded.devices;
     runtime_devices.eth_count = @intCast(network_config.devices.len);
-    if (options.smp > 1 and (options.snapshot != null or options.snapshot_save != null)) return error.SnapshotNeedsSingleCore;
     runtime_devices.cpu_count = @intCast(options.smp);
     smp.applyHostQos(options.host_qos);
 
@@ -326,6 +327,10 @@ pub fn run(init: std.process.Init) !u8 {
     else
         null;
     defer if (snapshot_file) |*file| file.close(allocator, io);
+    // A snapshot has the cores it was taken with.
+    const cores: u32 = if (snapshot_file) |*file| file.cores() else options.smp;
+    if (options.smp_given and cores != options.smp) return error.SnapshotCoreCountMismatch;
+    if (cores > 1 and !smp.enabled) return error.MultiCoreUnsupported;
 
     const boot_cmdline = try loaded.config.getBootCmdline(allocator);
     defer allocator.free(boot_cmdline);
@@ -409,7 +414,9 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_execve = trace_execve_enabled;
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
-    const machine: snapshot.Machine = .{ .cpu = &cpu, .image = image, .devices = &device_bus, .runtime = &runtime };
+    const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (cores > 1) try smp.Shared.create(allocator, io, cores, &cpu, &mem, &device_bus) else null;
+    defer if (machine_smp) |shared| shared.destroy();
+    const machine: snapshot.Machine = .{ .cpu = &cpu, .smp = machine_smp, .image = image, .devices = &device_bus, .runtime = &runtime };
     if (snapshot_file) |*file| {
         try file.restore(io, machine);
         for (loaded.drives, 0..) |drive, index| {
@@ -417,17 +424,31 @@ pub fn run(init: std.process.Init) !u8 {
         }
     }
     cpu.updateTimer(io);
+    var smp_hooks: smp.Shared.HookContext = undefined;
+    var smp_preboot_hooks: smp.Shared.HookContext = undefined;
+    if (machine_smp) |shared| {
+        shared.host_qos = options.host_qos;
+        try shared.start();
+    }
+    // The boot core's hooks; on a multi-core machine wrapped so the devices
+    // run under the device lock.
+    const preboot_hooks: aarch64_cpu.Cpu.StepHooks = blk: {
+        const inner: aarch64_cpu.Cpu.StepHooks = .{
+            .context = &runtime,
+            .after_step = virtio_runtime.Runtime.prebootStepHook,
+            .interval = runtime_hook_interval,
+            .idle_wait = runtime_idle_wait,
+        };
+        const shared = machine_smp orelse break :blk inner;
+        smp_preboot_hooks = .{ .shared = shared, .inner = inner };
+        break :blk smp_preboot_hooks.hooks();
+    };
 
     const max_steps = try optionalEnvU64(init, "TINYARM_MAX_STEPS") orelse std.math.maxInt(u64);
     if (options.snapshot_save) |path| {
         // Boot until init asks the host for its command, the point every run
         // shares, and save the machine there.
-        const preboot_result = cpu.runForWithHooks(&mem, max_steps, .{
-            .context = &runtime,
-            .after_step = virtio_runtime.Runtime.prebootStepHook,
-            .interval = runtime_hook_interval,
-            .idle_wait = runtime_idle_wait,
-        });
+        const preboot_result = cpu.runForWithHooks(&mem, max_steps, preboot_hooks);
         if (runtime.stopped) return exit_vm_stopped;
         if (!runtime.initHandshakeStarted()) {
             try preboot_result;
@@ -449,17 +470,18 @@ pub fn run(init: std.process.Init) !u8 {
             runtime.setInfoText(warmup_info);
             runtime.rearm_handshake = true;
             cpu.power_down = false;
-            const warmup_result = cpu.runForWithHooks(&mem, max_steps, .{
-                .context = &runtime,
-                .after_step = virtio_runtime.Runtime.prebootStepHook,
-                .interval = runtime_hook_interval,
-                .idle_wait = runtime_idle_wait,
-            });
+            const warmup_result = cpu.runForWithHooks(&mem, max_steps, preboot_hooks);
             if (runtime.stopped) return exit_vm_stopped;
             if (runtime.rearm_handshake or !runtime.initHandshakeStarted() or runtime.initHandshakeDone()) {
                 try warmup_result;
                 return error.SnapshotWarmupHandshakeNotReached;
             }
+        }
+        if (machine_smp) |shared| {
+            // Not running guest code: other cores' TLB shootdowns must not
+            // wait for this one while they are paused.
+            shared.beginHostWait(0);
+            shared.pauseOthers();
         }
         try snapshot.save(allocator, io, path, machine, loaded.identity);
         return 0;
@@ -471,14 +493,9 @@ pub fn run(init: std.process.Init) !u8 {
         .interval = runtime_hook_interval,
         .idle_wait = runtime_idle_wait,
     };
-    const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (options.smp > 1) try smp.Shared.create(allocator, io, options.smp, &cpu, &mem, &device_bus) else null;
-    defer if (machine_smp) |shared| shared.destroy();
-    var smp_hooks: smp.Shared.HookContext = undefined;
     if (machine_smp) |shared| {
-        shared.host_qos = options.host_qos;
         smp_hooks = .{ .shared = shared, .inner = run_hooks };
         run_hooks = smp_hooks.hooks();
-        try shared.start();
     }
     var bios_result = cpu.runForWithHooks(&mem, max_steps, run_hooks);
     // Live snapshots (tinyarm_snapshot_request): the step hook paused the
@@ -486,13 +503,9 @@ pub fn run(init: std.process.Init) !u8 {
     while (runtime.snapshot_pending and !runtime.stopped) {
         runtime.snapshot_pending = false;
         const request = embed.takeSnapshotRequest() orelse break;
-        if (machine_smp != null) {
-            // Snapshots hold one core.
-            std.log.err("tinyarm: live snapshots need a single-core machine", .{});
-            request.finish(-1);
-            cpu.power_down = false;
-            bios_result = cpu.runForWithHooks(&mem, max_steps, run_hooks);
-            continue;
+        if (machine_smp) |shared| {
+            shared.beginHostWait(0);
+            shared.pauseOthers();
         }
         const status: c_int = if (saveLive(allocator, io, request.path(), machine, loaded.identity)) 0 else |err| blk: {
             std.log.err("tinyarm: live snapshot to {s} failed: {t}", .{ request.path(), err });
@@ -500,6 +513,10 @@ pub fn run(init: std.process.Init) !u8 {
         };
         // The host may copy the writable drives while the machine is paused.
         request.finish(status);
+        if (machine_smp) |shared| {
+            shared.resumeOthers();
+            shared.endHostWait(0);
+        }
         if (request.stop and status == 0) return 0;
         cpu.power_down = false;
         bios_result = cpu.runForWithHooks(&mem, max_steps, run_hooks);
@@ -1119,6 +1136,7 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
             options.smp = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidCoreCount;
+            options.smp_given = true;
             if (options.smp < 1 or options.smp > smp.max_cpus) return error.InvalidCoreCount;
             if (options.smp > 1 and !smp.enabled) return error.MultiCoreUnsupported;
             continue;
@@ -1183,8 +1201,8 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -snapshot-warmup <command> with -snapshot-save: run <command> in the guest first,
         \\                             so its files are cached in the snapshot
         \\  -snapshot <file>           resume the machine saved in <file> instead of booting
-        \\  -smp <n>                   emulate <n> cores, each on its own host thread (default: 1;
-        \\                             more than 1 needs a fresh boot, not a snapshot)
+        \\  -smp <n>                   emulate <n> cores, each on its own host thread (default: 1,
+        \\                             or what a resumed -snapshot has, which must match -smp)
         \\  -host-qos <class>          host thread class: default, interactive, initiated, utility,
         \\                             background (Darwin: background keeps to efficiency cores)
         \\

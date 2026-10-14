@@ -12702,6 +12702,8 @@ pub const Cpu = struct {
             self.power_down = true;
             return;
         }
+        // The boot core saves a snapshot meanwhile (Shared.pauseOthers).
+        if (self.cpu_index != 0 and shared.pause_requested.load(.monotonic)) shared.pausePoint(self);
         if (self.smp_parked) {
             try shared.park(self, hooks);
             return;
@@ -12921,7 +12923,7 @@ pub const Cpu = struct {
     }
 
     /// Tells TLB shootdowns which ASID this core's TLB holds entries for.
-    inline fn smpPublishAsid(self: *Cpu) void {
+    pub inline fn smpPublishAsid(self: *Cpu) void {
         const shared = self.smpShared() orelse return;
         shared.per_cpu[self.cpu_index].asid.store(self.currentAsid(), .seq_cst);
         // Shootdowns read the ASID before the issuer's page table stores

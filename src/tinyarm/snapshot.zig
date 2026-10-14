@@ -4,7 +4,9 @@
 //! File layout (little-endian):
 //!
 //!   0          Header (one 4 KB page)
-//!   4096       state blob: Cpu, boot layout, device state, low RAM, runtime
+//!   4096       state blob: core count, each core's Cpu (and on multi-core
+//!              machines its power state and the GICv3), boot layout,
+//!              device state, low RAM, runtime
 //!   ram_offset guest RAM, ram_size bytes, 64 KB aligned
 //!
 //! RAM is a full-size image written sparsely: pages the guest never touched
@@ -23,6 +25,8 @@ const aarch64_cpu = @import("aarch64_cpu.zig");
 const boot = @import("boot.zig");
 const devmod = @import("devices.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
+const gicv3 = @import("gicv3.zig");
+const smp = @import("smp.zig");
 
 const magic = "TASNAP01".*;
 const header_size = 4096;
@@ -42,7 +46,8 @@ const Header = extern struct {
 };
 
 /// 2: 16 console channels and a 128-line GIC (was 8 consoles, 64 lines).
-const machine_format = 2;
+/// 3: multi-core machines (core count, every core, GICv3).
+const machine_format = 3;
 
 /// Changes whenever the raw-saved types change shape, so a snapshot from
 /// another build is rejected instead of misread.
@@ -64,6 +69,8 @@ pub const layout_hash: u64 = blk: {
     hashLayout(&hasher, devmod.Gic);
     hashLayout(&hasher, devmod.VirtioDevice);
     hashLayout(&hasher, devmod.VirtioNotify);
+    hashLayout(&hasher, gicv3.CpuState);
+    hashLayout(&hasher, smp.Shared.SavedCore);
     break :blk hasher.final();
 };
 
@@ -101,15 +108,25 @@ comptime {
     assertPlainData(devmod.Gic);
     assertPlainData(devmod.VirtioDevice);
     assertPlainData(devmod.VirtioNotify);
+    assertPlainData(gicv3.CpuState);
 }
 
 /// The parts of a VM a snapshot covers.
 pub const Machine = struct {
     cpu: *aarch64_cpu.Cpu,
+    /// Multi-core machines: every core (cpu is the boot core) and the GICv3.
+    /// The other cores must be paused (Shared.pauseOthers) while saving.
+    smp: ?*smp.Shared = null,
     image: boot.LoadedImage,
     devices: *devmod.DeviceBus,
     runtime: *virtio_runtime.Runtime,
 };
+
+/// The machine's multi-core part; comptime null where multi-core is not built.
+inline fn smpOf(machine: Machine) ?*smp.Shared {
+    if (comptime !smp.enabled) return null;
+    return machine.smp;
+}
 
 /// Writes the machine to `path`. The header goes in last, so a file cut short
 /// by a crash is rejected on open.
@@ -118,7 +135,16 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     var blob: std.Io.Writer.Allocating = .init(allocator);
     defer blob.deinit();
     const w = &blob.writer;
+    const cores: u32 = if (smpOf(machine)) |shared| shared.cpu_count else 1;
+    try w.writeInt(u32, cores, .little);
     try w.writeAll(std.mem.asBytes(machine.cpu));
+    if (smpOf(machine)) |shared| {
+        for (1..cores) |index| {
+            try w.writeAll(std.mem.asBytes(shared.cpus[index]));
+            try w.writeAll(std.mem.asBytes(&shared.savedCore(@intCast(index))));
+        }
+        try shared.gic.writeState(w);
+    }
     try w.writeAll(std.mem.asBytes(&machine.image.layout));
     const devices = machine.devices;
     try w.writeAll(std.mem.asBytes(&devices.htif));
@@ -208,7 +234,11 @@ pub const Snapshot = struct {
     parts: Parts,
 
     const Parts = struct {
+        cores: u32,
         cpu: []const u8,
+        /// cores - 1 entries: Cpu bytes and SavedCore of each other core.
+        secondaries: []const u8,
+        gic3: []const u8,
         layout: []const u8,
         htif: []const u8,
         plic: []const u8,
@@ -246,7 +276,11 @@ pub const Snapshot = struct {
     fn parse(blob: []const u8) !Parts {
         var r: std.Io.Reader = .fixed(blob);
         var parts: Parts = undefined;
+        parts.cores = try r.takeInt(u32, .little);
+        if (parts.cores < 1 or parts.cores > smp.max_cpus) return error.SnapshotCorrupt;
         parts.cpu = try r.take(@sizeOf(aarch64_cpu.Cpu));
+        parts.secondaries = try r.take((parts.cores - 1) * (@sizeOf(aarch64_cpu.Cpu) + @sizeOf(smp.Shared.SavedCore)));
+        parts.gic3 = if (parts.cores > 1) try r.take(gicv3.Gic3.stateSize(parts.cores)) else &.{};
         parts.layout = try r.take(@sizeOf(boot.Layout));
         parts.htif = try r.take(@sizeOf(devmod.Htif));
         parts.plic = try r.take(@sizeOf(devmod.Plic));
@@ -276,12 +310,31 @@ pub const Snapshot = struct {
         return .{ .ram = ram, .low_ram = low_ram, .layout = layout, .ram_mapped = true };
     }
 
+    /// Cores the saved machine has; a multi-core one restores into a
+    /// machine with as many (Machine.smp).
+    pub fn cores(self: *const Snapshot) u32 {
+        return self.parts.cores;
+    }
+
     /// Loads the CPU, device and runtime state into a machine built for the
     /// same pack (DeviceBus.init and Runtime.init as for a cold boot).
     pub fn restore(self: *Snapshot, io: std.Io, machine: Machine) !void {
         const parts = self.parts;
+        const machine_cores: u32 = if (smpOf(machine)) |shared| shared.cpu_count else 1;
+        if (machine_cores != parts.cores) return error.SnapshotCoreCountMismatch;
         try machine.cpu.restoreSnapshotBytes(parts.cpu);
         machine.cpu.rebaseTimer(std.Io.Timestamp.now(io, .awake).toNanoseconds());
+        if (smpOf(machine)) |shared| {
+            var saved: [smp.max_cpus]smp.Shared.SavedCore = undefined;
+            saved[0] = .{ .power = @intFromEnum(smp.PowerState.on), .entry = 0, .context = 0 };
+            var r: std.Io.Reader = .fixed(parts.secondaries);
+            for (1..parts.cores) |index| {
+                try shared.cpus[index].restoreSnapshotBytes(try r.take(@sizeOf(aarch64_cpu.Cpu)));
+                @memcpy(std.mem.asBytes(&saved[index]), try r.take(@sizeOf(smp.Shared.SavedCore)));
+            }
+            try shared.afterRestore(saved[0..parts.cores]);
+            try shared.gic.readState(parts.gic3);
+        }
         const devices = machine.devices;
         if (parts.virtio_count != devices.virtio.len) return error.SnapshotDeviceMismatch;
         @memcpy(std.mem.asBytes(&devices.htif), parts.htif);

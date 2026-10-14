@@ -63,10 +63,10 @@ pub fn indexForAffinity(aff: u64, cpu_count: u32) ?u32 {
     return if (index < cpu_count) index else null;
 }
 
-const Active = struct { intid: u16, prio: u8 };
+pub const Active = struct { intid: u16, prio: u8 };
 
 /// One core's redistributor (SGIs 0..15, PPIs 16..31) and CPU interface.
-const CpuState = struct {
+pub const CpuState = struct {
     enabled: u32 = 0,
     /// Pending state set by an edge, ISPENDR or an SGI.
     latch: u32 = 0,
@@ -122,6 +122,41 @@ pub const Gic3 = struct {
     pub fn init(io: std.Io, cpu_count: u32) Gic3 {
         std.debug.assert(cpu_count >= 1 and cpu_count <= max_cpus);
         return .{ .io = io, .cpu_count = cpu_count };
+    }
+
+    /// Snapshot support (snapshot.zig): the distributor and the first
+    /// `cpu_count` cores' state, as raw bytes; `signal` is recomputed.
+    pub fn stateSize(cpu_count: u32) usize {
+        return @sizeOf(u32) + 6 * @sizeOf([spi_words]u32) + @sizeOf([spi_count]u8) + @sizeOf([spi_count]u64) + cpu_count * @sizeOf(CpuState);
+    }
+
+    pub fn writeState(self: *Gic3, w: *std.Io.Writer) !void {
+        self.lock();
+        defer self.unlock();
+        try w.writeAll(std.mem.asBytes(&self.ctlr));
+        inline for (.{ &self.spi_enabled, &self.spi_latch, &self.spi_level, &self.spi_active, &self.spi_edge, &self.spi_group }) |words| {
+            try w.writeAll(std.mem.asBytes(words));
+        }
+        try w.writeAll(std.mem.asBytes(&self.spi_prio));
+        try w.writeAll(std.mem.asBytes(&self.spi_route));
+        try w.writeAll(std.mem.sliceAsBytes(self.cpus[0..self.cpu_count]));
+    }
+
+    pub fn readState(self: *Gic3, bytes: []const u8) !void {
+        if (bytes.len != stateSize(self.cpu_count)) return error.SnapshotCorrupt;
+        var r: std.Io.Reader = .fixed(bytes);
+        self.lock();
+        @memcpy(std.mem.asBytes(&self.ctlr), try r.take(@sizeOf(u32)));
+        inline for (.{ &self.spi_enabled, &self.spi_latch, &self.spi_level, &self.spi_active, &self.spi_edge, &self.spi_group }) |words| {
+            @memcpy(std.mem.asBytes(words), try r.take(@sizeOf([spi_words]u32)));
+        }
+        @memcpy(std.mem.asBytes(&self.spi_prio), try r.take(@sizeOf([spi_count]u8)));
+        @memcpy(std.mem.asBytes(&self.spi_route), try r.take(@sizeOf([spi_count]u64)));
+        @memcpy(std.mem.sliceAsBytes(self.cpus[0..self.cpu_count]), try r.take(self.cpu_count * @sizeOf(CpuState)));
+        var kicks: KickSet = .{};
+        self.recomputeAll(&kicks);
+        self.unlock();
+        self.sendKicks(kicks);
     }
 
     pub fn redistSize(self: *const Gic3) u64 {

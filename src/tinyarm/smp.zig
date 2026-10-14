@@ -72,6 +72,8 @@ pub const PerCpu = struct {
     waker: hostwake.Waker = .{},
     /// Futex word, bumped to wake the core from WFI or power-off.
     wake: std.atomic.Value(u32) = .init(0),
+    /// 1 while the core waits at a pause (pauseOthers) for a snapshot.
+    paused: std.atomic.Value(u32) = .init(0),
     /// CPU_ON arguments, published by `power` = on_pending.
     entry: u64 = 0,
     context: u64 = 0,
@@ -112,6 +114,10 @@ pub const Shared = struct {
     failure: ?anyerror = null,
     failed_cpu: u32 = 0,
     tlb_generation: std.atomic.Value(u64) = .init(0),
+    /// Snapshots: the boot core stops the others between chunks
+    /// (pauseOthers) while it saves the machine.
+    pause_requested: std.atomic.Value(bool) = .init(false),
+    pause_seq: std.atomic.Value(u32) = .init(0),
     /// Decoded epochs for all cores (see the file comment).
     decoded_epoch: std.atomic.Value(u64) = .init(1),
     start_ns: i96 = 0,
@@ -159,6 +165,8 @@ pub const Shared = struct {
         for (self.cpus[0..cpu_count], 0..) |cpu, index| cpu.attachSmp(self, @intCast(index));
         // Without a waker a core falls back to the futex wait.
         for (per_cpu[1..]) |*per| _ = per.waker.open();
+        // Secondaries start powered off (a restored snapshot overrides this).
+        for (self.cpus[1..cpu_count]) |cpu| cpu.smp_parked = true;
         per_cpu[0].power.store(.on, .release);
         per_cpu[0].running.store(1, .release);
         bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu });
@@ -305,6 +313,80 @@ pub const Shared = struct {
         }
         cpu.powerOnReset(per.entry, per.context);
         per.power.store(.on, .release);
+    }
+
+    // -- Snapshots -------------------------------------------------------------
+
+    /// Stops every other core between two chunks, or where it waits powered
+    /// off, so the boot core can save the machine. resumeOthers undoes it.
+    pub fn pauseOthers(self: *Shared) void {
+        self.pause_requested.store(true, .seq_cst);
+        for (1..self.cpu_count) |index| self.kick(@intCast(index));
+        for (self.per_cpu[1..]) |*per| {
+            var spins: u32 = 0;
+            while (per.paused.load(.seq_cst) == 0 and per.power.load(.seq_cst) != .off and !self.stop.load(.seq_cst)) {
+                spins += 1;
+                if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    pub fn resumeOthers(self: *Shared) void {
+        self.pause_requested.store(false, .seq_cst);
+        _ = self.pause_seq.fetchAdd(1, .seq_cst);
+        self.io.futexWake(u32, &self.pause_seq.raw, std.math.maxInt(u32));
+    }
+
+    /// A secondary core at a chunk boundary, asked to pause.
+    pub fn pausePoint(self: *Shared, cpu: *aarch64_cpu.Cpu) void {
+        const per = &self.per_cpu[cpu.cpu_index];
+        per.running.store(0, .seq_cst);
+        per.paused.store(1, .seq_cst);
+        while (self.pause_requested.load(.seq_cst) and !self.stop.load(.seq_cst)) {
+            const seq = self.pause_seq.load(.seq_cst);
+            if (!self.pause_requested.load(.seq_cst)) break;
+            self.io.futexWaitTimeout(u32, &self.pause_seq.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(100 * std.time.ns_per_ms), .clock = .awake } }) catch {};
+        }
+        per.paused.store(0, .seq_cst);
+        per.running.store(1, .seq_cst);
+    }
+
+    /// Per-core state a snapshot keeps besides the Cpu: power and CPU_ON.
+    pub const SavedCore = extern struct { power: u32, entry: u64, context: u64 };
+
+    pub fn savedCore(self: *Shared, index: u32) SavedCore {
+        const per = &self.per_cpu[index];
+        return .{ .power = @intFromEnum(per.power.load(.acquire)), .entry = per.entry, .context = per.context };
+    }
+
+    /// After every core's Cpu was restored from a snapshot (before start).
+    pub fn afterRestore(self: *Shared, saved: []const SavedCore) !void {
+        if (saved.len != self.cpu_count) return error.SnapshotCoreCountMismatch;
+        const boot_cpu = self.cpus[0];
+        for (self.cpus[0..self.cpu_count], 0..) |cpu, index| {
+            cpu.attachSmp(self, @intCast(index));
+            // TLB request generations restart with this machine.
+            cpu.smp_tlb_done = 0;
+            cpu.smp_tlbi_targets = 0;
+            // Published on TTBR/TCR writes, which a restored core has not
+            // made: without it ASID-scoped shootdowns would skip the core.
+            cpu.smpPublishAsid();
+            if (index == 0) continue;
+            // One machine clock: the boot core's.
+            cpu.timer_started = boot_cpu.timer_started;
+            cpu.timer_start_ns = boot_cpu.timer_start_ns;
+            cpu.timer_start_insn = boot_cpu.timer_start_insn;
+            cpu.timer_last_ns = boot_cpu.timer_last_ns;
+            // A restored core never went through CPU_ON, which sets this:
+            // without it its counter would stand still.
+            cpu.timer_io = boot_cpu.timer_io orelse self.io;
+            const per = &self.per_cpu[index];
+            const power = std.enums.fromInt(PowerState, saved[index].power) orelse return error.SnapshotCorrupt;
+            per.power.store(power, .release);
+            per.entry = saved[index].entry;
+            per.context = saved[index].context;
+            cpu.smp_parked = power != .on;
+        }
     }
 
     // -- Sleeping --------------------------------------------------------------
@@ -492,7 +574,6 @@ pub const Shared = struct {
 fn cpuThread(shared: *Shared, index: u32) void {
     applyHostQos(shared.host_qos);
     const cpu = shared.cpus[index];
-    cpu.smp_parked = true;
     cpu.runForWithHooks(shared.mem, std.math.maxInt(u64), null) catch |err| {
         std.log.err("tinyarm: cpu{d} stopped at pc=0x{x} with {t}", .{ index, cpu.pc, err });
         shared.fail(index, err);
