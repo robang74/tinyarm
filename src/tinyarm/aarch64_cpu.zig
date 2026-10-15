@@ -564,11 +564,17 @@ var threaded_general_full_handler_table = blk: {
 };
 
 fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) ThreadedHandler {
+    // Plain data processing, loads and plain stores neither read the pc nor
+    // (but for stores' code writes) change what the checks after an
+    // instruction look at, so their handlers skip both; a fault or an exit
+    // computes the pc from the index.
+    const writes_pc = comptime Cpu.decodedKindTerminates(kind) or !Cpu.decodedKindIgnoresPc(kind);
+    const checks = comptime Cpu.decodedKindTerminates(kind) or Cpu.decodedKindMayChangeExecState(kind);
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
             const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
-            cpu.pc = pc_before +% 4;
+            if (writes_pc) cpu.pc = pc_before +% 4;
             cpu.executeDecoded(path, mem, kind, decoded, pc_before) catch |err| {
                 if (comptime path == .fast) {
                     if (err == error.ThreadedSlowPath) {
@@ -579,7 +585,8 @@ fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath
                 return threadedFault(cpu, block, err, index, left);
             };
             if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, false);
-            if (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch) {
+            if (checks and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
+                cpu.pc = pc_before +% 4;
                 return threadedDone(cpu, &block.links, index + 1, left);
             }
             return @call(.always_tail, block.handlers[index + 1], .{ cpu, mem, block, index + 1, left });
@@ -5200,6 +5207,126 @@ pub const Cpu = struct {
         };
     }
 
+    /// Kinds whose executors never read the pc (checked through their call
+    /// trees; only debug tracing does): general handlers need not write it
+    /// before running them.
+    inline fn decodedKindIgnoresPc(kind: DecodedKind) bool {
+        return decodedKindIsPlainData(kind) or decodedKindIsPlainStore(kind) or kind == .fp_simd;
+    }
+
+    /// Kinds that may change power_down, irq_window or the cache epochs, which
+    /// general handlers check after an instruction. Plain data processing,
+    /// loads and register moves to and from the vector file cannot.
+    inline fn decodedKindMayChangeExecState(kind: DecodedKind) bool {
+        return !decodedKindIsPlainData(kind);
+    }
+
+    /// Data processing and loads: register results only.
+    inline fn decodedKindIsPlainData(kind: DecodedKind) bool {
+        return switch (kind) {
+            .nop,
+            .adr,
+            .add_sub_immediate,
+            .add_imm64,
+            .sub_imm64,
+            .move_wide,
+            .logical_immediate,
+            .and_imm64,
+            .orr_imm64,
+            .eor_imm64,
+            .ands_imm64,
+            .mov_reg32,
+            .mov_reg64,
+            .bitfield_immediate,
+            .lsl_imm64,
+            .lsr_imm64,
+            .asr_imm64,
+            .sxtb32,
+            .extract_register,
+            .logical_shifted_register,
+            .add_sub_extended_register,
+            .add_sub_shifted_register,
+            .cmp_shifted32,
+            .cmp_shifted64,
+            .add_reg64,
+            .sub_reg64,
+            .adds_reg64,
+            .add_lsl_reg32,
+            .data_processing_register,
+            .ldr_u8_unsigned,
+            .ldr_u16_unsigned,
+            .ldr_u32_unsigned,
+            .ldr_u64_unsigned,
+            .ldr_u64_indexed,
+            .ldr_u8_indexed,
+            .ldrsw_indexed,
+            .ldr_u8_register_offset,
+            .ldr_u16_register_offset,
+            .ldr_u32_register_offset,
+            .ldr_u64_register_offset,
+            .ldp_u32,
+            .ldp_u64,
+            .load_literal,
+            .vector_and,
+            .vector_bic,
+            .vector_orr,
+            .vector_orn,
+            .vector_eor,
+            .vector_bit,
+            .vector_bsl,
+            .vector_bif,
+            .vector_add,
+            .vector_sub,
+            .vector_sshl,
+            .vector_ushl,
+            .vector_cmgt,
+            .vector_cmge,
+            .vector_cmhi,
+            .vector_cmhs,
+            .vector_cmeq,
+            .vector_dup_general,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Stores (and loads/stores decided by their encoding): they report code
+    /// writes through decoded_epoch but read no pc.
+    inline fn decodedKindIsPlainStore(kind: DecodedKind) bool {
+        return switch (kind) {
+            .load_store_unsigned,
+            .str_u8_unsigned,
+            .str_u16_unsigned,
+            .str_u32_unsigned,
+            .str_u64_unsigned,
+            .load_store_indexed,
+            .str_u64_indexed,
+            .load_store_register_offset,
+            .str_u8_register_offset,
+            .str_u16_register_offset,
+            .str_u32_register_offset,
+            .str_u64_register_offset,
+            .load_store_pair,
+            .stp_u32,
+            .stp_u64,
+            .vector_load_store_unsigned,
+            .vector_load_store_unscaled,
+            .vector_load_store_register_offset,
+            .vector_load_store_pair,
+            .vector_multiple_structure,
+            .vector_single_structure,
+            .vector_ld1_1,
+            .vector_ld1_2,
+            .vector_ld4r,
+            .vector_ld1r,
+            .vector_ld4r_post,
+            .vector_ld1_1_post,
+            .vector_ld1_2_post,
+            => true,
+            else => false,
+        };
+    }
+
     inline fn decodedKindTerminates(kind: DecodedKind) bool {
         return switch (kind) {
             .generic,
@@ -5753,7 +5880,12 @@ pub const Cpu = struct {
                 self.execBarrier(insn);
                 return self.decoded_epoch != decoded_epoch_before;
             },
-            .fp_simd => try self.executeFpSimd(mem, insn, pc_before),
+            .fp_simd => {
+                // FP/SIMD data processing cannot write memory or system state;
+                // the epoch check only guards that reasoning.
+                try self.executeFpSimd(mem, insn, pc_before);
+                return true;
+            },
             .vector_and => self.execVectorAnd(insn),
             .vector_bic => self.execVectorBic(insn),
             .vector_orr => self.execVectorOrr(insn),
