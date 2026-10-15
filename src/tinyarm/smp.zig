@@ -22,6 +22,7 @@
 //!   own.
 const std = @import("std");
 const builtin = @import("builtin");
+const cpu_profile_options = @import("cpu_profile_options");
 const aarch64_cpu = @import("aarch64_cpu.zig");
 const memory = @import("memory.zig");
 const devices = @import("devices.zig");
@@ -558,6 +559,10 @@ pub const Shared = struct {
                 per.stats.tlb_waits,
                 per.stats.tlb_wait_ns / 1000,
             });
+            // Decoded-block cache refills, and those that evicted another block
+            // (-Druntime-profile builds).
+            if (cpu_profile_options.runtime_profile_enabled)
+                try writer.print(", decoded fills {d} conflicts {d}", .{ cpu.decoded_fills, cpu.decoded_conflicts });
             var any = false;
             for (per.stats.host_cpu_samples, 0..) |count, host| {
                 if (count == 0) continue;

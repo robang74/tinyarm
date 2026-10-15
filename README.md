@@ -49,7 +49,8 @@ Snapshots need a single-core machine.
   performance cores.
 - `TINYARM_SMP_STATS=1` prints per-core statistics at exit: instructions,
   busy time, interrupts, TLB shootdowns and waits, and which host CPUs ran
-  each core's thread.
+  each core's thread; a `-Druntime-profile=true` build adds the decoded-block
+  cache refills and how many of them evicted another block.
 
 `guest-probes/smp-torture.c` (built by `guest-probes/build-smp-torture.sh`)
 checks the guest-visible guarantees: atomics, memory ordering, TLB

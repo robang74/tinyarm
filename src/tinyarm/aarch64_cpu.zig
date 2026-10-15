@@ -6586,7 +6586,7 @@ pub const Cpu = struct {
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             var count_offset: u64 = 0;
             while (count_offset < block_size) : (count_offset += @sizeOf(u64)) {
-                mem.countPhysicalAccess(paddr + count_offset, .write, false);
+                mem.countPhysicalAccess(paddr + count_offset, .write);
             }
         }
         const offset: usize = @intCast(paddr & min_page_mask);
@@ -11461,8 +11461,8 @@ pub const Cpu = struct {
                 const paddr = entry.paddr_base + (addr & min_page_mask);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
-                    mem.countPhysicalAccess(paddr, .write, false);
-                    mem.countPhysicalAccess(paddr + 8, .write, false);
+                    mem.countPhysicalAccess(paddr, .write);
+                    mem.countPhysicalAccess(paddr + 8, .write);
                 }
                 const offset: usize = @intCast(addr & min_page_mask);
                 writeVector128(entry.page_ptr[offset..][0..16], value);
@@ -11477,8 +11477,8 @@ pub const Cpu = struct {
                 const paddr = entry.paddr_base + (addr & min_page_mask);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
-                    mem.countPhysicalAccess(paddr, .write, false);
-                    mem.countPhysicalAccess(paddr + 8, .write, false);
+                    mem.countPhysicalAccess(paddr, .write);
+                    mem.countPhysicalAccess(paddr + 8, .write);
                 }
                 const offset: usize = @intCast(addr & min_page_mask);
                 writeVector128(entry.page_ptr[offset..][0..16], value);
@@ -11504,8 +11504,8 @@ pub const Cpu = struct {
                 self.rememberWriteFastEntry(new_entry);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
-                    mem.countPhysicalAccess(paddr, .write, false);
-                    mem.countPhysicalAccess(paddr + 8, .write, false);
+                    mem.countPhysicalAccess(paddr, .write);
+                    mem.countPhysicalAccess(paddr + 8, .write);
                 }
                 const offset: usize = @intCast(paddr & min_page_mask);
                 writeVector128(page_ptr[offset..][0..16], value);
@@ -11527,10 +11527,10 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write, false);
-                mem.countPhysicalAccess(paddr + 8, .write, false);
-                mem.countPhysicalAccess(paddr + 16, .write, false);
-                mem.countPhysicalAccess(paddr + 24, .write, false);
+                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr + 8, .write);
+                mem.countPhysicalAccess(paddr + 16, .write);
+                mem.countPhysicalAccess(paddr + 24, .write);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             writeVector128(entry.page_ptr[offset..][0..16], first);
@@ -11545,10 +11545,10 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write, false);
-                mem.countPhysicalAccess(paddr + 8, .write, false);
-                mem.countPhysicalAccess(paddr + 16, .write, false);
-                mem.countPhysicalAccess(paddr + 24, .write, false);
+                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr + 8, .write);
+                mem.countPhysicalAccess(paddr + 16, .write);
+                mem.countPhysicalAccess(paddr + 24, .write);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             writeVector128(entry.page_ptr[offset..][0..16], first);
@@ -11574,10 +11574,10 @@ pub const Cpu = struct {
         self.rememberWriteFastEntry(new_entry);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
-            mem.countPhysicalAccess(paddr, .write, false);
-            mem.countPhysicalAccess(paddr + 8, .write, false);
-            mem.countPhysicalAccess(paddr + 16, .write, false);
-            mem.countPhysicalAccess(paddr + 24, .write, false);
+            mem.countPhysicalAccess(paddr, .write);
+            mem.countPhysicalAccess(paddr + 8, .write);
+            mem.countPhysicalAccess(paddr + 16, .write);
+            mem.countPhysicalAccess(paddr + 24, .write);
         }
         const offset: usize = @intCast(paddr & min_page_mask);
         writeVector128(page_ptr[offset..][0..16], first);
@@ -12054,7 +12054,7 @@ pub const Cpu = struct {
             self.rememberWriteFastEntry(entry);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write, false);
+                mem.countPhysicalAccess(paddr, .write);
             }
             const offset: usize = @intCast(paddr & min_page_mask);
             std.mem.writeInt(T, page_ptr[offset..][0..@sizeOf(T)], @truncate(value), .little);
@@ -12165,8 +12165,8 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write, false);
-                mem.countPhysicalAccess(paddr + stride, .write, false);
+                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr + stride, .write);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             std.mem.writeInt(T, entry.page_ptr[offset..][0..stride], @truncate(a), .little);
@@ -12182,8 +12182,8 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write, false);
-                mem.countPhysicalAccess(paddr + stride, .write, false);
+                mem.countPhysicalAccess(paddr, .write);
+                mem.countPhysicalAccess(paddr + stride, .write);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             std.mem.writeInt(T, entry.page_ptr[offset..][0..stride], @truncate(a), .little);
@@ -12211,8 +12211,8 @@ pub const Cpu = struct {
         self.rememberWriteFastEntry(new_entry);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
-            mem.countPhysicalAccess(paddr, .write, false);
-            mem.countPhysicalAccess(paddr + stride, .write, false);
+            mem.countPhysicalAccess(paddr, .write);
+            mem.countPhysicalAccess(paddr + stride, .write);
         }
         const offset: usize = @intCast(paddr & min_page_mask);
         std.mem.writeInt(T, page_ptr[offset..][0..stride], @truncate(a), .little);
@@ -12255,7 +12255,7 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
-                mem.countPhysicalAccess(paddr, .write, false);
+                mem.countPhysicalAccess(paddr, .write);
             }
             const offset: usize = @intCast(addr & min_page_mask);
             std.mem.writeInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], value, .little);
@@ -12271,7 +12271,7 @@ pub const Cpu = struct {
         const paddr = entry.paddr_base + (addr & min_page_mask);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
-            mem.countPhysicalAccess(paddr, .write, false);
+            mem.countPhysicalAccess(paddr, .write);
         }
         const offset: usize = @intCast(addr & min_page_mask);
         std.mem.writeInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], value, .little);
