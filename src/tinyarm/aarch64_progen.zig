@@ -75,7 +75,7 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
     const fwd: u32 = @intCast(r.intRangeAtMost(usize, 1, @max(1, @min(4, end - at))));
     // Templates 19 and 20 branch; 21.. are FP/SIMD (run by the full decoder
     // in the middle of blocks).
-    const simd_templates = 12;
+    const simd_templates = 13;
     const pick = r.uintLessThan(u8, if (allow_branches) 21 + simd_templates else 19 + simd_templates);
     const template = if (!allow_branches and pick >= 19) pick + 2 else pick;
     const vd: u32 = r.uintLessThan(u8, 8);
@@ -234,6 +234,29 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
             10 => (([_]u32{ 0x4e20_bc00, 0x6e20_a400 })[r.uintLessThan(u8, 2)]) | vm << 16 | vn << 5 | vd,
             11 => 0x0e31_b800 | vn << 5 | vd,
             else => (([_]u32{ 0xd53b_d040, 0xd53b_4200, 0xd53b_4400 })[r.uintLessThan(u8, 3)]) | rd,
+        },
+        // ADD/SUB(S) extended register (64-bit, any extend, LSL 0-4; Rn may
+        // be SP), register-offset loads/stores with UXTW/SXTW/SXTX, and
+        // LDP/STP pre/post-index on the write-back base
+        32 => switch (r.uintLessThan(u8, 3)) {
+            0 => 0x8b20_0000 | @as(u32, r.int(u1)) << 30 | @as(u32, r.int(u1)) << 29 | rm << 16 |
+                @as(u32, r.int(u3)) << 13 | @as(u32, r.uintLessThan(u8, 5)) << 10 |
+                (if (r.uintLessThan(u8, 4) == 0) @as(u32, 31) else rn) << 5 | rd,
+            1 => blk: {
+                const size: u32 = r.int(u2);
+                const option: u32 = ([_]u32{ 2, 6, 7 })[r.uintLessThan(u8, 3)];
+                break :blk 0x3820_0800 | size << 30 | @as(u32, r.int(u1)) << 22 | @as(u32, index_reg) << 16 |
+                    option << 13 | @as(u32, r.int(u1)) << 12 | @as(u32, data_reg) << 5 | rd;
+            },
+            else => blk: {
+                const load: u32 = r.int(u1);
+                var rt2: u32 = reg(r);
+                if (load == 1 and rt2 == rd) rt2 = (rd + 1) % free_regs;
+                const offset: i32 = r.intRangeAtMost(i32, -4, 4);
+                const imm7: u32 = @as(u32, @bitCast(offset)) & 0x7f;
+                const mode: u32 = if (r.int(u1) == 1) 3 else 1; // pre or post
+                break :blk 0xa880_0000 | (mode >> 1) << 24 | load << 22 | imm7 << 15 | rt2 << 10 | @as(u32, wb_reg) << 5 | rd;
+            },
         },
         // CLZ / RBIT / REV (scalar data processing, 1 source)
         // (REV is opc 10 for 32-bit, 11 for 64-bit registers.)

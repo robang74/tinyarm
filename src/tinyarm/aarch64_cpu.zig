@@ -357,6 +357,58 @@ const DecodedKind = enum(u32) {
     /// (done once, when the block was decoded) and the checks for the other
     /// encoding classes. Stays in its block, like generic_inline.
     fp_simd,
+    // Compile-time specialized forms of hot generic kinds (decodeInsnPayload
+    // picks them; the generic kinds keep the rest).
+    /// ADD/SUB (immediate) by width and flags: CMP/CMN (Rd = ZR), ADDS/SUBS,
+    /// and 32-bit ADD/SUB. op0 = immediate (shifted), op1: rd, rn.
+    cmp_imm64,
+    cmp_imm32,
+    cmn_imm64,
+    cmn_imm32,
+    subs_imm64,
+    subs_imm32,
+    adds_imm64,
+    adds_imm32,
+    add_imm32,
+    sub_imm32,
+    /// UBFM/SBFM other than the dedicated shifts, as (x << a) >> b, then << c
+    /// (arithmetic >> for SBFM). op0: a | b << 8 | c << 16 | width64 << 24.
+    ubfm_shift,
+    sbfm_shift,
+    /// AND/ORR/EOR/ANDS (shifted register), LSL only, no inversion.
+    /// op0 = shift amount; op1: rd, rn, rm.
+    and_lsl64,
+    orr_lsl64,
+    eor_lsl64,
+    ands_lsl64,
+    and_lsl32,
+    orr_lsl32,
+    eor_lsl32,
+    ands_lsl32,
+    /// MOVZ/MOVN: op0 = the value written. op1: rd.
+    mov_const,
+    /// MOVK: op0 = imm16 << shift; op1: rd, shift << 5, width64 << 11.
+    movk,
+    /// ADD/SUB (shifted register, LSL, no flags): op0 = amount; op1: rd, rn, rm.
+    add_lsl64,
+    sub_lsl64,
+    sub_lsl32,
+    /// SUBS (shifted register, no shift) with Rd other than ZR.
+    subs_reg64,
+    /// ADD/SUB (extended register, 64-bit, no flags; Rd, Rn may be SP):
+    /// op0 = amount; op1: rd, rn, rm, option << 15.
+    add_ext64,
+    sub_ext64,
+    /// CSEL/CSINC/CSINV/CSNEG, MADD/MSUB, LSLV/LSRV/ASRV/RORV: the
+    /// data_processing_register forms with decoded operands (same op1).
+    cond_select,
+    mul_add,
+    shift_var,
+    /// AND/ORR/EOR/ANDS (immediate), 32-bit: op0 = the decoded mask.
+    and_imm32,
+    orr_imm32,
+    eor_imm32,
+    ands_imm32,
 };
 
 const decoded_operand_mask: u32 = 0x00ff_ffff;
@@ -4702,10 +4754,20 @@ pub const Cpu = struct {
                 const set_flags = (insn >> 29) & 1;
                 const rd = insn & 0x1f;
                 const rn = (insn >> 5) & 0x1f;
-                const decoded_kind: DecodedKind = if (width64 != 0 and set_flags == 0)
-                    if (is_sub != 0) .sub_imm64 else .add_imm64
+                const decoded_kind: DecodedKind = if (set_flags == 0)
+                    if (width64 != 0)
+                        (if (is_sub != 0) .sub_imm64 else .add_imm64)
+                    else
+                        (if (is_sub != 0) .sub_imm32 else .add_imm32)
+                else if (rd == 31)
+                    if (width64 != 0)
+                        (if (is_sub != 0) .cmp_imm64 else .cmn_imm64)
+                    else
+                        (if (is_sub != 0) .cmp_imm32 else .cmn_imm32)
+                else if (width64 != 0)
+                    (if (is_sub != 0) .subs_imm64 else .adds_imm64)
                 else
-                    kind;
+                    (if (is_sub != 0) .subs_imm32 else .adds_imm32);
                 decoded.op0 = @as(u64, (insn >> 10) & 0xfff) << shift;
                 decoded.op1 = packDecodedOp1(decoded_kind, rd |
                     (rn << 5) |
@@ -4725,6 +4787,18 @@ pub const Cpu = struct {
                     (opc << 6) |
                     (shift << 8) |
                     (valid << 14));
+                if (valid != 0) {
+                    const width_mask: u64 = if (width64 != 0) ~@as(u64, 0) else 0xffff_ffff;
+                    switch (opc) {
+                        // MOVN, MOVZ: the value does not depend on the register.
+                        0, 2 => {
+                            decoded.op0 = (if (opc == 0) ~decoded.op0 else decoded.op0) & width_mask;
+                            decoded.op1 = packDecodedOp1(.mov_const, insn & 0x1f);
+                        },
+                        3 => decoded.op1 = packDecodedOp1(.movk, (insn & 0x1f) | (shift << 5) | (width64 << 11)),
+                        else => {},
+                    }
+                }
             },
             .logical_immediate => {
                 const width: u8 = if ((insn & 0x8000_0000) != 0) 64 else 32;
@@ -4739,7 +4813,13 @@ pub const Cpu = struct {
                         2 => .eor_imm64,
                         3 => .ands_imm64,
                         else => unreachable,
-                    } else kind;
+                    } else switch (opc) {
+                        0 => .and_imm32,
+                        1 => .orr_imm32,
+                        2 => .eor_imm32,
+                        3 => .ands_imm32,
+                        else => unreachable,
+                    };
                     decoded.op0 = imm;
                     decoded.op1 = packDecodedOp1(decoded_kind, (insn & 0x1f) |
                         (((insn >> 5) & 0x1f) << 5) |
@@ -4760,6 +4840,13 @@ pub const Cpu = struct {
                 if (opc == 1 and rn == 31 and invert == 0 and shift_type == 0 and amount == 0) {
                     const decoded_kind: DecodedKind = if (width64 != 0) .mov_reg64 else .mov_reg32;
                     decoded.op1 = packDecodedOp1(decoded_kind, rd | (rm << 5));
+                } else if (invert == 0 and shift_type == 0 and !(width64 == 0 and amount >= 32)) {
+                    const fast: [2][4]DecodedKind = .{
+                        .{ .and_lsl32, .orr_lsl32, .eor_lsl32, .ands_lsl32 },
+                        .{ .and_lsl64, .orr_lsl64, .eor_lsl64, .ands_lsl64 },
+                    };
+                    decoded.op0 = amount;
+                    decoded.op1 = packDecodedOp1(fast[width64][opc], rd | (rn << 5) | (rm << 10));
                 } else {
                     const valid = @as(u32, @intFromBool(!(width64 == 0 and amount >= 32)));
                     decoded.op0 = amount;
@@ -4797,6 +4884,30 @@ pub const Cpu = struct {
                 } else if (width64 == 0 and n == 0 and opc == 0 and immr == 0 and imms == 7) {
                     decoded.op1 = packDecodedOp1(.sxtb32, rd | (rn << 5));
                 }
+                // UBFM/SBFM as two shifts and a final left shift (see
+                // ubfm_shift), for every valid encoding the shifts above left.
+                if (decoded.kind() == .bitfield_immediate and opc != 1 and opc != 3 and
+                    (if (width64 != 0) n == 1 else (n == 0 and immr < 32 and imms < 32)))
+                {
+                    const bits: u32 = if (width64 != 0) 64 else 32;
+                    var a: u32 = 0;
+                    var b: u32 = 0;
+                    var c: u32 = 0;
+                    if (imms >= immr) {
+                        // Extract bits [imms:immr] to the bottom.
+                        const len = imms - immr + 1;
+                        a = 64 - immr - len;
+                        b = 64 - len;
+                    } else {
+                        // Bits [imms:0] to position bits - immr.
+                        const len = imms + 1;
+                        a = 64 - len;
+                        b = 64 - len;
+                        c = bits - immr;
+                    }
+                    decoded.op0 = a | (b << 8) | (c << 16) | (width64 << 24);
+                    decoded.op1 = packDecodedOp1(if (opc == 0) .sbfm_shift else .ubfm_shift, rd | (rn << 5));
+                }
             },
             .add_sub_shifted_register => {
                 const amount = (insn >> 10) & 0x3f;
@@ -4818,6 +4929,14 @@ pub const Cpu = struct {
                 } else if (width64 == 0 and is_sub == 0 and set_flags == 0 and shift_type == 0 and amount < 32) {
                     decoded.op0 = amount;
                     decoded.op1 = packDecodedOp1(.add_lsl_reg32, rd | (rn << 5) | (rm << 10));
+                } else if (width64 != 0 and set_flags == 0 and shift_type == 0) {
+                    decoded.op0 = amount;
+                    decoded.op1 = packDecodedOp1(if (is_sub != 0) .sub_lsl64 else .add_lsl64, rd | (rn << 5) | (rm << 10));
+                } else if (width64 == 0 and is_sub != 0 and set_flags == 0 and shift_type == 0 and amount < 32) {
+                    decoded.op0 = amount;
+                    decoded.op1 = packDecodedOp1(.sub_lsl32, rd | (rn << 5) | (rm << 10));
+                } else if (width64 != 0 and is_sub != 0 and set_flags != 0 and shift_type == 0 and amount == 0) {
+                    decoded.op1 = packDecodedOp1(.subs_reg64, rd | (rn << 5) | (rm << 10));
                 } else {
                     const valid = @as(u32, @intFromBool(shift_type != 3 and !(width64 == 0 and amount >= 32)));
                     decoded.op0 = amount;
@@ -4834,6 +4953,14 @@ pub const Cpu = struct {
             .add_sub_extended_register => {
                 const amount = (insn >> 10) & 0x7;
                 const valid = @as(u32, @intFromBool(amount <= 4));
+                if (valid != 0 and (insn >> 31) & 1 != 0 and (insn >> 29) & 1 == 0) {
+                    decoded.op0 = amount;
+                    decoded.op1 = packDecodedOp1(if ((insn >> 30) & 1 != 0) .sub_ext64 else .add_ext64, (insn & 0x1f) |
+                        (((insn >> 5) & 0x1f) << 5) |
+                        (((insn >> 16) & 0x1f) << 10) |
+                        (((insn >> 13) & 0x7) << 15));
+                    return decoded;
+                }
                 decoded.op0 = amount;
                 decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
                     (((insn >> 5) & 0x1f) << 5) |
@@ -4849,7 +4976,7 @@ pub const Cpu = struct {
                     const opcode = (insn >> 10) & 0x3f;
                     if (opcode >= 8 and opcode <= 11) {
                         const shift_type = opcode - 8;
-                        decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
+                        decoded.op1 = packDecodedOp1(.shift_var, (insn & 0x1f) |
                             (((insn >> 5) & 0x1f) << 5) |
                             (((insn >> 16) & 0x1f) << 10) |
                             (((insn >> 31) & 1) << 15) |
@@ -4858,7 +4985,7 @@ pub const Cpu = struct {
                     }
                 } else if ((insn & 0x1fe0_0800) == 0x1a80_0000) {
                     // Conditional select family (CSEL, CSINC, CSINV, CSNEG).
-                    decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
+                    decoded.op1 = packDecodedOp1(.cond_select, (insn & 0x1f) |
                         (((insn >> 5) & 0x1f) << 5) |
                         (((insn >> 16) & 0x1f) << 10) |
                         (((insn >> 31) & 1) << 15) |
@@ -4869,7 +4996,7 @@ pub const Cpu = struct {
                 } else if ((insn & 0x7fe0_0000) == 0x1b00_0000) {
                     // MADD, MSUB (MUL, MNEG).
                     decoded.op0 = (insn >> 10) & 0x1f;
-                    decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
+                    decoded.op1 = packDecodedOp1(.mul_add, (insn & 0x1f) |
                         (((insn >> 5) & 0x1f) << 5) |
                         (((insn >> 16) & 0x1f) << 10) |
                         (((insn >> 31) & 1) << 15) |
@@ -4899,10 +5026,14 @@ pub const Cpu = struct {
             .ldr_u32_register_offset,
             .ldr_u64_register_offset,
             => {
-                decoded.op1 = packDecodedOp1(kind, (insn & 0x1f) |
+                // Only UXTW, LSL (UXTX), SXTW and SXTX exist; the others stay
+                // with the generic executor, which rejects them.
+                const option = (insn >> 13) & 0x7;
+                const valid = option == 2 or option == 3 or option == 6 or option == 7;
+                decoded.op1 = packDecodedOp1(if (valid) kind else .load_store_register_offset, (insn & 0x1f) |
                     (((insn >> 5) & 0x1f) << 5) |
                     (((insn >> 16) & 0x1f) << 10) |
-                    (((insn >> 13) & 0x7) << 15) |
+                    (option << 15) |
                     (((insn >> 12) & 1) << 18));
             },
             .load_store_indexed => {
@@ -5303,6 +5434,41 @@ pub const Cpu = struct {
             .vector_cmhs,
             .vector_cmeq,
             .vector_dup_general,
+            .cmp_imm64,
+            .cmp_imm32,
+            .cmn_imm64,
+            .cmn_imm32,
+            .subs_imm64,
+            .subs_imm32,
+            .adds_imm64,
+            .adds_imm32,
+            .add_imm32,
+            .sub_imm32,
+            .ubfm_shift,
+            .sbfm_shift,
+            .and_lsl64,
+            .orr_lsl64,
+            .eor_lsl64,
+            .ands_lsl64,
+            .and_lsl32,
+            .orr_lsl32,
+            .eor_lsl32,
+            .ands_lsl32,
+            .mov_const,
+            .movk,
+            .add_lsl64,
+            .sub_lsl64,
+            .sub_lsl32,
+            .subs_reg64,
+            .add_ext64,
+            .sub_ext64,
+            .cond_select,
+            .mul_add,
+            .shift_var,
+            .and_imm32,
+            .orr_imm32,
+            .eor_imm32,
+            .ands_imm32,
             => true,
             else => false,
         };
@@ -5508,6 +5674,41 @@ pub const Cpu = struct {
             // interrupt masks or the cache epochs; stores report code writes
             // like the scalar ones, and faults leave the block.
             .fp_simd,
+            .cmp_imm64,
+            .cmp_imm32,
+            .cmn_imm64,
+            .cmn_imm32,
+            .subs_imm64,
+            .subs_imm32,
+            .adds_imm64,
+            .adds_imm32,
+            .add_imm32,
+            .sub_imm32,
+            .ubfm_shift,
+            .sbfm_shift,
+            .and_lsl64,
+            .orr_lsl64,
+            .eor_lsl64,
+            .ands_lsl64,
+            .and_lsl32,
+            .orr_lsl32,
+            .eor_lsl32,
+            .ands_lsl32,
+            .mov_const,
+            .movk,
+            .add_lsl64,
+            .sub_lsl64,
+            .sub_lsl32,
+            .subs_reg64,
+            .add_ext64,
+            .sub_ext64,
+            .cond_select,
+            .mul_add,
+            .shift_var,
+            .and_imm32,
+            .orr_imm32,
+            .eor_imm32,
+            .ands_imm32,
             .vector_and,
             .vector_bic,
             .vector_orr,
@@ -5556,6 +5757,53 @@ pub const Cpu = struct {
         switch (kind) {
             .generic, .generic_inline => try self.execute(mem, insn, pc_before),
             .fp_simd => try self.executeFpSimd(mem, insn, pc_before),
+            .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
+            .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
+            .cmn_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, false),
+            .cmn_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, false),
+            .subs_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, true),
+            .subs_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, true),
+            .adds_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, true),
+            .adds_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, true),
+            .add_imm32 => self.execAddSubImmSpec(decoded, 32, false, false, true),
+            .sub_imm32 => self.execAddSubImmSpec(decoded, 32, true, false, true),
+            .ubfm_shift => self.execBitfieldShiftDecoded(decoded, false),
+            .sbfm_shift => self.execBitfieldShiftDecoded(decoded, true),
+            .and_lsl64 => self.execLogicalLslDecoded(decoded, 64, .@"and"),
+            .orr_lsl64 => self.execLogicalLslDecoded(decoded, 64, .orr),
+            .eor_lsl64 => self.execLogicalLslDecoded(decoded, 64, .eor),
+            .ands_lsl64 => self.execLogicalLslDecoded(decoded, 64, .ands),
+            .and_lsl32 => self.execLogicalLslDecoded(decoded, 32, .@"and"),
+            .orr_lsl32 => self.execLogicalLslDecoded(decoded, 32, .orr),
+            .eor_lsl32 => self.execLogicalLslDecoded(decoded, 32, .eor),
+            .ands_lsl32 => self.execLogicalLslDecoded(decoded, 32, .ands),
+            .mov_const => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                if (rd != 31) self.regs[rd] = decoded.op0;
+            },
+            .movk => self.execMovkDecoded(decoded),
+            .add_lsl64 => self.execAddSubLslDecoded(decoded, 64, false),
+            .sub_lsl64 => self.execAddSubLslDecoded(decoded, 64, true),
+            .sub_lsl32 => self.execAddSubLslDecoded(decoded, 32, true),
+            .subs_reg64 => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+                const lhs = self.readReg(rn, 64);
+                const rhs = self.readReg(rm, 64);
+                const result = lhs -% rhs;
+                self.setSubFlags(lhs, rhs, result, 64);
+                self.writeReg(rd, 64, result);
+            },
+            .add_ext64 => self.execAddSubExt64Decoded(decoded, false),
+            .sub_ext64 => self.execAddSubExt64Decoded(decoded, true),
+            .cond_select => self.execCondSelectDecoded(decoded),
+            .mul_add => self.execMulAddDecoded(decoded),
+            .shift_var => self.execShiftVarDecoded(decoded),
+            .and_imm32 => self.execLogicalImm32Decoded(decoded, .@"and"),
+            .orr_imm32 => self.execLogicalImm32Decoded(decoded, .orr),
+            .eor_imm32 => self.execLogicalImm32Decoded(decoded, .eor),
+            .ands_imm32 => self.execLogicalImm32Decoded(decoded, .ands),
             .nop => {},
             .adr => self.execAdrDecoded(decoded, pc_before),
             .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),
@@ -5723,6 +5971,53 @@ pub const Cpu = struct {
         const insn = decoded.insn;
         if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         switch (kind) {
+            .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
+            .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
+            .cmn_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, false),
+            .cmn_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, false),
+            .subs_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, true),
+            .subs_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, true),
+            .adds_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, true),
+            .adds_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, true),
+            .add_imm32 => self.execAddSubImmSpec(decoded, 32, false, false, true),
+            .sub_imm32 => self.execAddSubImmSpec(decoded, 32, true, false, true),
+            .ubfm_shift => self.execBitfieldShiftDecoded(decoded, false),
+            .sbfm_shift => self.execBitfieldShiftDecoded(decoded, true),
+            .and_lsl64 => self.execLogicalLslDecoded(decoded, 64, .@"and"),
+            .orr_lsl64 => self.execLogicalLslDecoded(decoded, 64, .orr),
+            .eor_lsl64 => self.execLogicalLslDecoded(decoded, 64, .eor),
+            .ands_lsl64 => self.execLogicalLslDecoded(decoded, 64, .ands),
+            .and_lsl32 => self.execLogicalLslDecoded(decoded, 32, .@"and"),
+            .orr_lsl32 => self.execLogicalLslDecoded(decoded, 32, .orr),
+            .eor_lsl32 => self.execLogicalLslDecoded(decoded, 32, .eor),
+            .ands_lsl32 => self.execLogicalLslDecoded(decoded, 32, .ands),
+            .mov_const => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                if (rd != 31) self.regs[rd] = decoded.op0;
+            },
+            .movk => self.execMovkDecoded(decoded),
+            .add_lsl64 => self.execAddSubLslDecoded(decoded, 64, false),
+            .sub_lsl64 => self.execAddSubLslDecoded(decoded, 64, true),
+            .sub_lsl32 => self.execAddSubLslDecoded(decoded, 32, true),
+            .subs_reg64 => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+                const lhs = self.readReg(rn, 64);
+                const rhs = self.readReg(rm, 64);
+                const result = lhs -% rhs;
+                self.setSubFlags(lhs, rhs, result, 64);
+                self.writeReg(rd, 64, result);
+            },
+            .add_ext64 => self.execAddSubExt64Decoded(decoded, false),
+            .sub_ext64 => self.execAddSubExt64Decoded(decoded, true),
+            .cond_select => self.execCondSelectDecoded(decoded),
+            .mul_add => self.execMulAddDecoded(decoded),
+            .shift_var => self.execShiftVarDecoded(decoded),
+            .and_imm32 => self.execLogicalImm32Decoded(decoded, .@"and"),
+            .orr_imm32 => self.execLogicalImm32Decoded(decoded, .orr),
+            .eor_imm32 => self.execLogicalImm32Decoded(decoded, .eor),
+            .ands_imm32 => self.execLogicalImm32Decoded(decoded, .ands),
             .nop => {},
             .adr => self.execAdrDecoded(decoded, pc_before),
             .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),
@@ -6227,6 +6522,161 @@ pub const Cpu = struct {
         }
     }
 
+    /// ADD/SUB (immediate) with width, operation and flags fixed: CMP/CMN
+    /// (`write` false: Rd is ZR), ADDS/SUBS, 32-bit ADD/SUB (Rd, Rn may be
+    /// WSP). Rn = 31 is SP in every form.
+    inline fn execAddSubImmSpec(self: *Cpu, decoded: DecodedInsn, comptime width: u8, comptime sub: bool, comptime flags: bool, comptime write: bool) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const mask = comptime maskForWidth(width);
+        const lhs = (if (rn == 31) self.currentSp() else self.regs[rn]) & mask;
+        const imm = decoded.op0;
+        const result = (if (sub) lhs -% imm else lhs +% imm) & mask;
+        if (flags) {
+            if (sub) self.setSubFlags(lhs, imm, result, width) else self.setAddFlags(lhs, imm, result, width);
+            if (write and rd != 31) self.regs[rd] = result;
+        } else if (rd == 31) {
+            self.setCurrentSp(result);
+        } else {
+            self.regs[rd] = result;
+        }
+    }
+
+    /// UBFM/SBFM: ((x << a) >> b) << c, masked to the width (see ubfm_shift).
+    inline fn execBitfieldShiftDecoded(self: *Cpu, decoded: DecodedInsn, comptime signed: bool) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const a: u6 = @intCast(decoded.op0 & 0x3f);
+        const b: u6 = @intCast((decoded.op0 >> 8) & 0x3f);
+        const c: u6 = @intCast((decoded.op0 >> 16) & 0x3f);
+        const wide = (decoded.op0 >> 24) & 1 != 0;
+        const source = if (rn == 31) 0 else if (wide) self.regs[rn] else self.regs[rn] & 0xffff_ffff;
+        const shifted = source << a;
+        const field: u64 = if (signed) @bitCast(@as(i64, @bitCast(shifted)) >> b) else shifted >> b;
+        const result = (field << c) & (if (wide) ~@as(u64, 0) else 0xffff_ffff);
+        if (rd != 31) self.regs[rd] = result;
+    }
+
+    /// AND/ORR/EOR/ANDS (shifted register, LSL), width and operation fixed.
+    inline fn execLogicalLslDecoded(self: *Cpu, decoded: DecodedInsn, comptime width: u8, comptime op: LogicalImm64Op) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const amount: u6 = @intCast(decoded.op0);
+        const mask = comptime maskForWidth(width);
+        const lhs = if (rn == 31) 0 else self.regs[rn];
+        const rhs = (if (rm == 31) 0 else self.regs[rm]) << amount;
+        const result = (switch (op) {
+            .@"and", .ands => lhs & rhs,
+            .orr => lhs | rhs,
+            .eor => lhs ^ rhs,
+        }) & mask;
+        if (op == .ands) self.setNzFlags(result, width);
+        if (rd != 31) self.regs[rd] = result;
+    }
+
+    /// ADD/SUB (shifted register, LSL, no flags); ZR, not SP, for 31.
+    inline fn execAddSubLslDecoded(self: *Cpu, decoded: DecodedInsn, comptime width: u8, comptime sub: bool) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const amount: u6 = @intCast(decoded.op0);
+        const lhs = if (rn == 31) 0 else self.regs[rn];
+        const rhs = (if (rm == 31) 0 else self.regs[rm]) << amount;
+        const result = (if (sub) lhs -% rhs else lhs +% rhs) & comptime maskForWidth(width);
+        if (rd != 31) self.regs[rd] = result;
+    }
+
+    /// ADD/SUB (extended register, 64-bit, no flags): Rd and Rn 31 are SP.
+    inline fn execAddSubExt64Decoded(self: *Cpu, decoded: DecodedInsn, comptime sub: bool) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
+        const amount: u3 = @intCast(decoded.op0);
+        const index = if (rm == 31) 0 else self.regs[rm];
+        const extended: u64 = switch (option) {
+            0 => index & 0xff,
+            1 => index & 0xffff,
+            2 => index & 0xffff_ffff,
+            3, 7 => index,
+            4 => signExtend(index & 0xff, 8),
+            5 => signExtend(index & 0xffff, 16),
+            6 => signExtend(index & 0xffff_ffff, 32),
+        };
+        const lhs = if (rn == 31) self.currentSp() else self.regs[rn];
+        const rhs = extended << amount;
+        const result = if (sub) lhs -% rhs else lhs +% rhs;
+        if (rd == 31) self.setCurrentSp(result) else self.regs[rd] = result;
+    }
+
+    inline fn execCondSelectDecoded(self: *Cpu, decoded: DecodedInsn) void {
+        const operand = decoded.operand();
+        const rd: u5 = @intCast(operand & 0x1f);
+        const rn: u5 = @intCast((operand >> 5) & 0x1f);
+        const rm: u5 = @intCast((operand >> 10) & 0x1f);
+        const width: u8 = if ((operand & (1 << 15)) != 0) 64 else 32;
+        const cond: u4 = @intCast((operand >> 16) & 0xf);
+        const invert = (operand & (1 << 20)) != 0;
+        const increment = (operand & (1 << 21)) != 0;
+        const rhs = self.readReg(rm, width);
+        const other = if (invert) (if (increment) 0 -% rhs else ~rhs) else if (increment) rhs +% 1 else rhs;
+        const result = if (self.conditionHolds(cond)) self.readReg(rn, width) else other & maskForWidth(width);
+        self.writeReg(rd, width, result);
+    }
+
+    inline fn execMulAddDecoded(self: *Cpu, decoded: DecodedInsn) void {
+        const operand = decoded.operand();
+        const rd: u5 = @intCast(operand & 0x1f);
+        const rn: u5 = @intCast((operand >> 5) & 0x1f);
+        const rm: u5 = @intCast((operand >> 10) & 0x1f);
+        const width: u8 = if ((operand & (1 << 15)) != 0) 64 else 32;
+        const ra: u5 = @intCast(decoded.op0);
+        const product = self.readReg(rn, width) *% self.readReg(rm, width);
+        const acc = self.readReg(ra, width);
+        const result = if ((operand & (1 << 16)) != 0) acc -% product else acc +% product;
+        self.writeReg(rd, width, result & maskForWidth(width));
+    }
+
+    inline fn execShiftVarDecoded(self: *Cpu, decoded: DecodedInsn) void {
+        const operand = decoded.operand();
+        const rd: u5 = @intCast(operand & 0x1f);
+        const rn: u5 = @intCast((operand >> 5) & 0x1f);
+        const rm: u5 = @intCast((operand >> 10) & 0x1f);
+        const width: u8 = if ((operand & (1 << 15)) != 0) 64 else 32;
+        const shift_type: u2 = @intCast((operand >> 16) & 0x3);
+        const amount: u6 = @intCast(self.readReg(rm, width) & (@as(u64, width) - 1));
+        self.writeReg(rd, width, shiftValue(self.readReg(rn, width), width, shift_type, amount));
+    }
+
+    /// AND/ORR/EOR/ANDS (immediate), 32-bit. Rd 31 is WSP except for ANDS.
+    inline fn execLogicalImm32Decoded(self: *Cpu, decoded: DecodedInsn, comptime op: LogicalImm64Op) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const lhs = if (rn == 31) 0 else self.regs[rn] & 0xffff_ffff;
+        const result = switch (op) {
+            .@"and", .ands => lhs & decoded.op0,
+            .orr => lhs | decoded.op0,
+            .eor => lhs ^ decoded.op0,
+        } & 0xffff_ffff;
+        if (op == .ands) {
+            self.setNzFlags(result, 32);
+            if (rd != 31) self.regs[rd] = result;
+        } else if (rd == 31) {
+            self.setCurrentSp(result);
+        } else {
+            self.regs[rd] = result;
+        }
+    }
+
+    inline fn execMovkDecoded(self: *Cpu, decoded: DecodedInsn) void {
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const shift: u6 = @intCast((decoded.op1 >> 5) & 0x3f);
+        const width_mask: u64 = if ((decoded.op1 >> 11) & 1 != 0) ~@as(u64, 0) else 0xffff_ffff;
+        if (rd == 31) return;
+        self.regs[rd] = ((self.regs[rd] & ~(@as(u64, 0xffff) << shift)) | decoded.op0) & width_mask;
+    }
+
     inline fn execAddImm64Decoded(self: *Cpu, decoded: DecodedInsn) void {
         const rd: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
@@ -6296,7 +6746,14 @@ pub const Cpu = struct {
         const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
         const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
         const scaled = (decoded.op1 & (1 << 18)) != 0;
-        const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
+        // The decoder only gives these kinds options 2, 3, 6 and 7.
+        const index = self.readReg(rm, 64);
+        const extended = switch (option) {
+            2 => index & 0xffff_ffff,
+            6 => signExtend(index & 0xffff_ffff, 32),
+            else => index,
+        };
+        const offset = extended << (if (scaled) size else 0);
         const addr = (try self.addressBase(rn)) +% offset;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
         try self.storeVia(path, mem, T, addr, value);
@@ -6315,7 +6772,14 @@ pub const Cpu = struct {
         const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
         const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
         const scaled = (decoded.op1 & (1 << 18)) != 0;
-        const offset = extendRegOffset(self.readReg(rm, 64), option, if (scaled) size else 0) orelse return error.UnsupportedInstruction;
+        // The decoder only gives these kinds options 2, 3, 6 and 7.
+        const index = self.readReg(rm, 64);
+        const extended = switch (option) {
+            2 => index & 0xffff_ffff,
+            6 => signExtend(index & 0xffff_ffff, 32),
+            else => index,
+        };
+        const offset = extended << (if (scaled) size else 0);
         const addr = (try self.addressBase(rn)) +% offset;
         const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
@@ -6329,6 +6793,28 @@ pub const Cpu = struct {
         const mode = (decoded.op1 >> 15) & 0x3;
         const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
+        if (comptime path == .fast) {
+            // One page-cache hit, or the .full handler: no fallback inlined
+            // here. The registers are read after the cache check, so fewer
+            // values stay live across it and the handler needs no frame.
+            if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) return error.ThreadedSlowPath;
+            const stride = @sizeOf(T);
+            if (accessCrossesMinPage(addr, stride * 2)) return error.ThreadedSlowPath;
+            const entry = self.writeCacheEntry(addr);
+            if (entry.tag != self.pageCacheTag(addr) or entry.epoch != self.cache_epoch) return error.ThreadedSlowPath;
+            const offset: usize = @intCast(addr & min_page_mask);
+            const page = entry.page_ptr;
+            const paddr = entry.paddr_base + offset;
+            const a = self.readReg(rt, width);
+            const b = self.readReg(rt2, width);
+            std.mem.writeInt(T, page[offset..][0..stride], @truncate(a), .little);
+            std.mem.writeInt(T, page[offset + stride ..][0..stride], @truncate(b), .little);
+            if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            self.invalidateDecodedForStore(paddr);
+            self.recordWatchedStore(T, addr, paddr, a);
+            self.recordWatchedStore(T, addr +% stride, paddr + stride, b);
+            return;
+        }
         const a = self.readReg(rt, width);
         const b = self.readReg(rt2, width);
         if (!try self.storePairFast(path, mem, T, addr, a, b)) {
@@ -6346,6 +6832,21 @@ pub const Cpu = struct {
         const mode = (decoded.op1 >> 15) & 0x3;
         const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
+        if (comptime path == .fast) {
+            // As in execStorePairDecoded: a page-cache hit or the .full handler.
+            if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) return error.ThreadedSlowPath;
+            const stride = @sizeOf(T);
+            if (accessCrossesMinPage(addr, stride * 2)) return error.ThreadedSlowPath;
+            const entry = self.readCacheEntry(addr);
+            if (entry.tag != self.pageCacheTag(addr) or entry.epoch != self.cache_epoch) return error.ThreadedSlowPath;
+            const offset: usize = @intCast(addr & min_page_mask);
+            const first = std.mem.readInt(T, entry.page_ptr[offset..][0..stride], .little);
+            const second = std.mem.readInt(T, entry.page_ptr[offset + stride ..][0..stride], .little);
+            self.writeReg(rt, width, first);
+            self.writeReg(rt2, width, second);
+            if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            return;
+        }
         const pair = (try self.loadPairFast(path, mem, T, addr)) orelse .{
             try self.loadVia(path, mem, T, addr),
             try self.loadVia(path, mem, T, addr +% @sizeOf(T)),
@@ -7844,6 +8345,22 @@ pub const Cpu = struct {
         const mode = (decoded.op1 >> 10) & 0x3;
         const base = (try self.addressBase(rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
+        if (comptime path == .fast) {
+            // As in execStorePairDecoded: a page-cache hit or the .full handler.
+            if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) return error.ThreadedSlowPath;
+            if (accessCrossesMinPage(addr, 8)) return error.ThreadedSlowPath;
+            const entry = self.writeCacheEntry(addr);
+            if (entry.tag != self.pageCacheTag(addr) or entry.epoch != self.cache_epoch) return error.ThreadedSlowPath;
+            const offset: usize = @intCast(addr & min_page_mask);
+            const page = entry.page_ptr;
+            const paddr = entry.paddr_base + offset;
+            const value = self.readReg(rt, 64);
+            std.mem.writeInt(u64, page[offset..][0..8], value, .little);
+            if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            self.invalidateDecodedForStore(paddr);
+            self.recordWatchedStore(u64, addr, paddr, value);
+            return;
+        }
         try self.storeVia(path, mem, u64, addr, self.readReg(rt, 64));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
