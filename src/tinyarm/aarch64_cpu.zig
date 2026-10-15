@@ -218,6 +218,12 @@ const PageCacheEntry = struct {
     epoch: u64 = 0,
 };
 
+/// A decoded kind's name, for profile reports.
+pub fn decodedKindName(kind: u8) []const u8 {
+    if (kind >= std.enums.values(DecodedKind).len) return "unknown";
+    return @tagName(@as(DecodedKind, @enumFromInt(kind)));
+}
+
 const DecodedKind = enum(u32) {
     generic,
     nop,
@@ -1934,6 +1940,8 @@ pub const Cpu = struct {
         const insn_profile = self.insn_profile orelse return;
         const kind: u8 = @intCast(@backingInt(decoded.kind()));
         insn_profile.recordDecoded(pc_before, decoded.insn, kind, self.current_el);
+        if (self.current_el == 0 and (decoded.kind() == .generic or decoded.kind() == .generic_inline))
+            insn_profile.recordGenericEl0(decoded.insn);
         if (self.profile_has_last_decoded_kind) {
             insn_profile.recordDecodedTransition(self.profile_last_decoded_kind, kind);
         }
@@ -1953,6 +1961,14 @@ pub const Cpu = struct {
             insns[index] = decoded.insn;
         }
         insn_profile.recordDecodedTrace(pc, block.len, kinds, insns, self.current_el, block.trace_kind != .none);
+        if (self.current_el == 0) {
+            for (block.insns[0..block.len]) |decoded| {
+                if (!decodedKindIsUserScalarHot(decoded.kind())) {
+                    insn_profile.recordGeneralBlockEl0(block.len, @intCast(@backingInt(decoded.kind())));
+                    break;
+                }
+            }
+        }
     }
 
     inline fn recordDebugSysreg(self: *Cpu, sysreg: u16) void {

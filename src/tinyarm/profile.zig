@@ -1,5 +1,6 @@
 const std = @import("std");
 const cpu_profile_options = @import("cpu_profile_options");
+const aarch64_cpu = @import("aarch64_cpu.zig");
 
 pub const Counters = struct {
     start_ns: i96 = 0,
@@ -167,6 +168,14 @@ pub const InsnProfile = struct {
     decoded_steps: u64 = 0,
     decoded_el0_steps: u64 = 0,
     decoded_el1_steps: u64 = 0,
+    /// EL0 instructions run in general-class blocks, by the first kind in the
+    /// block that kept it out of the user-scalar class.
+    el0_general_steps: u64 = 0,
+    el0_general_reason: [decoded_profile_kind_slots]u64 = @splat(0),
+    /// EL0 instructions without a decoded kind (generic), by encoding group
+    /// (bits 31:21), with the last encoding seen in each group.
+    el0_generic: [generic_group_slots]u64 = @splat(0),
+    el0_generic_sample: [generic_group_slots]u32 = @splat(0),
     decoded_trace: [decoded_trace_slots]TraceEntry = @splat(.{}),
     decoded_trace_el0: [decoded_trace_slots]TraceEntry = @splat(.{}),
     decoded_trace_el0_unfused: [decoded_trace_slots]TraceEntry = @splat(.{}),
@@ -198,6 +207,19 @@ pub const InsnProfile = struct {
             self.decoded_el1_steps +|= 1;
         }
         self.recordPc(pc, insn, false);
+    }
+
+    pub fn recordGenericEl0(self: *InsnProfile, insn: u32) void {
+        if (comptime generic_group_slots == 0) return;
+        const group: usize = @intCast(insn >> 21);
+        self.el0_generic[group] +|= 1;
+        self.el0_generic_sample[group] = insn;
+    }
+
+    pub fn recordGeneralBlockEl0(self: *InsnProfile, len: u8, reason: u8) void {
+        if (comptime decoded_profile_kind_slots == 0) return;
+        self.el0_general_steps +|= len;
+        self.el0_general_reason[reason] +|= len;
     }
 
     pub fn recordDecodedTransition(self: *InsnProfile, previous: u8, next: u8) void {
@@ -404,6 +426,8 @@ pub fn printInsnReport(writer: *std.Io.Writer, insns: InsnProfile) !void {
     try printTopDecodedKinds(writer, insns);
     try printTopDecodedKindsForEl(writer, insns, 0);
     try printTopDecodedKindsForEl(writer, insns, 1);
+    try printEl0GeneralReasons(writer, insns);
+    try printEl0Generic(writer, insns);
     try printTopDecodedTransitions(writer, insns);
     try printTopDecodedTraces(writer, insns);
     try printTopCompressed(writer, insns);
@@ -512,6 +536,7 @@ const pc_profile_slots: usize = if (cpu_profile_options.enabled) 32768 else 0;
 const pc_profile_probe_count: usize = 4;
 const pc_profile_top_count: usize = 32;
 const decoded_profile_kind_slots: usize = if (cpu_profile_options.enabled) 256 else 0;
+const generic_group_slots: usize = if (cpu_profile_options.enabled) 2048 else 0;
 const decoded_block_len_slots: usize = if (cpu_profile_options.enabled) 17 else 0;
 pub const decoded_trace_profile_insns: usize = 16;
 const decoded_trace_slots: usize = if (cpu_profile_options.enabled) 1024 else 0;
@@ -579,6 +604,31 @@ fn printTopDecodedKinds(writer: *std.Io.Writer, insns: InsnProfile) !void {
     try printTopDecodedKindArray(writer, "tinyarm decoded-profile: kind_top", insns.decoded_kind);
 }
 
+fn printEl0GeneralReasons(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime decoded_profile_kind_slots == 0) return;
+    try writer.print("tinyarm decoded-profile: el0_general_steps={d} of el0_steps={d}\n", .{ insns.el0_general_steps, insns.decoded_el0_steps });
+    try printTopDecodedKindArray(writer, "tinyarm decoded-profile: el0_general_reason", insns.el0_general_reason);
+}
+
+fn printEl0Generic(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime generic_group_slots == 0) return;
+    var entries: [generic_group_slots]Entry = undefined;
+    var len: usize = 0;
+    var total: u64 = 0;
+    for (insns.el0_generic, 0..) |count, group| {
+        if (count == 0) continue;
+        total += count;
+        entries[len] = .{ .key = @intCast(group), .count = count };
+        len += 1;
+    }
+    std.mem.sort(Entry, entries[0..len], {}, greater);
+    try writer.print("tinyarm decoded-profile: el0_generic total={d}", .{total});
+    for (entries[0..@min(len, 40)]) |entry| {
+        try writer.print(" 0x{x:0>8}={d}", .{ insns.el0_generic_sample[@intCast(entry.key)], entry.count });
+    }
+    try writer.print("\n", .{});
+}
+
 fn printTopDecodedKindsForEl(writer: *std.Io.Writer, insns: InsnProfile, el: u2) !void {
     if (comptime decoded_profile_kind_slots == 0) return;
     if (el == 0) {
@@ -598,7 +648,7 @@ fn printTopDecodedKindArray(writer: *std.Io.Writer, label: []const u8, counts: [
     }
     std.mem.sort(Entry, entries[0..len], {}, greater);
     try writer.print("{s}", .{label});
-    for (entries[0..@min(len, 24)]) |entry| {
+    for (entries[0..@min(len, 64)]) |entry| {
         try writer.print(" {s}={d}", .{ decodedKindName(@intCast(entry.key)), entry.count });
     }
     try writer.print("\n", .{});
@@ -729,119 +779,7 @@ fn printSymbolizedTopPc(writer: *std.Io.Writer, insns: InsnProfile, symbols: Sym
 }
 
 fn decodedKindName(kind: u8) []const u8 {
-    return switch (kind) {
-        0 => "generic",
-        1 => "nop",
-        2 => "adr",
-        3 => "add_sub_imm",
-        4 => "move_wide",
-        5 => "logical_imm",
-        6 => "bitfield_imm",
-        7 => "extract_reg",
-        8 => "logical_shifted",
-        9 => "add_sub_extended",
-        10 => "add_sub_shifted",
-        11 => "data_processing_reg",
-        12 => "load_store_unsigned",
-        13 => "str_u8_unsigned",
-        14 => "str_u16_unsigned",
-        15 => "str_u32_unsigned",
-        16 => "str_u64_unsigned",
-        17 => "ldr_u8_unsigned",
-        18 => "ldr_u16_unsigned",
-        19 => "ldr_u32_unsigned",
-        20 => "ldr_u64_unsigned",
-        21 => "load_store_indexed",
-        22 => "load_store_register_offset",
-        23 => "str_u8_register_offset",
-        24 => "str_u16_register_offset",
-        25 => "str_u32_register_offset",
-        26 => "str_u64_register_offset",
-        27 => "ldr_u8_register_offset",
-        28 => "ldr_u16_register_offset",
-        29 => "ldr_u32_register_offset",
-        30 => "ldr_u64_register_offset",
-        31 => "load_store_pair",
-        32 => "stp_u32",
-        33 => "stp_u64",
-        34 => "ldp_u32",
-        35 => "ldp_u64",
-        36 => "load_literal",
-        37 => "load_store_exclusive",
-        38 => "atomic_memory",
-        39 => "branch_unconditional",
-        40 => "branch_conditional",
-        41 => "branch_compare",
-        42 => "branch_test",
-        43 => "branch_register",
-        44 => "branch_link_register",
-        45 => "branch_return",
-        46 => "wfi",
-        47 => "clear_exclusive",
-        48 => "barrier",
-        49 => "psci_call",
-        50 => "supervisor_call",
-        51 => "breakpoint",
-        52 => "sysreg_read",
-        53 => "sysreg_read_sp_el0",
-        54 => "sysreg_read_tpidr_el1",
-        55 => "sysreg_write",
-        56 => "system_instruction",
-        57 => "vector_multiple_structure",
-        58 => "vector_single_structure",
-        59 => "vector_ld1_1",
-        60 => "vector_ld1_2",
-        61 => "vector_ld4r",
-        62 => "vector_ld1r",
-        63 => "vector_ld4r_post",
-        64 => "vector_ld1_1_post",
-        65 => "vector_ld1_2_post",
-        66 => "vector_load_store_unsigned",
-        67 => "vector_load_store_unscaled",
-        68 => "vector_load_store_register_offset",
-        69 => "vector_load_store_pair",
-        70 => "vector_and",
-        71 => "vector_bic",
-        72 => "vector_orr",
-        73 => "vector_orn",
-        74 => "vector_eor",
-        75 => "vector_bit",
-        76 => "vector_bsl",
-        77 => "vector_bif",
-        78 => "add_imm64",
-        79 => "sub_imm64",
-        80 => "and_imm64",
-        81 => "orr_imm64",
-        82 => "eor_imm64",
-        83 => "ands_imm64",
-        84 => "branch_conditional_eq",
-        85 => "branch_conditional_ne",
-        86 => "branch_conditional_hs",
-        87 => "branch_conditional_lo",
-        88 => "branch_conditional_hi",
-        89 => "branch_conditional_ls",
-        90 => "mov_reg32",
-        91 => "mov_reg64",
-        92 => "cmp_shifted32",
-        93 => "cmp_shifted64",
-        94 => "branch_compare_zero32",
-        95 => "branch_compare_nonzero32",
-        96 => "branch_compare_zero64",
-        97 => "branch_compare_nonzero64",
-        98 => "lsl_imm64",
-        99 => "lsr_imm64",
-        100 => "asr_imm64",
-        101 => "sxtb32",
-        102 => "ldr_u64_indexed",
-        103 => "str_u64_indexed",
-        104 => "ldr_u8_indexed",
-        105 => "ldrsw_indexed",
-        106 => "add_reg64",
-        107 => "sub_reg64",
-        108 => "adds_reg64",
-        109 => "add_lsl_reg32",
-        else => "unknown",
-    };
+    return aarch64_cpu.decodedKindName(kind);
 }
 
 fn printTopCompressed(writer: *std.Io.Writer, insns: InsnProfile) !void {
