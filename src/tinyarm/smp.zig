@@ -57,6 +57,11 @@ pub const HostQos = enum {
 
 /// State of one emulated core that the other cores read. Fields the owner alone writes are plain;
 /// the atomics are read by other cores.
+/// Pages a core keeps queued for TLBIs by VA from other cores; more between
+/// two services make it flush everything.
+pub const tlb_page_slots = 64;
+const full_flush_page = std.math.maxInt(u64);
+
 pub const PerCpu = struct {
     power: std.atomic.Value(PowerState) = .init(.off),
     /// 1 while the core runs guest code and so may use its translations. A core
@@ -66,6 +71,13 @@ pub const PerCpu = struct {
     /// highest it has acted on.
     tlb_request: std.atomic.Value(u64) = .init(0),
     tlb_done: std.atomic.Value(u64) = .init(0),
+    /// TLBIs by VA for this core: a ring of user pages in the order of this
+    /// core's own sequence (tlb_seq). A slot holds its sequence number once
+    /// the page in it is complete; full_flush_page asks for a full flush.
+    tlb_seq: std.atomic.Value(u64) = .init(0),
+    tlb_page: [tlb_page_slots]std.atomic.Value(u64) = @splat(.init(0)),
+    tlb_page_seq: [tlb_page_slots]std.atomic.Value(u64) = @splat(.init(0)),
+
     /// TTBR0_EL1's ASID: a TLBI for another ASID's user addresses skips it.
     asid: std.atomic.Value(u64) = .init(0),
     /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
@@ -82,6 +94,25 @@ pub const PerCpu = struct {
     stats: Stats = .{},
     /// Keeps the next core's atomics off this one's cache lines.
     _pad: [std.atomic.cache_line]u8 = undefined,
+
+    /// Queues `page` (or full_flush_page) for this core.
+    fn queueTlbPage(self: *PerCpu, page: u64) void {
+        const seq = self.tlb_seq.fetchAdd(1, .seq_cst) +% 1;
+        const slot: usize = @intCast(seq % tlb_page_slots);
+        // Readers check the sequence on both sides of reading the page.
+        self.tlb_page_seq[slot].store(0, .seq_cst);
+        self.tlb_page[slot].store(page, .seq_cst);
+        self.tlb_page_seq[slot].store(seq, .seq_cst);
+    }
+
+    /// The page queued as `seq`, or null for a full flush.
+    pub fn tlbQueuedPage(self: *PerCpu, seq: u64) ?u64 {
+        const slot: usize = @intCast(seq % tlb_page_slots);
+        if (self.tlb_page_seq[slot].load(.seq_cst) != seq) return null;
+        const page = self.tlb_page[slot].load(.seq_cst);
+        if (self.tlb_page_seq[slot].load(.seq_cst) != seq) return null;
+        return if (page == full_flush_page) null else page;
+    }
 };
 
 pub const Stats = struct {
@@ -443,7 +474,7 @@ pub const Shared = struct {
     /// A broadcast TLBI from core `from` (already flushed locally): asks the
     /// cores that may hold affected entries to flush. Returns the generation
     /// and the cores a following DSB waits for.
-    pub fn requestTlbFlush(self: *Shared, from: u32, scope: TlbScope) struct { generation: u64, targets: u64 } {
+    pub fn requestTlbFlush(self: *Shared, from: u32, scope: TlbScope, page: ?u64) struct { generation: u64, targets: u64 } {
         const generation = self.tlb_generation.fetchAdd(1, .seq_cst) + 1;
         var targets: u64 = 0;
         for (self.per_cpu, 0..) |*per, index| {
@@ -452,6 +483,7 @@ pub const Shared = struct {
                 .all => {},
                 .asid => |asid| if (per.asid.load(.seq_cst) != asid) continue,
             }
+            per.queueTlbPage(page orelse full_flush_page);
             _ = per.tlb_request.fetchMax(generation, .seq_cst);
             targets |= @as(u64, 1) << @intCast(index);
         }

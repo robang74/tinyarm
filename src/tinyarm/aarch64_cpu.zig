@@ -48,6 +48,7 @@ const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 6
 inline fn codeWriteSlot(paddr: u64) usize {
     return @intCast((paddr >> page_shift) & (decoded_code_write_slots - 1));
 }
+const decoded_vpage_bits: usize = if (cpu_profile_options.decode_cache_enabled) 1 << 20 else 64;
 const decoded_block_max_insns = if (cpu_profile_options.decode_cache_enabled) 16 else 1;
 /// Physical pages tracked for "holds decoded code": everything below
 /// ram_base plus up to 16 GiB of RAM, one bit per page (~0.6 MiB).
@@ -1221,6 +1222,10 @@ pub const DecodedCacheStorage = struct {
     code_write_epoch: [decoded_code_write_slots]u64 = @splat(0),
     /// Links of the blocks inside AOT regions, which have no DecodedBlock.
     aot_links: [aot_block_count]BlockLinks = @splat(.{}),
+    /// Virtual pages blocks were decoded from, by hash (decodedVpageBit): a
+    /// TLBI for a page whose bit is clear leaves the decoded blocks valid.
+    /// Never cleared but by reset, so a set bit only costs revalidation.
+    code_vpage_bits: [decoded_vpage_bits / 64]u64 = @splat(0),
 
     /// Resets in place; assigning `.{}` would build a multi-megabyte temporary
     /// on the stack in unoptimized builds.
@@ -1230,6 +1235,7 @@ pub const DecodedCacheStorage = struct {
         @memset(&self.aot_links, .{});
         @memset(&self.replacement, 0);
         @memset(&self.code_write_epoch, 0);
+        @memset(&self.code_vpage_bits, 0);
     }
 };
 
@@ -1274,6 +1280,12 @@ pub const Cpu = struct {
     /// Guest stores that hit a page holding decoded code (self-modifying or
     /// JIT-generated code), each invalidating decoded blocks.
     decoded_code_writes: u64 = 0,
+    /// A user (TTBR0) address was translated through a block mapping since
+    /// the last full flush: its page-cache entries for other pages of the
+    /// block may outlive the TLB entry, so a TLBI by VA flushes everything.
+    user_block_cached: bool = false,
+    /// TLBIs by VA handled for one page (tlbiUserPage), for SMP stats.
+    tlbi_pages: u64 = 0,
     /// Block execution counts for AOT selection (-Daot-profile builds only).
     aot_profile: ?*AotProfile = null,
     power_down: bool = false,
@@ -1432,6 +1444,9 @@ pub const Cpu = struct {
     smp_parked: bool = false,
     /// The TLB request generation this CPU last acted on.
     smp_tlb_done: u64 = 0,
+    /// The last of this core's TLBI-by-VA ring sequences acted on
+    /// (smpServiceTlb).
+    smp_tlb_seq_done: u64 = 0,
     /// Broadcast TLBIs since the last DSB: generation and target CPUs.
     smp_tlbi_generation: u64 = 0,
     smp_tlbi_targets: u64 = 0,
@@ -4315,6 +4330,9 @@ pub const Cpu = struct {
     fn fillDecodedBlock(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, pc: u64) !void {
         block.tag = tlb_invalid_tag;
         block.len = 0;
+        // Before the code is read, so a TLBI for this page from here on
+        // finds the mark.
+        self.markDecodedVpage(pc);
 
         const vtag = self.pageCacheTag(pc);
         const page_offset: usize = @intCast(pc & min_page_mask);
@@ -6798,8 +6816,9 @@ pub const Cpu = struct {
         }
 
         if (op0 == 1 and crn == 8) {
-            self.flushTlb();
-            if (self.smpShared()) |shared| self.smpBroadcastTlbi(shared, op1, crm, op2, self.readReg(rt, 64));
+            const xt = self.readReg(rt, 64);
+            if (self.tlbiUserPage(op1, crm, op2, xt)) |va| self.flushTlbUserPage(va) else self.flushTlb();
+            if (self.smpShared()) |shared| self.smpBroadcastTlbi(shared, op1, crm, op2, xt);
             return;
         }
 
@@ -12727,6 +12746,7 @@ pub const Cpu = struct {
     }
 
     fn insertTlb(self: *Cpu, vaddr: u64, paddr: u64, mask: u64, access: memory.Access) void {
+        if (mask > min_page_mask and (vaddr >> 55) & 1 == 0) self.user_block_cached = true;
         self.tlbEntry(access, vaddr).* = .{
             .tag = vaddr & ~mask,
             .paddr_base = paddr & ~mask,
@@ -12745,10 +12765,64 @@ pub const Cpu = struct {
     }
 
     fn flushTlb(self: *Cpu) void {
+        self.user_block_cached = false;
         for (&self.tlb_read) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_write) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_execute) |*entry| entry.tag = tlb_invalid_tag;
         self.bumpPageCacheEpoch();
+    }
+
+    /// The page of a TLBI that flushTlbUserPage can handle: VAE1, VAAE1, VALE1
+    /// or VAALE1 (local, inner or outer shareable) for a user (TTBR0) address
+    /// while no user block mapping is cached. Null: flush everything.
+    inline fn tlbiUserPage(self: *const Cpu, op1: u32, crm: u32, op2: u32, xt: u64) ?u64 {
+        if (op1 != 0 or (crm != 1 and crm != 3 and crm != 7)) return null;
+        if (op2 != 1 and op2 != 3 and op2 != 5 and op2 != 7) return null;
+        // Xt[43:0] is VA[55:12]; VA[55] selects TTBR1.
+        if ((xt >> 43) & 1 != 0 or self.user_block_cached) return null;
+        return (xt & 0xfff_ffff_ffff) << page_shift;
+    }
+
+    /// TLBI by VA for user page `va` (4 KB mappings only, see tlbiUserPage):
+    /// drops that page's translations, of every ASID and top-byte tag, and
+    /// keeps the rest. Decoded blocks need revalidating only when blocks may
+    /// have come from that page.
+    fn flushTlbUserPage(self: *Cpu, va: u64) void {
+        const va_bits: u64 = 0x00ff_ffff_ffff_ffff;
+        inline for (.{ &self.tlb_read, &self.tlb_write, &self.tlb_execute }) |tlb| {
+            for (tlb) |*entry| {
+                if (entry.tag != tlb_invalid_tag and ((entry.tag ^ va) & va_bits & ~entry.mask) == 0) entry.tag = tlb_invalid_tag;
+            }
+        }
+        // The page caches are indexed by VA[21:12] alone (tags and ELs share
+        // the slot), and the fast slots and the code cache hold any page.
+        const slot: usize = @intCast((va >> page_shift) & (page_cache_size - 1));
+        self.read_cache[slot].tag = tlb_invalid_tag;
+        self.write_cache[slot].tag = tlb_invalid_tag;
+        self.code_cache[slot].tag = tlb_invalid_tag;
+        for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
+        for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
+        self.invalidateCodeCache();
+        self.tlbi_pages +%= 1;
+        if (self.decodedVpageMarked(va)) {
+            self.block_generation +%= 1;
+            self.refreshBlockValidity();
+        }
+    }
+
+    inline fn decodedVpageBit(va: u64) usize {
+        const vpage = (va & 0x00ff_ffff_ffff_ffff) >> page_shift;
+        return @intCast((vpage ^ (vpage >> 20) ^ (vpage >> 40)) & (decoded_vpage_bits - 1));
+    }
+
+    inline fn markDecodedVpage(self: *Cpu, va: u64) void {
+        const bit = decodedVpageBit(va);
+        self.decoded_cache.code_vpage_bits[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+    }
+
+    inline fn decodedVpageMarked(self: *const Cpu, va: u64) bool {
+        const bit = decodedVpageBit(va);
+        return self.decoded_cache.code_vpage_bits[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
     }
 
     /// Invalidates cached translations. Decoded blocks survive: one decoded
@@ -12986,6 +13060,7 @@ pub const Cpu = struct {
         self.timer_io = boot_cpu.timer_io orelse shared.io;
         const per = &shared.per_cpu[self.cpu_index];
         self.smp_tlb_done = per.tlb_request.load(.seq_cst);
+        self.smp_tlb_seq_done = per.tlb_seq.load(.seq_cst);
         per.tlb_done.store(self.smp_tlb_done, .seq_cst);
         per.asid.store(0, .seq_cst);
     }
@@ -13018,7 +13093,25 @@ pub const Cpu = struct {
         const per = &shared.per_cpu[self.cpu_index];
         const request = per.tlb_request.load(.seq_cst);
         if (request == self.smp_tlb_done) return;
-        self.flushTlb();
+        // The pages queued for this core since the last service; a full
+        // flush when one is missing (overwritten, or not yet written by a
+        // requester that already counted it) or asks for everything.
+        const seq = per.tlb_seq.load(.seq_cst);
+        var full = seq -% self.smp_tlb_seq_done > smp.tlb_page_slots;
+        var next = self.smp_tlb_seq_done +% 1;
+        while (!full and next <= seq) : (next +%= 1) {
+            const page = per.tlbQueuedPage(next) orelse {
+                full = true;
+                break;
+            };
+            if (self.user_block_cached) {
+                full = true;
+                break;
+            }
+            self.flushTlbUserPage(page);
+        }
+        if (full) self.flushTlb();
+        self.smp_tlb_seq_done = seq;
         self.smp_tlb_done = request;
         per.tlb_done.store(request, .seq_cst);
         per.stats.tlb_flushes += 1;
@@ -13116,7 +13209,10 @@ pub const Cpu = struct {
         const user_va = op2 == 2 or (xt >> 43) & 1 == 0;
         const asid_mask: u16 = if ((self.tcr_el1 >> 36) & 1 != 0) 0xffff else 0xff;
         const scope: smp.Shared.TlbScope = if (has_asid and user_va) .{ .asid = @as(u16, @truncate(xt >> 48)) & asid_mask } else .all;
-        const request = shared.requestTlbFlush(self.cpu_index, scope);
+        // A user page goes to the other cores as a page; they still flush
+        // everything if they hold a user block mapping.
+        const page: ?u64 = if (op2 == 1 or op2 == 3 or op2 == 5 or op2 == 7) (if (user_va) (xt & 0xfff_ffff_ffff) << page_shift else null) else null;
+        const request = shared.requestTlbFlush(self.cpu_index, scope, page);
         self.smp_tlbi_generation = request.generation;
         self.smp_tlbi_targets |= request.targets;
     }
