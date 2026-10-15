@@ -976,11 +976,23 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                         const kind = comptime decoded.kind();
                         const terminates = comptime Cpu.decodedKindTerminates(kind);
                         const pc_before = base +% @as(u64, offset + i) * 4;
+                        const site = comptime &AotSlowSite{ .decoded = decoded, .word = offset + i, .index = i, .terminates = terminates };
+                        // A region only runs at the EL it was compiled for
+                        // (findAotHandler), and an EL change ends it: the
+                        // optimizer may fold current_el (SP choice, page-cache
+                        // tags) into constants.
+                        std.debug.assert(cpu.current_el == el);
                         if (user) {
                             // Branches read the fall-through pc (BL) or overwrite it.
                             if (terminates) cpu.pc = pc_before +% 4;
-                            const may_invalidate = cpu.executeDecodedUserScalar(.full, mem, kind, decoded, pc_before) catch |err| {
-                                return aotFault(cpu, err, pc_before, decoded.insn, i, left);
+                            // Only the .fast path is expanded here; anything it
+                            // cannot do runs out of line (aotSlowUser), which
+                            // keeps region code small.
+                            const may_invalidate = cpu.executeDecodedUserScalar(.fast, mem, kind, decoded, pc_before) catch |err| slow: {
+                                @branchHint(.cold);
+                                const exit = aotSlowUser(cpu, mem, site, base, entry, left, err);
+                                if (@as(u64, @bitCast(exit)) != 0) return exit;
+                                break :slow false;
                             };
                             if (!terminates and may_invalidate and
                                 (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
@@ -989,13 +1001,25 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                                 return threadedDone(cpu, &entry.links, i + 1, left);
                             }
                         } else {
-                            cpu.pc = pc_before +% 4;
-                            cpu.executeDecoded(.full, mem, kind, decoded, pc_before) catch |err| {
-                                return aotFault(cpu, err, pc_before, decoded.insn, i, left);
+                            // As in threadedGeneralHandler: the pc only for
+                            // kinds that read it, the checks only after kinds
+                            // that can change what they look at.
+                            const writes_pc = comptime terminates or !Cpu.decodedKindIgnoresPc(kind);
+                            const checks = comptime Cpu.decodedKindMayChangeExecState(kind);
+                            // On the .fast path a plain load or store only
+                            // touches RAM: a write to decoded code (the decoded
+                            // epoch) is all it can change.
+                            const fast_store = comptime Cpu.decodedKindIsPlainStore(kind);
+                            if (writes_pc) cpu.pc = pc_before +% 4;
+                            cpu.executeDecoded(.fast, mem, kind, decoded, pc_before) catch |err| {
+                                @branchHint(.cold);
+                                const exit = aotSlowGeneral(cpu, mem, site, base, entry, left, err);
+                                if (@as(u64, @bitCast(exit)) != 0) return exit;
                             };
-                            if (!terminates and
-                                (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
+                            if (!terminates and checks and (cpu.decoded_epoch != entry.decoded_epoch or (!fast_store and
+                                (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch))))
                             {
+                                cpu.pc = pc_before +% 4;
                                 return threadedDone(cpu, &entry.links, i + 1, left);
                             }
                         }
@@ -1024,12 +1048,85 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                     // DecodedBlock with its own links; the others use their
                     // per-CPU region link slots.
                     const links = if (ord == entry_ordinal) &entry.links else &cpu.decoded_cache.aot_links[first_index + ord];
-                    return threadedNextBlock(cpu, mem, links, len, left, user);
+                    // One shared exit (threadedNextBlock) for every region.
+                    cpu.aot_exit_links = links;
+                    const exit = @as(*const volatile ThreadedHandler, if (user) &aot_exit_user else &aot_exit_general).*;
+                    return @call(.always_tail, exit, .{ cpu, mem, entry, len, left });
                 },
                 else => unreachable,
             }
         }
     }.run;
+}
+
+/// Region exits: the successor lookup of threadedNextBlock, shared by every
+/// region (the links come in cpu.aot_exit_links). Vars, read with volatile
+/// loads, so the calls are not inlined back into each region.
+var aot_exit_user: ThreadedHandler = aotRegionExit(true);
+var aot_exit_general: ThreadedHandler = aotRegionExit(false);
+
+fn aotRegionExit(comptime user: bool) ThreadedHandler {
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+            _ = block;
+            return threadedNextBlock(cpu, mem, cpu.aot_exit_links, index, left, user);
+        }
+    }.run;
+}
+
+/// An instruction of AOT region code, for its out-of-line slow path.
+const AotSlowSite = struct {
+    decoded: DecodedInsn,
+    /// Index in the region (its pc is the region base + 4 * word).
+    word: u16,
+    /// Index in its region block.
+    index: u8,
+    terminates: bool,
+};
+
+/// The rest of an AOT region instruction whose .fast path failed with `err`:
+/// the .full path for ThreadedSlowPath (raised before any guest state
+/// changes), else the fault. Out of line, one copy for every region instead
+/// of a memory path and its fault handling inlined per access. Returns the
+/// region's exit, or all zeros (never an exit) to go on with the region.
+noinline fn aotSlowUser(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotSlowSite, base: u64, entry: *const DecodedBlock, left: u32, err: anyerror) ThreadedExit {
+    @setEvalBranchQuota(1_000_000);
+    const pc_before = base +% @as(u64, site.word) * 4;
+    if (err != error.ThreadedSlowPath) return aotFault(cpu, err, pc_before, site.decoded.insn, site.index, left);
+    if (cpu_profile_options.runtime_profile_enabled) cpu.aot_slow_steps +%= 1;
+    cpu.pc = pc_before +% 4;
+    const may_invalidate = switch (site.decoded.kind()) {
+        inline else => |kind| if (comptime Cpu.decodedKindIsUserScalarHot(kind))
+            cpu.executeDecodedUserScalar(.full, mem, kind, site.decoded, pc_before) catch |full_err| {
+                return aotFault(cpu, full_err, pc_before, site.decoded.insn, site.index, left);
+            }
+        else
+            unreachable,
+    };
+    // The checks of the inline path.
+    if (!site.terminates and may_invalidate and (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch)) {
+        return threadedDone(cpu, &entry.links, site.index + 1, left);
+    }
+    return @bitCast(@as(u64, 0));
+}
+
+/// As aotSlowUser, for general blocks.
+noinline fn aotSlowGeneral(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotSlowSite, base: u64, entry: *const DecodedBlock, left: u32, err: anyerror) ThreadedExit {
+    @setEvalBranchQuota(1_000_000);
+    const pc_before = base +% @as(u64, site.word) * 4;
+    if (err != error.ThreadedSlowPath) return aotFault(cpu, err, pc_before, site.decoded.insn, site.index, left);
+    if (cpu_profile_options.runtime_profile_enabled) cpu.aot_slow_steps +%= 1;
+    // The full path may read the pc.
+    cpu.pc = pc_before +% 4;
+    switch (site.decoded.kind()) {
+        inline else => |kind| cpu.executeDecoded(.full, mem, kind, site.decoded, pc_before) catch |full_err| {
+            return aotFault(cpu, full_err, pc_before, site.decoded.insn, site.index, left);
+        },
+    }
+    if (!site.terminates and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch)) {
+        return threadedDone(cpu, &entry.links, site.index + 1, left);
+    }
+    return @bitCast(@as(u64, 0));
 }
 
 /// Reports a fault at an exact pc: blocks inside a region have no
@@ -1472,6 +1569,11 @@ pub const Cpu = struct {
     /// Guest stores that hit a page holding decoded code (self-modifying or
     /// JIT-generated code), each invalidating decoded blocks.
     decoded_code_writes: u64 = 0,
+    /// Instructions AOT region code handed to its out-of-line .full path
+    /// (counted with -Druntime-profile).
+    aot_slow_steps: u64 = 0,
+    /// The links an AOT region leaves through (aotRegionExit).
+    aot_exit_links: *const BlockLinks = &no_decoded_block.links,
     /// Superinstructions installed by fillDecodedBlock.
     fused_installed: u64 = 0,
     /// A user (TTBR0) address was translated through a block mapping since
@@ -13559,19 +13661,24 @@ pub const Cpu = struct {
 
     inline fn invalidateDecodedForStore(self: *Cpu, paddr: u64) void {
         if (!cpu_profile_options.decode_cache_enabled) return;
-        const tag = paddr & ~min_page_mask;
-        if (self.decoded_last_non_code_store_page == tag) return;
+        if (self.decoded_last_non_code_store_page == paddr & ~min_page_mask) return;
+        self.checkStoreCodePage(paddr);
+    }
+
+    /// A store to another page than the last one known to hold no decoded
+    /// code. Out of line: inlined into every store site it would bloat AOT
+    /// region code.
+    noinline fn checkStoreCodePage(self: *Cpu, paddr: u64) void {
         const page = paddr >> page_shift;
         if (page >= decoded_code_page_limit) return;
         const word = &self.code_page_bits[@intCast(page / 64)];
         const bit = @as(u64, 1) << @intCast(page % 64);
         if (word.* & bit == 0) {
-            self.decoded_last_non_code_store_page = tag;
+            self.decoded_last_non_code_store_page = paddr & ~min_page_mask;
             return;
         }
         if (self.smpShared() != null) {
             // Only the CPU that clears the bit invalidates.
-            @branchHint(.unlikely);
             if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
         } else {
             word.* &= ~bit;

@@ -547,9 +547,9 @@ pub fn run(init: std.process.Init) !u8 {
         if (dump_exit_enabled) {
             try stderr.interface.print(
                 \\tinyarm: exit dump steps={d} pc=0x{x} power_down={any} htif_power_down={any}.
-                \\tinyarm: decoded blocks fills={d} conflicts={d} revalidations={d} aot_installed={d} code_writes={d} tlbi_pages={d} fused={d}.
+                \\tinyarm: decoded blocks fills={d} conflicts={d} revalidations={d} aot_installed={d} aot_slow={d} code_writes={d} tlbi_pages={d} fused={d}.
                 \\
-            , .{ cpu.insn_counter - bios_start_counter, cpu.pc, cpu.power_down, device_bus.htif.power_down, cpu.decoded_fills, cpu.decoded_conflicts, cpu.decoded_revalidations, cpu.aot_blocks_installed, cpu.decoded_code_writes, cpu.tlbi_pages, cpu.fused_installed });
+            , .{ cpu.insn_counter - bios_start_counter, cpu.pc, cpu.power_down, device_bus.htif.power_down, cpu.decoded_fills, cpu.decoded_conflicts, cpu.decoded_revalidations, cpu.aot_blocks_installed, cpu.aot_slow_steps, cpu.decoded_code_writes, cpu.tlbi_pages, cpu.fused_installed });
             try printExtendedCpuState(&stderr.interface, cpu);
         }
         if (profile_enabled) {
