@@ -595,6 +595,146 @@ fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) T
     }.run;
 }
 
+/// Superinstructions: frequent adjacent kind pairs (superinsn_pairs.zig) of
+/// user-scalar blocks run as one handler, so the pair costs one dispatch.
+/// Installed by fillDecodedBlock, left to right, over handlers[i]; the single
+/// handler at i + 1 stays for slow paths.
+const superinstructions = threaded_dispatch;
+const superinsn_pairs = @import("superinsn_pairs.zig").pairs;
+
+/// fused_pair_index[a][b]: 1 + index into fused_handlers, or 0.
+const fused_pair_index = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const n = std.enums.values(DecodedKind).len;
+    var table: [n][n]u16 = @splat(@splat(0));
+    for (superinsn_pairs, 0..) |pair, i| {
+        const a: DecodedKind = pair[0];
+        const b: DecodedKind = pair[1];
+        if (!Cpu.decodedKindIsUserScalarHot(a) or !Cpu.decodedKindIsUserScalarHot(b) or Cpu.decodedKindTerminates(a))
+            @compileError("superinstruction pair needs two user-scalar kinds, the first not ending a block");
+        table[@backingInt(a)][@backingInt(b)] = i + 1;
+    }
+    break :blk table;
+};
+
+const fused_handlers = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var handlers: [superinsn_pairs.len]ThreadedHandler = undefined;
+    for (superinsn_pairs, 0..) |pair, i| handlers[i] = threadedFusedHandler(pair[0], pair[1]);
+    break :blk handlers;
+};
+
+/// Runs `a` at `index` and `b` at `index + 1` as the two single handlers
+/// would, with one dispatch: a store into code after `a` still leaves the
+/// block, a slow path continues in the .full single handler of the
+/// instruction that needs it, and a fault reports that instruction.
+fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) ThreadedHandler {
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+            const pc_a = block.tag +% @as(u64, index) * 4;
+            const invalidate_a = cpu.executeDecodedUserScalar(.fast, mem, a, block.insns[index], pc_a) catch |err| {
+                if (err == error.ThreadedSlowPath) {
+                    const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(a)]).*;
+                    return @call(.always_tail, full, .{ cpu, mem, block, index, left });
+                }
+                return threadedFault(cpu, block, err, index, left);
+            };
+            if (invalidate_a and
+                (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+            {
+                cpu.pc = pc_a +% 4;
+                return threadedDone(cpu, &block.links, index + 1, left);
+            }
+            const index_b = index + 1;
+            const pc_b = pc_a +% 4;
+            const terminates = comptime Cpu.decodedKindTerminates(b);
+            if (terminates) cpu.pc = pc_b +% 4;
+            const invalidate_b = cpu.executeDecodedUserScalar(.fast, mem, b, block.insns[index_b], pc_b) catch |err| {
+                if (err == error.ThreadedSlowPath) {
+                    const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(b)]).*;
+                    return @call(.always_tail, full, .{ cpu, mem, block, index_b, left });
+                }
+                return threadedFault(cpu, block, err, index_b, left);
+            };
+            if (terminates) return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, true);
+            if (invalidate_b and
+                (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+            {
+                cpu.pc = pc_b +% 4;
+                return threadedDone(cpu, &block.links, index_b + 1, left);
+            }
+            return @call(.always_tail, block.handlers[index_b + 1], .{ cpu, mem, block, index_b + 1, left });
+        }
+    }.run;
+}
+
+/// Superinstructions for general blocks (kernel code): pairs from
+/// superinsn_pairs.general_pairs, installed like the user-scalar ones.
+const general_superinsn_pairs = @import("superinsn_pairs.zig").general_pairs;
+
+const general_fused_pair_index = blk: {
+    @setEvalBranchQuota(1_000_000);
+    const n = std.enums.values(DecodedKind).len;
+    var table: [n][n]u16 = @splat(@splat(0));
+    for (general_superinsn_pairs, 0..) |pair, i| {
+        const a: DecodedKind = pair[0];
+        if (Cpu.decodedKindTerminates(a)) @compileError("superinstruction pair: the first kind must not end a block");
+        table[@backingInt(a)][@backingInt(@as(DecodedKind, pair[1]))] = i + 1;
+    }
+    break :blk table;
+};
+
+const general_fused_handlers = blk: {
+    @setEvalBranchQuota(1_000_000);
+    var handlers: [general_superinsn_pairs.len]ThreadedHandler = undefined;
+    for (general_superinsn_pairs, 0..) |pair, i| handlers[i] = threadedFusedGeneralHandler(pair[0], pair[1]);
+    break :blk handlers;
+};
+
+/// threadedGeneralHandler for `a` then `b` with one dispatch: each writes the
+/// pc and checks power_down, irq_window and the epochs exactly where its own
+/// general handler would.
+fn threadedFusedGeneralHandler(comptime a: DecodedKind, comptime b: DecodedKind) ThreadedHandler {
+    const writes_pc_a = comptime !Cpu.decodedKindIgnoresPc(a);
+    const checks_a = comptime Cpu.decodedKindMayChangeExecState(a);
+    const terminates_b = comptime Cpu.decodedKindTerminates(b);
+    const writes_pc_b = comptime terminates_b or !Cpu.decodedKindIgnoresPc(b);
+    const checks_b = comptime terminates_b or Cpu.decodedKindMayChangeExecState(b);
+    return &struct {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+            const pc_a = block.tag +% @as(u64, index) * 4;
+            if (writes_pc_a) cpu.pc = pc_a +% 4;
+            cpu.executeDecoded(.fast, mem, a, block.insns[index], pc_a) catch |err| {
+                if (err == error.ThreadedSlowPath) {
+                    const full = @as(*const volatile ThreadedHandler, &threaded_general_full_handler_table[@backingInt(a)]).*;
+                    return @call(.always_tail, full, .{ cpu, mem, block, index, left });
+                }
+                return threadedFault(cpu, block, err, index, left);
+            };
+            if (checks_a and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
+                cpu.pc = pc_a +% 4;
+                return threadedDone(cpu, &block.links, index + 1, left);
+            }
+            const index_b = index + 1;
+            const pc_b = pc_a +% 4;
+            if (writes_pc_b) cpu.pc = pc_b +% 4;
+            cpu.executeDecoded(.fast, mem, b, block.insns[index_b], pc_b) catch |err| {
+                if (err == error.ThreadedSlowPath) {
+                    const full = @as(*const volatile ThreadedHandler, &threaded_general_full_handler_table[@backingInt(b)]).*;
+                    return @call(.always_tail, full, .{ cpu, mem, block, index_b, left });
+                }
+                return threadedFault(cpu, block, err, index_b, left);
+            };
+            if (terminates_b) return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, false);
+            if (checks_b and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
+                cpu.pc = pc_b +% 4;
+                return threadedDone(cpu, &block.links, index_b + 1, left);
+            }
+            return @call(.always_tail, block.handlers[index_b + 1], .{ cpu, mem, block, index_b + 1, left });
+        }
+    }.run;
+}
+
 /// Handlers for general blocks (kernel code, or user blocks with system,
 /// FP/SIMD or generic instructions). They keep the interpreter loop's rules:
 /// pc written before every instruction, and an exit after any instruction
@@ -1332,6 +1472,8 @@ pub const Cpu = struct {
     /// Guest stores that hit a page holding decoded code (self-modifying or
     /// JIT-generated code), each invalidating decoded blocks.
     decoded_code_writes: u64 = 0,
+    /// Superinstructions installed by fillDecodedBlock.
+    fused_installed: u64 = 0,
     /// A user (TTBR0) address was translated through a block mapping since
     /// the last full flush: its page-cache entries for other pages of the
     /// block may outlive the TLB entry, so a TLBI by VA flushes everything.
@@ -2040,6 +2182,14 @@ pub const Cpu = struct {
             insns[index] = decoded.insn;
         }
         insn_profile.recordDecodedTrace(pc, block.len, kinds, insns, self.current_el, block.trace_kind != .none);
+        if (self.current_el == 0 and block.exec_kind == .user_scalar) {
+            for (block.insns[0 .. block.len -| 1], block.insns[1..block.len]) |a, b|
+                insn_profile.recordPairEl0(@intCast(@backingInt(a.kind())), @intCast(@backingInt(b.kind())));
+        }
+        if (self.current_el != 0) {
+            for (block.insns[0 .. block.len -| 1], block.insns[1..block.len]) |a, b|
+                insn_profile.recordPairEl1(@intCast(@backingInt(a.kind())), @intCast(@backingInt(b.kind())));
+        }
         if (self.current_el == 0) {
             for (block.insns[0..block.len]) |decoded| {
                 if (!decodedKindIsUserScalarHot(decoded.kind())) {
@@ -4423,6 +4573,22 @@ pub const Cpu = struct {
                 handler.* = table[@backingInt(decoded.kind())];
             }
             block.handlers[block.len] = &threadedBlockEnd;
+            if (superinstructions) {
+                const user = block.dispatch == .user_scalar;
+                var i: usize = 0;
+                while (i + 1 < block.len) {
+                    const a = @backingInt(block.insns[i].kind());
+                    const b = @backingInt(block.insns[i + 1].kind());
+                    const pair = if (user) fused_pair_index[a][b] else general_fused_pair_index[a][b];
+                    if (pair != 0) {
+                        block.handlers[i] = if (user) fused_handlers[pair - 1] else general_fused_handlers[pair - 1];
+                        self.fused_installed +%= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
             if (aot_profile_enabled) if (self.aot_profile) |counts| {
                 block.profile_slot = counts.slotFor(block, self.smpShared() != null);
             };

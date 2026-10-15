@@ -175,6 +175,12 @@ pub const InsnProfile = struct {
     /// EL0 instructions without a decoded kind (generic), by encoding group
     /// (bits 31:21), with the last encoding seen in each group.
     el0_generic: [generic_group_slots]u64 = @splat(0),
+    /// Adjacent kinds inside executed EL0 user-scalar blocks (superinstruction
+    /// candidates), weighted by block executions.
+    el0_pairs: [decoded_profile_kind_slots][decoded_profile_kind_slots]u64 = @splat(@splat(0)),
+    el0_pair_total: u64 = 0,
+    el1_pairs: [decoded_profile_kind_slots][decoded_profile_kind_slots]u64 = @splat(@splat(0)),
+    el1_pair_total: u64 = 0,
     el0_generic_sample: [generic_group_slots]u32 = @splat(0),
     decoded_trace: [decoded_trace_slots]TraceEntry = @splat(.{}),
     decoded_trace_el0: [decoded_trace_slots]TraceEntry = @splat(.{}),
@@ -214,6 +220,18 @@ pub const InsnProfile = struct {
         const group: usize = @intCast(insn >> 21);
         self.el0_generic[group] +|= 1;
         self.el0_generic_sample[group] = insn;
+    }
+
+    pub fn recordPairEl0(self: *InsnProfile, a: u8, b: u8) void {
+        if (comptime decoded_profile_kind_slots == 0) return;
+        self.el0_pairs[a][b] +|= 1;
+        self.el0_pair_total +|= 1;
+    }
+
+    pub fn recordPairEl1(self: *InsnProfile, a: u8, b: u8) void {
+        if (comptime decoded_profile_kind_slots == 0) return;
+        self.el1_pairs[a][b] +|= 1;
+        self.el1_pair_total +|= 1;
     }
 
     pub fn recordGeneralBlockEl0(self: *InsnProfile, len: u8, reason: u8) void {
@@ -428,6 +446,7 @@ pub fn printInsnReport(writer: *std.Io.Writer, insns: InsnProfile) !void {
     try printTopDecodedKindsForEl(writer, insns, 1);
     try printEl0GeneralReasons(writer, insns);
     try printEl0Generic(writer, insns);
+    try printEl0Pairs(writer, insns);
     try printTopDecodedTransitions(writer, insns);
     try printTopDecodedTraces(writer, insns);
     try printTopCompressed(writer, insns);
@@ -608,6 +627,39 @@ fn printEl0GeneralReasons(writer: *std.Io.Writer, insns: InsnProfile) !void {
     if (comptime decoded_profile_kind_slots == 0) return;
     try writer.print("tinyarm decoded-profile: el0_general_steps={d} of el0_steps={d}\n", .{ insns.el0_general_steps, insns.decoded_el0_steps });
     try printTopDecodedKindArray(writer, "tinyarm decoded-profile: el0_general_reason", insns.el0_general_reason);
+}
+
+fn printEl0Pairs(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    try printPairs(writer, "el0", &insns.el0_pairs, insns.el0_pair_total);
+    try printPairs(writer, "el1", &insns.el1_pairs, insns.el1_pair_total);
+}
+
+fn printPairs(writer: *std.Io.Writer, comptime label: []const u8, pairs: *const [decoded_profile_kind_slots][decoded_profile_kind_slots]u64, pair_total: u64) !void {
+    if (comptime decoded_profile_kind_slots == 0) return;
+    const PairEntry = struct { a: u8, b: u8, count: u64 };
+    var top: [400]PairEntry = undefined;
+    var len: usize = 0;
+    for (pairs, 0..) |row, a| for (row, 0..) |count, b| {
+        if (count == 0) continue;
+        const entry: PairEntry = .{ .a = @intCast(a), .b = @intCast(b), .count = count };
+        if (len < top.len) {
+            top[len] = entry;
+            len += 1;
+        } else {
+            var min: usize = 0;
+            for (top, 0..) |t, i| if (t.count < top[min].count) {
+                min = i;
+            };
+            if (top[min].count < count) top[min] = entry;
+        }
+    };
+    std.mem.sort(PairEntry, top[0..len], {}, struct {
+        fn gt(_: void, x: PairEntry, y: PairEntry) bool {
+            return x.count > y.count;
+        }
+    }.gt);
+    try writer.print("tinyarm decoded-profile: " ++ label ++ "_pair_total={d}\n", .{pair_total});
+    for (top[0..len]) |t| try writer.print("tinyarm decoded-profile: " ++ label ++ "_pair {s} {s} {d}\n", .{ decodedKindName(t.a), decodedKindName(t.b), t.count });
 }
 
 fn printEl0Generic(writer: *std.Io.Writer, insns: InsnProfile) !void {
