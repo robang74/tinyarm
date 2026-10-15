@@ -351,6 +351,11 @@ const DecodedKind = enum(u32) {
     /// that never changes the pc or the exception level: data processing,
     /// FP/SIMD and loads/stores. Unlike `generic` it does not end its block.
     generic_inline,
+    /// FP/SIMD data processing (op0 0b0111 or 0b1111) without a kind of its
+    /// own: executeFpSimd, which skips the full decoder's validity check
+    /// (done once, when the block was decoded) and the checks for the other
+    /// encoding classes. Stays in its block, like generic_inline.
+    fp_simd,
 };
 
 const decoded_operand_mask: u32 = 0x00ff_ffff;
@@ -2696,16 +2701,7 @@ pub const Cpu = struct {
             0xa, 0xb => if (try self.tryExecuteBranchSystem(mem, insn, pc_before)) return,
             else => {},
         }
-        if (self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
-        if (isHalfPrecisionScalarFp(insn)) return error.UnsupportedInstruction;
-        if ((insn & 0xef00_0000) == 0x4e00_0000 and try self.tryExecuteCrypto(insn)) return;
-        if ((insn & 0xff00_0000) == 0xce00_0000 and try self.tryExecuteCryptoSha512Sha3(insn)) return;
-        if ((insn & 0xffff_fc00) == 0x1e7e_0000) {
-            const converted = javascriptToInt32(@truncate(self.vregs[(insn >> 5) & 0x1f]), (self.fpcr >> 24) & 1 != 0);
-            self.writeReg(@intCast(insn & 0x1f), 32, converted.value);
-            self.nzcv = @as(u32, @intFromBool(converted.exact)) << 30;
-            return;
-        }
+        if (try self.executeFpSimdHead(insn)) return;
         if (insn == 0xd503_205f or insn == 0xd503_207f) {
             self.waitHint(insn);
             return;
@@ -2817,6 +2813,36 @@ pub const Cpu = struct {
             try self.execAddSubShiftedRegister(insn);
             return;
         }
+        return self.executeTail(mem, insn, pc_before);
+    }
+
+    /// The checks of execute that can match an FP/SIMD data-processing
+    /// encoding ahead of executeTail: none of the others can (their fixed bits
+    /// 28:25 differ). True when the instruction was executed.
+    inline fn executeFpSimdHead(self: *Cpu, insn: u32) !bool {
+        if (self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
+        if (isHalfPrecisionScalarFp(insn)) return error.UnsupportedInstruction;
+        if ((insn & 0xef00_0000) == 0x4e00_0000 and try self.tryExecuteCrypto(insn)) return true;
+        if ((insn & 0xff00_0000) == 0xce00_0000 and try self.tryExecuteCryptoSha512Sha3(insn)) return true;
+        if ((insn & 0xffff_fc00) == 0x1e7e_0000) {
+            const converted = javascriptToInt32(@truncate(self.vregs[(insn >> 5) & 0x1f]), (self.fpcr >> 24) & 1 != 0);
+            self.writeReg(@intCast(insn & 0x1f), 32, converted.value);
+            self.nzcv = @as(u32, @intFromBool(converted.exact)) << 30;
+            return true;
+        }
+        return false;
+    }
+
+    /// An fp_simd instruction: execute's path for an FP/SIMD data-processing
+    /// encoding the decoder already validated (isUnallocated).
+    inline fn executeFpSimd(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
+        if (try self.executeFpSimdHead(insn)) return;
+        return self.executeTail(mem, insn, pc_before);
+    }
+
+    /// The rest of execute: FP/SIMD data processing, then the remaining
+    /// loads/stores and system instructions.
+    inline fn executeTail(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         if ((insn & 0x9ff8_0c00) == 0x0f00_0400) {
             try self.execVectorMoveImmediate(insn);
             return;
@@ -4946,7 +4972,8 @@ pub const Cpu = struct {
         const scalar_data_kind = classifyScalarDataProcessing(insn);
         if (scalar_data_kind != .generic) return scalar_data_kind;
         const vector_kind = classifyVectorDataProcessing(insn);
-        if (vector_kind == .generic and genericStaysInBlock(insn)) return .generic_inline;
+        if (vector_kind == .generic and genericStaysInBlock(insn))
+            return if ((insn & 0x0e00_0000) == 0x0e00_0000) .fp_simd else .generic_inline;
         return vector_kind;
     }
 
@@ -5332,6 +5359,44 @@ pub const Cpu = struct {
             .branch_return,
             .clear_exclusive_monitor,
             .barrier,
+            // FP/SIMD: none of these changes the exception level, the
+            // interrupt masks or the cache epochs; stores report code writes
+            // like the scalar ones, and faults leave the block.
+            .fp_simd,
+            .vector_and,
+            .vector_bic,
+            .vector_orr,
+            .vector_orn,
+            .vector_eor,
+            .vector_bit,
+            .vector_bsl,
+            .vector_bif,
+            .vector_add,
+            .vector_sub,
+            .vector_sshl,
+            .vector_ushl,
+            .vector_cmgt,
+            .vector_cmge,
+            .vector_cmhi,
+            .vector_cmhs,
+            .vector_cmeq,
+            .vector_dup_general,
+            .vector_multiple_structure,
+            .vector_single_structure,
+            .vector_ld1_1,
+            .vector_ld1_2,
+            .vector_ld4r,
+            .vector_ld1r,
+            .vector_ld4r_post,
+            .vector_ld1_1_post,
+            .vector_ld1_2_post,
+            .vector_load_store_unsigned,
+            .vector_load_store_unscaled,
+            .vector_load_store_register_offset,
+            .vector_load_store_pair,
+            // MRS at EL0 (TPIDR_EL0, NZCV, FPCR, FPSR, the counter): no side
+            // effects; a register EL0 may not read traps.
+            .sysreg_read,
             => true,
             else => false,
         };
@@ -5345,6 +5410,7 @@ pub const Cpu = struct {
         if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         switch (kind) {
             .generic, .generic_inline => try self.execute(mem, insn, pc_before),
+            .fp_simd => try self.executeFpSimd(mem, insn, pc_before),
             .nop => {},
             .adr => self.execAdrDecoded(decoded, pc_before),
             .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),
@@ -5510,6 +5576,7 @@ pub const Cpu = struct {
         // drop the current_el check from every SP access.
         std.debug.assert(self.current_el == 0);
         const insn = decoded.insn;
+        if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         switch (kind) {
             .nop => {},
             .adr => self.execAdrDecoded(decoded, pc_before),
@@ -5684,6 +5751,91 @@ pub const Cpu = struct {
                 // ISB picks up code other cores changed.
                 const decoded_epoch_before = self.decoded_epoch;
                 self.execBarrier(insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .fp_simd => try self.executeFpSimd(mem, insn, pc_before),
+            .vector_and => self.execVectorAnd(insn),
+            .vector_bic => self.execVectorBic(insn),
+            .vector_orr => self.execVectorOrr(insn),
+            .vector_orn => self.execVectorOrn(insn),
+            .vector_eor => self.execVectorEor(insn),
+            .vector_bit => self.execVectorBit(insn),
+            .vector_bsl => self.execVectorBsl(insn),
+            .vector_bif => self.execVectorBif(insn),
+            .vector_add => self.execVectorAddElements(insn),
+            .vector_sub => self.execVectorSubElements(insn),
+            .vector_sshl => self.execVectorShiftByVector(insn, true),
+            .vector_ushl => self.execVectorShiftByVector(insn, false),
+            .vector_cmgt => self.execVectorCompareSigned(insn, false),
+            .vector_cmge => self.execVectorCompareSigned(insn, true),
+            .vector_cmhi => self.execVectorCompareHigher(insn),
+            .vector_cmhs => self.execVectorCompareHigherSame(insn),
+            .vector_cmeq => self.execVectorCompareEqual(insn),
+            .vector_dup_general => try self.execVectorDup(insn),
+            .sysreg_read => try self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
+            .vector_multiple_structure => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorMultipleStructure(mem, insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_single_structure => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorSingleStructure(mem, insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld1_1 => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd1(mem, insn, 1, false);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld1_2 => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd1(mem, insn, 2, false);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld4r => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd4r(mem, insn, false);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld1r => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd1r(mem, insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld4r_post => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd4r(mem, insn, true);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld1_1_post => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd1(mem, insn, 1, true);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_ld1_2_post => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLd1(mem, insn, 2, true);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_load_store_unsigned => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLoadStoreUnsigned(mem, insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_load_store_unscaled => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLoadStoreUnscaled(mem, insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_load_store_register_offset => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLoadStoreRegisterOffset(mem, insn);
+                return self.decoded_epoch != decoded_epoch_before;
+            },
+            .vector_load_store_pair => {
+                const decoded_epoch_before = self.decoded_epoch;
+                try self.execVectorLoadStorePair(mem, insn);
                 return self.decoded_epoch != decoded_epoch_before;
             },
             else => unreachable,
@@ -19157,7 +19309,7 @@ test "aarch64 pre-decoded vector forms match the full decoder" {
             try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, insn, boot.ram_base_addr));
             continue;
         }
-        try std.testing.expect(decoded.kind() != .generic and decoded.kind() != .generic_inline);
+        try std.testing.expect(decoded.kind() != .generic and decoded.kind() != .generic_inline and decoded.kind() != .fp_simd);
         var full = Cpu.init(boot.ram_base_addr, 0);
         defer full.deinit();
         full.cpacr_el1 = 3 << 20;

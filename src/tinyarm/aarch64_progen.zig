@@ -75,7 +75,7 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
     const fwd: u32 = @intCast(r.intRangeAtMost(usize, 1, @max(1, @min(4, end - at))));
     // Templates 19 and 20 branch; 21.. are FP/SIMD (run by the full decoder
     // in the middle of blocks).
-    const simd_templates = 11;
+    const simd_templates = 12;
     const pick = r.uintLessThan(u8, if (allow_branches) 21 + simd_templates else 19 + simd_templates);
     const template = if (!allow_branches and pick >= 19) pick + 2 else pick;
     const vd: u32 = r.uintLessThan(u8, 8);
@@ -210,6 +210,30 @@ fn randomInsn(r: std.Random, at: usize, end: usize, allow_branches: bool) u32 {
             5 => 0xce00_0000 | @as(u32, r.int(u1)) << 21 | vm << 16 | vn << 10 | vn << 5 | vd,
             6 => 0xce80_0000 | vm << 16 | @as(u32, r.int(u6)) << 10 | vn << 5 | vd,
             else => 0x0ee0_e000 | @as(u32, r.int(u1)) << 30 | vm << 16 | vn << 5 | vd,
+        },
+        // FP/SIMD loads and stores on the data base (D and Q, scaled,
+        // unscaled and pair), FP/SIMD data processing without a kind of its
+        // own (FNEG, FCVT, FCMP, MOVI, ADDP, UMAXP, ADDV), and EL0 MRS
+        // (TPIDR_EL0, NZCV, FPCR)
+        31 => switch (r.uintLessThan(u8, 14)) {
+            0 => 0xfd40_0000 | r.uintLessThan(u32, data_size / 2 / 8) << 10 | @as(u32, data_reg) << 5 | vd,
+            1 => 0xfd00_0000 | r.uintLessThan(u32, data_size / 2 / 8) << 10 | @as(u32, data_reg) << 5 | vd,
+            2 => 0x3dc0_0000 | r.uintLessThan(u32, data_size / 2 / 16) << 10 | @as(u32, data_reg) << 5 | vd,
+            3 => 0x3d80_0000 | r.uintLessThan(u32, data_size / 2 / 16) << 10 | @as(u32, data_reg) << 5 | vd,
+            4 => (if (r.int(u1) == 0) @as(u32, 0xfc40_0000) else 0xfc00_0000) | r.uintLessThan(u32, 200) << 12 | @as(u32, data_reg) << 5 | vd,
+            5 => blk: {
+                const load: u32 = r.int(u1);
+                var vt2: u32 = r.uintLessThan(u8, 8);
+                if (load == 1 and vt2 == vd) vt2 = (vd + 1) % 8;
+                break :blk 0x6d00_0000 | load << 22 | r.uintLessThan(u32, 32) << 15 | vt2 << 10 | @as(u32, data_reg) << 5 | vd;
+            },
+            6 => 0x1e61_4000 | vn << 5 | vd,
+            7 => 0x1e22_c000 | vn << 5 | vd,
+            8 => 0x1e60_2000 | vm << 16 | vn << 5,
+            9 => 0x6f00_e400 | vd,
+            10 => (([_]u32{ 0x4e20_bc00, 0x6e20_a400 })[r.uintLessThan(u8, 2)]) | vm << 16 | vn << 5 | vd,
+            11 => 0x0e31_b800 | vn << 5 | vd,
+            else => (([_]u32{ 0xd53b_d040, 0xd53b_4200, 0xd53b_4400 })[r.uintLessThan(u8, 3)]) | rd,
         },
         // CLZ / RBIT / REV (scalar data processing, 1 source)
         // (REV is opc 10 for 32-bit, 11 for 64-bit registers.)
