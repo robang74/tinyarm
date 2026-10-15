@@ -535,7 +535,14 @@ const ThreadedExit = packed struct(u64) {
 /// in (cpu.threaded_links, for the run loop to link from); on .fault it
 /// stores the block itself (cpu.threaded_block). The run loop reads
 /// threaded_links only after .done.
-const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit;
+const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit;
+
+/// Handlers tail-call one another and return to the dispatch loop only at the
+/// end of a chain: preserve_none keeps them from saving and restoring the
+/// callee-saved registers in every prologue and exit (AOT region code exits
+/// in many places), and passes the arguments in registers that survive the
+/// calls a handler makes.
+const handler_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .aarch64) .{ .aarch64_preserve_none = .{} } else .auto;
 
 /// One handler per DecodedKind, indexed by its backing integer. Each is the
 /// user-scalar executor specialized for that kind, ending in a tail call to
@@ -569,7 +576,7 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
 /// path then makes no calls, so it needs no stack frame or register spills.
 fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             const terminates = comptime Cpu.decodedKindTerminates(kind);
@@ -633,7 +640,7 @@ const fused_handlers = blk: {
 /// instruction that needs it, and a fault reports that instruction.
 fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const pc_a = block.tag +% @as(u64, index) * 4;
             const invalidate_a = cpu.executeDecodedUserScalar(.fast, mem, a, block.insns[index], pc_a) catch |err| {
                 if (err == error.ThreadedSlowPath) {
@@ -704,7 +711,7 @@ fn threadedFusedGeneralHandler(comptime a: DecodedKind, comptime b: DecodedKind)
     const writes_pc_b = comptime terminates_b or !Cpu.decodedKindIgnoresPc(b);
     const checks_b = comptime terminates_b or Cpu.decodedKindMayChangeExecState(b);
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const pc_a = block.tag +% @as(u64, index) * 4;
             if (writes_pc_a) cpu.pc = pc_a +% 4;
             cpu.executeDecoded(.fast, mem, a, block.insns[index], pc_a) catch |err| {
@@ -767,7 +774,7 @@ fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath
     const writes_pc = comptime Cpu.decodedKindTerminates(kind) or !Cpu.decodedKindIgnoresPc(kind);
     const checks = comptime Cpu.decodedKindTerminates(kind) or Cpu.decodedKindMayChangeExecState(kind);
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             if (writes_pc) cpu.pc = pc_before +% 4;
@@ -961,7 +968,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
     const layout = comptime aotLayout(el, words, entries);
     if (layout.offsets.len > aot_standalone) @compileError("AOT region has too many blocks");
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, entry: *const DecodedBlock, entry_arg: u8, entry_left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, entry: *const DecodedBlock, entry_arg: u8, entry_left: u32) callconv(handler_cc) ThreadedExit {
             // Every instruction of a large region is expanded inline.
             @setEvalBranchQuota(10_000_000);
             // Budget left when the current region block started.
@@ -993,7 +1000,9 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             // keeps region code small.
                             const may_invalidate = cpu.executeDecodedUserScalar(.fast, mem, kind, decoded, pc_before) catch |err| slow: {
                                 @branchHint(.cold);
-                                const exit = aotSlowUser(cpu, mem, site, base, entry, left, err);
+                                // One call per site for every slow edge: no
+                                // per-edge constant the call would depend on.
+                                const exit = if (err == error.ThreadedSlowPath) aotSlowUser(cpu, mem, site, base, entry, left) else aotSiteFault(cpu, site, base, left, err);
                                 if (@as(u64, @bitCast(exit)) != 0) return exit;
                                 break :slow false;
                             };
@@ -1016,7 +1025,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             if (writes_pc) cpu.pc = pc_before +% 4;
                             cpu.executeDecoded(.fast, mem, kind, decoded, pc_before) catch |err| {
                                 @branchHint(.cold);
-                                const exit = aotSlowGeneral(cpu, mem, site, base, entry, left, err);
+                                const exit = if (err == error.ThreadedSlowPath) aotSlowGeneral(cpu, mem, site, base, entry, left) else aotSiteFault(cpu, site, base, left, err);
                                 if (@as(u64, @bitCast(exit)) != 0) return exit;
                             };
                             if (!terminates and checks and (cpu.decoded_epoch != entry.decoded_epoch or (!fast_store and
@@ -1070,7 +1079,7 @@ var aot_exit_general: ThreadedHandler = aotRegionExit(false);
 
 fn aotRegionExit(comptime user: bool) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             _ = block;
             return threadedNextBlock(cpu, mem, cpu.aot_exit_links, index, left, user);
         }
@@ -1087,15 +1096,14 @@ const AotSlowSite = struct {
     terminates: bool,
 };
 
-/// The rest of an AOT region instruction whose .fast path failed with `err`:
-/// the .full path for ThreadedSlowPath (raised before any guest state
-/// changes), else the fault. Out of line, one copy for every region instead
+/// The rest of an AOT region instruction whose .fast path gave up
+/// (ThreadedSlowPath, raised before any guest state changes): its .full
+/// path. Out of line, one copy for every region instead
 /// of a memory path and its fault handling inlined per access. Returns the
 /// region's exit, or all zeros (never an exit) to go on with the region.
-noinline fn aotSlowUser(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotSlowSite, base: u64, entry: *const DecodedBlock, left: u32, err: anyerror) ThreadedExit {
+noinline fn aotSlowUser(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotSlowSite, base: u64, entry: *const DecodedBlock, left: u32) ThreadedExit {
     @setEvalBranchQuota(1_000_000);
     const pc_before = base +% @as(u64, site.word) * 4;
-    if (err != error.ThreadedSlowPath) return aotFault(cpu, err, pc_before, site.decoded.insn, site.index, left);
     if (cpu_profile_options.runtime_profile_enabled) cpu.aot_slow_steps +%= 1;
     cpu.pc = pc_before +% 4;
     const may_invalidate = switch (site.decoded.kind()) {
@@ -1113,11 +1121,17 @@ noinline fn aotSlowUser(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotS
     return @bitCast(@as(u64, 0));
 }
 
+/// A fault of an AOT region instruction's .fast path.
+noinline fn aotSiteFault(cpu: *Cpu, site: *const AotSlowSite, base: u64, left: u32, err: anyerror) ThreadedExit {
+    @branchHint(.cold);
+    const pc_before = base +% @as(u64, site.word) * 4;
+    return aotFault(cpu, err, pc_before, site.decoded.insn, site.index, left);
+}
+
 /// As aotSlowUser, for general blocks.
-noinline fn aotSlowGeneral(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotSlowSite, base: u64, entry: *const DecodedBlock, left: u32, err: anyerror) ThreadedExit {
+noinline fn aotSlowGeneral(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotSlowSite, base: u64, entry: *const DecodedBlock, left: u32) ThreadedExit {
     @setEvalBranchQuota(1_000_000);
     const pc_before = base +% @as(u64, site.word) * 4;
-    if (err != error.ThreadedSlowPath) return aotFault(cpu, err, pc_before, site.decoded.insn, site.index, left);
     if (cpu_profile_options.runtime_profile_enabled) cpu.aot_slow_steps +%= 1;
     // The full path may read the pc.
     cpu.pc = pc_before +% 4;
@@ -1155,7 +1169,7 @@ inline fn threadedFault(cpu: *Cpu, block: *const DecodedBlock, err: anyerror, in
 
 fn aotEntryHandler(comptime body: ThreadedHandler, comptime ordinal: u8) ThreadedHandler {
     return &struct {
-        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+        fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             _ = index;
             return @call(.always_tail, body, .{ cpu, mem, block, ordinal, left });
         }
@@ -1458,7 +1472,7 @@ inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
 }
 
 /// Block-end handler: the block ran off its end without a branch.
-fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+fn threadedBlockEnd(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
     cpu.pc = block.tag +% @as(u64, index) * 4;
     return threadedNextBlock(cpu, mem, &block.links, index, left, false);
 }
@@ -1484,7 +1498,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const
 }
 
 /// Placeholder for kinds that never appear in user-scalar blocks.
-fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) ThreadedExit {
+fn threadedUnreachable(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
     _ = .{ cpu, mem, block, index, left };
     unreachable;
 }
