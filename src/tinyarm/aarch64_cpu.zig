@@ -212,14 +212,16 @@ const TlbEntry = struct {
     el: u2 = 0,
 };
 
-/// The cache_epoch bits in page cache tags (bits 2..11, under the page offset).
-const page_tag_epoch_mask: u64 = 0x3ff;
-
 const PageCacheEntry = struct {
     tag: u64 = tlb_invalid_tag,
     paddr_base: u64 = 0,
     page_ptr: [*]u8 = undefined,
     epoch: u64 = 0,
+};
+
+const PageCacheSlot = struct {
+    read: PageCacheEntry = .{},
+    write: PageCacheEntry = .{},
 };
 
 /// A decoded kind's name, for profile reports.
@@ -1720,8 +1722,9 @@ pub const Cpu = struct {
     code_cache_page_ptr: [*]u8 = undefined,
     cache_epoch: u64 = 1,
     code_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
-    read_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
-    write_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
+    /// The read and write entries of a slot side by side: one cache line,
+    /// and one base offset small enough for a load's immediate.
+    page_caches: [page_cache_size]PageCacheSlot = @splat(.{}),
     read_fast_cache: [page_fast_slots]PageCacheEntry = @splat(.{}),
     write_fast_cache: [page_fast_slots]PageCacheEntry = @splat(.{}),
     decoded_epoch: u64 = 1,
@@ -1885,8 +1888,7 @@ pub const Cpu = struct {
         self.threaded_links = undefined;
         // Page caches hold host pointers into the old guest RAM.
         @memset(&self.code_cache, .{});
-        @memset(&self.read_cache, .{});
-        @memset(&self.write_cache, .{});
+        @memset(&self.page_caches, .{});
         @memset(&self.read_fast_cache, .{});
         self.code_cache_page_ptr = undefined;
         self.code_cache_vtag = tlb_invalid_tag;
@@ -7092,9 +7094,8 @@ pub const Cpu = struct {
             // values stay live across it and the handler needs no frame.
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) return error.ThreadedSlowPath;
             const stride = @sizeOf(T);
-            if (accessCrossesMinPage(addr, stride * 2)) return error.ThreadedSlowPath;
             const entry = self.writeCacheEntry(addr);
-            if (entry.tag != self.pageCacheTag(addr)) return error.ThreadedSlowPath;
+            if (entry.tag != self.pageCacheTag(lastByte(addr, stride * 2))) return error.ThreadedSlowPath;
             const offset: usize = @intCast(addr & min_page_mask);
             const page = entry.page_ptr;
             const paddr = entry.paddr_base + offset;
@@ -7129,9 +7130,8 @@ pub const Cpu = struct {
             // As in execStorePairDecoded: a page-cache hit or the .full handler.
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) return error.ThreadedSlowPath;
             const stride = @sizeOf(T);
-            if (accessCrossesMinPage(addr, stride * 2)) return error.ThreadedSlowPath;
             const entry = self.readCacheEntry(addr);
-            if (entry.tag != self.pageCacheTag(addr)) return error.ThreadedSlowPath;
+            if (entry.tag != self.pageCacheTag(lastByte(addr, stride * 2))) return error.ThreadedSlowPath;
             const offset: usize = @intCast(addr & min_page_mask);
             const first = std.mem.readInt(T, entry.page_ptr[offset..][0..stride], .little);
             const second = std.mem.readInt(T, entry.page_ptr[offset + stride ..][0..stride], .little);
@@ -7950,11 +7950,10 @@ pub const Cpu = struct {
     /// Page-cache tag: the virtual page with the exception level in its low
     /// bits. Permissions are checked when an entry is filled, so an entry
     /// filled at EL1 must never satisfy an EL0 access (and vice versa).
-    /// Page cache tags carry the low bits of cache_epoch, so a lookup needs
-    /// no separate epoch check; bumpPageCacheEpoch clears the caches whenever
-    /// those bits wrap.
+    /// A page cache hit needs no epoch check: bumpPageCacheEpoch clears the
+    /// page caches (rare: about 1500 times in a Node CLI run).
     inline fn pageCacheTag(self: *const Cpu, addr: u64) u64 {
-        return (addr & ~min_page_mask) | ((self.cache_epoch & page_tag_epoch_mask) << 2) | self.current_el;
+        return (addr & ~min_page_mask) | self.current_el;
     }
 
     fn fpSimdAccessTrapped(self: *const Cpu, insn: u32) bool {
@@ -8644,9 +8643,8 @@ pub const Cpu = struct {
         if (comptime path == .fast) {
             // As in execStorePairDecoded: a page-cache hit or the .full handler.
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) return error.ThreadedSlowPath;
-            if (accessCrossesMinPage(addr, 8)) return error.ThreadedSlowPath;
             const entry = self.writeCacheEntry(addr);
-            if (entry.tag != self.pageCacheTag(addr)) return error.ThreadedSlowPath;
+            if (entry.tag != self.pageCacheTag(lastByte(addr, 8))) return error.ThreadedSlowPath;
             const offset: usize = @intCast(addr & min_page_mask);
             const page = entry.page_ptr;
             const paddr = entry.paddr_base + offset;
@@ -13092,13 +13090,11 @@ pub const Cpu = struct {
 
     inline fn loadVia(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64) !u64 {
         if (path == .full) return self.load(mem, T, addr, .read);
-        if (accessCrossesMinPage(addr, @sizeOf(T))) return error.ThreadedSlowPath;
         return self.readCachedInt(mem, T, addr) orelse error.ThreadedSlowPath;
     }
 
     inline fn storeVia(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) !void {
         if (path == .full) return self.store(mem, T, addr, value);
-        if (accessCrossesMinPage(addr, @sizeOf(T))) return error.ThreadedSlowPath;
         if (!self.writeCachedInt(mem, T, addr, @truncate(value))) return error.ThreadedSlowPath;
         self.recordWatchedStore(T, addr, 0, value);
     }
@@ -13355,9 +13351,11 @@ pub const Cpu = struct {
         return true;
     }
 
+    /// A page cache hit for an access of T at addr, or null (also for an
+    /// access that crosses a page: see lastByte).
     inline fn readCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) ?u64 {
-        const vtag = self.pageCacheTag(addr);
-        if (self.readFastCacheEntry(vtag)) |entry| {
+        // The fast slots are not indexed by page: they need the crossing check.
+        if (if (accessCrossesMinPage(addr, @sizeOf(T))) null else self.readFastCacheEntry(self.pageCacheTag(addr))) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
@@ -13367,7 +13365,7 @@ pub const Cpu = struct {
             return std.mem.readInt(T, entry.page_ptr[offset..][0..@sizeOf(T)], .little);
         }
         const entry = self.readCacheEntry(addr);
-        if (entry.tag != vtag) {
+        if (entry.tag != self.pageCacheTag(lastByte(addr, @sizeOf(T)))) {
             @branchHint(.unlikely);
             return null;
         }
@@ -13382,8 +13380,7 @@ pub const Cpu = struct {
     }
 
     inline fn writeCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: T) bool {
-        const vtag = self.pageCacheTag(addr);
-        if (self.writeFastCacheEntry(vtag)) |entry| {
+        if (if (accessCrossesMinPage(addr, @sizeOf(T))) null else self.writeFastCacheEntry(self.pageCacheTag(addr))) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
@@ -13395,7 +13392,7 @@ pub const Cpu = struct {
             return true;
         }
         const entry = self.writeCacheEntry(addr);
-        if (entry.tag != vtag) {
+        if (entry.tag != self.pageCacheTag(lastByte(addr, @sizeOf(T)))) {
             @branchHint(.unlikely);
             return false;
         }
@@ -13413,12 +13410,12 @@ pub const Cpu = struct {
 
     inline fn readCacheEntry(self: *Cpu, addr: u64) *PageCacheEntry {
         const index: usize = @intCast((addr >> page_shift) & (page_cache_size - 1));
-        return &self.read_cache[index];
+        return &self.page_caches[index].read;
     }
 
     inline fn writeCacheEntry(self: *Cpu, addr: u64) *PageCacheEntry {
         const index: usize = @intCast((addr >> page_shift) & (page_cache_size - 1));
-        return &self.write_cache[index];
+        return &self.page_caches[index].write;
     }
 
     inline fn readFastCacheEntry(self: *Cpu, vtag: u64) ?*PageCacheEntry {
@@ -13610,8 +13607,8 @@ pub const Cpu = struct {
         // The page caches are indexed by VA[21:12] alone (tags and ELs share
         // the slot), and the fast slots and the code cache hold any page.
         const slot: usize = @intCast((va >> page_shift) & (page_cache_size - 1));
-        self.read_cache[slot].tag = tlb_invalid_tag;
-        self.write_cache[slot].tag = tlb_invalid_tag;
+        self.page_caches[slot].read.tag = tlb_invalid_tag;
+        self.page_caches[slot].write.tag = tlb_invalid_tag;
         self.code_cache[slot].tag = tlb_invalid_tag;
         for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
@@ -13644,10 +13641,7 @@ pub const Cpu = struct {
     inline fn bumpPageCacheEpoch(self: *Cpu) void {
         self.cache_epoch +%= 1;
         if (self.cache_epoch == 0) self.cache_epoch = 1;
-        if (self.cache_epoch & page_tag_epoch_mask == 0) {
-            @branchHint(.unlikely);
-            self.clearPageCaches();
-        }
+        self.clearPageCaches();
         self.invalidateCodeCache();
         self.block_generation +%= 1;
         self.refreshBlockValidity();
@@ -13668,11 +13662,13 @@ pub const Cpu = struct {
         return true;
     }
 
-    /// Entries from an earlier wrap of the tag epoch bits (pageCacheTag).
+    /// Drops every page cache entry (pageCacheTag).
     noinline fn clearPageCaches(self: *Cpu) void {
         for (&self.code_cache) |*entry| entry.tag = tlb_invalid_tag;
-        for (&self.read_cache) |*entry| entry.tag = tlb_invalid_tag;
-        for (&self.write_cache) |*entry| entry.tag = tlb_invalid_tag;
+        for (&self.page_caches) |*slot| {
+            slot.read.tag = tlb_invalid_tag;
+            slot.write.tag = tlb_invalid_tag;
+        }
         for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
     }
@@ -14451,6 +14447,14 @@ inline fn maskForWidth(width: u8) u64 {
 
 inline fn maskForBits(bits: u7) u64 {
     return if (bits == 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(bits)) - 1;
+}
+
+/// The last byte of an access. Page cache lookups index by the first byte
+/// and compare the tag of the last one: an access that crosses a page never
+/// hits (the slot of its first page cannot hold the next page), so the hit
+/// check covers the crossing check.
+inline fn lastByte(addr: u64, size: usize) u64 {
+    return addr +% (size - 1);
 }
 
 inline fn accessCrossesMinPage(addr: u64, size: usize) bool {
