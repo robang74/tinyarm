@@ -13,3 +13,6 @@ zig-out/
 
 .DS_Store
 .codex
+
+# device-perf results, apps, traces (tools/device-perf)
+/.perf-lab/

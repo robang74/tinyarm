@@ -24,17 +24,18 @@ stated otherwise.
 - **With and without AOT:** always measure both. AOT code and interpreter
   handlers compete for the instruction cache, so a change can win in one mode
   and lose in the other.
-- **Freeze the source for device builds.** Copy the worktree with
-  `rsync -a --exclude .zig-cache --exclude zig-out`, and build from the copy.
-  The AOT shards compile as separate objects. If the `Cpu` layout changes
+- **Freeze the source for device builds.** `build-variant.sh` builds from
+  an rsync copy of the worktree. The AOT shards compile as separate objects. If the `Cpu` layout changes
   while a build runs, the shards no longer match and `aotShardsMatch` turns
   AOT off without any error. The run then looks like plain interpretation:
   about 360G cycles, i-cache stalls about 0.1.
-- **Lab scripts:** the scripts used live outside this repo, in
-  `aot-lab/vercel-lab/tools`:
-  - `build-variant.sh NAME DIR` builds a harness app.
-  - `cc-ab.sh MODE A B ...` records CPU Counters for each app in turn.
-  - `ccprof.py` prints counter totals.
+- **Scripts:** `tools/device-perf/` (see its README). The results directory
+  is `.perf-lab/`, which is git-ignored.
+  - `build-variant.sh NAME DIR` builds a harness app from a frozen copy of
+    the source.
+  - `cc-ab.sh MODE A B ...` records CPU Counters for each app in turn and
+    prints the counter totals.
+  - In vibeduo, `scripts/e2e-ab.sh` runs the app e2e A/B.
 - **Check before merging:**
   - `zig build test`, also with `TINYARM_DIFFTEST_PROGRAMS=2000`. Difftest
     compares the engines, AOT included.
@@ -189,13 +190,32 @@ one.
   3. Read the symbol sizes in region order and subtract a NOP region.
   4. Weight by how often each form appears in the real regions file.
 
-  The scripts are in `aot-lab/vercel-lab/attr` (`attr.py`; forms classified
-  with `llvm-mc --disassemble`). At e4b7aca, examples:
+  The scripts are in `tools/device-perf/aot-attribution/`; forms are
+  classified with `llvm-mc --disassemble`:
+  ```sh
+  A=tools/device-perf/aot-attribution
+  $A/gen.py ../vibeduo/native/tinyarm/aot/regions.zig .perf-lab/attr
+  $A/build.sh . .perf-lab/attr       # about 3 min on the Mac
+  $A/report.py .perf-lab/attr 30
+  ```
+
+  Examples. At e4b7aca with 12,000 blocks:
   - User `ldr x, [x, #imm]`: 124 bytes. Its hot path is about 14
     instructions.
   - `str x, [sp, #imm]`: 136 bytes.
   - `stp ..., [sp, #imm]`: 136 bytes.
   - `b.cond`: 20 bytes.
+
+  At 800a32e with 24,000 blocks:
+  - User `ldr x, [x, #imm]`: 101 bytes.
+  - `stp ..., [sp, #imm]`: 133 bytes.
+  - `str x, [sp, #imm]`: 130 bytes.
+  - About 50 bytes per guest instruction on average, before region-level
+    code.
+- **Other device tools:** `tools/device-perf/` also has `abab.sh`
+  (wall-time A/B), `kinds-ab.sh` with `micro/` (per-form microbenchmarks),
+  `tprof.py` (Time Profiler summaries), `kind-effects.py` and
+  `handler-kinds.sh`.
 - **Superinstruction pairs:** `-Dcpu-profile=true` with `TINYARM_INSN_PROFILE`
   gives `el0_pair` and `el1_pair` counts.
   `tools/gen-superinsn-pairs.py N PROFILES...` writes
