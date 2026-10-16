@@ -1006,7 +1006,11 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                                 if (@as(u64, @bitCast(exit)) != 0) return exit;
                                 break :slow false;
                             };
-                            if (!terminates and may_invalidate and
+                            // A .fast plain store changes at most decoded_epoch,
+                            // which the next block transition checks: no exit
+                            // here (fast_store, below).
+                            const fast_store = comptime Cpu.decodedKindIsPlainStore(kind);
+                            if (!terminates and !fast_store and may_invalidate and
                                 (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
                                 cpu.pc = pc_before +% 4;
@@ -1020,7 +1024,11 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             const checks = comptime Cpu.decodedKindMayChangeExecState(kind);
                             // On the .fast path a plain load or store only
                             // touches RAM: a write to decoded code (the decoded
-                            // epoch) is all it can change.
+                            // epoch) is all it can change, and the region need
+                            // not stop for it. With CTR_EL0.DIC and IDC clear,
+                            // the guest runs IC IVAU and an ISB before it may
+                            // rely on new code, and an ISB ends a block; region
+                            // block transitions and exits check decoded_epoch.
                             const fast_store = comptime Cpu.decodedKindIsPlainStore(kind);
                             if (writes_pc) cpu.pc = pc_before +% 4;
                             cpu.executeDecoded(.fast, mem, kind, decoded, pc_before) catch |err| {
@@ -1028,8 +1036,8 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                                 const exit = if (err == error.ThreadedSlowPath) aotSlowGeneral(cpu, mem, site, base, entry, left) else aotSiteFault(cpu, site, base, left, err);
                                 if (@as(u64, @bitCast(exit)) != 0) return exit;
                             };
-                            if (!terminates and checks and (cpu.decoded_epoch != entry.decoded_epoch or (!fast_store and
-                                (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch))))
+                            if (!terminates and checks and !fast_store and
+                                (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
                                 cpu.pc = pc_before +% 4;
                                 return threadedDone(cpu, &entry.links, i + 1, left);
@@ -6997,7 +7005,7 @@ pub const Cpu = struct {
         _ = size;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
-        const addr = (try self.addressBase(rn)) +% decoded.op0;
+        const addr = (try self.addressBaseVia(path, rn)) +% decoded.op0;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
         try self.storeVia(path, mem, T, addr, value);
     }
@@ -7013,7 +7021,7 @@ pub const Cpu = struct {
         _ = size;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
-        const addr = (try self.addressBase(rn)) +% decoded.op0;
+        const addr = (try self.addressBaseVia(path, rn)) +% decoded.op0;
         const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
@@ -7039,7 +7047,7 @@ pub const Cpu = struct {
             else => index,
         };
         const offset = extended << (if (scaled) size else 0);
-        const addr = (try self.addressBase(rn)) +% offset;
+        const addr = (try self.addressBaseVia(path, rn)) +% offset;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
         try self.storeVia(path, mem, T, addr, value);
     }
@@ -7065,7 +7073,7 @@ pub const Cpu = struct {
             else => index,
         };
         const offset = extended << (if (scaled) size else 0);
-        const addr = (try self.addressBase(rn)) +% offset;
+        const addr = (try self.addressBaseVia(path, rn)) +% offset;
         const value = try self.loadVia(path, mem, T, addr);
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
@@ -7076,7 +7084,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
         const mode = (decoded.op1 >> 15) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = (try self.addressBaseVia(path, rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         if (comptime path == .fast) {
             // One page-cache hit, or the .full handler: no fallback inlined
@@ -7115,7 +7123,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
         const mode = (decoded.op1 >> 15) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = (try self.addressBaseVia(path, rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         if (comptime path == .fast) {
             // As in execStorePairDecoded: a page-cache hit or the .full handler.
@@ -8621,7 +8629,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = (try self.addressBaseVia(path, rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         self.writeReg(rt, 64, try self.loadVia(path, mem, u64, addr));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -8631,7 +8639,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = (try self.addressBaseVia(path, rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         if (comptime path == .fast) {
             // As in execStorePairDecoded: a page-cache hit or the .full handler.
@@ -8657,7 +8665,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = (try self.addressBaseVia(path, rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         self.writeReg(rt, 32, try self.loadVia(path, mem, u8, addr));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
@@ -8667,7 +8675,7 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
-        const base = (try self.addressBase(rn));
+        const base = (try self.addressBaseVia(path, rn));
         const addr = if (mode == 1) base else base +% decoded.op0;
         const value = try self.loadVia(path, mem, u32, addr);
         self.writeReg(rt, 64, signExtend(value, 32));
@@ -14187,6 +14195,17 @@ pub const Cpu = struct {
     inline fn readReg(self: *Cpu, reg: u5, width: u8) u64 {
         if (reg == 31) return 0;
         return self.regs[reg] & maskForWidth(width);
+    }
+
+    /// addressBase for a MemPath. The .fast path leaves any misaligned SP to
+    /// the .full one: it raises only ThreadedSlowPath (no fault code to carry
+    /// in AOT regions), and an aligned SP base with an aligned offset is known
+    /// not to cross a page.
+    inline fn addressBaseVia(self: *Cpu, comptime path: MemPath, rn: u5) !u64 {
+        if (path == .full or rn != 31) return self.addressBase(rn);
+        const sp = self.currentSp();
+        if ((sp & 0xf) != 0) return error.ThreadedSlowPath;
+        return sp;
     }
 
     /// The base register of a load or store. With SCTLR_EL1.SA0 (EL0) or SA
