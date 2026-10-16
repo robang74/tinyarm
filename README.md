@@ -229,6 +229,12 @@ Node benchmark through Wasmtime:
 make microterm-bench-tinyarm-wasmtime
 ```
 
+## Performance
+
+`docs/PERFORMANCE.md` records the optimization work: how it was measured on
+an iPhone, what worked (dense AOT regions, `preserve_none` handlers,
+superinstructions, page-cache changes), what did not, and where to continue.
+
 ## Current CPU Status
 
 `src/tinyarm/aarch64_cpu.zig` implements the A64 decoder coverage needed by the
