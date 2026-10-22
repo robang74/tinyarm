@@ -116,7 +116,7 @@ fn run(fixture: *Fixture, words: []const u32, input: Input, fpcr: u32, mem: bool
     var cpu: Cpu = .{ .pc = start };
     // AOT blocks in the test build belong to the differential-test programs.
     cpu.aot_enabled = false;
-    if (engine == .decoded) cpu.decoded_cache = fixture.decoded_cache;
+    if (engine == .decoded) cpu.useDecodedCache(fixture.decoded_cache);
     for (vreg_numbers, input.v) |reg, value| cpu.vregs[reg] = value;
     cpu.regs[0] = input.x[0];
     cpu.regs[1] = input.x[1];

@@ -230,7 +230,8 @@ const Worker = struct {
         // from an earlier case (different word, same address) is reused.
         self.serial += 1;
         const s = self.serial;
-        var cpu: Cpu = .{ .pc = insn_va, .decoded_cache = self.decoded_cache };
+        var cpu: Cpu = .{ .pc = insn_va };
+        cpu.useDecodedCache(self.decoded_cache);
         cpu.cache_epoch = s;
         cpu.decoded_epoch = s;
         cpu.block_generation = s;

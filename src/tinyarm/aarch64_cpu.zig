@@ -1856,6 +1856,16 @@ pub const Cpu = struct {
         return cpu;
     }
 
+    /// Points the decoded-block cache and its code-page tracking at
+    /// `storage`, for a Cpu built without initWithAllocator. The tracking
+    /// pointers otherwise stay on the shared fallback storage, whose code
+    /// write epochs never see stores tracked in `storage`.
+    pub fn useDecodedCache(self: *Cpu, storage: *DecodedCacheStorage) void {
+        self.decoded_cache = storage;
+        self.code_page_bits = &storage.code_page_bits;
+        self.code_write_epoch = &storage.code_write_epoch;
+    }
+
     /// Snapshot support: the Cpu is saved as raw bytes (snapshot.zig checks
     /// the layout matches). Restoring keeps this Cpu's host-side pointers,
     /// starts its translation and decoded-block caches empty, and leaves the
