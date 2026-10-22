@@ -6845,7 +6845,7 @@ pub const Cpu = struct {
         const b: u6 = @intCast((decoded.op0 >> 8) & 0x3f);
         const c: u6 = @intCast((decoded.op0 >> 16) & 0x3f);
         const wide = (decoded.op0 >> 24) & 1 != 0;
-        const source = if (rn == 31) 0 else if (wide) self.regs[rn] else self.regs[rn] & 0xffff_ffff;
+        const source: u64 = if (rn == 31) 0 else if (wide) self.regs[rn] else self.regs[rn] & 0xffff_ffff;
         const shifted = source << a;
         const field: u64 = if (signed) @bitCast(@as(i64, @bitCast(shifted)) >> b) else shifted >> b;
         const result = (field << c) & (if (wide) ~@as(u64, 0) else 0xffff_ffff);
@@ -19899,6 +19899,24 @@ test "aarch64 fault on the second of two loads in a user block is precise" {
     try std.testing.expectEqual(boot.ram_base_addr - 8, cpu.far_el1);
     try std.testing.expectEqual(boot.ram_base_addr + 0xc00, cpu.pc);
     try std.testing.expectEqual(@as(u64, 4), cpu.insn_counter);
+}
+
+test "aarch64 AOT shift of XZR compiles and reads zero" {
+    // In a region the source register is comptime-known: XZR must still
+    // read as a u64 zero (isa-diff AOT streams, `asr x2, xzr, #3`).
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0x9343_ffe2); // asr x2, xzr, #3
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0x1400_0000); // b .
+
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    cpu.regs[2] = 0x1234;
+    try cpu.runFor(&fixture.mem, 2);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[2]);
+    try expectAotUsed(&cpu);
 }
 
 test "aarch64 user compare and branch loop runs exactly" {
