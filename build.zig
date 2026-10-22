@@ -273,19 +273,30 @@ pub fn build(b: *std.Build) void {
 
     // Differential testing against hardware (tools/isa-diff): runs generated
     // instruction cases on the emulator and writes the resulting states.
+    // With -Daot-blocks (e.g. tools/isa-diff/aot.py's streams), `--engine
+    // aot` runs those regions as compiled code.
+    const isa_diff_module = b.createModule(.{
+        .root_source_file = b.path("src/tinyarm/isa_diff_runner.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
+            .{ .name = "aot_blocks", .module = aot_blocks_module },
+            .{ .name = "aot_options", .module = aot_main_options },
+        },
+    });
+    addAotShards(b, isa_diff_module, aot_shards, .{
+        .target = target,
+        .optimize = optimize,
+        .omit_frame_pointer = omit_frame_pointer,
+        .cpu_profile_options = cpu_profile_options,
+        .embedded_pack = embedded_pack_module,
+        .aot_blocks = aot_blocks_module,
+    });
     const isa_diff_runner = b.addExecutable(.{
         .name = "isa-diff-runner",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/tinyarm/isa_diff_runner.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = false,
-            .imports = &.{
-                .{ .name = "cpu_profile_options", .module = cpu_profile_options.createModule() },
-                .{ .name = "aot_blocks", .module = b.createModule(.{ .root_source_file = b.path("src/tinyarm/aot_blocks_none.zig") }) },
-                .{ .name = "aot_options", .module = aotOptionsModule(b, 0, -1) },
-            },
-        }),
+        .root_module = isa_diff_module,
     });
     const isa_diff_step = b.step("isa-diff", "Build the isa-diff emulator runner (tools/isa-diff)");
     isa_diff_step.dependOn(&b.addInstallArtifact(isa_diff_runner, .{}).step);

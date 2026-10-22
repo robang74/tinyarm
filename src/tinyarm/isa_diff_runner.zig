@@ -12,7 +12,10 @@
 //! Case files of version 2 hold instruction streams (see tools/isa-diff); the
 //! interpreter and threaded engines run them in whole blocks, as for a guest.
 //!
-//! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded] [--threads N]
+//! Built with -Daot-blocks, `--engine aot` is the threaded engine with the
+//! compiled regions on (tools/isa-diff/aot.py makes regions of streams).
+//!
+//! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot] [--threads N]
 const std = @import("std");
 const boot = @import("boot.zig");
 const memory = @import("memory.zig");
@@ -127,7 +130,11 @@ comptime {
     std.debug.assert(@sizeOf(Result) == 848);
 }
 
-const Engine = enum { reference, interpreter, threaded };
+const Engine = enum { reference, interpreter, threaded, aot };
+
+/// AOT blocks installed over the run (`--engine aot`), to show the regions
+/// really ran.
+var aot_installed: std.atomic.Value(u64) = .init(0);
 
 fn dataByte(i: u64) u8 {
     return @truncate((i *% 37 +% 11) ^ (i >> 8));
@@ -237,8 +244,8 @@ const Worker = struct {
         cpu.block_generation = s;
         cpu.block_validity = s << 2;
         self.decoded_cache.code_write_epoch[@intCast(((boot.ram_base_addr + code_off) >> 12) & 0xffff)] = s;
-        cpu.aot_enabled = false;
-        cpu.threaded_enabled = self.engine == .threaded;
+        cpu.aot_enabled = self.engine == .aot;
+        cpu.threaded_enabled = self.engine == .threaded or self.engine == .aot;
         cpu.current_el = 0;
         cpu.daif = 0;
         cpu.regs = state.x;
@@ -269,7 +276,7 @@ const Worker = struct {
                     };
                 }
             },
-            .interpreter, .threaded => {
+            .interpreter, .threaded, .aot => {
                 // Whole blocks at a time, as the emulator runs a guest: the
                 // exception lands on the `b .` vectors, which use up the
                 // rest of the budget without touching the syndrome.
@@ -373,6 +380,7 @@ const Worker = struct {
                 out.mem_last = @intCast(i);
             }
         }
+        if (cpu.aot_blocks_installed != 0) _ = aot_installed.fetchAdd(cpu.aot_blocks_installed, .monotonic);
     }
 };
 
@@ -410,7 +418,7 @@ fn workerMain(engine: Engine, states: []const State, cases: Cases, results: []Re
 }
 
 fn usage() error{Usage} {
-    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded] [--threads N]\n", .{});
+    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot] [--threads N]\n", .{});
     return error.Usage;
 }
 
@@ -469,4 +477,5 @@ pub fn main(init: std.process.Init) !void {
     defer out.close(io);
     try out.writeStreamingAll(io, std.mem.sliceAsBytes(results));
     std.debug.print("isa-diff-runner: {d} cases, engine {t}, {d} threads\n", .{ ncases, engine, threads });
+    if (engine == .aot) std.debug.print("isa-diff-runner: {d} AOT blocks installed\n", .{aot_installed.load(.monotonic)});
 }
