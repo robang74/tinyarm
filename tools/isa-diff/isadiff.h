@@ -1,4 +1,4 @@
-// Shared layout of the isa-diff test-case and result files (see README.md).
+// Shared layout of the isa-diff test-case and result files (see docs/isa-diff/README.md).
 // The Zig runner (src/tinyarm/isa_diff_runner.zig) mirrors these structs.
 #ifndef ISADIFF_H
 #define ISADIFF_H

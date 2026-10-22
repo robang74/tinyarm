@@ -1,0 +1,1 @@
+docs/isa-diff/spec/*.tar.gz filter=lfs diff=lfs merge=lfs -text

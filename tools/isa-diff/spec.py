@@ -2,7 +2,7 @@
 """Extracts the A64 encodings from Arm's machine-readable ISA specification.
 
 Input: the unpacked ISA_A64_xml_A_profile-<version> directory (one XML file
-per instruction, see README.md for the download). Output: a JSON list with
+per instruction; docs/isa-diff/spec holds the tarball, see docs/isa-diff/README.md). Output: a JSON list with
 one entry per encoding:
 
   name        encoding name (e.g. "ADD_32_addsub_imm")

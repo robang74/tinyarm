@@ -1,6 +1,6 @@
 // Hardware side of isa-diff: runs each test case's instruction word on the
 // host CPU (AArch64 Linux) from a complete register state and records the
-// complete resulting state (see isadiff.h and README.md).
+// complete resulting state (see isadiff.h and docs/isa-diff/README.md).
 //
 // A case starts by trapping on a UDF in the runner: the SIGILL handler
 // rewrites the signal frame with the case's state (x0-x30, sp, pc, NZCV,

@@ -1,4 +1,63 @@
-# isa-diff findings (2026-10-12)
+# isa-diff findings
+
+## Sweep of 2026-10-22: master a0d65bf
+
+The first sweep after the performance work (fast kinds, superinstructions,
+the FP/SIMD fast path, page cache tags, preserve_none handlers, dense AOT
+regions) and multi-core support. New seeds throughout, same AmpereOne-1a
+hardware, A64 XML 2023-03. The commands are in README.md ("Running").
+
+| sweep | cases | unexpected | engine divergences |
+|---|---:|---:|---:|
+| single instructions, seed 5 (1,837 encodings, 17.9M words) | 25,560,360 | 3 known, no new | 0 |
+| streams, seed 59 (138M instructions) | 12,000,000 | 0 | 0 (1,470 before the runner fix below) |
+| AOT: 4,000 streams compiled as EL0 regions, 12 states each, seed 83 | 48,000 | 0 | 0 |
+
+Reports: `results/2026-10-22-master-a0d65bf/`, `results/2026-10-22-streams/`,
+`results/2026-10-22-aot/`. The minimizer found no inconsistent stream on
+either engine.
+
+No instruction executes differently from the hardware beyond the expected
+categories. The sweep found two defects, both fixed:
+
+1. **AOT regions with a shift of XZR do not compile** (AOT build failure).
+   In region code the decoded instruction is comptime-known, so for
+   SBFM with Rn = 31 (`asr x2, xzr, #3`) the source folded to an untyped
+   `comptime_int` 0 and `@bitCast` rejected it. Any region holding such an
+   instruction broke the build. Fix: `execBitfieldShiftDecoded` types the
+   source as `u64`. Regression test: an `asr x2, xzr, #3` region in the
+   test build's AOT list (`aot_blocks_difftest.zig`) and
+   "aarch64 AOT shift of XZR compiles and reads zero". This was the first
+   sweep that ran AOT code at all (`--engine aot`, `aot.py`).
+2. **The runner's decoded-block cache leaked between cases** (harness bug,
+   not in the emulator). Since multi-core support (f2d9f78), a `Cpu` reads
+   code-write epochs and code-page bits through its own pointers, which
+   default to a process-wide fallback storage. The runner set only
+   `decoded_cache`, so its per-case code-write bump went to storage the
+   CPU no longer read, and a block decoded for an earlier case was reused
+   when only its first word matched. Result: 1,470 streams where the
+   interpreter or threaded engine stopped early or computed wrong values.
+   Each one ran correctly on its own. Guest code is not affected:
+   `initWithAllocator`, snapshot restore and `powerOnReset` set all
+   three pointers. Fix: `Cpu.useDecodedCache`, used by the runner and the
+   golden-test fixture (`aarch64_golden.zig`, which had the same latent
+   gap). After the fix all three engines agree on all 12M streams.
+
+Expected differences, unchanged from 2026-10-12:
+
+- `feature-undef`, `lse2-alignment`, `unpredictable`, `sb-violation`,
+  `fpsr-only`, `hint-nop`, `env-sysreg`, `hw-unstable` and `monitor-impdef`
+  (see README.md).
+- `missing`: three post-ARMv8.0 system registers or instructions the
+  hardware has: `PMUSERENR_EL0` (PMU), `DC CVAP` and `S3_5_C4_C5_6` (DIT).
+- `esr` (21 cases): `dc civac, xzr` faulting at address 0. Hardware reports
+  ISS 0x145 (CM = 1, WnR = 1), tinyarm 0x005. Signal, address and pc
+  match. This is the same CM bit as for IC IVAU before; tinyarm leaves CM
+  and WnR clear for cache-maintenance aborts.
+
+---
+
+# Sweeps of 2026-10-12
 
 ## Status
 
