@@ -914,7 +914,11 @@ func ensureHVCDeviceAccess(s runtimespec.Spec) runtimespec.Spec {
 	return s
 }
 
-// hvcDeviceCount matches tinyarm's virtio consoles (config.max_console_devices).
+// hvcDeviceCount covers as many consoles as tinyarm can have
+// (config.max_console_devices; a pack has `consoles` of them, 8 by default).
+// The multiport console's ports (/dev/vportXpN) come and go while the guest
+// runs, so they are not listed here: they need the VM's devtmpfs as /dev,
+// which the runc-free direct path gives.
 const hvcDeviceCount = 16
 
 func ensureHVCDevices(s runtimespec.Spec) runtimespec.Spec {

@@ -26,7 +26,9 @@ pub const arch_timer_freq: u32 = 62_500_000;
 pub const devram_page_size: u64 = 4096;
 
 pub const RuntimeDevices = struct {
-    console_count: u8 = config.max_console_devices,
+    console_count: u8 = config.default_console_devices,
+    /// Ports of the multiport console device (after the consoles); 0: none.
+    port_count: u8 = 0,
     drive_count: u8 = 0,
     fs_count: u8 = 3,
     eth_count: u8 = 0,
@@ -35,13 +37,15 @@ pub const RuntimeDevices = struct {
 
     pub fn fromConfig(cfg: config.Config) RuntimeDevices {
         return .{
+            .console_count = cfg.consoles,
+            .port_count = cfg.ports,
             .drive_count = @intCast(@min(cfg.drives.len, config.max_drive_devices)),
             .eth_count = @intCast(@min(cfg.eths.len, config.max_eth_devices)),
         };
     }
 
     pub fn virtioCount(self: RuntimeDevices) u8 {
-        return self.console_count + self.eth_count + self.drive_count + self.fs_count;
+        return self.console_count + @intFromBool(self.port_count > 0) + self.eth_count + self.drive_count + self.fs_count;
     }
 };
 
@@ -190,7 +194,9 @@ test "layout follows arm64 Image boot placement" {
     );
     try std.testing.expectEqual(@as(u64, kernel_load_addr), layout.kernel_addr);
     try std.testing.expect(layout.fdt_addr >= ram_base_addr + 128 * 1024 * 1024);
-    try std.testing.expectEqual(@as(u8, config.max_console_devices + 1 + 3), layout.virtio_count);
+    try std.testing.expectEqual(@as(u8, config.default_console_devices + 1 + 3), layout.virtio_count);
+    const with_ports = try Layout.compute(320 * 1024 * 1024, 0, 12 * 1024 * 1024, 0, .{ .console_count = 3, .port_count = 64, .drive_count = 1 });
+    try std.testing.expectEqual(@as(u8, 3 + 1 + 1 + 3), with_ports.virtio_count);
 }
 
 test "loaded arm64 image writes FDT into RAM" {

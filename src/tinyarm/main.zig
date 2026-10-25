@@ -127,7 +127,7 @@ const SnapshotState = struct {
             state.net_device_specs[index] = .{ .mac = network_device.mac };
         }
 
-        state.device_bus = try devmod.DeviceBus.init(allocator, state.drive_sizes, state.net_device_specs);
+        state.device_bus = try devmod.DeviceBus.initWithConsoles(allocator, consolesOf(state.runtime_devices), state.drive_sizes, state.net_device_specs);
         for (state.loaded.drives, 0..) |drive, index| {
             if (drive.writable) state.device_bus.enableBlockDiscard(index);
         }
@@ -366,7 +366,7 @@ pub fn run(init: std.process.Init) !u8 {
         net_device_specs[index] = .{ .mac = network_device.mac };
     }
 
-    var device_bus = try devmod.DeviceBus.init(allocator, drive_sizes, net_device_specs);
+    var device_bus = try devmod.DeviceBus.initWithConsoles(allocator, consolesOf(loaded.devices), drive_sizes, net_device_specs);
     defer device_bus.deinit(allocator);
     // Writable drives (data disks) take discard: the guest's fstrim gives the
     // space of deleted files back to the host.
@@ -654,6 +654,10 @@ fn writeAotProfile(io: std.Io, path: []const u8, aot_profile: *const aarch64_cpu
     var writer = file.writerStreaming(io, &buffer);
     try aot_profile.write(&writer.interface);
     try writer.interface.flush();
+}
+
+fn consolesOf(devices: boot.RuntimeDevices) devmod.DeviceBus.Consoles {
+    return .{ .count = devices.console_count, .ports = devices.port_count };
 }
 
 const LoadedVm = struct {

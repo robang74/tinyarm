@@ -88,13 +88,40 @@ export fn tinyarm_set_console_output(func: ?embed.OutputFn, ctx: ?*anyopaque) vo
 
 /// size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
 ///
-/// Thread-safe. Queues bytes for guest console `channel` (0..15) and returns how
-/// many were accepted (fewer than `len` when the 256 KiB queue is full). Once
-/// used, the VM never reads process stdin.
+/// Thread-safe. Queues bytes for guest channel `channel` (a console, 0..15, or
+/// a port, TINYARM_PORT_CHANNEL(n)) and returns how many were accepted (fewer
+/// than `len` when its queue is full). Once used, the VM never reads process
+/// stdin.
 export fn tinyarm_console_input(channel: c_int, data: ?[*]const u8, len: usize) usize {
     if (channel < 0 or len == 0) return 0;
     const bytes = data orelse return 0;
     return embed.queueInput(@intCast(channel), bytes[0..len]);
+}
+
+/// int tinyarm_port_open(int port, const char *name);
+///
+/// Thread-safe. Adds port `port` of the multiport console (the config's
+/// `ports`) to the guest, named `name`; its bytes go over channel
+/// TINYARM_PORT_CHANNEL(port). Opening a port the guest has is a no-op.
+/// Returns 0, -1 for a port out of range, -2 for a name over 64 bytes.
+export fn tinyarm_port_open(port: c_int, name: ?[*:0]const u8) c_int {
+    if (port < 0) return -1;
+    const text = if (name) |n| std.mem.sliceTo(n, 0) else "";
+    embed.openPort(@intCast(port), text) catch |err| return switch (err) {
+        error.OutOfRange => -1,
+        error.NameTooLong => -2,
+    };
+    return 0;
+}
+
+/// int tinyarm_port_close(int port);
+///
+/// Thread-safe. Removes port `port` from the guest and drops its queued
+/// input. Returns 0, or -1 for a port out of range.
+export fn tinyarm_port_close(port: c_int) c_int {
+    if (port < 0) return -1;
+    embed.closePort(@intCast(port)) catch return -1;
+    return 0;
 }
 
 /// void tinyarm_request_stop(void);

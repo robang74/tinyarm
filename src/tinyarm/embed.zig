@@ -1,14 +1,29 @@
 //! Process-wide state shared between an embedding host (lib.zig's C API) and
-//! the running VM: a console output sink, per-channel console input queues
-//! fed from host threads, and a stop request. The CLI never touches it, so
-//! with nothing set the VM keeps its stdio behavior (MTMUX frames on stdout,
-//! host stdin polled for input).
+//! the running VM: a console output sink, per-channel input queues fed from
+//! host threads, port open and close requests, and a stop request. The CLI
+//! never touches it, so with nothing set the VM keeps its stdio behavior
+//! (MTMUX frames on stdout, host stdin polled for input).
+//!
+//! Channels: 0..15 are the consoles (hvcN), port_channel_base + N is port N
+//! of the multiport console.
 const std = @import("std");
+const config = @import("config.zig");
 const hostwake = @import("hostwake.zig");
 
-pub const max_channels = @import("config.zig").max_console_devices;
-/// Bytes a channel's input queue holds before tinyarm_console_input refuses more.
+pub const max_channels = config.max_console_devices;
+pub const port_channel_base = config.port_channel_base;
+/// Bytes a console channel's input queue holds before tinyarm_console_input
+/// refuses more.
 pub const max_queued_input = 256 * 1024;
+/// A port's (terminal input: keystrokes and pastes, which the host retries).
+pub const max_queued_port_input = 64 * 1024;
+pub const max_port_name = config.max_port_name;
+
+/// The port behind `channel`, or null for a console channel.
+pub fn portOfChannel(channel: usize) ?usize {
+    if (channel < port_channel_base or channel >= port_channel_base + config.max_ports) return null;
+    return channel - port_channel_base;
+}
 
 pub const OutputFn = *const fn (ctx: ?*anyopaque, channel: c_int, data: [*]const u8, len: usize) callconv(.c) void;
 
@@ -50,13 +65,56 @@ var snapshot_pending: std.atomic.Value(bool) = .init(false);
 var snapshot_request: SnapshotRequest = .{};
 
 pub const SnapshotRequestError = error{ NotRunning, Busy, PathTooLong };
-var input_queues: [max_channels]Queue = @splat(.{});
+var input_queues: [max_channels]Queue(max_queued_input) = @splat(.{});
+var port_input_queues: [config.max_ports]Queue(max_queued_port_input) = @splat(.{});
 
-const Queue = struct {
-    buf: [max_queued_input]u8 = undefined,
-    head: usize = 0,
-    len: usize = 0,
+fn Queue(comptime capacity: usize) type {
+    return struct {
+        buf: [capacity]u8 = undefined,
+        head: usize = 0,
+        len: usize = 0,
+
+        fn push(self: *@This(), data: []const u8) usize {
+            const count = @min(data.len, capacity - self.len);
+            var written: usize = 0;
+            while (written < count) {
+                const tail = (self.head + self.len) % capacity;
+                const chunk = @min(count - written, capacity - tail);
+                @memcpy(self.buf[tail..][0..chunk], data[written..][0..chunk]);
+                self.len += chunk;
+                written += chunk;
+            }
+            return count;
+        }
+
+        fn drain(self: *@This(), context: anytype, comptime sink: fn (@TypeOf(context), []const u8) anyerror!usize) !void {
+            while (self.len > 0) {
+                const chunk = @min(self.len, capacity - self.head);
+                const taken = try sink(context, self.buf[self.head..][0..chunk]);
+                if (taken == 0) return;
+                self.head = (self.head + taken) % capacity;
+                self.len -= taken;
+            }
+        }
+    };
+}
+
+/// What the host asked for a port since the VM last looked: the last
+/// request wins.
+pub const PortRequest = struct {
+    action: enum(u8) { none, open, close } = .none,
+    name_len: u8 = 0,
+    name: [max_port_name]u8 = undefined,
+
+    pub fn nameSlice(self: *const PortRequest) []const u8 {
+        return self.name[0..self.name_len];
+    }
 };
+
+var port_requests: [config.max_ports]PortRequest = @splat(.{});
+var port_requests_pending: std.atomic.Value(bool) = .init(false);
+
+pub const PortRequestError = error{ OutOfRange, NameTooLong };
 
 fn lock() void {
     while (!input_lock.tryLock()) std.atomic.spinLoopHint();
@@ -91,19 +149,15 @@ pub fn hostConsole() bool {
 /// fit in the queue.
 pub fn queueInput(channel: usize, data: []const u8) usize {
     input_used.store(true, .release);
-    if (channel >= max_channels or data.len == 0) return 0;
+    if (data.len == 0) return 0;
     lock();
     defer unlock();
-    const queue = &input_queues[channel];
-    const count = @min(data.len, max_queued_input - queue.len);
-    var written: usize = 0;
-    while (written < count) {
-        const tail = (queue.head + queue.len) % max_queued_input;
-        const chunk = @min(count - written, max_queued_input - tail);
-        @memcpy(queue.buf[tail..][0..chunk], data[written..][0..chunk]);
-        queue.len += chunk;
-        written += chunk;
-    }
+    const count = if (portOfChannel(channel)) |port|
+        port_input_queues[port].push(data)
+    else if (channel < max_channels)
+        input_queues[channel].push(data)
+    else
+        0;
     if (count > 0) hostwake.kick();
     return count;
 }
@@ -111,24 +165,78 @@ pub fn queueInput(channel: usize, data: []const u8) usize {
 /// Hands queued input for `channel` to `sink`, which returns how many bytes it
 /// took (0 when the guest has no buffer ready); those bytes leave the queue.
 pub fn drainInput(channel: usize, context: anytype, comptime sink: fn (@TypeOf(context), []const u8) anyerror!usize) !void {
-    if (channel >= max_channels or !input_used.load(.acquire)) return;
+    if (!input_used.load(.acquire)) return;
     lock();
     defer unlock();
-    const queue = &input_queues[channel];
-    while (queue.len > 0) {
-        const chunk = @min(queue.len, max_queued_input - queue.head);
-        const taken = try sink(context, queue.buf[queue.head..][0..chunk]);
-        if (taken == 0) return;
-        queue.head = (queue.head + taken) % max_queued_input;
-        queue.len -= taken;
+    if (portOfChannel(channel)) |port| return port_input_queues[port].drain(context, sink);
+    if (channel < max_channels) try input_queues[channel].drain(context, sink);
+}
+
+/// Thread-safe. Asks for port `port` of the multiport console, named `name`
+/// in the guest (/sys/class/virtio-ports/vportXpN/name). The running VM adds
+/// it once the guest's driver is ready; asking for a port the guest has is
+/// a no-op (a host reattaching after a snapshot resumes).
+pub fn openPort(port: usize, name: []const u8) PortRequestError!void {
+    if (port >= config.max_ports) return error.OutOfRange;
+    if (name.len > max_port_name) return error.NameTooLong;
+    lock();
+    defer unlock();
+    const request = &port_requests[port];
+    request.action = .open;
+    @memcpy(request.name[0..name.len], name);
+    request.name_len = @intCast(name.len);
+    port_requests_pending.store(true, .release);
+    hostwake.kick();
+}
+
+/// Thread-safe. Removes port `port` from the guest; its queued input goes.
+pub fn closePort(port: usize) PortRequestError!void {
+    if (port >= config.max_ports) return error.OutOfRange;
+    lock();
+    defer unlock();
+    port_requests[port].action = .close;
+    port_input_queues[port] = .{};
+    port_requests_pending.store(true, .release);
+    hostwake.kick();
+}
+
+/// Cheap check for the VM's step hook.
+pub fn portRequestsPending() bool {
+    return port_requests_pending.load(.monotonic);
+}
+
+/// Hands every pending request to `handler(context, port, request)`.
+pub fn takePortRequests(context: anytype, comptime handler: fn (@TypeOf(context), usize, *const PortRequest) anyerror!void) !void {
+    if (!port_requests_pending.load(.acquire)) return;
+    var taken: [config.max_ports]PortRequest = undefined;
+    {
+        lock();
+        defer unlock();
+        taken = port_requests;
+        for (&port_requests) |*request| request.action = .none;
+        port_requests_pending.store(false, .release);
+    }
+    for (&taken, 0..) |*request, port| {
+        if (request.action != .none) try handler(context, port, request);
     }
 }
 
-/// Clears queued input (a new VM starts with empty queues).
+/// Drops the input queued for `port` (the guest closed it: nobody reads).
+pub fn dropPortInput(port: usize) void {
+    if (port >= config.max_ports) return;
+    lock();
+    defer unlock();
+    port_input_queues[port] = .{};
+}
+
+/// Clears queued input and port requests (a new VM starts with none).
 pub fn resetInput() void {
     lock();
     defer unlock();
     for (&input_queues) |*queue| queue.* = .{};
+    for (&port_input_queues) |*queue| queue.* = .{};
+    port_requests = @splat(.{});
+    port_requests_pending.store(false, .release);
 }
 
 /// Thread-safe. Asks the running VM to stop; a no-op when none runs.
@@ -196,6 +304,7 @@ test "input queue wraps and drains partially" {
     defer input_used.store(false, .release);
     try std.testing.expectEqual(@as(usize, 5), queueInput(1, "hello"));
     try std.testing.expectEqual(@as(usize, 0), queueInput(max_channels, "x"));
+    try std.testing.expectEqual(@as(usize, 0), queueInput(port_channel_base + config.max_ports, "x"));
 
     const Sink = struct {
         out: std.ArrayList(u8) = .empty,
@@ -221,6 +330,53 @@ test "input queue wraps and drains partially" {
     @memset(big, 'z');
     try std.testing.expectEqual(@as(usize, max_queued_input), queueInput(2, big));
     try std.testing.expectEqual(@as(usize, 0), queueInput(2, "more"));
+}
+
+test "port channels queue apart; requests collapse to the last and go with a close" {
+    resetInput();
+    defer resetInput();
+    defer input_used.store(false, .release);
+    const channel = port_channel_base + 5;
+    try std.testing.expectEqual(@as(?usize, 5), portOfChannel(channel));
+    try std.testing.expectEqual(@as(?usize, null), portOfChannel(5));
+    try std.testing.expectEqual(@as(usize, 3), queueInput(channel, "abc"));
+    const big = try std.testing.allocator.alloc(u8, max_queued_port_input);
+    defer std.testing.allocator.free(big);
+    try std.testing.expectEqual(@as(usize, max_queued_port_input - 3), queueInput(channel, big));
+
+    try openPort(5, "term-5");
+    try closePort(7);
+    try openPort(7, "term-7");
+    try std.testing.expectError(error.OutOfRange, openPort(config.max_ports, "x"));
+    const long: [max_port_name + 1]u8 = @splat('x');
+    try std.testing.expectError(error.NameTooLong, openPort(1, &long));
+    try closePort(5);
+    try std.testing.expect(portRequestsPending());
+
+    const Seen = struct {
+        actions: [config.max_ports]u8 = @splat(0),
+        fn handle(self: *@This(), port: usize, request: *const PortRequest) anyerror!void {
+            self.actions[port] = @backingInt(request.action);
+            if (port == 7) try std.testing.expectEqualStrings("term-7", request.nameSlice());
+        }
+    };
+    var seen: Seen = .{};
+    try takePortRequests(&seen, Seen.handle);
+    try std.testing.expectEqual(@as(u8, 2), seen.actions[5]); // close
+    try std.testing.expectEqual(@as(u8, 1), seen.actions[7]); // open
+    try std.testing.expect(!portRequestsPending());
+
+    // The close dropped port 5's input.
+    const Sink = struct {
+        n: usize = 0,
+        fn take(self: *@This(), bytes: []const u8) anyerror!usize {
+            self.n += bytes.len;
+            return bytes.len;
+        }
+    };
+    var sink: Sink = .{};
+    try drainInput(channel, &sink, Sink.take);
+    try std.testing.expectEqual(@as(usize, 0), sink.n);
 }
 
 test "snapshot requests need a running VM and are answered at the end of a run" {

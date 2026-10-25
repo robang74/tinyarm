@@ -76,22 +76,62 @@ int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, co
                           const char *const *envp);
 
 /*
- * Console output sink. When set, guest console bytes are delivered here (raw
- * bytes, no MTMUX hex framing) instead of being written to stdout. `channel`
- * is the virtio console (0 = hvc0 .. 15 = hvc15). Called on the VM thread;
- * copy the bytes and return quickly. Set it before each tinyarm_main call:
- * it is cleared when tinyarm_main returns (NULL also restores stdout).
+ * Channels. The guest's byte streams are numbered channels:
+ *
+ *   0 .. consoles-1     the single-port virtio consoles, hvc0.. in the guest
+ *                       (`consoles` in the config, default 8, at most 16; stock
+ *                       Linux has 8 hvc lines)
+ *   TINYARM_PORT_CHANNEL(n)
+ *                       port n (0 .. ports-1) of the multiport console
+ *                       (`ports` in the config, at most 64), /dev/vportXpN in
+ *                       the guest, while the host has it open
+ *                       (tinyarm_port_open)
+ *
+ * On stdout (no output sink) every channel's bytes are MTMUX frames,
+ * "\x1eMTMUX1|D|<channel>|<hex>\n"; on stdin "\x1eMTMUX1|I|<channel>|<hex>\n"
+ * queues input, "\x1eMTMUX1|O|<channel>|<name>\n" opens a port and
+ * "\x1eMTMUX1|C|<channel>|\n" closes it.
+ */
+#define TINYARM_PORT_CHANNEL_BASE 64
+#define TINYARM_PORT_CHANNEL(port) (TINYARM_PORT_CHANNEL_BASE + (port))
+
+/*
+ * Ports: byte streams added to and removed from the running guest, as many
+ * as the config's `ports` (a terminal each, say: the guest runs a shell on a
+ * pty and copies its bytes to and from /dev/vportXpN). The guest finds a port
+ * by its name, /sys/class/virtio-ports/vportXpN/name.
+ *
+ * tinyarm_port_open adds port `port` named `name` (at most 64 bytes); the
+ * running VM tells the guest once its driver is ready, so a port can be
+ * opened before boot finishes. Opening a port the guest already has (a
+ * snapshot resumed with it) is a no-op. Input queued for the port waits until
+ * a guest program opens it; once that program closes it, input is dropped.
+ * tinyarm_port_close removes it from the guest. Both are thread-safe and
+ * return 0, or -1 for a port out of range (-2: name too long). The port
+ * state is part of a snapshot.
+ */
+int tinyarm_port_open(int port, const char *name);
+int tinyarm_port_close(int port);
+
+/*
+ * Console output sink. When set, guest bytes are delivered here (raw bytes,
+ * no MTMUX hex framing) instead of being written to stdout. `channel` is a
+ * console (0 = hvc0 ..) or a port (TINYARM_PORT_CHANNEL(n)). Called on the
+ * VM thread; copy the bytes and return quickly. Set it before each
+ * tinyarm_main call: it is cleared when tinyarm_main returns (NULL also
+ * restores stdout).
  */
 typedef void (*tinyarm_console_output_fn)(void *ctx, int channel,
                                           const uint8_t *data, size_t len);
 void tinyarm_set_console_output(tinyarm_console_output_fn fn, void *ctx);
 
 /*
- * Thread-safe: queue bytes for guest console `channel` (0..15). Returns the
- * number of bytes accepted (less than len when the channel's 256 KiB queue is
- * full; retry the rest later). Bytes reach the guest once init has started
- * and the guest reads the channel. Once an input or output sink is in use,
- * process stdin is never read. Queues are cleared when tinyarm_main returns.
+ * Thread-safe: queue bytes for guest `channel` (a console or a port). Returns
+ * the number of bytes accepted (less than len when the channel's queue, 256
+ * KiB for a console and 64 KiB for a port, is full; retry the rest later).
+ * Bytes reach the guest once init has started and the guest reads the
+ * channel. Once an input or output sink is in use, process stdin is never
+ * read. Queues are cleared when tinyarm_main returns.
  */
 size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
 

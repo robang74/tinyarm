@@ -2,8 +2,9 @@ ARG BUSYBOX_VERSION=1.37.0
 ARG RUNC_VERSION=v1.4.2
 ARG E2FSPROGS_VERSION=1.47.2
 # The kernel: a kernel.org release tarball (checked against its sha256),
-# with the patches in assets/patches/linux applied in order. LOCALVERSION
-# is appended to the release (uname -r), e.g. "-vibeduo.1" -> 7.3.0-vibeduo.1.
+# with the patches in assets/patches/linux applied in order (there are none:
+# it is stock). LOCALVERSION is appended to the release (uname -r), e.g.
+# "-vibeduo.1" -> 7.3.0-vibeduo.1.
 ARG LINUX_VERSION=7.3
 ARG LINUX_SHA256=87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953
 ARG LINUX_LOCALVERSION=
@@ -76,9 +77,7 @@ FROM linux-aarch64-dev-common AS linux-aarch64-dev
 ARG LINUX_LOCALVERSION
 WORKDIR /work-buildlinux/linux
 COPY --link --from=assets /patches/linux /patches/linux
-RUN for p in /patches/linux/*.patch; do patch -p1 --forward < "$p"; done && \
-    grep -qE '^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+16$' drivers/tty/hvc/hvc_console.h && \
-    grep -qE '^#define MAX_NR_HVC_CONSOLES[[:space:]]+16$' drivers/tty/hvc/hvc_console.h
+RUN for p in /patches/linux/*.patch; do [ -e "$p" ] || continue; patch -p1 --forward < "$p"; done
 COPY --link --from=assets /config/tinyarm/linux_arm64_config ./.config
 RUN scripts/config --set-str LOCALVERSION "${LINUX_LOCALVERSION}" --disable LOCALVERSION_AUTO && \
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig && \

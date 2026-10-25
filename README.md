@@ -67,8 +67,9 @@ make microterm-pack-aarch64
 ```
 
 The default source image is `docker.direct/aarch64/alpine/microterm`.
-The default kernel is Linux `v7.0.3`, built from the stable kernel tree with
-`layers-converter/assets/config/tinyarm/linux_arm64_config`.
+The default kernel is stock Linux 7.3, built from the kernel.org release
+tarball with `layers-converter/assets/config/tinyarm/linux_arm64_config`
+(patches, if any, in `layers-converter/assets/patches/linux/`).
 
 The pack includes a TinyARM config at `pack/config`:
 
@@ -80,6 +81,26 @@ drive0: { file: "rootfs.bin" }
 
 Relative paths resolve against the config file's directory, so a pack can be
 used in place (`tinyarm -config path/to/pack/config`) or mounted at `/pack`.
+
+### Consoles and ports
+
+The guest's byte streams to the host are channels (`include/tinyarm.h`):
+
+- `consoles: N` (default 8, at most 16): single-port virtio consoles,
+  `/dev/hvc0`.. in the guest, channels 0..N-1. hvc0 is the kernel console.
+  Stock Linux has 8 hvc lines, so more than 8 needs a patched kernel.
+- `ports: N` (default 0, at most 64): a multiport virtio console whose ports
+  the host adds and removes while the guest runs (`tinyarm_port_open`,
+  `tinyarm_port_close`, or `O` and `C` MTMUX frames on stdin), channels
+  `64 + n`. In the guest a port is `/dev/vportXpN`, found by name in
+  `/sys/class/virtio-ports/*/name`; a terminal runs a shell on a pty and
+  copies its bytes to and from the port. Ports appear in the VM's devtmpfs,
+  so they need the runc-free direct path (or a devtmpfs `/dev`).
+
+```text
+consoles: 3,
+ports: 64,
+```
 
 ### 9p shares
 

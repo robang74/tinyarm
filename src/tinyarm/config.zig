@@ -3,7 +3,21 @@ const std = @import("std");
 pub const max_drive_devices = 4;
 pub const max_fs_devices = 4;
 pub const max_eth_devices = 1;
+/// Single-port virtio consoles (hvc0..hvcN-1): `consoles` in the config.
+/// Stock Linux allocates 8 hvc tty lines, so more than 8 needs a kernel with
+/// a larger HVC_ALLOC_TTY_ADAPTERS; for more terminals use `ports`.
 pub const max_console_devices = 16;
+pub const default_console_devices = 8;
+/// Ports of the multiport virtio console (`ports` in the config): byte
+/// streams the host adds and removes while the guest runs, /dev/vportXpN in
+/// the guest. Each port costs the guest two virtqueues (and its receive
+/// buffers once added).
+pub const max_ports = 64;
+/// Host channel numbers (the C API, MTMUX frames) of ports: port N is
+/// channel port_channel_base + N; channels below are the consoles.
+pub const port_channel_base = 64;
+/// Longest port name the guest is told (PORT_NAME).
+pub const max_port_name = 64;
 pub const config_version = 1;
 
 pub const Drive = struct {
@@ -88,6 +102,10 @@ pub const Config = struct {
     drives: []Drive = &.{},
     eths: []Eth = &.{},
     rtc_local_time: bool = false,
+    /// Single-port consoles, hvc0..hvc(consoles-1).
+    consoles: u8 = default_console_devices,
+    /// Ports of the multiport console device; 0: no such device.
+    ports: u8 = 0,
     shares: [max_fs_devices]Share = @splat(.{}),
     /// Where the `fsN` entries are in the source. They are host policy, not
     /// part of the machine, so a snapshot's pack identity leaves them out.
@@ -190,6 +208,8 @@ const Parser = struct {
         var version: ?u64 = null;
         var machine: ?[]const u8 = null;
         var memory_size_mib: ?u64 = null;
+        var consoles: u8 = default_console_devices;
+        var ports: u8 = 0;
         var bios: FileEntry = .{};
         var kernel: FileEntry = .{};
         var initrd: FileEntry = .{};
@@ -254,6 +274,14 @@ const Parser = struct {
             } else if (isNumberedKey(key, "eth")) {
                 if (eths.items.len == max_eth_devices) return error.TooManyNetworkDevices;
                 try eths.append(self.allocator, try self.parseEth());
+            } else if (std.mem.eql(u8, key, "consoles")) {
+                const count = try self.parseInteger();
+                if (count < 1 or count > max_console_devices) return error.InvalidConsoleCount;
+                consoles = @intCast(count);
+            } else if (std.mem.eql(u8, key, "ports")) {
+                const count = try self.parseInteger();
+                if (count > max_ports) return error.TooManyPorts;
+                ports = @intCast(count);
             } else if (std.mem.eql(u8, key, "rtc_local_time")) {
                 _ = try self.parseBool();
             } else {
@@ -293,6 +321,8 @@ const Parser = struct {
             .cmdline = cmdline,
             .drives = owned_drives,
             .eths = owned_eths,
+            .consoles = consoles,
+            .ports = ports,
             .shares = shares,
             .share_spans = share_spans,
         };
@@ -630,6 +660,27 @@ test "parse generated microterm config shape" {
     try std.testing.expectEqualStrings("/pack/rootfs.bin", cfg.drives[0].file);
     try std.testing.expectEqual(@as(usize, 1), cfg.eths.len);
     try std.testing.expectEqualStrings("wsproxy", cfg.eths[0].driver);
+    try std.testing.expectEqual(@as(u8, default_console_devices), cfg.consoles);
+    try std.testing.expectEqual(@as(u8, 0), cfg.ports);
+}
+
+test "consoles and ports" {
+    const allocator = std.testing.allocator;
+    var cfg = try Config.parse(allocator, "c",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, consoles: 3, ports: 64 }
+    );
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(@as(u8, 3), cfg.consoles);
+    try std.testing.expectEqual(@as(u8, 64), cfg.ports);
+    try std.testing.expectError(error.InvalidConsoleCount, Config.parse(allocator, "c",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, consoles: 0 }
+    ));
+    try std.testing.expectError(error.InvalidConsoleCount, Config.parse(allocator, "c",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, consoles: 17 }
+    ));
+    try std.testing.expectError(error.TooManyPorts, Config.parse(allocator, "c",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, ports: 65 }
+    ));
 }
 
 test resolvePath {

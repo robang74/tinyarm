@@ -128,6 +128,64 @@ const BlockBackend = struct {
     }
 };
 
+/// The multiport console's ports, as the host and the guest's driver see
+/// them (plain data: saved in snapshots as is).
+///
+/// The host opens port N (tinyarm_port_open, an MTMUX `O` frame); once the
+/// driver is ready (DEVICE_READY) the guest is told PORT_ADD, answers
+/// PORT_READY, and gets the port's name (PORT_NAME) and "host connected"
+/// (PORT_OPEN 1). Input waits until a guest program opens the port (PORT_OPEN
+/// 1 from the driver), since the driver drops data nobody reads; once that
+/// program closes it again, input is dropped. Closing on the host side sends
+/// PORT_REMOVE.
+pub const PortsState = struct {
+    driver_ready: bool = false,
+    ports: [config.max_ports]Port = @splat(.{}),
+    /// Control messages for the guest, sent as it posts control buffers.
+    outbox: [max_port_outbox]PortControl = @splat(.{}),
+    outbox_head: u16 = 0,
+    outbox_len: u16 = 0,
+
+    pub const Port = struct {
+        /// The host asked for it and has not closed it.
+        open: bool = false,
+        /// PORT_ADD sent since the driver became ready, and no PORT_REMOVE.
+        added: bool = false,
+        /// A guest program has it open.
+        guest_open: bool = false,
+        /// It was open in the guest and is closed now.
+        guest_closed: bool = false,
+        name_len: u8 = 0,
+        name: [config.max_port_name]u8 = @splat(0),
+    };
+
+    fn push(self: *PortsState, message: PortControl) void {
+        // Three per port at most are ever waiting (add, name, open), so a
+        // full outbox means a guest that stopped reading: drop the oldest.
+        if (self.outbox_len == max_port_outbox) {
+            self.outbox_head = (self.outbox_head + 1) % max_port_outbox;
+            self.outbox_len -= 1;
+        }
+        self.outbox[(self.outbox_head + self.outbox_len) % max_port_outbox] = message;
+        self.outbox_len += 1;
+    }
+};
+
+/// struct virtio_console_control: le32 id, le16 event, le16 value.
+const PortControl = struct {
+    id: u32 = 0,
+    event: u16 = 0,
+    value: u16 = 0,
+};
+const port_control_size = 8;
+const max_port_outbox = 4 * config.max_ports;
+const console_device_ready = 0;
+const console_port_add = 1;
+const console_port_remove = 2;
+const console_port_ready = 3;
+const console_port_open = 6;
+const console_port_name = 7;
+
 const ConsoleState = struct {
     init_start: bool = false,
     init_done: bool = false,
@@ -152,6 +210,11 @@ pub const Runtime = struct {
     mux_scratch: std.ArrayList(u8) = .empty,
     stdin_mux_scratch: std.ArrayList(u8) = .empty,
     console_input_queues: [max_console_channels]std.ArrayList(u8) = @splat(.empty),
+    /// Input for ports from host stdin (MTMUX `I` frames); the C API's is in embed.
+    port_input_queues: [config.max_ports]std.ArrayList(u8) = @splat(.empty),
+    ports: PortsState = .{},
+    /// max_nr_ports of the multiport console (the config's `ports`).
+    port_count: usize = 0,
     guest_output: std.ArrayList(u8) = .empty,
     acceptance_seen_boot: bool = false,
     acceptance_seen_arch: bool = false,
@@ -230,6 +293,7 @@ pub const Runtime = struct {
         self.mux_scratch.deinit(self.allocator);
         self.stdin_mux_scratch.deinit(self.allocator);
         for (&self.console_input_queues) |*queue| queue.deinit(self.allocator);
+        for (&self.port_input_queues) |*queue| queue.deinit(self.allocator);
         self.guest_output.deinit(self.allocator);
     }
 
@@ -246,6 +310,7 @@ pub const Runtime = struct {
             @as(u8, @intFromBool(self.acceptance_seen_arch)) << 1 |
             @as(u8, @intFromBool(self.acceptance_seen_alpine)) << 2);
         for (&self.ninep_backends) |*backend| try backend.writeSnapshot(w);
+        try w.writeAll(std.mem.asBytes(&self.ports));
     }
 
     pub fn readSnapshot(self: *Runtime, r: *std.Io.Reader) !void {
@@ -259,6 +324,7 @@ pub const Runtime = struct {
         self.acceptance_seen_arch = seen & 2 != 0;
         self.acceptance_seen_alpine = seen & 4 != 0;
         for (&self.ninep_backends) |*backend| try backend.readSnapshot(self.allocator, self.io, r);
+        @memcpy(std.mem.asBytes(&self.ports), try r.take(@sizeOf(PortsState)));
     }
 
     pub fn setIo(self: *Runtime, io: std.Io) void {
@@ -300,6 +366,7 @@ pub const Runtime = struct {
         try self.drainNotifications(mem);
         try self.pollReadyQueues(mem);
         try self.pollNetwork(mem);
+        try self.servicePorts(mem);
         try self.serviceConsoleInput(mem);
         if (self.acceptanceComplete()) {
             cpu.power_down = true;
@@ -403,9 +470,10 @@ pub const Runtime = struct {
     fn pollReadyQueues(self: *Runtime, mem: *memory.MachineMemory) !void {
         const bus = mem.devices orelse return;
         for (bus.virtio, 0..) |*dev, virtio_index| {
-            _ = dev;
+            // servicePorts polls the queues of the ports in use.
+            if (dev.kind == .ports) continue;
             var queue_index: u32 = 0;
-            while (queue_index < devices.VirtioDevice.max_queue) : (queue_index += 1) {
+            while (queue_index < dev.queue_count) : (queue_index += 1) {
                 const queue = &bus.virtio[virtio_index].queues[@intCast(queue_index)];
                 if (queue.ready == 0 or queue.manual_recv) continue;
                 if (!try virtq.hasAvailable(mem, queue)) continue;
@@ -425,7 +493,7 @@ pub const Runtime = struct {
     ) !void {
         if (notify.virtio_index >= bus.virtio.len) return;
         const dev = &bus.virtio[notify.virtio_index];
-        if (notify.queue_index >= devices.VirtioDevice.max_queue) return;
+        if (notify.queue_index >= dev.queue_count) return;
         const queue = &dev.queues[@intCast(notify.queue_index)];
         if (queue.manual_recv) return;
         if (cpu_profile_options.runtime_profile_enabled) {
@@ -441,6 +509,7 @@ pub const Runtime = struct {
                 .block => try self.serviceBlock(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
                 .net => if (!try self.serviceNetworkTx(mem, bus, dev, queue, desc_index, stats)) break,
                 .console => try self.serviceConsoleOutput(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
+                .ports => try self.servicePortTransmit(mem, bus, dev, notify.queue_index, queue, desc_index, stats),
                 .@"9p" => {
                     if (cpu_profile_options.runtime_profile_enabled) {
                         if (self.profile) |counters| counters.virtio_9p_reqs +|= 1;
@@ -752,6 +821,210 @@ pub const Runtime = struct {
         bus.raiseVirtioUsedBufferInterrupt(dev);
     }
 
+    // Ports: the multiport console (PortsState).
+
+    fn servicePorts(self: *Runtime, mem: *memory.MachineMemory) !void {
+        const bus = mem.devices orelse return;
+        const index = portsDeviceIndex(bus) orelse {
+            // No such device: requests have nothing to act on.
+            if (embed.portRequestsPending()) try embed.takePortRequests(self, ignorePortRequest);
+            return;
+        };
+        self.port_count = std.mem.readInt(u32, bus.virtio[index].config_space[4..8], .little);
+        if (embed.portRequestsPending()) try embed.takePortRequests(self, applyPortRequest);
+        // Polled like the other devices' queues (a notification can be
+        // dropped), but only the control queue and the ports in use.
+        try self.pollPortQueue(mem, bus, index, devices.VirtioDevice.port_control_transmit_queue);
+        for (&self.ports.ports, 0..) |*port, n| {
+            if (port.added) try self.pollPortQueue(mem, bus, index, devices.VirtioDevice.portTransmitQueue(@intCast(n)));
+        }
+        try self.sendPortControl(mem, bus, &bus.virtio[index]);
+        try self.servicePortInput(mem, bus, &bus.virtio[index]);
+    }
+
+    fn pollPortQueue(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, virtio_index: usize, queue_index: u32) !void {
+        const queue = &bus.virtio[virtio_index].queues[queue_index];
+        if (queue.ready == 0 or !try virtq.hasAvailable(mem, queue)) return;
+        try self.serviceNotify(mem, bus, .{ .virtio_index = virtio_index, .queue_index = queue_index });
+    }
+
+    fn ignorePortRequest(_: *Runtime, _: usize, _: *const embed.PortRequest) anyerror!void {}
+
+    fn applyPortRequest(self: *Runtime, n: usize, request: *const embed.PortRequest) anyerror!void {
+        if (n >= self.port_count) return;
+        const port = &self.ports.ports[n];
+        switch (request.action) {
+            .none => {},
+            .open => {
+                if (port.open) return;
+                port.* = .{ .open = true, .name_len = request.name_len };
+                @memcpy(port.name[0..request.name_len], request.nameSlice());
+                if (self.ports.driver_ready) self.addPort(n);
+            },
+            .close => {
+                if (port.added) self.ports.push(.{ .id = @intCast(n), .event = console_port_remove });
+                port.* = .{};
+                self.port_input_queues[n].clearRetainingCapacity();
+            },
+        }
+    }
+
+    fn addPort(self: *Runtime, n: usize) void {
+        self.ports.ports[n].added = true;
+        self.ports.push(.{ .id = @intCast(n), .event = console_port_add, .value = 1 });
+    }
+
+    fn servicePortTransmit(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        dev: *devices.VirtioDevice,
+        queue_index: u32,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        stats: virtq.ChainStats,
+    ) !void {
+        var small: [port_control_size]u8 = undefined;
+        const data = if (stats.read_size <= small.len) small[0..stats.read_size] else try self.allocator.alloc(u8, stats.read_size);
+        defer if (data.ptr != &small) self.allocator.free(data);
+        try virtq.copyFromChain(mem, queue, desc_index, 0, data);
+        if (queue_index == devices.VirtioDevice.port_control_transmit_queue) {
+            if (data.len >= port_control_size) self.handlePortControl(.{
+                .id = std.mem.readInt(u32, data[0..4], .little),
+                .event = std.mem.readInt(u16, data[4..6], .little),
+                .value = std.mem.readInt(u16, data[6..8], .little),
+            });
+        } else if (devices.VirtioDevice.portOfTransmitQueue(queue_index)) |n| {
+            if (n < config.max_ports and self.ports.ports[n].open and data.len > 0) {
+                if (cpu_profile_options.runtime_profile_enabled) {
+                    if (self.profile) |counters| {
+                        counters.virtio_console_tx_reqs +|= 1;
+                        counters.virtio_console_bytes +|= @intCast(data.len);
+                    }
+                }
+                try self.writeConsoleFrame(config.port_channel_base + n, data);
+            }
+        }
+        try virtq.consume(mem, queue, desc_index, 0);
+        bus.raiseVirtioUsedBufferInterrupt(dev);
+    }
+
+    fn handlePortControl(self: *Runtime, message: PortControl) void {
+        switch (message.event) {
+            console_device_ready => {
+                if (message.value != 1) return;
+                // A (re)probed driver knows no ports yet.
+                self.ports.driver_ready = true;
+                for (&self.ports.ports, 0..) |*port, n| {
+                    port.added = false;
+                    port.guest_open = false;
+                    port.guest_closed = false;
+                    if (port.open) self.addPort(n);
+                }
+            },
+            console_port_ready => {
+                if (message.value != 1 or message.id >= config.max_ports) return;
+                const port = &self.ports.ports[message.id];
+                if (!port.open) return;
+                if (port.name_len > 0) self.ports.push(.{ .id = message.id, .event = console_port_name });
+                self.ports.push(.{ .id = message.id, .event = console_port_open, .value = 1 });
+            },
+            console_port_open => {
+                if (message.id >= config.max_ports) return;
+                const port = &self.ports.ports[message.id];
+                if (message.value == 1) {
+                    port.guest_open = true;
+                    port.guest_closed = false;
+                } else {
+                    if (port.guest_open) port.guest_closed = true;
+                    port.guest_open = false;
+                }
+            },
+            else => {},
+        }
+    }
+
+    /// Sends waiting control messages into the guest's control buffers.
+    fn sendPortControl(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, dev: *devices.VirtioDevice) !void {
+        const queue = &dev.queues[devices.VirtioDevice.port_control_receive_queue];
+        while (self.ports.outbox_len > 0) {
+            const desc_index = (try virtq.nextAvailable(mem, queue)) orelse return;
+            const stats = try virtq.chainStats(mem, queue, desc_index);
+            const message = self.ports.outbox[self.ports.outbox_head];
+            var buf: [port_control_size + config.max_port_name]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], message.id, .little);
+            std.mem.writeInt(u16, buf[4..6], message.event, .little);
+            std.mem.writeInt(u16, buf[6..8], message.value, .little);
+            var len: usize = port_control_size;
+            if (message.event == console_port_name and message.id < config.max_ports) {
+                const port = &self.ports.ports[message.id];
+                @memcpy(buf[len..][0..port.name_len], port.name[0..port.name_len]);
+                len += port.name_len;
+            }
+            len = @min(len, stats.write_size);
+            try virtq.copyToChain(mem, queue, desc_index, 0, buf[0..len]);
+            try virtq.consume(mem, queue, desc_index, @intCast(len));
+            bus.raiseVirtioUsedBufferInterrupt(dev);
+            self.ports.outbox_head = (self.ports.outbox_head + 1) % max_port_outbox;
+            self.ports.outbox_len -= 1;
+        }
+    }
+
+    fn servicePortInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, dev: *devices.VirtioDevice) !void {
+        for (&self.ports.ports, 0..) |*port, n| {
+            if (!port.added) continue;
+            if (port.guest_closed) {
+                // Nobody reads it any more: what the host types goes.
+                self.port_input_queues[n].clearRetainingCapacity();
+                embed.dropPortInput(n);
+                continue;
+            }
+            if (!port.guest_open) continue;
+            const local = &self.port_input_queues[n];
+            if (local.items.len > 0) {
+                const count = try self.writePortInput(mem, bus, dev, n, local.items);
+                if (count > 0) discardInputPrefix(local, count);
+                if (local.items.len > 0) continue;
+            }
+            var sink: PortInputSink = .{ .runtime = self, .mem = mem, .bus = bus, .dev = dev, .port = n };
+            try embed.drainInput(config.port_channel_base + n, &sink, PortInputSink.take);
+        }
+    }
+
+    const PortInputSink = struct {
+        runtime: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        dev: *devices.VirtioDevice,
+        port: usize,
+
+        fn take(self: *PortInputSink, bytes: []const u8) anyerror!usize {
+            return self.runtime.writePortInput(self.mem, self.bus, self.dev, self.port, bytes);
+        }
+    };
+
+    fn writePortInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, dev: *devices.VirtioDevice, n: usize, source: []const u8) !usize {
+        const queue = &dev.queues[devices.VirtioDevice.portReceiveQueue(@intCast(n))];
+        var total: usize = 0;
+        while (total < source.len) {
+            const desc_index = (try virtq.nextAvailable(mem, queue)) orelse break;
+            const stats = try virtq.chainStats(mem, queue, desc_index);
+            if (stats.write_size == 0) break;
+            const count = @min(source.len - total, @as(usize, @intCast(stats.write_size)));
+            if (cpu_profile_options.runtime_profile_enabled) {
+                if (self.profile) |counters| {
+                    counters.virtio_console_rx_reqs +|= 1;
+                    counters.virtio_console_bytes +|= @intCast(count);
+                }
+            }
+            try virtq.copyToChain(mem, queue, desc_index, 0, source[total..][0..count]);
+            try virtq.consume(mem, queue, desc_index, @intCast(count));
+            total += count;
+        }
+        if (total > 0) bus.raiseVirtioUsedBufferInterrupt(dev);
+        return total;
+    }
+
     fn serviceConsoleInput(self: *Runtime, mem: *memory.MachineMemory) !void {
         if (!self.console.init_start) return;
         const bus = mem.devices orelse return;
@@ -911,7 +1184,18 @@ pub const Runtime = struct {
         const channel_text = parts.next() orelse return;
         if (!std.mem.eql(u8, prefix, "MTMUX1")) return;
         const channel = std.fmt.parseInt(usize, channel_text, 10) catch return;
-        if (channel >= max_console_channels) return;
+        const port = embed.portOfChannel(channel);
+        if (channel >= max_console_channels and port == null) return;
+
+        // Ports: `O|<channel>|<name>` opens one, `C|<channel>|` closes it.
+        if (std.mem.eql(u8, kind, "O")) {
+            embed.openPort(port orelse return, parts.next() orelse "") catch return;
+            return;
+        }
+        if (std.mem.eql(u8, kind, "C")) {
+            embed.closePort(port orelse return) catch return;
+            return;
+        }
 
         if (std.mem.eql(u8, kind, "I")) {
             const payload_hex = parts.next() orelse return;
@@ -943,8 +1227,13 @@ pub const Runtime = struct {
     }
 
     fn enqueueConsoleInput(self: *Runtime, channel: usize, bytes: []const u8) !void {
-        if (channel >= self.console_input_queues.len or bytes.len == 0) return;
-        const queue = &self.console_input_queues[channel];
+        if (bytes.len == 0) return;
+        const queue = if (embed.portOfChannel(channel)) |port|
+            &self.port_input_queues[port]
+        else if (channel < self.console_input_queues.len)
+            &self.console_input_queues[channel]
+        else
+            return;
         if (queue.items.len + bytes.len > max_pending_console_input_bytes) {
             const overflow = queue.items.len + bytes.len - max_pending_console_input_bytes;
             discardInputPrefix(queue, @min(overflow, queue.items.len));
@@ -1245,6 +1534,13 @@ fn netDeviceIndex(bus: *devices.DeviceBus) ?usize {
     return null;
 }
 
+fn portsDeviceIndex(bus: *devices.DeviceBus) ?usize {
+    for (bus.virtio, 0..) |dev, index| {
+        if (dev.kind == .ports) return index;
+    }
+    return null;
+}
+
 fn consoleChannelFor(bus: *devices.DeviceBus, virtio_index: usize) usize {
     var channel: usize = 0;
     const end = @min(virtio_index, bus.virtio.len);
@@ -1370,7 +1666,7 @@ test "virtio runtime services block read requests" {
         .ram = &ram,
         .devices = &bus,
     };
-    const dev = &bus.virtio[max_console_channels];
+    const dev = &bus.virtio[config.default_console_devices];
     dev.queues[0] = .{
         .ready = 1,
         .num = 4,
@@ -1386,7 +1682,7 @@ test "virtio runtime services block read requests" {
     try mem.writeInt(u64, base + 0x308, 0);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
     try mem.writeInt(u16, queue.avail_addr + 4, 0);
-    bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
+    bus.pushPendingNotify(.{ .virtio_index = config.default_console_devices, .queue_index = 0 });
 
     try runtime.drainNotifications(&mem);
 
@@ -1426,7 +1722,7 @@ test "virtio runtime services block write requests" {
         .ram = &ram,
         .devices = &bus,
     };
-    const dev = &bus.virtio[max_console_channels];
+    const dev = &bus.virtio[config.default_console_devices];
     dev.queues[0] = .{
         .ready = 1,
         .num = 4,
@@ -1445,7 +1741,7 @@ test "virtio runtime services block write requests" {
     @memcpy(try mem.slice(base + 0x320, sector_size, .write), &pattern);
     try mem.writeInt(u16, queue.avail_addr + 2, 1);
     try mem.writeInt(u16, queue.avail_addr + 4, 0);
-    bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
+    bus.pushPendingNotify(.{ .virtio_index = config.default_console_devices, .queue_index = 0 });
 
     try runtime.drainNotifications(&mem);
 
@@ -1597,7 +1893,7 @@ const DiscardHarness = struct {
             },
             .bus = try devices.DeviceBus.init(allocator, &.{size}, &.{}),
         };
-        self.bus.virtio[max_console_channels].queues[0] = .{
+        self.bus.virtio[config.default_console_devices].queues[0] = .{
             .ready = 1,
             .num = 4,
             .desc_addr = base,
@@ -1615,7 +1911,7 @@ const DiscardHarness = struct {
 
     fn submit(self: *DiscardHarness, req_type: u32, segments: []const [discard_segment_size]u8) !u8 {
         var mem = memory.MachineMemory{ .low_ram = &self.low, .ram = &self.ram, .devices = &self.bus };
-        const queue = self.bus.virtio[max_console_channels].queues[0];
+        const queue = self.bus.virtio[config.default_console_devices].queues[0];
         const data_len: u32 = @intCast(segments.len * discard_segment_size);
         try writeDesc(&mem, queue, 0, .{ .addr = base + 0x300, .len = 16, .flags = virtq.desc_f_next, .next = 1 });
         try writeDesc(&mem, queue, 1, .{ .addr = base + 0x320, .len = data_len, .flags = virtq.desc_f_next, .next = 2 });
@@ -1629,9 +1925,9 @@ const DiscardHarness = struct {
         try mem.writeInt(u16, queue.avail_addr + 4 + 2 * @as(u64, self.requests % 4), 0);
         self.requests += 1;
         try mem.writeInt(u16, queue.avail_addr + 2, self.requests);
-        self.bus.pushPendingNotify(.{ .virtio_index = max_console_channels, .queue_index = 0 });
+        self.bus.pushPendingNotify(.{ .virtio_index = config.default_console_devices, .queue_index = 0 });
         try self.runtime.drainNotifications(&mem);
-        try std.testing.expectEqual(self.requests, self.bus.virtio[max_console_channels].queues[0].last_avail_idx);
+        try std.testing.expectEqual(self.requests, self.bus.virtio[config.default_console_devices].queues[0].last_avail_idx);
         return mem.readInt(u8, base + 0x700, .read);
     }
 };
@@ -1754,4 +2050,159 @@ test "virtio block discard rejects bad requests without changing the disk" {
     try std.testing.expectEqual(@as(u8, virtio_blk_s_unsupp), try ro.submit(virtio_blk_t_discard, &.{discardSegment(0, 64, 0)}));
     try std.testing.expectEqual(@as(u8, virtio_blk_s_unsupp), try ro.submit(virtio_blk_t_write_zeroes, &.{discardSegment(0, 64, 1)}));
     try expectBytes(file, 0, discard_test_disk, 0xa5);
+}
+
+test "multiport console: a port is added, named, opened, carries bytes both ways and is removed" {
+    const allocator = std.testing.allocator;
+    const base = boot.ram_base_addr;
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = &.{},
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+    defer embed.endRun();
+
+    var bus = try devices.DeviceBus.initWithConsoles(allocator, .{ .count = 1, .ports = 4 }, &.{}, &.{});
+    defer bus.deinit(allocator);
+    var low: [16]u8 = @splat(0);
+    const ram = try allocator.alloc(u8, 64 * 1024);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+    var mem = memory.MachineMemory{ .low_ram = &low, .ram = ram, .devices = &bus };
+    const dev = &bus.virtio[1];
+    try std.testing.expectEqual(devices.VirtioKind.ports, dev.kind);
+
+    // The driver's rings: queues 2 and 3 (control), 4 and 5 (port 1).
+    const Guest = struct {
+        mem: *memory.MachineMemory,
+        dev: *devices.VirtioDevice,
+        posted: [10]u16 = @splat(0),
+
+        fn ring(index: u32) u64 {
+            return base + index * 0x800;
+        }
+        fn buffer(index: u32, slot: u16) u64 {
+            return base + 0x8000 + index * 0x800 + @as(u64, slot) * 0x80;
+        }
+        fn setUp(self: *@This(), index: u32) void {
+            self.dev.queues[index] = .{
+                .ready = 1,
+                .num = 4,
+                .desc_addr = ring(index),
+                .avail_addr = ring(index) + 0x100,
+                .used_addr = ring(index) + 0x200,
+                .manual_recv = index % 2 == 0,
+            };
+        }
+        /// Posts buffer `slot` (0x80 bytes): device-writable for receive
+        /// queues, holding `data` for transmit queues.
+        fn post(self: *@This(), index: u32, data: []const u8) !void {
+            const queue = self.dev.queues[index];
+            const slot = self.posted[index];
+            const addr = buffer(index, slot);
+            const receive = index % 2 == 0;
+            if (!receive) @memcpy(try self.mem.slice(addr, data.len, .write), data);
+            try writeDesc(self.mem, queue, slot % 4, .{
+                .addr = addr,
+                .len = if (receive) 0x80 else @intCast(data.len),
+                .flags = if (receive) virtq.desc_f_write else 0,
+                .next = 0,
+            });
+            try self.mem.writeInt(u16, queue.avail_addr + 4 + 2 * @as(u64, slot % 4), slot % 4);
+            self.posted[index] = slot + 1;
+            try self.mem.writeInt(u16, queue.avail_addr + 2, slot + 1);
+        }
+        fn control(self: *@This(), id: u32, event: u16, value: u16) !void {
+            var msg: [8]u8 = undefined;
+            std.mem.writeInt(u32, msg[0..4], id, .little);
+            std.mem.writeInt(u16, msg[4..6], event, .little);
+            std.mem.writeInt(u16, msg[6..8], value, .little);
+            try self.post(3, &msg);
+        }
+        fn used(self: *@This(), index: u32) !u16 {
+            return self.mem.readInt(u16, self.dev.queues[index].used_addr + 2, .read);
+        }
+        /// What the device wrote into receive buffer `slot`.
+        fn received(self: *@This(), index: u32, slot: u16) ![]const u8 {
+            const elem = self.dev.queues[index].used_addr + 4 + @as(u64, slot % 4) * 8;
+            const len = try self.mem.readInt(u32, elem + 4, .read);
+            return self.mem.slice(buffer(index, slot), len, .read);
+        }
+    };
+    var guest: Guest = .{ .mem = &mem, .dev = dev };
+    for ([_]u32{ 2, 3, 4, 5 }) |index| guest.setUp(index);
+
+    const Output = struct {
+        var channel: c_int = -1;
+        var data: [64]u8 = undefined;
+        var len: usize = 0;
+        fn sink(_: ?*anyopaque, ch: c_int, bytes: [*]const u8, n: usize) callconv(.c) void {
+            channel = ch;
+            @memcpy(data[0..n], bytes[0..n]);
+            len = n;
+        }
+    };
+    embed.setOutput(Output.sink, null);
+
+    // The host opens port 1 before the driver is ready: nothing is sent yet.
+    try embed.openPort(1, "term-1");
+    try runtime.servicePorts(&mem);
+    try std.testing.expect(runtime.ports.ports[1].open and !runtime.ports.ports[1].added);
+    for (0..4) |_| try guest.post(2, "");
+
+    // DEVICE_READY: the port is added.
+    try guest.control(0xffff_ffff, console_device_ready, 1);
+    try runtime.servicePorts(&mem);
+    try std.testing.expectEqual(@as(u16, 1), try guest.used(2));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, console_port_add, 0, 1, 0 }, try guest.received(2, 0));
+
+    // PORT_READY: its name, and the host side open.
+    try guest.control(1, console_port_ready, 1);
+    try runtime.servicePorts(&mem);
+    try std.testing.expectEqual(@as(u16, 3), try guest.used(2));
+    try std.testing.expectEqualSlices(u8, "\x01\x00\x00\x00\x07\x00\x00\x00term-1", try guest.received(2, 1));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, console_port_open, 0, 1, 0 }, try guest.received(2, 2));
+
+    // Input waits until a guest program opens the port.
+    for (0..2) |_| try guest.post(4, "");
+    try std.testing.expectEqual(@as(usize, 3), embed.queueInput(config.port_channel_base + 1, "ls\n"));
+    try runtime.servicePorts(&mem);
+    try std.testing.expectEqual(@as(u16, 0), try guest.used(4));
+    try guest.control(1, console_port_open, 1);
+    try runtime.servicePorts(&mem);
+    try std.testing.expectEqual(@as(u16, 1), try guest.used(4));
+    try std.testing.expectEqualStrings("ls\n", try guest.received(4, 0));
+
+    // Output reaches the host on the port's channel.
+    try guest.post(5, "hi");
+    try runtime.servicePorts(&mem);
+    try std.testing.expectEqual(@as(c_int, config.port_channel_base + 1), Output.channel);
+    try std.testing.expectEqualStrings("hi", Output.data[0..Output.len]);
+    try std.testing.expectEqual(@as(u16, 1), try guest.used(5));
+
+    // The snapshot carries the port state.
+    var saved: std.Io.Writer.Allocating = .init(allocator);
+    defer saved.deinit();
+    try runtime.writeSnapshot(&saved.writer);
+    var restored = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = &.{},
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer restored.deinit();
+    var reader: std.Io.Reader = .fixed(saved.written());
+    try restored.readSnapshot(&reader);
+    try std.testing.expect(restored.ports.driver_ready);
+    try std.testing.expect(restored.ports.ports[1].guest_open);
+    try std.testing.expectEqualStrings("term-1", restored.ports.ports[1].name[0..restored.ports.ports[1].name_len]);
+
+    // Closing on the host removes it from the guest.
+    try embed.closePort(1);
+    try runtime.servicePorts(&mem);
+    try std.testing.expectEqual(@as(u16, 4), try guest.used(2));
+    try std.testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, console_port_remove, 0, 0, 0 }, try guest.received(2, 3));
+    try std.testing.expect(!runtime.ports.ports[1].open);
 }

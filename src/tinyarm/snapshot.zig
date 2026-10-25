@@ -47,19 +47,22 @@ const Header = extern struct {
 
 /// 2: 16 console channels and a 128-line GIC (was 8 consoles, 64 lines).
 /// 3: multi-core machines (core count, every core, GICv3).
-const machine_format = 3;
+/// 4: consoles and the multiport console from the config, its port state.
+const machine_format = 4;
 
 /// Changes whenever the raw-saved types change shape, so a snapshot from
 /// another build is rejected instead of misread.
 pub const layout_hash: u64 = blk: {
     @setEvalBranchQuota(1_000_000);
     var hasher = std.hash.Wyhash.init(0);
-    // Machine topology that is not visible in the saved types: the number of
-    // virtio-console devices (hvc0..hvcN-1) and GIC lines. Bumping
+    // Machine topology that is not visible in the saved types: the limits on
+    // consoles and ports (how many there are is in the config, part of the
+    // pack identity) and GIC lines. Bumping
     // `machine_format` rejects every older snapshot (SnapshotFromOtherBuild).
-    hasher.update(std.fmt.comptimePrint("machine_format={d};consoles={d};gic_irqs={d}", .{
+    hasher.update(std.fmt.comptimePrint("machine_format={d};max_consoles={d};max_ports={d};gic_irqs={d}", .{
         machine_format,
         @import("config.zig").max_console_devices,
+        @import("config.zig").max_ports,
         devmod.gic_max_irqs,
     }));
     hashLayout(&hasher, aarch64_cpu.Cpu);
@@ -71,6 +74,7 @@ pub const layout_hash: u64 = blk: {
     hashLayout(&hasher, devmod.VirtioNotify);
     hashLayout(&hasher, gicv3.CpuState);
     hashLayout(&hasher, smp.Shared.SavedCore);
+    hashLayout(&hasher, virtio_runtime.PortsState);
     break :blk hasher.final();
 };
 
@@ -109,6 +113,7 @@ comptime {
     assertPlainData(devmod.VirtioDevice);
     assertPlainData(devmod.VirtioNotify);
     assertPlainData(gicv3.CpuState);
+    assertPlainData(virtio_runtime.PortsState);
 }
 
 /// The parts of a VM a snapshot covers.
@@ -326,7 +331,7 @@ pub const Snapshot = struct {
         machine.cpu.rebaseTimer(std.Io.Timestamp.now(io, .awake).toNanoseconds());
         if (smpOf(machine)) |shared| {
             var saved: [smp.max_cpus]smp.Shared.SavedCore = undefined;
-            saved[0] = .{ .power = @intFromEnum(smp.PowerState.on), .entry = 0, .context = 0 };
+            saved[0] = .{ .power = @backingInt(smp.PowerState.on), .entry = 0, .context = 0 };
             var r: std.Io.Reader = .fixed(parts.secondaries);
             for (1..parts.cores) |index| {
                 try shared.cpus[index].restoreSnapshotBytes(try r.take(@sizeOf(aarch64_cpu.Cpu)));

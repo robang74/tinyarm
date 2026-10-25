@@ -13,6 +13,9 @@ pub const mip_meip: u32 = 1 << 11;
 
 pub const VirtioKind = enum {
     console,
+    /// The multiport console: ports the host adds and removes at run time
+    /// (virtio_runtime.zig, "Ports").
+    ports,
     net,
     block,
     @"9p",
@@ -23,7 +26,11 @@ pub const NetDeviceSpec = struct {
 };
 
 pub const VirtioDevice = struct {
-    pub const max_queue = 8;
+    /// Queues of the single-queue-set devices (console, net, block, 9p).
+    pub const legacy_queue_count = 8;
+    /// The multiport console's: a receive and a transmit queue per port, plus
+    /// the control pair (2 and 3).
+    pub const max_queue = 2 + 2 * @as(u32, config.max_ports);
     pub const default_queue_num = 16;
     pub const net_queue_num = 256;
     pub const ninep_queue_num = 256;
@@ -47,6 +54,8 @@ pub const VirtioDevice = struct {
     device_features_sel: u32 = 0,
     driver_features_sel: u32 = 0,
     queue_sel: u32 = 0,
+    /// Queues this device has; selecting another one reads as unavailable.
+    queue_count: u32 = legacy_queue_count,
     queues: [max_queue]Queue = @splat(.{}),
     device_id: u32,
     vendor_id: u32 = 0xffff,
@@ -61,6 +70,45 @@ pub const VirtioDevice = struct {
         dev.configureQueues();
         return dev;
     }
+
+    /// virtio-console feature bit: ports, a control queue pair.
+    pub const console_f_multiport = 1;
+
+    /// The multiport console with `port_count` ports (max_nr_ports). Its port
+    /// N has queues 2N+2 (receive) and 2N+3 (transmit) for N >= 1, port 0
+    /// queues 0 and 1, and the control messages go over queues 2 (to the
+    /// guest) and 3 (from it). No port is a console (hvc): they show up as
+    /// /dev/vportXpN, named by the host.
+    pub fn ports(irq_num: u32, port_count: u8) VirtioDevice {
+        var dev = VirtioDevice.init(.ports, irq_num, 3);
+        dev.device_features = 1 << console_f_multiport;
+        dev.queue_count = 2 + 2 * @as(u32, port_count);
+        // struct virtio_console_config: cols, rows (unused), max_nr_ports.
+        std.mem.writeInt(u32, dev.config_space[4..8], port_count, .little);
+        dev.configureQueues();
+        return dev;
+    }
+
+    /// The receive queue (device to driver) of port `port`.
+    pub fn portReceiveQueue(port: u32) u32 {
+        return if (port == 0) 0 else 2 * port + 2;
+    }
+
+    /// The transmit queue (driver to device) of port `port`.
+    pub fn portTransmitQueue(port: u32) u32 {
+        return if (port == 0) 1 else 2 * port + 3;
+    }
+
+    /// The port whose transmit queue is `queue_index`; null for the control
+    /// queues and receive queues.
+    pub fn portOfTransmitQueue(queue_index: u32) ?u32 {
+        if (queue_index == 1) return 0;
+        if (queue_index < 5 or queue_index % 2 == 0) return null;
+        return (queue_index - 3) / 2;
+    }
+
+    pub const port_control_receive_queue = 2;
+    pub const port_control_transmit_queue = 3;
 
     pub fn net(irq_num: u32, mac: [6]u8) VirtioDevice {
         var dev = VirtioDevice.init(.net, irq_num, 1);
@@ -136,6 +184,12 @@ pub const VirtioDevice = struct {
     fn configureQueues(self: *VirtioDevice) void {
         switch (self.kind) {
             .console => self.queues[0].manual_recv = true,
+            // Every even queue carries data to the guest: the ports' receive
+            // queues and the control receive queue.
+            .ports => {
+                var index: u32 = 0;
+                while (index < self.queue_count) : (index += 2) self.queues[index].manual_recv = true;
+            },
             .net => {
                 for (&self.queues) |*queue| {
                     queue.num = net_queue_num;
@@ -168,9 +222,9 @@ pub const VirtioDevice = struct {
             },
             0x014 => self.device_features_sel,
             0x030 => self.queue_sel,
-            0x034 => self.selectedQueue().num_max,
-            0x038 => self.selectedQueue().num,
-            0x044 => self.selectedQueue().ready,
+            0x034 => if (self.selectedQueuePtr()) |queue| queue.num_max else 0,
+            0x038 => if (self.selectedQueuePtr()) |queue| queue.num else 0,
+            0x044 => if (self.selectedQueuePtr()) |queue| queue.ready else 0,
             0x060 => self.int_status,
             0x070 => self.status,
             0x080 => @as(u32, @truncate(self.selectedQueue().desc_addr)),
@@ -195,14 +249,14 @@ pub const VirtioDevice = struct {
             0x014 => self.device_features_sel = val,
             0x020 => {},
             0x024 => self.driver_features_sel = val,
-            0x030 => {
-                if (val < max_queue) self.queue_sel = val;
+            0x030 => self.queue_sel = val,
+            0x038 => if (self.selectedQueuePtr()) |queue| {
+                if (std.math.isPowerOfTwo(val) and val > 0 and val <= queue.num_max) queue.num = val;
             },
-            0x038 => {
-                if (std.math.isPowerOfTwo(val) and val > 0 and val <= self.selectedQueue().num_max) self.selectedQueuePtr().num = val;
+            0x044 => if (self.selectedQueuePtr()) |queue| {
+                queue.ready = val & 1;
             },
-            0x044 => self.selectedQueuePtr().ready = val & 1,
-            0x050 => if (val < max_queue) return val,
+            0x050 => if (val < self.queue_count) return val,
             0x064 => {
                 self.int_status &= ~val;
                 if (self.int_status == 0) plic.setIrq(self.irq_num, false);
@@ -214,12 +268,12 @@ pub const VirtioDevice = struct {
                     self.reset();
                 }
             },
-            0x080 => setLow32(&self.selectedQueuePtr().desc_addr, val),
-            0x084 => setHigh32(&self.selectedQueuePtr().desc_addr, val),
-            0x090 => setLow32(&self.selectedQueuePtr().avail_addr, val),
-            0x094 => setHigh32(&self.selectedQueuePtr().avail_addr, val),
-            0x0a0 => setLow32(&self.selectedQueuePtr().used_addr, val),
-            0x0a4 => setHigh32(&self.selectedQueuePtr().used_addr, val),
+            0x080 => if (self.selectedQueuePtr()) |queue| setLow32(&queue.desc_addr, val),
+            0x084 => if (self.selectedQueuePtr()) |queue| setHigh32(&queue.desc_addr, val),
+            0x090 => if (self.selectedQueuePtr()) |queue| setLow32(&queue.avail_addr, val),
+            0x094 => if (self.selectedQueuePtr()) |queue| setHigh32(&queue.avail_addr, val),
+            0x0a0 => if (self.selectedQueuePtr()) |queue| setLow32(&queue.used_addr, val),
+            0x0a4 => if (self.selectedQueuePtr()) |queue| setHigh32(&queue.used_addr, val),
             else => {},
         }
         return null;
@@ -230,12 +284,16 @@ pub const VirtioDevice = struct {
         plic.setIrq(self.irq_num, true);
     }
 
+    /// The selected queue; an unavailable one (past queue_count) reads as
+    /// all zeros (QueueNumMax 0 tells the driver it does not exist).
     fn selectedQueue(self: *VirtioDevice) Queue {
-        return self.queues[@intCast(@min(self.queue_sel, max_queue - 1))];
+        const queue = self.selectedQueuePtr() orelse return .{ .num = 0, .num_max = 0 };
+        return queue.*;
     }
 
-    fn selectedQueuePtr(self: *VirtioDevice) *Queue {
-        return &self.queues[@intCast(@min(self.queue_sel, max_queue - 1))];
+    fn selectedQueuePtr(self: *VirtioDevice) ?*Queue {
+        if (self.queue_sel >= self.queue_count) return null;
+        return &self.queues[@intCast(self.queue_sel)];
     }
 
     fn readConfig(self: *VirtioDevice, offset: u64, size: AccessSize) u64 {
@@ -490,7 +548,8 @@ pub const Plic = struct {
 };
 
 /// GICv2 interrupt lines: SGIs/PPIs (0..31) plus 96 SPIs, enough for 16
-/// consoles, a NIC, 4 drives and 3 9p devices from SPI 16 up.
+/// consoles, the multiport console, a NIC, 4 drives and 3 9p devices from
+/// SPI 16 up.
 pub const gic_irq_words = 4;
 pub const gic_max_irqs = gic_irq_words * 32;
 
@@ -706,14 +765,29 @@ pub const DeviceBus = struct {
     device_mutex: std.Io.Mutex = .init,
     notify_kick: ?gicv3.Kick = null,
 
+    /// The console devices: `count` single-port consoles (hvc0..), then the
+    /// multiport console when `ports` > 0 (boot.RuntimeDevices, the config).
+    pub const Consoles = struct {
+        count: u8 = config.default_console_devices,
+        ports: u8 = 0,
+    };
+
     pub fn init(allocator: std.mem.Allocator, drive_sizes: []const u64, net_devices: []const NetDeviceSpec) !DeviceBus {
+        return initWithConsoles(allocator, .{}, drive_sizes, net_devices);
+    }
+
+    pub fn initWithConsoles(allocator: std.mem.Allocator, consoles: Consoles, drive_sizes: []const u64, net_devices: []const NetDeviceSpec) !DeviceBus {
         var devices: std.ArrayList(VirtioDevice) = .empty;
         errdefer devices.deinit(allocator);
 
         var irq: u32 = boot.virtio_irq;
         var i: usize = 0;
-        while (i < config.max_console_devices) : (i += 1) {
+        while (i < consoles.count) : (i += 1) {
             try devices.append(allocator, VirtioDevice.console(irq));
+            irq += 1;
+        }
+        if (consoles.ports > 0) {
+            try devices.append(allocator, VirtioDevice.ports(irq, consoles.ports));
             irq += 1;
         }
         for (net_devices) |net_device| {
@@ -1017,8 +1091,8 @@ test "virtio block discard is offered only on enabled drives" {
     var bus = try DeviceBus.init(allocator, &.{ 4096, 8192 }, &.{});
     defer bus.deinit(allocator);
     bus.enableBlockDiscard(1);
-    const ro = &bus.virtio[config.max_console_devices];
-    const rw = &bus.virtio[config.max_console_devices + 1];
+    const ro = &bus.virtio[config.default_console_devices];
+    const rw = &bus.virtio[config.default_console_devices + 1];
     try std.testing.expectEqual(@as(u64, 0), ro.read(0x010, .u32) & (1 << VirtioDevice.blk_f_discard));
     try std.testing.expectEqual(@as(u64, 0), ro.read(0x100 + 36, .u32));
     const features = rw.read(0x010, .u32);
@@ -1042,7 +1116,7 @@ test "device bus exposes virtio topology config and notify routing" {
     var bus = try DeviceBus.init(std.testing.allocator, &.{4096}, &.{.{ .mac = .{ 0x02, 0, 0, 0, 0, 2 } }});
     defer bus.deinit(std.testing.allocator);
 
-    const consoles = config.max_console_devices;
+    const consoles = config.default_console_devices;
     try std.testing.expectEqual(@as(usize, consoles + 5), bus.virtio.len);
     for (bus.virtio[0..consoles]) |dev| try std.testing.expectEqual(VirtioKind.console, dev.kind);
     try std.testing.expectEqual(VirtioKind.net, bus.virtio[consoles].kind);
@@ -1061,8 +1135,9 @@ test "device bus exposes virtio topology config and notify routing" {
 }
 
 test "every virtio device of a full bus has a gic interrupt line" {
-    // 16 consoles, a NIC, 4 drives and 3 9p devices: SPIs up to 32 + 16 + 23.
-    var bus = try DeviceBus.init(std.testing.allocator, &.{ 4096, 4096, 4096, 4096 }, &.{.{ .mac = .{ 0x02, 0, 0, 0, 0, 2 } }});
+    // 16 consoles, the multiport console, a NIC, 4 drives and 3 9p devices:
+    // SPIs up to 32 + 16 + 24.
+    var bus = try DeviceBus.initWithConsoles(std.testing.allocator, .{ .count = config.max_console_devices, .ports = config.max_ports }, &.{ 4096, 4096, 4096, 4096 }, &.{.{ .mac = .{ 0x02, 0, 0, 0, 0, 2 } }});
     defer bus.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?u64, gic_irq_words - 1), bus.read(boot.gic_dist_base_addr + 0x004, .u32));
     for (bus.virtio, 0..) |*dev, index| {
@@ -1106,6 +1181,49 @@ test "gicv2 software generated interrupt targets local cpu" {
     try std.testing.expectEqual(@as(?u64, 3), bus.read(boot.gic_cpu_base_addr + 0x00c, .u32));
 }
 
+test "multiport console: queues per port, unavailable past them, notify routing" {
+    var plic: Plic = .{};
+    var dev = VirtioDevice.ports(9, 4);
+    // VIRTIO_CONSOLE_F_MULTIPORT and max_nr_ports.
+    try std.testing.expectEqual(@as(u64, 1 << VirtioDevice.console_f_multiport), dev.read(0x010, .u32));
+    try std.testing.expectEqual(@as(u64, 4), dev.read(0x100 + 4, .u32));
+    try std.testing.expectEqual(@as(u32, 10), dev.queue_count);
+    for (0..10) |index| {
+        _ = dev.write(0x030, index, .u32, &plic);
+        try std.testing.expectEqual(@as(u64, VirtioDevice.default_queue_num), dev.read(0x034, .u32));
+        try std.testing.expectEqual(index % 2 == 0, dev.queues[index].manual_recv);
+    }
+    _ = dev.write(0x030, 10, .u32, &plic);
+    try std.testing.expectEqual(@as(u64, 0), dev.read(0x034, .u32));
+    _ = dev.write(0x080, 0x1234, .u32, &plic);
+    try std.testing.expectEqual(@as(?u32, 9), dev.write(0x050, 9, .u32, &plic));
+    try std.testing.expectEqual(@as(?u32, null), dev.write(0x050, 10, .u32, &plic));
+    // Port 3: queues 8 and 9; port 0: 0 and 1; 2 and 3 are the control pair.
+    try std.testing.expectEqual(@as(u32, 8), VirtioDevice.portReceiveQueue(3));
+    try std.testing.expectEqual(@as(u32, 0), VirtioDevice.portReceiveQueue(0));
+    try std.testing.expectEqual(@as(?u32, 3), VirtioDevice.portOfTransmitQueue(9));
+    try std.testing.expectEqual(@as(u32, 9), VirtioDevice.portTransmitQueue(3));
+    try std.testing.expectEqual(@as(u32, 1), VirtioDevice.portTransmitQueue(0));
+    try std.testing.expectEqual(@as(?u32, 1), VirtioDevice.portOfTransmitQueue(5));
+    try std.testing.expectEqual(@as(?u32, 0), VirtioDevice.portOfTransmitQueue(1));
+    try std.testing.expectEqual(@as(?u32, null), VirtioDevice.portOfTransmitQueue(3));
+    try std.testing.expectEqual(@as(?u32, null), VirtioDevice.portOfTransmitQueue(8));
+    // A reset keeps the queue count and which queues receive.
+    _ = dev.write(0x070, 0, .u32, &plic);
+    try std.testing.expectEqual(@as(u32, 10), dev.queue_count);
+    try std.testing.expect(dev.queues[8].manual_recv);
+}
+
+test "device bus places the multiport console after the consoles" {
+    var bus = try DeviceBus.initWithConsoles(std.testing.allocator, .{ .count = 3, .ports = 64 }, &.{4096}, &.{});
+    defer bus.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3 + 1 + 1 + 3), bus.virtio.len);
+    for (bus.virtio[0..3]) |dev| try std.testing.expectEqual(VirtioKind.console, dev.kind);
+    try std.testing.expectEqual(VirtioKind.ports, bus.virtio[3].kind);
+    try std.testing.expectEqual(@as(u32, 130), bus.virtio[3].queue_count);
+    try std.testing.expectEqual(VirtioKind.block, bus.virtio[4].kind);
+}
+
 test "virtio used-buffer interrupt asserts and ack clears plic" {
     var plic: Plic = .{};
     var dev = VirtioDevice.block(9, 4096);
@@ -1122,7 +1240,7 @@ test "virtio used-buffer interrupt asserts and ack clears plic" {
 test "device bus mirrors virtio interrupts to gic" {
     var bus = try DeviceBus.init(std.testing.allocator, &.{4096}, &.{});
     defer bus.deinit(std.testing.allocator);
-    const block_index = config.max_console_devices;
+    const block_index = config.default_console_devices;
     const intid = 32 + bus.virtio[block_index].irq_num;
     const pending_index: usize = @intCast(intid / 32);
     const pending_mask = @as(u32, 1) << @as(u5, @intCast(intid % 32));
