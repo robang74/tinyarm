@@ -1,7 +1,12 @@
 ARG BUSYBOX_VERSION=1.37.0
 ARG RUNC_VERSION=v1.4.2
 ARG E2FSPROGS_VERSION=1.47.2
-ARG LINUX_BRANCH=v7.0.3
+# The kernel: a kernel.org release tarball (checked against its sha256),
+# with the patches in assets/patches/linux applied in order. LOCALVERSION
+# is appended to the release (uname -r), e.g. "-vibeduo.1" -> 7.3.0-vibeduo.1.
+ARG LINUX_VERSION=7.3
+ARG LINUX_SHA256=87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953
+ARG LINUX_LOCALVERSION=
 
 ARG LINUX_LOGLEVEL=7
 ARG INIT_DEBUG=true
@@ -58,21 +63,26 @@ RUN apt-get update && \
     fi
 
 FROM gcc-aarch64-linux-gnu-base AS linux-aarch64-dev-common
-ARG LINUX_BRANCH
-RUN apt-get update && apt-get install -y gperf flex bison bc libelf-dev
+ARG LINUX_VERSION
+ARG LINUX_SHA256
+RUN apt-get update && apt-get install -y gperf flex bison bc libelf-dev curl xz-utils patch
 RUN mkdir /work-buildlinux
 WORKDIR /work-buildlinux
-RUN git clone -b ${LINUX_BRANCH} --depth 1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+RUN curl -fsSL "https://cdn.kernel.org/pub/linux/kernel/v${LINUX_VERSION%%.*}.x/linux-${LINUX_VERSION}.tar.xz" -o linux.tar.xz && \
+    echo "${LINUX_SHA256}  linux.tar.xz" | sha256sum -c - && \
+    tar -xJf linux.tar.xz && mv "linux-${LINUX_VERSION}" linux && rm linux.tar.xz
 
 FROM linux-aarch64-dev-common AS linux-aarch64-dev
+ARG LINUX_LOCALVERSION
 WORKDIR /work-buildlinux/linux
-# tinyarm exposes 16 virtio consoles (hvc0..hvc15); the hvc tty driver
-# allocates only 8 lines by default, so hvc8+ would fail to open.
-RUN sed -i -E 's/^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+8$/#define HVC_ALLOC_TTY_ADAPTERS\t16/' drivers/tty/hvc/hvc_console.h && \
+COPY --link --from=assets /patches/linux /patches/linux
+RUN for p in /patches/linux/*.patch; do patch -p1 --forward < "$p"; done && \
     grep -qE '^#define HVC_ALLOC_TTY_ADAPTERS[[:space:]]+16$' drivers/tty/hvc/hvc_console.h && \
     grep -qE '^#define MAX_NR_HVC_CONSOLES[[:space:]]+16$' drivers/tty/hvc/hvc_console.h
 COPY --link --from=assets /config/tinyarm/linux_arm64_config ./.config
-RUN make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig && \
+RUN scripts/config --set-str LOCALVERSION "${LINUX_LOCALVERSION}" --disable LOCALVERSION_AUTO && \
+    make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig && \
+    make -s ARCH=arm64 kernelrelease && \
     make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc) Image && \
     mkdir /out && \
     mv /work-buildlinux/linux/arch/arm64/boot/Image /out/bzImage && \
