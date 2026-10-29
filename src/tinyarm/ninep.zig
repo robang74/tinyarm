@@ -42,6 +42,7 @@ const p9_einval: u32 = 22;
 const p9_enospc: u32 = 28;
 const p9_enotempty: u32 = 39;
 const p9_eproto: u32 = 71;
+const p9_enametoolong: u32 = 36;
 const p9_eopnotsupp: u32 = 95;
 
 const dt_unknown: u8 = 0;
@@ -83,6 +84,17 @@ pub const Backend = struct {
     workspace_modes: std.ArrayList(WorkspaceModeEntry) = .empty,
     workspace_mode_db_path: ?[]u8 = null,
     workspace_mode_last_refresh_sec: ?i64 = null,
+    /// Changes not yet in the mode file: it is written at most once a second
+    /// (and at deinit), not on every create, chmod, rename and delete, each
+    /// of which rewrote the whole file.
+    workspace_mode_dirty: bool = false,
+    workspace_mode_flushed_sec: i64 = 0,
+    /// The mode file as last read or written: it is read again only when it
+    /// changed since.
+    workspace_mode_stamp: ?FileStamp = null,
+    /// A request's bytes and its reply, reused from request to request.
+    request_scratch: std.ArrayList(u8) = .empty,
+    reply_scratch: std.ArrayList(u8) = .empty,
     workspace_has_statfs_quota: bool = false,
     workspace_statfs_quota_bytes: u64 = 0,
     workspace_statfs_usage_bytes: u64 = 0,
@@ -210,9 +222,12 @@ pub const Backend = struct {
             allocator.free(fid.path);
         }
         self.fids.deinit(allocator);
+        if (self.workspace_mode_dirty) self.workspaceModeFlush(io) catch {};
         for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
         self.workspace_modes.deinit(allocator);
         if (self.workspace_mode_db_path) |path| allocator.free(path);
+        self.request_scratch.deinit(allocator);
+        self.reply_scratch.deinit(allocator);
     }
 
     /// Snapshot support: the negotiated msize and the fid table. Paths are
@@ -424,26 +439,44 @@ pub const Backend = struct {
         if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
         try self.workspaceModePrepareDbPath(allocator);
         try self.workspaceModeSetNoFlush(allocator, self.workspaceRelPath(path), mode);
-        self.workspaceModeFlush(io) catch {};
+        _ = io;
+        self.workspace_mode_dirty = true;
     }
 
     fn workspaceModeRemovePrefix(self: *Backend, allocator: std.mem.Allocator, io: std.Io, path: []const u8) void {
         if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
         self.workspaceModeRemovePrefixNoFlush(allocator, self.workspaceRelPath(path));
-        self.workspaceModeFlush(io) catch {};
+        _ = io;
+        self.workspace_mode_dirty = true;
     }
 
     fn workspaceModeRenamePrefix(self: *Backend, allocator: std.mem.Allocator, io: std.Io, from_path: []const u8, to_path: []const u8) !void {
         if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
         try self.workspaceModeRenamePrefixNoFlush(allocator, self.workspaceRelPath(from_path), self.workspaceRelPath(to_path));
-        self.workspaceModeFlush(io) catch {};
+        _ = io;
+        self.workspace_mode_dirty = true;
     }
 
     fn refreshWorkspaceModes(self: *Backend, allocator: std.mem.Allocator, io: std.Io) !void {
         if (!self.is_workspace or !self.workspace_mode_db_enabled) return;
         const now_sec = std.Io.Timestamp.now(io, .real).toSeconds();
+        // Unwritten changes are the newest: write them, once a second.
+        if (self.workspace_mode_dirty) {
+            if (self.workspace_mode_flushed_sec != now_sec) self.workspaceModeFlush(io) catch {};
+            return;
+        }
         if (self.workspace_mode_last_refresh_sec) |last| {
             if (last == now_sec) return;
+        }
+        // Read the file again only when someone else changed it.
+        try self.workspaceModePrepareDbPath(allocator);
+        if (self.workspace_mode_stamp) |stamp| {
+            if (FileStamp.of(io, self.workspace_mode_db_path.?)) |now| {
+                if (now.eql(stamp)) {
+                    self.workspace_mode_last_refresh_sec = now_sec;
+                    return;
+                }
+            }
         }
         try self.workspaceModeLoad(allocator, io, now_sec);
     }
@@ -497,6 +530,7 @@ pub const Backend = struct {
         self.workspace_modes = loaded.workspace_modes;
         loaded.workspace_modes = .empty;
         self.workspace_mode_last_refresh_sec = refresh_sec;
+        self.workspace_mode_stamp = FileStamp.of(io, db_path);
     }
 
     fn workspaceModeFlush(self: *Backend, io: std.Io) !void {
@@ -515,7 +549,26 @@ pub const Backend = struct {
             try writer.interface.print("{o:0>3} {s}\n", .{ entry.mode & 0o777, entry.rel_path });
         }
         try writer.interface.flush();
-        self.workspace_mode_last_refresh_sec = std.Io.Timestamp.now(io, .real).toSeconds();
+        const now_sec = std.Io.Timestamp.now(io, .real).toSeconds();
+        self.workspace_mode_last_refresh_sec = now_sec;
+        self.workspace_mode_flushed_sec = now_sec;
+        self.workspace_mode_dirty = false;
+        self.workspace_mode_stamp = FileStamp.of(io, db_path);
+    }
+};
+
+/// A file's size and modification time: whether it changed.
+const FileStamp = struct {
+    size: u64,
+    mtime: i96,
+
+    fn of(io: std.Io, path: []const u8) ?FileStamp {
+        const st = std.Io.Dir.cwd().statFile(io, hostPath(path), .{}) catch return null;
+        return .{ .size = st.size, .mtime = st.mtime.nanoseconds };
+    }
+
+    fn eql(a: FileStamp, b: FileStamp) bool {
+        return a.size == b.size and a.mtime == b.mtime;
     }
 };
 
@@ -572,6 +625,7 @@ const P9Error = error{
     NoSpace,
     NotEmpty,
     Unsupported,
+    NameTooLong,
 };
 
 pub fn service(
@@ -591,8 +645,8 @@ pub fn service(
         return;
     }
 
-    const request = try allocator.alloc(u8, stats.read_size);
-    defer allocator.free(request);
+    try backend.request_scratch.resize(allocator, stats.read_size);
+    const request = backend.request_scratch.items;
     try virtq.copyFromChain(mem, queue, desc_index, 0, request);
 
     const declared_size = std.mem.readInt(u32, request[0..4], .little);
@@ -604,12 +658,12 @@ pub fn service(
     const id = request[4];
     const tag = std.mem.readInt(u16, request[5..7], .little);
     var reader = P9Reader{ .data = request[7..declared_size] };
-    var payload: std.ArrayList(u8) = .empty;
-    defer payload.deinit(allocator);
+    const payload = &backend.reply_scratch;
+    payload.clearRetainingCapacity();
 
-    const result = handleRequest(allocator, io, backend, &reader, &payload, id, profile_counters);
+    const result = handleRequest(allocator, io, backend, &reader, payload, id, profile_counters);
     if (result) |_| {
-        try sendReply(allocator, mem, bus, dev, queue, desc_index, id +% 1, tag, payload.items);
+        try sendReply(mem, bus, dev, queue, desc_index, id +% 1, tag, payload.items);
     } else |err| {
         try sendError(mem, bus, dev, queue, desc_index, tag, p9Errno(err));
     }
@@ -881,27 +935,24 @@ fn handleRequest(
             const file = backend.find(fid) orelse return P9Error.Proto;
             const uid = file.uid;
 
-            var current_path = try allocator.dupe(u8, file.path);
-            defer allocator.free(current_path);
-            var qids: std.ArrayList(Qid) = .empty;
-            defer qids.deinit(allocator);
-
-            var i: u16 = 0;
-            while (i < nwname) : (i += 1) {
+            // Paths in two stack buffers by turns, the qids in an array: only
+            // the new fid's path is allocated.
+            if (nwname > max_walk_names) return P9Error.Proto;
+            var path_bufs: [2][std.fs.max_path_bytes]u8 = undefined;
+            var current_path: []const u8 = file.path;
+            var qids: [max_walk_names]Qid = undefined;
+            var walked: usize = 0;
+            while (walked < nwname) : (walked += 1) {
                 const name = try reader.readString();
-                const next_path = try walkPath(allocator, backend.*, current_path, name);
-                const st = statPath(io, backend.*, next_path, uid) catch {
-                    allocator.free(next_path);
-                    break;
-                };
-                try qids.append(allocator, st.qid);
-                allocator.free(current_path);
+                const next_path = try walkPathInto(&path_bufs[walked % 2], backend.*, current_path, name);
+                const st = statPath(io, backend.*, next_path, uid) catch break;
+                qids[walked] = st.qid;
                 current_path = next_path;
             }
 
             try backend.setFid(allocator, io, newfid, current_path, uid);
-            try appendU16(allocator, out, @intCast(qids.items.len));
-            for (qids.items) |qid| try appendQid(allocator, out, qid);
+            try appendU16(allocator, out, @intCast(walked));
+            for (qids[0..walked]) |qid| try appendQid(allocator, out, qid);
         },
         116 => {
             const fid = try reader.readU32();
@@ -950,7 +1001,6 @@ fn handleRequest(
 }
 
 fn sendReply(
-    allocator: std.mem.Allocator,
     mem: *memory.MachineMemory,
     bus: *devices.DeviceBus,
     dev: *devices.VirtioDevice,
@@ -961,13 +1011,13 @@ fn sendReply(
     payload: []const u8,
 ) !void {
     const reply_len = payload.len + 7;
-    const reply = try allocator.alloc(u8, reply_len);
-    defer allocator.free(reply);
-    std.mem.writeInt(u32, reply[0..4], @intCast(reply_len), .little);
-    reply[4] = id;
-    std.mem.writeInt(u16, reply[5..7], tag, .little);
-    @memcpy(reply[7..], payload);
-    try virtq.copyToChain(mem, queue, desc_index, 0, reply);
+    // The header, then the payload, straight into the guest's buffer.
+    var header: [7]u8 = undefined;
+    std.mem.writeInt(u32, header[0..4], @intCast(reply_len), .little);
+    header[4] = id;
+    std.mem.writeInt(u16, header[5..7], tag, .little);
+    try virtq.copyToChain(mem, queue, desc_index, 0, &header);
+    try virtq.copyToChain(mem, queue, desc_index, 7, payload);
     try virtq.consume(mem, queue, desc_index, @intCast(reply_len));
     bus.raiseVirtioUsedBufferInterrupt(dev);
 }
@@ -1003,6 +1053,7 @@ fn p9Errno(err: anyerror) u32 {
         P9Error.NotEmpty => p9_enotempty,
         P9Error.Unsupported => p9_eopnotsupp,
         P9Error.Proto => p9_eproto,
+        P9Error.NameTooLong => p9_enametoolong,
         else => p9_eio,
     };
 }
@@ -1202,6 +1253,28 @@ fn timestampSec(ts: std.Io.Timestamp) u64 {
 fn timestampNsec(ts: std.Io.Timestamp) u64 {
     if (ts.nanoseconds <= 0) return 0;
     return @intCast(@mod(ts.nanoseconds, std.time.ns_per_s));
+}
+
+/// Names in one walk at most (9P's MAXWELEM).
+const max_walk_names = 16;
+
+/// walkPath into `buf`.
+fn walkPathInto(buf: []u8, backend: Backend, base: []const u8, name: []const u8) ![]const u8 {
+    if (name.len == 0 or std.mem.eql(u8, name, ".")) return copyPath(buf, base);
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return P9Error.Proto;
+    if (std.mem.eql(u8, name, "..")) {
+        if (std.mem.eql(u8, base, backend.root_path) or std.mem.eql(u8, base, "/")) return copyPath(buf, base);
+        return copyPath(buf, std.fs.path.dirname(base) orelse backend.root_path);
+    }
+    if (base.len == 0) return copyPath(buf, name);
+    const sep: []const u8 = if (base[base.len - 1] == '/') "" else "/";
+    return std.fmt.bufPrint(buf, "{s}{s}{s}", .{ base, sep, name }) catch P9Error.NameTooLong;
+}
+
+fn copyPath(buf: []u8, path: []const u8) ![]const u8 {
+    if (path.len > buf.len) return P9Error.NameTooLong;
+    @memcpy(buf[0..path.len], path);
+    return buf[0..path.len];
 }
 
 fn walkPath(allocator: std.mem.Allocator, backend: Backend, base: []const u8, name: []const u8) ![]u8 {
@@ -1877,6 +1950,9 @@ test "workspace chmod modes persist in hidden backend metadata" {
     try readDirectory(allocator, std.testing.io, backend, root_path, 0, 4096, &dir_out);
     try std.testing.expect(std.mem.indexOf(u8, dir_out.items, workspace_meta_dir) == null);
 
+    // Changes reach the file within a second (the next request) or at deinit.
+    try std.testing.expect(backend.workspace_mode_dirty);
+    try backend.workspaceModeFlush(std.testing.io);
     var reloaded = Backend.initWorkspace(root_path);
     reloaded.workspace_mode_db_enabled = true;
     defer reloaded.deinit(allocator, std.testing.io);
