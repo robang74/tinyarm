@@ -209,13 +209,19 @@ pub const Runtime = struct {
     block_scratch: std.ArrayList(u8) = .empty,
     mux_scratch: std.ArrayList(u8) = .empty,
     stdin_mux_scratch: std.ArrayList(u8) = .empty,
+    /// A console or port transmit request's bytes (reused, not allocated
+    /// per request).
+    tx_scratch: std.ArrayList(u8) = .empty,
     console_input_queues: [max_console_channels]std.ArrayList(u8) = @splat(.empty),
     /// Input for ports from host stdin (MTMUX `I` frames); the C API's is in embed.
     port_input_queues: [config.max_ports]std.ArrayList(u8) = @splat(.empty),
     ports: PortsState = .{},
     /// max_nr_ports of the multiport console (the config's `ports`).
     port_count: usize = 0,
-    guest_output: std.ArrayList(u8) = .empty,
+    /// The guest output's current line (its first acceptance_line.len bytes),
+    /// for the acceptance markers.
+    acceptance_line: [256]u8 = undefined,
+    acceptance_line_len: usize = 0,
     acceptance_seen_boot: bool = false,
     acceptance_seen_arch: bool = false,
     acceptance_seen_alpine: bool = false,
@@ -292,9 +298,9 @@ pub const Runtime = struct {
         self.block_scratch.deinit(self.allocator);
         self.mux_scratch.deinit(self.allocator);
         self.stdin_mux_scratch.deinit(self.allocator);
+        self.tx_scratch.deinit(self.allocator);
         for (&self.console_input_queues) |*queue| queue.deinit(self.allocator);
         for (&self.port_input_queues) |*queue| queue.deinit(self.allocator);
-        self.guest_output.deinit(self.allocator);
     }
 
     /// Snapshot support: the console handshake, acceptance markers and the 9p
@@ -820,8 +826,8 @@ pub const Runtime = struct {
                 counters.virtio_console_bytes +|= @intCast(stats.read_size);
             }
         }
-        const data = try self.allocator.alloc(u8, stats.read_size);
-        defer self.allocator.free(data);
+        try self.tx_scratch.resize(self.allocator, stats.read_size);
+        const data = self.tx_scratch.items;
         try virtq.copyFromChain(mem, queue, desc_index, 0, data);
         try self.writeConsoleFrame(consoleChannelFor(bus, virtio_index), data);
         try virtq.consume(mem, queue, desc_index, 0);
@@ -891,9 +897,8 @@ pub const Runtime = struct {
         desc_index: u16,
         stats: virtq.ChainStats,
     ) !void {
-        var small: [port_control_size]u8 = undefined;
-        const data = if (stats.read_size <= small.len) small[0..stats.read_size] else try self.allocator.alloc(u8, stats.read_size);
-        defer if (data.ptr != &small) self.allocator.free(data);
+        try self.tx_scratch.resize(self.allocator, stats.read_size);
+        const data = self.tx_scratch.items;
         try virtq.copyFromChain(mem, queue, desc_index, 0, data);
         if (queue_index == devices.VirtioDevice.port_control_transmit_queue) {
             if (data.len >= port_control_size) self.handlePortControl(.{
@@ -1373,35 +1378,44 @@ pub const Runtime = struct {
         return try out.toOwnedSlice(self.allocator);
     }
 
+    /// Looks for the acceptance markers line by line. (It kept the last
+    /// 64 KiB of output and searched all of it on every write: once full, a
+    /// 64 KiB move and three scans per console write, for the whole run.)
     fn appendGuestOutput(self: *Runtime, data: []const u8) !void {
         if (data.len == 0) return;
         if (cpu_profile_options.runtime_profile_enabled) {
             if (self.profile) |counters| counters.guest_output_bytes +|= @intCast(data.len);
         }
-        const max_log = 64 * 1024;
-        if (self.guest_output.items.len + data.len > max_log) {
-            const drop = @min(data.len, self.guest_output.items.len);
-            std.mem.copyForwards(u8, self.guest_output.items[0 .. self.guest_output.items.len - drop], self.guest_output.items[drop..]);
-            try self.guest_output.resize(self.allocator, self.guest_output.items.len - drop);
+        if (self.acceptanceComplete()) return;
+        var rest = data;
+        while (rest.len > 0) {
+            const end = simd.findByte(rest, '\n');
+            const piece = rest[0 .. end orelse rest.len];
+            const room = self.acceptance_line.len - self.acceptance_line_len;
+            const kept = piece[0..@min(piece.len, room)];
+            @memcpy(self.acceptance_line[self.acceptance_line_len..][0..kept.len], kept);
+            self.acceptance_line_len += kept.len;
+            // A line in progress counts too, as the whole output did.
+            self.updateAcceptanceMarkers(self.acceptance_line[0..self.acceptance_line_len]);
+            if (end) |i| {
+                self.acceptance_line_len = 0;
+                rest = rest[i + 1 ..];
+            } else break;
         }
-        try self.guest_output.appendSlice(self.allocator, data);
-        self.updateAcceptanceMarkers();
     }
 
     pub fn acceptanceComplete(self: Runtime) bool {
         return self.acceptance_seen_boot and self.acceptance_seen_arch and self.acceptance_seen_alpine;
     }
 
-    fn updateAcceptanceMarkers(self: *Runtime) void {
-        if (self.acceptanceComplete()) return;
-        const output = self.guest_output.items;
-        if (!self.acceptance_seen_boot and std.mem.indexOf(u8, output, "TINYARM_AARCH64_BOOT_OK") != null) {
+    fn updateAcceptanceMarkers(self: *Runtime, line: []const u8) void {
+        if (!self.acceptance_seen_boot and std.mem.indexOf(u8, line, "TINYARM_AARCH64_BOOT_OK") != null) {
             self.acceptance_seen_boot = true;
         }
-        if (!self.acceptance_seen_arch and containsLine(output, "aarch64")) {
+        if (!self.acceptance_seen_arch and containsLine(line, "aarch64")) {
             self.acceptance_seen_arch = true;
         }
-        if (!self.acceptance_seen_alpine and containsAlpineVersion(output)) {
+        if (!self.acceptance_seen_alpine and containsAlpineVersion(line)) {
             self.acceptance_seen_alpine = true;
         }
     }
@@ -1799,6 +1813,27 @@ test "acceptance markers tolerate CRLF console output" {
 
     try runtime.appendGuestOutput("TINYARM_AARCH64_BOOT_OK\r\naarch64\r\n3.23.4\r\n");
 
+    try std.testing.expect(runtime.acceptanceComplete());
+}
+
+test "acceptance markers split across console writes" {
+    const allocator = std.testing.allocator;
+    const blocks = try allocator.alloc(BlockBackend, 0);
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = blocks,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+
+    var noise: [4096]u8 = @splat('x');
+    noise[noise.len - 1] = '\n';
+    for (0..100) |_| try runtime.appendGuestOutput(&noise);
+    for ([_][]const u8{ "boot: TINYARM_AARCH64_", "BOOT_OK\r\naarc", "h64\r\n3.2", "3.4\r\n" }) |piece| {
+        try std.testing.expect(!runtime.acceptanceComplete());
+        try runtime.appendGuestOutput(piece);
+    }
     try std.testing.expect(runtime.acceptanceComplete());
 }
 
