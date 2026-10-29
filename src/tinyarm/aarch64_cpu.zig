@@ -907,16 +907,19 @@ fn aotBranchTarget(comptime words: []const u32, start: usize) ?usize {
 /// and every direct branch target inside the region (to a fixpoint).
 fn aotBlockStarts(comptime words: []const u32, comptime entries: []const u16) [words.len]bool {
     var is_start: [words.len]bool = @splat(false);
-    for (entries) |entry| is_start[entry] = true;
+    // Read through a pointer: indexing a comptime var array copies it (see
+    // aot_lookup).
+    const starts = &is_start;
+    for (entries) |entry| starts[entry] = true;
     var changed = true;
     while (changed) {
         changed = false;
         for (0..words.len) |start| {
-            if (!is_start[start]) continue;
+            if (!starts[start]) continue;
             const end = start + aotBlockLen(words, start);
             const next = [2]?usize{ if (end < words.len) end else null, aotBranchTarget(words, start) };
-            for (next) |maybe| if (maybe) |n| if (!is_start[n]) {
-                is_start[n] = true;
+            for (next) |maybe| if (maybe) |n| if (!starts[n]) {
+                starts[n] = true;
                 changed = true;
             };
         }
@@ -1220,9 +1223,13 @@ fn aotRegionHandlers(comptime el: u2, comptime words: []const u32, comptime entr
     return out;
 }
 
+/// Comptime budget of the loops over all regions: 48,000 blocks (29,000
+/// regions) took under 100 million branches, 96,000 more.
+const aot_eval_quota = 100_000_000 + aot_source.regions.len * 10_000;
+
 /// First global block index of each region, and the total at the end.
 const aot_region_first_block: [aot_source.regions.len + 1]usize = if (!threaded_dispatch) @splat(0) else blk: {
-    @setEvalBranchQuota(100_000_000);
+    @setEvalBranchQuota(aot_eval_quota);
     var first: [aot_source.regions.len + 1]usize = undefined;
     var count: usize = 0;
     for (aot_source.regions, 0..) |region, i| {
@@ -1239,7 +1246,7 @@ const aot_block_count: usize = aot_region_first_block[aot_source.regions.len];
 /// Filled in place at each region's first block (appending with `++` copied
 /// everything so far once per region).
 const aot_blocks_array: [aot_block_count]AotBlock = if (!threaded_dispatch) .{} else blk: {
-    @setEvalBranchQuota(100_000_000);
+    @setEvalBranchQuota(aot_eval_quota);
     var out: [aot_block_count]AotBlock = undefined;
     for (aot_source.regions, 0..) |region, i| {
         if (region.words.len > min_page_size / 4) @compileError("AOT region larger than a page");
@@ -1259,7 +1266,7 @@ fn aotShardOfRegion(region: usize) usize {
 
 /// First global block index of each shard, and the total at the end.
 const aot_shard_first_block: [aot_options.shards + 1]usize = blk: {
-    @setEvalBranchQuota(100_000_000);
+    @setEvalBranchQuota(aot_eval_quota);
     var first: [aot_options.shards + 1]usize = @splat(aot_block_count);
     var region = aot_source.regions.len;
     while (region > 0) {
@@ -1305,7 +1312,7 @@ fn aotShardTableLen(comptime k: usize) usize {
 
 /// Shard k's exported table: entry points of its blocks in global order.
 pub fn aotShardTable(comptime k: usize) [aotShardTableLen(k)]AotHandlers {
-    @setEvalBranchQuota(100_000_000);
+    @setEvalBranchQuota(aot_eval_quota);
     var out: [aotShardTableLen(k)]AotHandlers = undefined;
     out[out.len - 1] = .{ .region = @ptrCast(&threadedUnreachable), .standalone = @ptrCast(&threadedUnreachable) };
     for (aot_source.regions, 0..) |region, i| {
@@ -1323,7 +1330,7 @@ pub fn aotShardSymbolName(comptime k: usize) [:0]const u8 {
 
 /// Unsharded builds compile every region here.
 const aot_inline_handlers: [if (aot_sharded) 0 else aot_block_count]AotHandlers = if (aot_sharded or !threaded_dispatch) .{} else blk: {
-    @setEvalBranchQuota(100_000_000);
+    @setEvalBranchQuota(aot_eval_quota);
     var out: [aot_block_count]AotHandlers = undefined;
     for (aot_source.regions, 0..) |region, i| {
         const first = aot_region_first_block[i];
@@ -1361,7 +1368,7 @@ inline fn aotHandlers(index: usize) AotHandlers {
 /// Open-addressing index into aot_blocks by hash (0 = empty, else index+1).
 const aot_lookup_size = std.math.ceilPowerOfTwoAssert(usize, @max(aot_blocks.len * 2, 2));
 const aot_lookup: [aot_lookup_size]u32 = blk: {
-    @setEvalBranchQuota(100_000_000);
+    @setEvalBranchQuota(aot_eval_quota);
     var table: [aot_lookup_size]u32 = @splat(0);
     // Through a pointer: reading `table[slot]` itself copies the whole
     // comptime array on every probe (Zig 0.17), about 100 GB for 48,000 blocks.
