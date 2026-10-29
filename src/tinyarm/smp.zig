@@ -490,9 +490,10 @@ pub const Shared = struct {
         return .{ .generation = generation, .targets = targets };
     }
 
-    /// DSB after broadcast TLBIs: waits until every target acted on
-    /// `generation` or stopped running guest code. Acts on requests to `cpu`
-    /// meanwhile, so two cores waiting for each other both get through.
+    /// DSB after broadcast TLBIs: waits until every target acted on what
+    /// was asked of it (up to `generation`) or stopped running guest code.
+    /// Acts on requests to `cpu` meanwhile, so two cores waiting for each
+    /// other both get through.
     pub fn waitTlbFlush(self: *Shared, cpu: *aarch64_cpu.Cpu, generation: u64, targets: u64) void {
         var pending = targets;
         var spins: u32 = 0;
@@ -503,7 +504,12 @@ pub const Shared = struct {
                 const index: u32 = @intCast(@ctz(mask));
                 mask &= mask - 1;
                 const per = &self.per_cpu[index];
-                if (per.tlb_done.load(.seq_cst) >= generation or per.running.load(.seq_cst) == 0) {
+                // `generation` is the newest of the TLBIs since the last DSB,
+                // and an ASID-scoped one may have skipped this core: what it
+                // was asked for is its request, which our earlier TLBIs raised.
+                // Waiting for `generation` itself would wait forever then.
+                const want = @min(generation, per.tlb_request.load(.seq_cst));
+                if (per.tlb_done.load(.seq_cst) >= want or per.running.load(.seq_cst) == 0) {
                     pending &= ~(@as(u64, 1) << @intCast(index));
                 }
             }
