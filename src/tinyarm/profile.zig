@@ -83,6 +83,88 @@ pub const Counters = struct {
     }
 };
 
+/// Allocation call sites: the return addresses above the allocator, by a
+/// frame-pointer walk (whole stacks need -Dframe-pointers), counted per
+/// distinct stack. printReport lists the busiest with the image's load
+/// address, for `atos -o tinyarm -l <load> <addresses>`.
+pub const AllocSites = struct {
+    pub const frames = 8;
+    pub const capacity = 1024;
+
+    pub const Site = struct {
+        addrs: [frames]usize = @splat(0),
+        calls: u64 = 0,
+        bytes: u64 = 0,
+    };
+
+    sites: [capacity]Site = @splat(.{}),
+    /// Allocations whose stack found no free slot.
+    dropped: u64 = 0,
+    lock: std.atomic.Mutex = .unlocked,
+
+    pub fn record(self: *AllocSites, fp_start: usize, len: usize) void {
+        var addrs: [frames]usize = @splat(0);
+        var fp = fp_start;
+        for (&addrs) |*addr| {
+            if (fp == 0 or fp % 16 != 0) break;
+            const record_ptr: *const [2]usize = @ptrFromInt(fp);
+            addr.* = record_ptr[1];
+            const next = record_ptr[0];
+            if (next <= fp or next - fp > 1 << 24) break;
+            fp = next;
+        }
+        var hash = std.hash.Wyhash.init(0);
+        hash.update(std.mem.sliceAsBytes(&addrs));
+        var slot: usize = @intCast(hash.final() % capacity);
+        while (!self.lock.tryLock()) std.atomic.spinLoopHint();
+        defer self.lock.unlock();
+        for (0..capacity) |_| {
+            const site = &self.sites[slot];
+            if (site.calls == 0) site.addrs = addrs;
+            if (std.mem.eql(usize, &site.addrs, &addrs)) {
+                site.calls += 1;
+                site.bytes +|= len;
+                return;
+            }
+            slot = (slot + 1) % capacity;
+        }
+        self.dropped += 1;
+    }
+
+    pub fn print(self: *AllocSites, writer: *std.Io.Writer, top: usize) !void {
+        var order: [capacity]u16 = undefined;
+        var n: usize = 0;
+        for (self.sites, 0..) |site, i| if (site.calls > 0) {
+            order[n] = @intCast(i);
+            n += 1;
+        };
+        if (n == 0) return;
+        const Ctx = struct {
+            sites: *const [capacity]Site,
+            fn lessThan(ctx: @This(), a: u16, b: u16) bool {
+                return ctx.sites[a].calls > ctx.sites[b].calls;
+            }
+        };
+        std.mem.sort(u16, order[0..n], Ctx{ .sites = &self.sites }, Ctx.lessThan);
+        try writer.print("alloc sites: {d} stacks, {d} dropped; load address 0x{x}\n", .{ n, self.dropped, loadAddress() });
+        for (order[0..@min(n, top)]) |i| {
+            const site = self.sites[i];
+            try writer.print("  {d:>10} calls {d:>12} bytes", .{ site.calls, site.bytes });
+            for (site.addrs) |addr| if (addr != 0) try writer.print(" 0x{x}", .{addr});
+            try writer.writeByte('\n');
+        }
+    }
+
+    extern fn _dyld_get_image_header(index: u32) ?*const anyopaque;
+
+    fn loadAddress() usize {
+        if (@import("builtin").target.os.tag != .macos) return 0;
+        return @intFromPtr(_dyld_get_image_header(0));
+    }
+};
+
+pub var alloc_sites: AllocSites = .{};
+
 pub const CountingAllocator = struct {
     child: std.mem.Allocator,
     counters: *Counters,
@@ -108,6 +190,7 @@ pub const CountingAllocator = struct {
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         const result = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        alloc_sites.record(@frameAddress(), len);
         self.counters.alloc_calls +|= 1;
         self.counters.alloc_bytes +|= @intCast(len);
         self.counters.addLive(len);
@@ -129,6 +212,7 @@ pub const CountingAllocator = struct {
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
         const result = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if (result != memory.ptr) alloc_sites.record(@frameAddress(), new_len);
         self.counters.remap_calls +|= 1;
         if (new_len > memory.len) {
             self.counters.addLive(new_len - memory.len);
@@ -437,6 +521,7 @@ pub fn printReport(writer: *std.Io.Writer, counters: Counters, status: []const u
         counters.live_bytes,
         counters.peak_live_bytes,
     });
+    try alloc_sites.print(writer, 40);
 }
 
 pub fn printInsnReport(writer: *std.Io.Writer, insns: InsnProfile) !void {
