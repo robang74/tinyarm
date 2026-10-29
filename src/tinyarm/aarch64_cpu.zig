@@ -1236,16 +1236,19 @@ const aot_region_first_block: [aot_source.regions.len + 1]usize = if (!threaded_
 /// Number of AOT blocks, computed without compiling them (sizes per-CPU state).
 const aot_block_count: usize = aot_region_first_block[aot_source.regions.len];
 
-const aot_blocks: []const AotBlock = if (!threaded_dispatch) &.{} else blk: {
+/// Filled in place at each region's first block (appending with `++` copied
+/// everything so far once per region).
+const aot_blocks_array: [aot_block_count]AotBlock = if (!threaded_dispatch) .{} else blk: {
     @setEvalBranchQuota(100_000_000);
-    var out: []const AotBlock = &.{};
+    var out: [aot_block_count]AotBlock = undefined;
     for (aot_source.regions, 0..) |region, i| {
         if (region.words.len > min_page_size / 4) @compileError("AOT region larger than a page");
         const blocks = aotRegionBlocks(region.el, region.words, aotRegionEntries(region), aot_region_first_block[i]);
-        out = out ++ &blocks;
+        @memcpy(out[aot_region_first_block[i]..][0..blocks.len], &blocks);
     }
     break :blk out;
 };
+const aot_blocks: []const AotBlock = &aot_blocks_array;
 
 /// Shard k compiles the regions whose first block falls in the k-th equal
 /// share of all blocks: whole regions, in order, so shard tables are
@@ -1360,10 +1363,13 @@ const aot_lookup_size = std.math.ceilPowerOfTwoAssert(usize, @max(aot_blocks.len
 const aot_lookup: [aot_lookup_size]u32 = blk: {
     @setEvalBranchQuota(100_000_000);
     var table: [aot_lookup_size]u32 = @splat(0);
+    // Through a pointer: reading `table[slot]` itself copies the whole
+    // comptime array on every probe (Zig 0.17), about 100 GB for 48,000 blocks.
+    const slots = &table;
     for (aot_blocks, 0..) |entry, i| {
         var slot: usize = @intCast(entry.hash & (aot_lookup_size - 1));
-        while (table[slot] != 0) slot = (slot + 1) & (aot_lookup_size - 1);
-        table[slot] = i + 1;
+        while (slots[slot] != 0) slot = (slot + 1) & (aot_lookup_size - 1);
+        slots[slot] = i + 1;
     }
     break :blk table;
 };
