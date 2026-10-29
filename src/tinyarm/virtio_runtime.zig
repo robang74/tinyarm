@@ -593,8 +593,8 @@ pub const Runtime = struct {
         var guard: usize = 0;
         while (guard < 16) {
             if ((try virtq.nextAvailable(mem, queue)) == null) break;
+            // In the backend's buffer until the next poll.
             const packet = (try net_backend.pollPacket(self.allocator)) orelse break;
-            defer self.allocator.free(packet);
             try self.writeNetworkRx(mem, bus, dev, queue, packet);
             guard += 1;
         }
@@ -619,11 +619,10 @@ pub const Runtime = struct {
             }
         }
 
-        const frame = try self.allocator.alloc(u8, frame_len);
-        defer self.allocator.free(frame);
-        @memset(frame[0..virtio_net_header_size], 0);
-        @memcpy(frame[virtio_net_header_size..], packet);
-        try virtq.copyToChain(mem, queue, desc_index, 0, frame);
+        // The header (zeros) and the packet straight into the guest's buffer.
+        const header: [virtio_net_header_size]u8 = @splat(0);
+        try virtq.copyToChain(mem, queue, desc_index, 0, &header);
+        try virtq.copyToChain(mem, queue, desc_index, virtio_net_header_size, packet);
         try virtq.consume(mem, queue, desc_index, @intCast(frame_len));
         bus.raiseVirtioUsedBufferInterrupt(dev);
     }

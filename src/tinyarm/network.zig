@@ -209,7 +209,9 @@ pub const Backend = union(enum) {
         }
     }
 
-    pub fn pollPacket(self: *Backend, allocator: std.mem.Allocator) !?[]u8 {
+    /// The next received packet, in the backend's buffer: valid until the
+    /// next pollPacket or flush.
+    pub fn pollPacket(self: *Backend, allocator: std.mem.Allocator) !?[]const u8 {
         return switch (self.*) {
             .none => null,
             .wsproxy => |*wsproxy| try wsproxy.pollPacket(allocator),
@@ -248,6 +250,8 @@ pub const SocketBackend = struct {
     listen_fd: wasi.fd_t,
     fd: ?wasi.fd_t = null,
     rx_raw: std.ArrayList(u8) = .empty,
+    /// Bytes of rx_raw already taken (compactRx).
+    rx_head: usize = 0,
     tx_pending: std.ArrayList(u8) = .empty,
 
     const max_packet_size = 64 * 1024;
@@ -281,9 +285,10 @@ pub const SocketBackend = struct {
         try self.flushPendingWrites();
     }
 
-    fn pollPacket(self: *SocketBackend, allocator: std.mem.Allocator) !?[]u8 {
+    fn pollPacket(self: *SocketBackend, allocator: std.mem.Allocator) !?[]const u8 {
+        compactRx(&self.rx_raw, &self.rx_head);
         try self.flushPendingWrites();
-        if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+        if (try self.takeQueuedPacket()) |packet| return packet;
         if (!try self.ensureAccepted()) return null;
 
         var tmp: [4096]u8 = undefined;
@@ -293,20 +298,14 @@ pub const SocketBackend = struct {
             if (n == 0) break;
             if (self.rx_raw.items.len + n > max_rx_raw_size) return error.PacketTooLarge;
             try self.rx_raw.appendSlice(allocator, tmp[0..n]);
-            if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+            if (try self.takeQueuedPacket()) |packet| return packet;
         }
 
         return null;
     }
 
-    fn takeQueuedPacket(self: *SocketBackend, allocator: std.mem.Allocator) !?[]u8 {
-        if (self.rx_raw.items.len < 4) return null;
-        const packet_len = std.mem.readInt(u32, self.rx_raw.items[0..4], .big);
-        if (packet_len > max_packet_size) return error.PacketTooLarge;
-        if (self.rx_raw.items.len < 4 + packet_len) return null;
-        const packet = try allocator.dupe(u8, self.rx_raw.items[4..][0..packet_len]);
-        self.discardRx(4 + packet_len);
-        return packet;
+    fn takeQueuedPacket(self: *SocketBackend) !?[]const u8 {
+        return takeRxPacket(&self.rx_raw, &self.rx_head, max_packet_size);
     }
 
     fn ensureAccepted(self: *SocketBackend) !bool {
@@ -393,11 +392,7 @@ pub const SocketBackend = struct {
         }
         self.fd = null;
         self.rx_raw.shrinkRetainingCapacity(0);
-    }
-
-    fn discardRx(self: *SocketBackend, count: usize) void {
-        std.mem.copyForwards(u8, self.rx_raw.items[0..], self.rx_raw.items[count..]);
-        self.rx_raw.shrinkRetainingCapacity(self.rx_raw.items.len - count);
+        self.rx_head = 0;
     }
 
     fn discardTx(self: *SocketBackend, count: usize) void {
@@ -406,11 +401,40 @@ pub const SocketBackend = struct {
     }
 };
 
+/// Drops a consumed prefix of a receive buffer: all of it once everything
+/// was read, or once it passes 64 KiB (rather than moving the rest down after
+/// every packet, which costs the whole buffer per packet).
+fn compactRx(buf: *std.ArrayList(u8), head: *usize) void {
+    if (head.* == 0) return;
+    if (head.* == buf.items.len) {
+        buf.shrinkRetainingCapacity(0);
+        head.* = 0;
+    } else if (head.* >= 64 * 1024) {
+        std.mem.copyForwards(u8, buf.items[0..], buf.items[head.*..]);
+        buf.shrinkRetainingCapacity(buf.items.len - head.*);
+        head.* = 0;
+    }
+}
+
+/// The next length-prefixed packet in `buf` past `head`, in place (valid
+/// until the buffer next changes); `head` moves past it.
+fn takeRxPacket(buf: *std.ArrayList(u8), head: *usize, max_size: usize) !?[]const u8 {
+    const pending = buf.items[head.*..];
+    if (pending.len < 4) return null;
+    const packet_len = std.mem.readInt(u32, pending[0..4], .big);
+    if (packet_len > max_size) return error.PacketTooLarge;
+    if (pending.len < 4 + packet_len) return null;
+    head.* += 4 + packet_len;
+    return pending[4..][0..packet_len];
+}
+
 pub const WsProxyBackend = struct {
     stream: std.Io.net.Stream,
     connected: bool = true,
     ws_rx_raw: std.ArrayList(u8) = .empty,
     qemu_rx: std.ArrayList(u8) = .empty,
+    /// Bytes of qemu_rx already taken (compactRx).
+    qemu_rx_head: usize = 0,
     ws_tx_pending: std.ArrayList(u8) = .empty,
     mask_counter: u32 = 0x6d2b_79f5,
 
@@ -481,10 +505,11 @@ pub const WsProxyBackend = struct {
         try self.queueFrame(allocator, frame);
     }
 
-    fn pollPacket(self: *WsProxyBackend, allocator: std.mem.Allocator) !?[]u8 {
+    fn pollPacket(self: *WsProxyBackend, allocator: std.mem.Allocator) !?[]const u8 {
         if (!self.connected) return null;
+        compactRx(&self.qemu_rx, &self.qemu_rx_head);
         try self.flushPendingWrites();
-        if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+        if (try self.takeQueuedPacket()) |packet| return packet;
 
         var tmp: [4096]u8 = undefined;
         while (self.readable()) {
@@ -492,7 +517,7 @@ pub const WsProxyBackend = struct {
             if (n == 0) break;
             try self.ws_rx_raw.appendSlice(allocator, tmp[0..n]);
             try self.drainWebSocketFrames(allocator);
-            if (try self.takeQueuedPacket(allocator)) |packet| return packet;
+            if (try self.takeQueuedPacket()) |packet| return packet;
         }
 
         return null;
@@ -508,19 +533,14 @@ pub const WsProxyBackend = struct {
     }
 
     fn hasQueuedPacket(self: *const WsProxyBackend) bool {
-        if (self.qemu_rx.items.len < 4) return false;
-        const packet_len = std.mem.readInt(u32, self.qemu_rx.items[0..4], .big);
-        return self.qemu_rx.items.len >= 4 + @as(usize, packet_len);
+        const pending = self.qemu_rx.items[self.qemu_rx_head..];
+        if (pending.len < 4) return false;
+        const packet_len = std.mem.readInt(u32, pending[0..4], .big);
+        return pending.len >= 4 + @as(usize, packet_len);
     }
 
-    fn takeQueuedPacket(self: *WsProxyBackend, allocator: std.mem.Allocator) !?[]u8 {
-        if (self.qemu_rx.items.len < 4) return null;
-        const packet_len = std.mem.readInt(u32, self.qemu_rx.items[0..4], .big);
-        if (packet_len > max_packet_size) return error.PacketTooLarge;
-        if (self.qemu_rx.items.len < 4 + packet_len) return null;
-        const packet = try allocator.dupe(u8, self.qemu_rx.items[4..][0..packet_len]);
-        self.discardQemuRx(4 + packet_len);
-        return packet;
+    fn takeQueuedPacket(self: *WsProxyBackend) !?[]const u8 {
+        return takeRxPacket(&self.qemu_rx, &self.qemu_rx_head, max_packet_size);
     }
 
     fn websocketHandshake(self: *WsProxyBackend, allocator: std.mem.Allocator, host: []const u8, mac_text: []const u8) !void {
@@ -616,11 +636,6 @@ pub const WsProxyBackend = struct {
         @memcpy(frame[6..], payload);
         simd.xorMask4(frame[6..], mask_key, 0);
         try self.queueFrame(allocator, frame);
-    }
-
-    fn discardQemuRx(self: *WsProxyBackend, count: usize) void {
-        std.mem.copyForwards(u8, self.qemu_rx.items[0..], self.qemu_rx.items[count..]);
-        self.qemu_rx.shrinkRetainingCapacity(self.qemu_rx.items.len - count);
     }
 
     fn nextMask(self: *WsProxyBackend) [4]u8 {
@@ -884,8 +899,8 @@ test "socket backend decodes framed packets" {
     @memcpy(frame[4..], "hello");
     try backend.rx_raw.appendSlice(allocator, &frame);
 
-    const packet = try backend.takeQueuedPacket(allocator) orelse return error.ExpectedPacket;
-    defer allocator.free(packet);
+    const packet = try backend.takeQueuedPacket() orelse return error.ExpectedPacket;
     try std.testing.expectEqualStrings("hello", packet);
+    compactRx(&backend.rx_raw, &backend.rx_head);
     try std.testing.expectEqual(@as(usize, 0), backend.rx_raw.items.len);
 }
