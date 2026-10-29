@@ -72,6 +72,8 @@ pub const Backend = struct {
     root_path: []const u8,
     info_path: ?[]const u8 = null,
     info_text: []const u8 = &.{},
+    /// See initEmpty.
+    empty: bool = false,
     fids: std.ArrayList(Fid) = .empty,
     msize: u32 = 8192,
     is_workspace: bool = false,
@@ -94,6 +96,15 @@ pub const Backend = struct {
             .info_path = info_path,
             .info_text = info_text,
         };
+    }
+
+    /// An empty, read-only directory that touches no host file: the host
+    /// root share (wasi0) when no -mount asks for host paths. Guest init
+    /// still mounts it; nothing under it exists and nothing can be made.
+    pub fn initEmpty() Backend {
+        var backend = init("", null, &.{});
+        backend.empty = true;
+        return backend;
     }
 
     pub fn initWorkspace(root_path: []const u8) Backend {
@@ -299,7 +310,7 @@ pub const Backend = struct {
     }
 
     fn isInfoRoot(self: Backend, path: []const u8) bool {
-        return self.info_path != null and std.mem.eql(u8, path, self.root_path);
+        return (self.info_path != null or self.empty) and std.mem.eql(u8, path, self.root_path);
     }
 
     fn rootQid(self: Backend, io: std.Io) Qid {
@@ -604,6 +615,12 @@ fn handleRequest(
     profile_counters: ?*profile.Counters,
 ) !void {
     if (backend.mapsOwnership()) backend.foldModeDb(allocator, io) else try backend.refreshWorkspaceModes(allocator, io);
+    // An empty share answers only what reads its (synthetic) root: statfs,
+    // lopen, getattr, readdir, version, attach, walk and clunk.
+    if (backend.empty and switch (id) {
+        8, 12, 24, 40, 100, 104, 110, 120 => false,
+        else => true,
+    }) return P9Error.Perm;
     switch (id) {
         8 => {
             _ = try reader.readU32();
@@ -1062,6 +1079,8 @@ fn statPathAs(io: std.Io, backend: Backend, path: []const u8, owner: Owner) !P9S
             .blocks = 1,
         };
     }
+
+    if (backend.empty) return P9Error.NoEnt;
 
     if (backend.isInfoPath(path)) {
         const size = backend.info_text.len;
@@ -1696,6 +1715,65 @@ test "9p backend serves synthetic info file" {
     const count = std.mem.readInt(u32, out.items[0..4], .little);
     try std.testing.expectEqual(@as(u32, 11), count);
     try std.testing.expectEqualStrings("e: /bin/sh\n", out.items[4..]);
+}
+
+test "an empty share shows nothing of the host and takes no writes" {
+    const allocator = std.testing.allocator;
+    var backend = Backend.initEmpty();
+    defer backend.deinit(allocator, std.testing.io);
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(allocator);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    const send = struct {
+        fn run(b: *Backend, req: *std.ArrayList(u8), o: *std.ArrayList(u8), id: u8) !void {
+            o.clearRetainingCapacity();
+            var reader = P9Reader{ .data = req.items };
+            defer req.clearRetainingCapacity();
+            try handleRequest(std.testing.allocator, std.testing.io, b, &reader, o, id, null);
+        }
+    }.run;
+
+    // Attach: a directory.
+    try appendU32(allocator, &request, 1);
+    try appendU32(allocator, &request, std.math.maxInt(u32));
+    try appendString(allocator, &request, "root");
+    try appendString(allocator, &request, "");
+    try appendU32(allocator, &request, 0);
+    try send(&backend, &request, &out, 104);
+    try std.testing.expect(out.items[0] & p9_qtdir != 0);
+
+    // Walk to `src`, which the test's working directory has: nothing.
+    try appendU32(allocator, &request, 1);
+    try appendU32(allocator, &request, 2);
+    try appendU16(allocator, &request, 1);
+    try appendString(allocator, &request, "src");
+    try send(&backend, &request, &out, 110);
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, out.items[0..2], .little));
+
+    // Open and list the root: empty.
+    try appendU32(allocator, &request, 1);
+    try appendU32(allocator, &request, p9_o_directory);
+    try send(&backend, &request, &out, 12);
+    try appendU32(allocator, &request, 1);
+    try appendU64(allocator, &request, 0);
+    try appendU32(allocator, &request, 4096);
+    try send(&backend, &request, &out, 40);
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, out.items[0..4], .little));
+
+    // mkdir and create: refused, and nothing appears on the host.
+    try appendU32(allocator, &request, 1);
+    try appendString(allocator, &request, "tinyarm-empty-share-test");
+    try appendU32(allocator, &request, 0o755);
+    try appendU32(allocator, &request, 0);
+    try std.testing.expectError(P9Error.Perm, send(&backend, &request, &out, 72));
+    try appendU32(allocator, &request, 1);
+    try appendString(allocator, &request, "tinyarm-empty-share-test");
+    try appendU32(allocator, &request, 0o1101);
+    try appendU32(allocator, &request, 0o644);
+    try appendU32(allocator, &request, 0);
+    try std.testing.expectError(P9Error.Perm, send(&backend, &request, &out, 14));
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(std.testing.io, "tinyarm-empty-share-test", .{}));
 }
 
 test "attach maps invalid numeric uname to root uid" {

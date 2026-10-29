@@ -198,6 +198,7 @@ const SnapshotState = struct {
         self.runtime.setIo(io);
         self.runtime.setInfoText(info_text);
         self.runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
+        if (options.mounts.len > 0) self.runtime.shareHostRoot();
         self.runtime.configureShares(self.loaded.config.shares);
         self.runtime.configureConsole(.{
             .console_input = options.console_input,
@@ -387,6 +388,7 @@ pub fn run(init: std.process.Init) !u8 {
     var runtime = try virtio_runtime.Runtime.init(allocator, io, block_specs, network_backend_spec, info_text, debug_options);
     defer runtime.deinit();
     runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
+    if (options.mounts.len > 0) runtime.shareHostRoot();
     runtime.configureShares(loaded.config.shares);
 
     var mem = memory.MachineMemory{
@@ -1198,7 +1200,8 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -net <mode>                enable networking (wsproxy/layers-net[=<host:port>], socket=listenfd=<fd>)
         \\  -mac <mac address>         VM MAC address (default: 02:00:00:00:00:01)
         \\  -external-bundle <address> external bundle mount passed to the guest
-        \\  -mount <path>              bind host path from wasi0 into the guest container
+        \\  -mount <path>              bind host path into the guest container (the host
+        \\                             root share, wasi0, is empty without -mount)
         \\  -direct                    run the command in a chroot, without runc (faster start;
         \\                             no container namespaces inside the VM)
         \\  -snapshot-save <file>      boot to init, save the machine to <file> and exit

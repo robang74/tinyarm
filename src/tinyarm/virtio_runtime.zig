@@ -349,6 +349,13 @@ pub const Runtime = struct {
         }
     }
 
+    /// -mount: the host root share (wasi0) serves the host's files, for
+    /// init to bind the mounted paths from. Otherwise it is empty.
+    pub fn shareHostRoot(self: *Runtime) void {
+        self.ninep_backends[0].deinit(self.allocator, self.io);
+        self.ninep_backends[0] = ninep.Backend.init("/", null, &.{});
+    }
+
     /// Share options from the config (`fsN` configures the share with tag
     /// `wasiN`).
     pub fn configureShares(self: *Runtime, shares: [config.max_fs_devices]config.Share) void {
@@ -1589,7 +1596,8 @@ fn ninePIndexFor(bus: *devices.DeviceBus, virtio_index: usize) ?usize {
 fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
     const workspace_root = workspaceRootPath(io);
     return .{
-        ninep.Backend.init("/", null, &.{}),
+        // The host root only for -mount (shareHostRoot).
+        ninep.Backend.initEmpty(),
         ninep.Backend.init("pack", "pack/info", info_text),
         ninep.Backend.initWorkspace(workspace_root),
     };
