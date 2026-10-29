@@ -74,6 +74,8 @@ pub const Backend = struct {
     info_text: []const u8 = &.{},
     /// See initEmpty.
     empty: bool = false,
+    /// See initAbsent.
+    absent: bool = false,
     fids: std.ArrayList(Fid) = .empty,
     msize: u32 = 8192,
     is_workspace: bool = false,
@@ -104,6 +106,14 @@ pub const Backend = struct {
     pub fn initEmpty() Backend {
         var backend = init("", null, &.{});
         backend.empty = true;
+        return backend;
+    }
+
+    /// No share: attach fails, so guest init leaves the mount out (the
+    /// workspace share of a sandbox without a workspace directory).
+    pub fn initAbsent() Backend {
+        var backend = initEmpty();
+        backend.absent = true;
         return backend;
     }
 
@@ -617,6 +627,7 @@ fn handleRequest(
     if (backend.mapsOwnership()) backend.foldModeDb(allocator, io) else try backend.refreshWorkspaceModes(allocator, io);
     // An empty share answers only what reads its (synthetic) root: statfs,
     // lopen, getattr, readdir, version, attach, walk and clunk.
+    if (backend.absent and id != 100) return P9Error.NoEnt;
     if (backend.empty and switch (id) {
         8, 12, 24, 40, 100, 104, 110, 120 => false,
         else => true,

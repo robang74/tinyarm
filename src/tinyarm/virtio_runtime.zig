@@ -1594,18 +1594,19 @@ fn ninePIndexFor(bus: *devices.DeviceBus, virtio_index: usize) ?usize {
 }
 
 fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
-    const workspace_root = workspaceRootPath(io);
     return .{
         // The host root only for -mount (shareHostRoot).
         ninep.Backend.initEmpty(),
         ninep.Backend.init("pack", "pack/info", info_text),
-        ninep.Backend.initWorkspace(workspace_root),
+        // The `workspace` directory next to the config, if there is one;
+        // otherwise no share (an empty root path would serve the cwd).
+        if (hasWorkspaceDir(io)) ninep.Backend.initWorkspace("workspace") else ninep.Backend.initAbsent(),
     };
 }
 
-fn workspaceRootPath(io: std.Io) []const u8 {
-    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = false }) catch return "";
-    return if (stat.kind == .directory) "workspace" else "";
+fn hasWorkspaceDir(io: std.Io) bool {
+    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .directory;
 }
 
 fn containsAlpineVersion(output: []const u8) bool {
