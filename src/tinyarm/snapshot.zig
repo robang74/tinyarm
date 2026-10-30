@@ -133,9 +133,22 @@ inline fn smpOf(machine: Machine) ?*smp.Shared {
     return machine.smp;
 }
 
+/// What a save did, for the embedder's log: where the time went.
+pub const SaveStats = struct {
+    ram_bytes: u64 = 0,
+    /// RAM pages read (resident, or every page of RAM mapped from a snapshot).
+    pages_read: u64 = 0,
+    bytes_written: u64 = 0,
+    writes: u64 = 0,
+    state_ns: u64 = 0,
+    ram_ns: u64 = 0,
+};
+
 /// Writes the machine to `path`. The header goes in last, so a file cut short
 /// by a crash is rejected on open.
-pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64) !void {
+pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64) !SaveStats {
+    var stats: SaveStats = .{};
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     if (!supported) return error.SnapshotUnsupported;
     var blob: std.Io.Writer.Allocating = .init(allocator);
     defer blob.deinit();
@@ -171,7 +184,11 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     defer file.close(io);
     try file.setLength(io, ram_offset + ram.len);
     try file.writePositionalAll(io, state, header_size);
-    try writeRam(allocator, io, file, ram, ram_offset, machine.image.ram_mapped);
+    const t1 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    stats.ram_bytes = ram.len;
+    try writeRam(allocator, io, file, ram, ram_offset, machine.image.ram_mapped, &stats);
+    stats.state_ns = @intCast(t1 - t0);
+    stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
     const header: Header = .{
         .magic = magic,
         .layout_hash = layout_hash,
@@ -182,10 +199,11 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         .blob_len = state.len,
     };
     try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
+    return stats;
 }
 
 /// Writes the RAM pages that hold data, coalescing runs into one write.
-fn writeRam(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, ram: []u8, offset: u64, ram_mapped: bool) !void {
+fn writeRam(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, ram: []u8, offset: u64, ram_mapped: bool, stats: *SaveStats) !void {
     const page = std.heap.pageSize();
     // On Darwin, pages the guest never touched are not in the VM's address
     // space at all; skip them without reading (reading would allocate them).
@@ -199,29 +217,36 @@ fn writeRam(allocator: std.mem.Allocator, io: std.Io, file: std.Io.File, ram: []
             const vec = try allocator.alloc(u8, std.math.divCeil(usize, ram.len, page) catch unreachable);
             std.posix.mincore(@alignCast(ram.ptr), ram.len, vec.ptr) catch {
                 allocator.free(vec);
-                return writeRamPages(io, file, ram, offset, page, null);
+                return writeRamPages(io, file, ram, offset, page, null, stats);
             };
             resident = vec;
         }
     }
-    return writeRamPages(io, file, ram, offset, page, resident);
+    return writeRamPages(io, file, ram, offset, page, resident, stats);
 }
 
-fn writeRamPages(io: std.Io, file: std.Io.File, ram: []u8, offset: u64, page: usize, resident: ?[]const u8) !void {
+fn writeRamPages(io: std.Io, file: std.Io.File, ram: []u8, offset: u64, page: usize, resident: ?[]const u8, stats: *SaveStats) !void {
     var run_start: ?usize = null;
     var at: usize = 0;
     while (at < ram.len) : (at += page) {
         const end = @min(at + page, ram.len);
         const present = if (resident) |vec| vec[at / page] != 0 else true;
+        if (present) stats.pages_read += 1;
         const keep = present and !isZero(@alignCast(ram[at..end]));
         if (keep) {
             if (run_start == null) run_start = at;
         } else if (run_start) |start| {
             try file.writePositionalAll(io, ram[start..at], offset + start);
+            stats.bytes_written += at - start;
+            stats.writes += 1;
             run_start = null;
         }
     }
-    if (run_start) |start| try file.writePositionalAll(io, ram[start..], offset + start);
+    if (run_start) |start| {
+        try file.writePositionalAll(io, ram[start..], offset + start);
+        stats.bytes_written += ram.len - start;
+        stats.writes += 1;
+    }
 }
 
 fn isZero(bytes: []align(8) const u8) bool {

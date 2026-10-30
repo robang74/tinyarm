@@ -485,7 +485,7 @@ pub fn run(init: std.process.Init) !u8 {
             shared.beginHostWait(0);
             shared.pauseOthers();
         }
-        try snapshot.save(allocator, io, path, machine, loaded.identity);
+        _ = try snapshot.save(allocator, io, path, machine, loaded.identity);
         return 0;
     }
     const bios_start_counter = cpu.insn_counter;
@@ -643,10 +643,22 @@ pub fn run(init: std.process.Init) !u8 {
 /// Saves a running machine and flushes the file, so it survives the host
 /// process being killed right after.
 fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64) !void {
-    try snapshot.save(allocator, io, path, machine, identity);
+    const stats = try snapshot.save(allocator, io, path, machine, identity);
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
     defer file.close(io);
     try file.sync(io);
+    const sync_ns: u64 = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0);
+    // One line for the embedder's log (VibeDuo's lifecycle.log).
+    std.debug.print("tinyarm: snapshot saved: {d} MB written in {d} writes, {d} of {d} MB RAM read; state {d} ms, RAM {d} ms, sync {d} ms\n", .{
+        stats.bytes_written >> 20,
+        stats.writes,
+        (stats.pages_read * std.heap.pageSize()) >> 20,
+        stats.ram_bytes >> 20,
+        stats.state_ns / std.time.ns_per_ms,
+        stats.ram_ns / std.time.ns_per_ms,
+        sync_ns / std.time.ns_per_ms,
+    });
 }
 
 fn writeAotProfile(io: std.Io, path: []const u8, aot_profile: *const aarch64_cpu.AotProfile) !void {
