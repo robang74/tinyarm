@@ -77,15 +77,6 @@ const BlockBackend = struct {
         return try self.file.?.readPositionalAll(io, dest, offset) == dest.len;
     }
 
-    fn writeSectors(self: *BlockBackend, io: std.Io, sector: u64, src: []const u8) !bool {
-        if (src.len == 0) return true;
-        const offset = std.math.mul(u64, sector, sector_size) catch return false;
-        if (offset > self.size or src.len > self.size - offset) return false;
-        if (self.data != null) return false;
-        try self.file.?.writePositionalAll(io, src, offset);
-        return true;
-    }
-
     /// Gives the whole host file system blocks inside the range back to the
     /// host. Discarded data is undefined to the guest (virtio does not promise
     /// zeroes), so the unaligned edges are left alone, and a host that cannot
@@ -676,10 +667,7 @@ pub const Runtime = struct {
                 if (cpu_profile_options.runtime_profile_enabled) {
                     if (self.profile) |counters| counters.virtio_block_bytes +|= @intCast(data_len);
                 }
-                try self.block_scratch.resize(self.allocator, data_len);
-                const data = self.block_scratch.items[0..data_len];
-                try virtq.copyFromChain(mem, queue, desc_index, 16, data);
-                const ok = try self.blocks[block_index].writeSectors(self.io, sector, data);
+                const ok = try self.writeChainToBlock(mem, queue, desc_index, &self.blocks[block_index], sector, data_len);
                 try completeBlockStatus(mem, queue, desc_index, if (ok) virtio_blk_s_ok else virtio_blk_s_ioerr, 1);
             },
             virtio_blk_t_flush => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ok, 1),
@@ -728,6 +716,47 @@ pub const Runtime = struct {
             }
         }
         return virtio_blk_s_ok;
+    }
+
+    /// A write request's data, from the guest's buffers straight to the disk
+    /// file (no copy through a scratch buffer), as reads go the other way.
+    fn writeChainToBlock(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        block: *BlockBackend,
+        sector: u64,
+        data_len: usize,
+    ) !bool {
+        if (data_len == 0) return true;
+        const offset = std.math.mul(u64, sector, sector_size) catch return false;
+        if (offset > block.size or data_len > block.size - offset) return false;
+        if (block.data != null) return false;
+        const file = block.file.?;
+        var index = desc_index;
+        var skip: u64 = 16;
+        var done: usize = 0;
+        var seen: u16 = 0;
+        while (true) {
+            const desc = try virtq.readDescriptor(mem, queue, index);
+            if (desc.isWrite()) return error.UnexpectedWriteDescriptor;
+            seen += 1;
+            if (skip >= desc.len) {
+                skip -= desc.len;
+            } else {
+                const off = skip;
+                skip = 0;
+                const take = @min(data_len - done, @as(usize, @intCast(desc.len - off)));
+                const src = try mem.slice(desc.addr + off, take, .read);
+                try file.writePositionalAll(self.io, src, offset + done);
+                done += take;
+            }
+            if (done == data_len) return true;
+            if (!desc.hasNext()) return error.ChainTooShort;
+            if (seen >= queue.num) return error.DescriptorLoop;
+            index = desc.next;
+        }
     }
 
     fn copyBlockReadToChain(
