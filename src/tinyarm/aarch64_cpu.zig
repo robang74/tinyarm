@@ -1568,8 +1568,6 @@ pub const DecodedCacheStorage = struct {
     }
 };
 
-var fallback_decoded_cache_storage: DecodedCacheStorage = .{};
-
 pub const Cpu = struct {
     pc: u64 = boot.kernel_load_addr,
     regs: [31]u64 = @splat(0),
@@ -1746,7 +1744,9 @@ pub const Cpu = struct {
     block_generation: u64 = 1,
     block_validity: u64 = 1 << 2,
     decoded_last_non_code_store_page: u64 = tlb_invalid_tag,
-    decoded_cache: *DecodedCacheStorage = &fallback_decoded_cache_storage,
+    /// Set by initWithAllocator or useDecodedCache. (A static fallback cache
+    /// here was 16.5 MB of initialized data in every binary.)
+    decoded_cache: *DecodedCacheStorage = undefined,
     decoded_cache_allocator: ?std.mem.Allocator = null,
     exclusive_valid: bool = false,
     exclusive_addr: u64 = 0,
@@ -1771,8 +1771,8 @@ pub const Cpu = struct {
     debug_trace_execve_ttbr0: u64 = 0,
     /// The decoded-code tables: this CPU's own (in decoded_cache), or on an
     /// SMP machine the boot CPU's, shared by all.
-    code_page_bits: *[decoded_code_page_limit / 64]u64 = &fallback_decoded_cache_storage.code_page_bits,
-    code_write_epoch: *[decoded_code_write_slots]u64 = &fallback_decoded_cache_storage.code_write_epoch,
+    code_page_bits: *[decoded_code_page_limit / 64]u64 = undefined,
+    code_write_epoch: *[decoded_code_write_slots]u64 = undefined,
     /// The SMP machine (smp.zig) this CPU belongs to; null on a single-CPU
     /// machine, which keeps the original single-threaded paths.
     smp: ?*smp.Shared = null,
@@ -1870,9 +1870,8 @@ pub const Cpu = struct {
     }
 
     /// Points the decoded-block cache and its code-page tracking at
-    /// `storage`, for a Cpu built without initWithAllocator. The tracking
-    /// pointers otherwise stay on the shared fallback storage, whose code
-    /// write epochs never see stores tracked in `storage`.
+    /// `storage`, for a Cpu built without initWithAllocator (which it needs
+    /// before it runs: there is no default cache).
     pub fn useDecodedCache(self: *Cpu, storage: *DecodedCacheStorage) void {
         self.decoded_cache = storage;
         self.code_page_bits = &storage.code_page_bits;
@@ -1935,9 +1934,9 @@ pub const Cpu = struct {
     pub fn deinit(self: *Cpu) void {
         if (self.decoded_cache_allocator) |allocator| {
             allocator.destroy(self.decoded_cache);
-            self.decoded_cache = &fallback_decoded_cache_storage;
-            self.code_page_bits = &fallback_decoded_cache_storage.code_page_bits;
-            self.code_write_epoch = &fallback_decoded_cache_storage.code_write_epoch;
+            self.decoded_cache = undefined;
+            self.code_page_bits = undefined;
+            self.code_write_epoch = undefined;
             self.decoded_cache_allocator = null;
         }
     }

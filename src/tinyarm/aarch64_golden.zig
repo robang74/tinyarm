@@ -116,7 +116,7 @@ fn run(fixture: *Fixture, words: []const u32, input: Input, fpcr: u32, mem: bool
     var cpu: Cpu = .{ .pc = start };
     // AOT blocks in the test build belong to the differential-test programs.
     cpu.aot_enabled = false;
-    if (engine == .decoded) cpu.useDecodedCache(fixture.decoded_cache);
+    cpu.useDecodedCache(fixture.decoded_cache);
     for (vreg_numbers, input.v) |reg, value| cpu.vregs[reg] = value;
     cpu.regs[0] = input.x[0];
     cpu.regs[1] = input.x[1];
@@ -256,6 +256,7 @@ test "golden: every baseline FP/SIMD data-processing encoding executes" {
     defer fixture.deinit();
     const code_addr = boot.ram_base_addr;
     var cpu: Cpu = .{ .pc = code_addr };
+    cpu.useDecodedCache(fixture.decoded_cache);
     var failures: Failures = .{};
     var executed: usize = 0;
     // Every encoding of the space runs, so a reserved one cannot crash the
