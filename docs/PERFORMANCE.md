@@ -177,7 +177,7 @@ one.
 | Per-region frame in a `Cpu` field, so slow calls pass only `(cpu, site)` | +2.2%, +1% even with `preserve_none` | Stores at every region entry and an extra register pair cost more than the smaller call sites saved. |
 | Code-page bitmap check out of line | Neutral | Kept for its smaller code. It runs for about 2.5% of guest instructions. |
 | `storeToCodePage` out of line and fewer post-store checks | Neutral | Kept, and superseded by deferring the check to block ends. |
-| 48,000 AOT blocks | Not measured | One shard compiled for over 50 minutes, against 8.5 minutes for a whole 24,000-block build. |
+| 48,000 AOT blocks (2026-10-16) | Not measured then | The build ran for hours. The cause was not a shard: the main module's comptime copied its tables on every read (14abeca, 3a3e97f). Since then 48,000 blocks build in 10.4 min and 96,000 in 19.6 min; VibeDuo ships 96,000 (its docs/RUNTIME.md: `cargo install voff` on the iPhone Duo 18% faster than with 48,000, short commands unchanged). |
 
 ## Tools
 
@@ -239,12 +239,18 @@ value:
      size, e.g. LLVM's machine function splitter or `-hot-cold-split`. Zig
      does not expose these, and `@branchHint(.cold)` alone did not move the
      blocks.
-2. **Shard 0 compile time.**
-   - With 48,000 blocks, one shard took more than 50 minutes while the rest
-     finished quickly. Instruction counts per shard are balanced, so
-     something superlinear is involved, in Sema or LLVM.
-   - Fixing it would allow 36,000–48,000 blocks: coverage 91–93%.
-   - 36,000 blocks has not been measured.
+2. **Per-core memory.**
+   - Each core's DecodedCacheStorage (32,768 decoded blocks, the code-page
+     tables, `aot_links`) costs about 18 MB, all written by `reset()` at
+     start: a 6-core VM spends ~110 MB of host memory before the guest uses
+     any (2026-10-30, `/usr/bin/time -l`, 1 core 99.7 MB, 6 cores 190.4 MB).
+   - An empty block that is all zeros would let the array stay untouched
+     zero pages until code fills it. Today an empty slot has tag all-ones,
+     and a zero tag would match pc 0; storing tags inverted (`~pc`) makes
+     zero memory mean empty, but the tag is read in ~47 places (decoded
+     blocks, TLB, page cache, AOT links).
+   - Or size the cache by core count, after measuring the hit rate per core
+     (the fills and conflicts in `TINYARM_SMP_STATS` with profiling on).
 3. **Duplicate slow paths.**
    - `aotSlowGeneral` and `aotSlowUser` are compiled into each of the 8 shard
      objects: 1.9 MB of cold code.
