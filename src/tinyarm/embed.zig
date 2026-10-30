@@ -70,6 +70,13 @@ var port_input_queues: [config.max_ports]Queue(max_queued_port_input) = @splat(.
 
 fn Queue(comptime capacity: usize) type {
     return struct {
+        /// Empties the queue. (Assigning `.{}` wrote the whole buffer: the
+        /// queues are static, 8 MiB in all, dirtied on every VM start.)
+        fn clear(self: *@This()) void {
+            self.head = 0;
+            self.len = 0;
+        }
+
         buf: [capacity]u8 = undefined,
         head: usize = 0,
         len: usize = 0,
@@ -195,7 +202,7 @@ pub fn closePort(port: usize) PortRequestError!void {
     lock();
     defer unlock();
     port_requests[port].action = .close;
-    port_input_queues[port] = .{};
+    port_input_queues[port].clear();
     port_requests_pending.store(true, .release);
     hostwake.kick();
 }
@@ -226,15 +233,15 @@ pub fn dropPortInput(port: usize) void {
     if (port >= config.max_ports) return;
     lock();
     defer unlock();
-    port_input_queues[port] = .{};
+    port_input_queues[port].clear();
 }
 
 /// Clears queued input and port requests (a new VM starts with none).
 pub fn resetInput() void {
     lock();
     defer unlock();
-    for (&input_queues) |*queue| queue.* = .{};
-    for (&port_input_queues) |*queue| queue.* = .{};
+    for (&input_queues) |*queue| queue.clear();
+    for (&port_input_queues) |*queue| queue.clear();
     port_requests = @splat(.{});
     port_requests_pending.store(false, .release);
 }

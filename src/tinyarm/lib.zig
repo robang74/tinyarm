@@ -45,8 +45,47 @@ export fn tinyarm_snapshot_save(config_path: [*:0]const u8, snapshot_path: [*:0]
     return tinyarm_main(argv.len, &argv, envp);
 }
 
+/// The VM's allocator: blocks of a megabyte or more from the page allocator,
+/// the rest from malloc. The large ones (the kernel image, decoded-block
+/// caches: ~28 MB a VM) are freed when the VM stops, and Apple's malloc kept
+/// them dirty, charged to the host app, for good.
+const split_allocator: std.mem.Allocator = .{ .ptr = undefined, .vtable = &SplitAllocator.vtable };
+
+const SplitAllocator = struct {
+    const large = 1 << 20;
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn pick(len: usize) std.mem.Allocator {
+        return if (len >= large) std.heap.page_allocator else std.heap.c_allocator;
+    }
+
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        return pick(len).rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        if ((memory.len >= large) != (new_len >= large)) return false;
+        return pick(memory.len).rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        if ((memory.len >= large) != (new_len >= large)) return null;
+        return pick(memory.len).rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        pick(memory.len).rawFree(memory, alignment, ret_addr);
+    }
+};
+
 fn runFromC(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:0]const u8) !u8 {
-    const gpa = std.heap.c_allocator;
+    const gpa = split_allocator;
     const args: std.process.Args.Vector = argv[0..@intCast(argc)];
     const environ_block: std.process.Environ.Block = .{
         .slice = if (envp) |e| std.mem.sliceTo(e, null) else &.{},
