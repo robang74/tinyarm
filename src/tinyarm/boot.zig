@@ -115,6 +115,11 @@ pub const LoadedImage = struct {
 
     /// Guest RAM mapped from a snapshot file rather than allocated.
     ram_mapped: bool = false,
+    /// With ram_mapped: that file (open for the whole run) and where its RAM
+    /// starts, so a save can clone it and write only the pages that changed.
+    ram_source: ?RamSource = null,
+
+    pub const RamSource = struct { fd: std.posix.fd_t, ram_offset: u64 };
 
     pub fn deinit(self: LoadedImage, allocator: std.mem.Allocator) void {
         if (self.ram_mapped) {

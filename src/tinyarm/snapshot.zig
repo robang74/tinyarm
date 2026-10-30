@@ -14,6 +14,11 @@
 //! working set on disk. Restoring maps it copy-on-write, so a resumed VM
 //! faults in only the pages it reads and never writes to the file.
 //!
+//! Saving a machine whose RAM is mapped from a snapshot (on Darwin) clones
+//! that file (APFS: no data copied) and writes only the pages the guest
+//! changed since, which mincore tells apart: a page written through the
+//! private mapping is copied out of the file. The rest is already there.
+//!
 //! The Cpu and device state are stored as raw bytes, so a snapshot only loads
 //! into the same tinyarm build layout (`layout_hash`) and the same guest pack
 //! (`pack_identity`, computed by the embedder). Host resources (block device
@@ -177,29 +182,95 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     try w.writeAll(machine.image.low_ram);
     try machine.runtime.writeSnapshot(w);
     const state = blob.written();
+    const t1 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    stats.state_ns = @intCast(t1 - t0);
 
     const ram = machine.image.ram;
     const ram_offset = std.mem.alignForward(u64, header_size + state.len, ram_alignment);
-    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.setLength(io, ram_offset + ram.len);
-    try file.writePositionalAll(io, state, header_size);
-    const t1 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     stats.ram_bytes = ram.len;
-    try writeRam(allocator, io, file, ram, ram_offset, machine.image.ram_mapped, &stats);
-    stats.state_ns = @intCast(t1 - t0);
+    const file = try saveOverSource(allocator, io, path, machine.image, state, ram_offset, &stats) orelse fresh: {
+        var fresh = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        errdefer fresh.close(io);
+        try fresh.setLength(io, ram_offset + ram.len);
+        try fresh.writePositionalAll(io, state, header_size);
+        try writeRam(allocator, io, fresh, ram, ram_offset, machine.image.ram_mapped, &stats);
+        break :fresh fresh;
+    };
+    defer file.close(io);
+    try writeHeader(io, file, pack_identity, ram.len, ram_offset, state.len);
     stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
+    return stats;
+}
+
+fn writeHeader(io: std.Io, file: std.Io.File, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
     const header: Header = .{
         .magic = magic,
         .layout_hash = layout_hash,
         .pack_identity = pack_identity,
-        .ram_size = ram.len,
+        .ram_size = ram_size,
         .ram_offset = ram_offset,
         .blob_offset = header_size,
-        .blob_len = state.len,
+        .blob_len = blob_len,
     };
     try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
-    return stats;
+}
+
+/// mincore bits of a page that is not the file's own: written through the
+/// private mapping (modified; copied out of the file into an anonymous
+/// object), or such a page compressed or paged out since.
+const page_changed: u8 = 0x04 | 0x20 | 0x40 | 0x80; // MODIFIED | PAGED_OUT | COPIED | ANONYMOUS
+
+extern "c" fn fclonefileat(src_fd: c_int, dst_dir_fd: c_int, dst: [*:0]const u8, flags: u32) c_int;
+const at_fdcwd: c_int = -2;
+
+/// RAM mapped from a snapshot (Darwin): clones that file to `path`, then
+/// writes the state and only the pages the guest changed since. Returns the
+/// file, its header still zero (the caller writes it last), or null where
+/// this does not apply or the clone fails: then the caller writes the whole
+/// file.
+fn saveOverSource(allocator: std.mem.Allocator, io: std.Io, path: []const u8, image: boot.LoadedImage, state: []const u8, ram_offset: u64, stats: *SaveStats) !?std.Io.File {
+    if (comptime !builtin.target.os.tag.isDarwin()) return null;
+    const source = image.ram_source orelse return null;
+    // The RAM must start where it does in the source: the clone keeps it there.
+    if (source.ram_offset != ram_offset) return null;
+    const page = std.heap.pageSize();
+    const ram = image.ram;
+    const vec = try allocator.alloc(u8, std.math.divCeil(usize, ram.len, page) catch unreachable);
+    defer allocator.free(vec);
+    std.posix.mincore(@alignCast(ram.ptr), ram.len, vec.ptr) catch return null;
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
+    defer allocator.free(path_z);
+    _ = std.c.unlink(path_z);
+    if (fclonefileat(source.fd, at_fdcwd, path_z, 0) != 0) return null;
+    var file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write }) catch |err| {
+        _ = std.c.unlink(path_z);
+        return err;
+    };
+    errdefer file.close(io);
+    // The clone has the source's valid header: zero it first, so a save cut
+    // short is rejected on open like any other.
+    const zero: [@sizeOf(Header)]u8 = @splat(0);
+    try file.writePositionalAll(io, &zero, 0);
+    try file.writePositionalAll(io, state, header_size);
+    var run_start: ?usize = null;
+    var at: usize = 0;
+    while (at < ram.len) : (at += page) {
+        if (vec[at / page] & page_changed != 0) {
+            if (run_start == null) run_start = at;
+        } else if (run_start) |start| {
+            try writeRun(io, file, ram[start..at], ram_offset + start, stats);
+            run_start = null;
+        }
+    }
+    if (run_start) |start| try writeRun(io, file, ram[start..], ram_offset + start, stats);
+    return file;
+}
+
+fn writeRun(io: std.Io, file: std.Io.File, bytes: []const u8, at: u64, stats: *SaveStats) !void {
+    try file.writePositionalAll(io, bytes, at);
+    stats.pages_read += bytes.len / std.heap.pageSize();
+    stats.bytes_written += bytes.len;
+    stats.writes += 1;
 }
 
 /// Writes the RAM pages that hold data, coalescing runs into one write.
@@ -337,7 +408,13 @@ pub const Snapshot = struct {
         if (try self.file.length(io) < self.header.ram_offset + ram_len) return error.SnapshotTruncated;
         if (comptime !supported) return error.SnapshotUnsupported;
         const ram = try std.posix.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, self.file.handle, self.header.ram_offset);
-        return .{ .ram = ram, .low_ram = low_ram, .layout = layout, .ram_mapped = true };
+        return .{
+            .ram = ram,
+            .low_ram = low_ram,
+            .layout = layout,
+            .ram_mapped = true,
+            .ram_source = .{ .fd = self.file.handle, .ram_offset = self.header.ram_offset },
+        };
     }
 
     /// Cores the saved machine has; a multi-core one restores into a
