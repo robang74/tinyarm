@@ -268,3 +268,7 @@ The current AArch64 pack boots Linux `7.0.3` through the TinyARM acceptance
 gate. Broader ARMv8 instruction coverage, GIC behavior, and device support are
 still intentionally scoped to the current microterm workload rather than a
 general-purpose virt machine.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
