@@ -11,6 +11,7 @@ const unallocated = @import("aarch64_unallocated.zig");
 const smp = @import("smp.zig");
 const hostwake = @import("hostwake.zig");
 const gicv3 = @import("gicv3.zig");
+const fast_engine = @import("aarch64_fast.zig");
 
 const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
@@ -489,6 +490,8 @@ const DecodedBlock = struct {
     trace_kind: DecodedTraceKind = .none,
     exec_kind: DecodedExecKind = .general,
     dispatch: DecodedBlockDispatch = .empty,
+    /// True when handlers[0] points to an AOT-compiled block/region.
+    is_aot: bool = false,
     /// Successor hints (see BlockLinks).
     links: BlockLinks = .{},
     /// AotProfile slot when profiling (-Daot-profile).
@@ -1510,6 +1513,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const
     const slot: usize = if (links.pc[0] == pc) 0 else if (links.pc[1] == pc) 1 else return threadedDone(cpu, links, completed, left);
     const next = links.block[slot];
     if ((next.dispatch != .user_scalar and next.dispatch != .general) or
+        (comptime fast_engine.enabled and aot_blocks.len > 0) and cpu.fast_enabled and cpu.aot_enabled and !next.is_aot or
         @as(u32, next.len) + completed > left or
         (!from_user and (cpu.power_down or cpu.wfi_wait or cpu.irq_window)) or
         !cpu.decodedBlockValid(next, pc))
@@ -1596,6 +1600,10 @@ pub const Cpu = struct {
     threaded_enabled: bool = true,
     /// Use AOT-compiled blocks (see aot_blocks) when a decoded block matches.
     aot_enabled: bool = true,
+    /// Use the native AArch64-on-AArch64 assembly fast engine when available
+    /// and AOT blocks are not active.
+    fast_enabled: bool = fast_engine.enabled,
+    fast_engine: ?*fast_engine.FastEngine = null,
     /// Decoded blocks that got an AOT handler (diagnostics and tests).
     aot_blocks_installed: u64 = 0,
     /// Decoded blocks reused after a translation change (diagnostics, tests).
@@ -1891,6 +1899,8 @@ pub const Cpu = struct {
         const timer_io = self.timer_io;
         const threaded_enabled = self.threaded_enabled;
         const aot_enabled = self.aot_enabled;
+        const fast_enabled = self.fast_enabled;
+        const fast_eng = self.fast_engine;
         const code_page_bits = self.code_page_bits;
         const code_write_epoch = self.code_write_epoch;
         @memcpy(std.mem.asBytes(self), bytes);
@@ -1905,6 +1915,9 @@ pub const Cpu = struct {
         self.timer_io = timer_io;
         self.threaded_enabled = threaded_enabled;
         self.aot_enabled = aot_enabled;
+        self.fast_enabled = fast_enabled;
+        self.fast_engine = fast_eng;
+        if (self.fast_engine) |fe| fe.resetCaches();
         self.threaded_error = error.Unexpected;
         self.threaded_block = undefined;
         self.threaded_links = undefined;
@@ -1932,6 +1945,10 @@ pub const Cpu = struct {
     }
 
     pub fn deinit(self: *Cpu) void {
+        if (self.fast_engine) |fe| {
+            fe.destroy();
+            self.fast_engine = null;
+        }
         if (self.decoded_cache_allocator) |allocator| {
             allocator.destroy(self.decoded_cache);
             self.decoded_cache = undefined;
@@ -2045,6 +2062,35 @@ pub const Cpu = struct {
                 continue;
             }
 
+            const use_fast = comptime fast_engine.enabled;
+            const fast_eligible = use_fast and self.fast_enabled and
+                !cpu_profile_options.enabled and
+                !cpu_profile_options.runtime_debug_trace_enabled and
+                !cpu_profile_options.runtime_profile_enabled and
+                !aot_profile_enabled and
+                mem.profile == null and
+                (hooks == null or hooks.?.interval > 1);
+            if (fast_eligible and (!self.aot_enabled or aot_blocks.len == 0)) {
+                const fe = self.fast_engine orelse blk: {
+                    const created = try fast_engine.FastEngine.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                    self.fast_engine = created;
+                    break :blk created;
+                };
+                const remaining = max_steps - steps;
+                const exact = remaining < 1_000_000;
+                const ran = try fe.run(self, mem, remaining, exact, hooks);
+                steps +%= ran;
+                if (hooks) |step_hooks| {
+                    if (step_hooks.interval <= 1 or steps >= next_hook_step) {
+                        try step_hooks.after_step(step_hooks.context, self, mem);
+                        if (step_hooks.interval > 1) {
+                            while (next_hook_step <= steps) next_hook_step +|= step_hooks.interval;
+                        }
+                    }
+                }
+                continue;
+            }
+
             var chunk_limit = max_steps - steps;
             if (hooks) |step_hooks| {
                 if (step_hooks.interval > 1 and next_hook_step > steps) {
@@ -2053,23 +2099,38 @@ pub const Cpu = struct {
             }
             chunk_limit = @min(chunk_limit, hot_chunk_limit);
 
+            const hybrid_fast = fast_eligible and aot_blocks.len > 0 and self.aot_enabled and (max_steps - steps) >= 1_000_000;
+            var prefer_fast = false;
             var chunk_steps: u64 = 0;
             while (chunk_steps < chunk_limit and !self.power_down) {
-                const decoded_steps = try self.runDecodedBlockHot(mem, @intCast(chunk_limit - chunk_steps));
+                const decoded_steps = try self.runDecodedBlockHot(mem, @intCast(chunk_limit - chunk_steps), if (hybrid_fast) &prefer_fast else null);
                 if (decoded_steps != 0) {
                     chunk_steps += decoded_steps;
-                } else {
+                } else if (!prefer_fast) {
                     try self.stepInstructionHot(mem);
                     chunk_steps += 1;
                 }
-                if (self.wfi_wait or self.irq_window) break;
+                if (prefer_fast or self.wfi_wait or self.irq_window) break;
             }
             steps +%= chunk_steps;
+
+            if (prefer_fast and !self.power_down and !self.wfi_wait and !self.irq_window and steps < max_steps) {
+                const fe = self.fast_engine orelse blk: {
+                    const created = try fast_engine.FastEngine.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                    self.fast_engine = created;
+                    break :blk created;
+                };
+                const ran = try fe.run(self, mem, max_steps - steps, false, hooks);
+                self.clearExclusive();
+                steps +%= ran;
+            }
 
             if (hooks) |step_hooks| {
                 if (step_hooks.interval <= 1 or steps >= next_hook_step) {
                     try step_hooks.after_step(step_hooks.context, self, mem);
-                    if (step_hooks.interval > 1) next_hook_step +|= step_hooks.interval;
+                    if (step_hooks.interval > 1) {
+                        while (next_hook_step <= steps) next_hook_step +|= step_hooks.interval;
+                    }
                 }
             }
         }
@@ -2091,7 +2152,7 @@ pub const Cpu = struct {
         try self.stepInstructionInner(mem, true);
     }
 
-    inline fn stepInstructionHot(self: *Cpu, mem: *memory.MachineMemory) !void {
+    pub inline fn stepInstructionHot(self: *Cpu, mem: *memory.MachineMemory) !void {
         try self.stepInstructionInner(mem, false);
     }
 
@@ -2124,7 +2185,7 @@ pub const Cpu = struct {
         self.insn_counter +%= 1;
     }
 
-    fn runDecodedBlockHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32) !u64 {
+    fn runDecodedBlockHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prefer_fast: ?*bool) !u64 {
         @setEvalBranchQuota(10000);
         if (!cpu_profile_options.decode_cache_enabled) return 0;
         if (max_steps == 0) return 0;
@@ -2132,15 +2193,28 @@ pub const Cpu = struct {
 
         var total_steps: u32 = 0;
         var prev: ?*BlockLinks = null;
+        var non_aot_streak: u8 = 0;
         while (total_steps < max_steps and !self.power_down and !self.wfi_wait and !self.irq_window) {
-            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev);
+            var block_is_aot = false;
+            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot);
             if (block_steps == 0) break;
             total_steps += @intCast(block_steps);
+            if (prefer_fast) |pf| {
+                if (block_is_aot) {
+                    non_aot_streak = 0;
+                } else {
+                    non_aot_streak += 1;
+                    if (non_aot_streak >= 4) {
+                        pf.* = true;
+                        break;
+                    }
+                }
+            }
         }
         return total_steps;
     }
 
-    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks) !u64 {
+    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks, out_is_aot: *bool) !u64 {
         @setEvalBranchQuota(10000);
         const start_pc = self.pc;
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
@@ -2152,6 +2226,7 @@ pub const Cpu = struct {
             break :blk found;
         };
         prev.* = &block.links;
+        out_is_aot.* = block.is_aot;
         countAotProfile(self, block);
         const kernel_fast_ok = !cpu_profile_options.runtime_profile_enabled or mem.profile == null;
         switch (block.dispatch) {
@@ -3065,7 +3140,7 @@ pub const Cpu = struct {
         return err;
     }
 
-    inline fn execute(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
+    pub inline fn execute(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         if (insn == 0xd503_201f or insn == 0xd503_203f or insn == 0xd503_209f) return;
         // Encodings the decoders below would accept too loosely.
         if (unallocated.isUnallocated(insn)) return error.UnsupportedInstruction;
@@ -4717,6 +4792,7 @@ pub const Cpu = struct {
         block.trace_kind = if (cpu_profile_options.trace_fusion_enabled) classifyDecodedTrace(self.current_el, block) else .none;
         block.exec_kind = classifyDecodedExec(self.current_el, block);
         block.dispatch = classifyDecodedDispatch(pc, block);
+        block.is_aot = false;
         block.links = .{};
         if (threaded_dispatch and (block.dispatch == .user_scalar or block.dispatch == .general)) {
             const table = if (block.dispatch == .user_scalar) &threaded_handler_table else &threaded_general_handler_table;
@@ -4744,10 +4820,20 @@ pub const Cpu = struct {
                 block.profile_slot = counts.slotFor(block, self.smpShared() != null);
             };
             // The region check reads the block's code page, so the code cache
-            // must still point at it.
-            if (aot_blocks.len > 0 and self.aot_enabled and self.code_cache_vtag == vtag) {
+            // must still point at it. On ARM64-on-ARM64 fast mode, let EL0
+            // FP/SIMD/Crypto blocks execute on hardware via FastEngine instead
+            // of software-emulated Zig AOT handlers.
+            const prefer_hw_simd = (comptime fast_engine.enabled) and self.fast_enabled and
+                block.current_el == 0 and block.dispatch == .general and blk: {
+                for (block.insns[0..block.len]) |decoded| {
+                    if (decoded.kind() == .fp_simd) break :blk true;
+                }
+                break :blk false;
+            };
+            if (aot_blocks.len > 0 and self.aot_enabled and !prefer_hw_simd and self.code_cache_vtag == vtag) {
                 if (findAotHandler(block, self.code_cache_page_ptr)) |handler| {
                     block.handlers[0] = handler;
+                    block.is_aot = true;
                     self.aot_blocks_installed +%= 1;
                 }
             }
@@ -7594,7 +7680,7 @@ pub const Cpu = struct {
         return @intCast(@min(ns, std.math.maxInt(u64)));
     }
 
-    fn refreshTimerInterrupts(self: *Cpu, bus: anytype) void {
+    pub fn refreshTimerInterrupts(self: *Cpu, bus: anytype) void {
         bus.setGicIrq(gic_intid_phys_timer, self.timerDue(self.cntp_ctl_el0, self.cntp_cval_el0));
         bus.setGicIrq(gic_intid_virt_timer, self.timerDue(self.cntv_ctl_el0, self.cntv_cval_el0));
     }
@@ -7732,7 +7818,7 @@ pub const Cpu = struct {
         return true;
     }
 
-    fn tryTakeSyncException(self: *Cpu, mem: *memory.MachineMemory, pc_before: u64, err: anyerror) bool {
+    pub fn tryTakeSyncException(self: *Cpu, mem: *memory.MachineMemory, pc_before: u64, err: anyerror) bool {
         if (self.vbar_el1 == 0) return false;
         const from_el0 = self.current_el == 0;
         const vector_offset: u64 = if (from_el0) 0x400 else 0x200;
@@ -13022,7 +13108,7 @@ pub const Cpu = struct {
         return (ctl & 0x3) == 0x1 and self.genericTimerCounter() >= cval;
     }
 
-    fn genericTimerCounter(self: *Cpu) u64 {
+    pub fn genericTimerCounter(self: *Cpu) u64 {
         if (!self.timer_started) return self.insn_counter;
         if (self.timer_io) |io| {
             // The awake clock is monotonic, so the counter never goes back.
@@ -13503,7 +13589,7 @@ pub const Cpu = struct {
         self.debug_last_watch_size = @sizeOf(T);
     }
 
-    fn translateAddress(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) !u64 {
+    pub fn translateAddress(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) !u64 {
         mem.countMmuTranslation();
         if ((self.sctlr_el1 & sctlr_m) == 0) return vaddr;
         const params = self.translationParams(vaddr, access) orelse return error.AddressSizeFault;
@@ -13635,6 +13721,7 @@ pub const Cpu = struct {
         for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
         self.invalidateCodeCache();
+        if (self.fast_engine) |fe| fe.flushTlbUserPage(va);
         self.tlbi_pages +%= 1;
         if (self.decodedVpageMarked(va)) {
             self.block_generation +%= 1;
@@ -13701,7 +13788,7 @@ pub const Cpu = struct {
 
     /// Marks a physical page as holding decoded code. Returns false when the
     /// page is outside the tracked range; such blocks must not be cached.
-    inline fn trackDecodedCodePage(self: *Cpu, paddr_base: u64) bool {
+    pub inline fn trackDecodedCodePage(self: *Cpu, paddr_base: u64) bool {
         const page = paddr_base >> page_shift;
         if (page >= decoded_code_page_limit) return false;
         if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
@@ -13716,6 +13803,17 @@ pub const Cpu = struct {
             word.* |= bit;
         }
         return true;
+    }
+
+    pub inline fn isTrackedCodePage(self: *const Cpu, paddr_base: u64) bool {
+        const page = paddr_base >> page_shift;
+        if (page >= decoded_code_page_limit) return false;
+        const word = &self.code_page_bits[@intCast(page / 64)];
+        const bit = @as(u64, 1) << @intCast(page % 64);
+        if (self.smpShared() != null) {
+            return (@atomicLoad(u64, word, .acquire) & bit) != 0;
+        }
+        return (word.* & bit) != 0;
     }
 
     inline fn invalidateDecodedForStore(self: *Cpu, paddr: u64) void {
@@ -13749,7 +13847,17 @@ pub const Cpu = struct {
     /// Code in physical page `paddr` changed: blocks decoded from it before
     /// now are stale (on every CPU, once it syncs its decoded epoch).
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
+        const prev_epoch = self.decoded_epoch;
         self.bumpDecodedEpoch();
+        if (self.fast_engine) |fe| {
+            if (self.decoded_epoch == prev_epoch +% 1 and fe.seen_decoded_epoch == prev_epoch) {
+                fe.invalidateCodePage(paddr & ~min_page_mask);
+            } else {
+                fe.invalidateAllCode();
+            }
+            fe.seen_decoded_epoch = self.decoded_epoch;
+            fe.state.tlb_done = self.decoded_epoch;
+        }
         if (self.smpShared() != null) {
             _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, self.decoded_epoch, .seq_cst);
         } else {
@@ -13839,7 +13947,7 @@ pub const Cpu = struct {
 
     /// The SMP machine, or null; comptime null where multi-core is not
     /// built (smp.enabled), so its code is not even compiled there.
-    inline fn smpShared(self: *const Cpu) ?*smp.Shared {
+    pub inline fn smpShared(self: *const Cpu) ?*smp.Shared {
         if (comptime !smp.enabled) return null;
         return self.smp;
     }
@@ -13856,9 +13964,11 @@ pub const Cpu = struct {
         self.code_write_epoch = boot_cpu.code_write_epoch;
         self.threaded_enabled = boot_cpu.threaded_enabled;
         self.aot_enabled = boot_cpu.aot_enabled;
+        self.fast_enabled = boot_cpu.fast_enabled;
         // AOT block profiling (-Daot-profile): all cores count into one table.
         self.aot_profile = boot_cpu.aot_profile;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
+        if (self.fast_engine) |fe| fe.resetCaches();
         self.bumpPageCacheEpoch();
     }
 
@@ -13881,6 +13991,8 @@ pub const Cpu = struct {
             .cpu_index = self.cpu_index,
             .threaded_enabled = self.threaded_enabled,
             .aot_enabled = self.aot_enabled,
+            .fast_enabled = self.fast_enabled,
+            .fast_engine = self.fast_engine,
             .aot_profile = self.aot_profile,
             .insn_profile = self.insn_profile,
             .insn_counter = self.insn_counter,
@@ -13900,6 +14012,7 @@ pub const Cpu = struct {
         self.pc = entry;
         self.regs[0] = context;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
+        if (self.fast_engine) |fe| fe.resetCaches();
         self.bumpPageCacheEpoch();
         // One clock for the machine: the boot core's.
         self.timer_started = boot_cpu.timer_started;
@@ -13968,7 +14081,7 @@ pub const Cpu = struct {
 
     /// Takes the newest decoded epoch: blocks decoded from code changed since
     /// are refetched or revalidated on their next use.
-    fn smpSyncDecodedEpoch(self: *Cpu) void {
+    pub fn smpSyncDecodedEpoch(self: *Cpu) void {
         const epoch = self.smpShared().?.decoded_epoch.load(.seq_cst);
         if (epoch == self.decoded_epoch) return;
         self.decoded_epoch = epoch;
@@ -13995,7 +14108,7 @@ pub const Cpu = struct {
     }
 
     /// The generic timers drive this core's PPIs; the GIC only hears changes.
-    fn smpRefreshTimers(self: *Cpu, shared: *smp.Shared) void {
+    pub fn smpRefreshTimers(self: *Cpu, shared: *smp.Shared) void {
         const levels: u2 = @as(u2, @intFromBool(self.timerDue(self.cntp_ctl_el0, self.cntp_cval_el0))) |
             (@as(u2, @intFromBool(self.timerDue(self.cntv_ctl_el0, self.cntv_cval_el0))) << 1);
         const changed = levels ^ self.smp_timer_levels;
@@ -14071,7 +14184,7 @@ pub const Cpu = struct {
         for (self.code_write_epoch) |*slot| @atomicStore(u64, slot, self.decoded_epoch, .monotonic);
     }
 
-    fn smpInvalidateDecodedAt(self: *Cpu, paddr: u64) void {
+    pub fn smpInvalidateDecodedAt(self: *Cpu, paddr: u64) void {
         const page = paddr >> page_shift;
         if (page >= decoded_code_page_limit) return;
         const word = &self.code_page_bits[@intCast(page / 64)];
