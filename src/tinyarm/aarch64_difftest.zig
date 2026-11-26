@@ -12,6 +12,7 @@ const std = @import("std");
 const boot = @import("boot.zig");
 const memory = @import("memory.zig");
 const aarch64 = @import("aarch64_cpu.zig");
+const fast_engine = @import("aarch64_fast.zig");
 const progen = @import("aarch64_progen");
 const aot_blocks = @import("aot_blocks");
 const Cpu = aarch64.Cpu;
@@ -21,7 +22,7 @@ const code_base = boot.ram_base_addr;
 const data_base = boot.ram_base_addr + 0x2000;
 const data_size = progen.data_size;
 
-pub const Engine = enum { reference, interpreter, threaded, aot };
+pub const Engine = enum { reference, interpreter, threaded, aot, fast_arm64 };
 
 pub const State = struct {
     regs: [31]u64,
@@ -87,6 +88,7 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
     cpu.cpacr_el1 = 3 << 20; // FP/SIMD enabled at EL0 and EL1
     cpu.threaded_enabled = engine != .interpreter;
     cpu.aot_enabled = engine == .aot;
+    cpu.fast_enabled = engine == .fast_arm64;
     if (engine == .reference) {
         for (0..budget) |_| try cpu.step(&mem);
     } else {
@@ -130,7 +132,10 @@ test "engines agree on random user programs" {
             };
             // The test build compiles the first programs as AOT blocks.
             const aot_count: u64 = if (el == 0) aot_blocks.program_count else aot_blocks.el1_program_count;
-            const engines: []const Engine = if (seed < aot_count) &.{ .interpreter, .threaded, .aot } else &.{ .interpreter, .threaded };
+            const engines: []const Engine = if (fast_engine.enabled)
+                (if (seed < aot_count) &.{ .interpreter, .threaded, .aot, .fast_arm64 } else &.{ .interpreter, .threaded, .fast_arm64 })
+            else
+                (if (seed < aot_count) &.{ .interpreter, .threaded, .aot } else &.{ .interpreter, .threaded });
             for (engines) |engine| {
                 const actual = run(&program, engine, budget, el) catch |err| {
                     std.debug.print("difftest seed {d}, budget {d}, EL{d}: {t} failed with {t}\n", .{ seed, budget, el, engine, err });
