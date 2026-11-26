@@ -266,6 +266,11 @@ pub const InsnProfile = struct {
     el1_pairs: [decoded_profile_kind_slots][decoded_profile_kind_slots]u64 = @splat(@splat(0)),
     el1_pair_total: u64 = 0,
     el0_generic_sample: [generic_group_slots]u32 = @splat(0),
+    /// Ordinary execution counts for the decoded FP/SIMD catch-all. Separate
+    /// from generic's 31:21 encoding groups: FP precision and FMA need
+    /// different operand-field layouts (see fpSimdGroup).
+    el0_fp_simd: [fp_simd_group_slots]u64 = @splat(0),
+    el0_fp_simd_sample: [fp_simd_group_slots]u32 = @splat(0),
     decoded_trace: [decoded_trace_slots]TraceEntry = @splat(.{}),
     decoded_trace_el0: [decoded_trace_slots]TraceEntry = @splat(.{}),
     decoded_trace_el0_unfused: [decoded_trace_slots]TraceEntry = @splat(.{}),
@@ -304,6 +309,13 @@ pub const InsnProfile = struct {
         const group: usize = @intCast(insn >> 21);
         self.el0_generic[group] +|= 1;
         self.el0_generic_sample[group] = insn;
+    }
+
+    pub fn recordFpSimdEl0(self: *InsnProfile, insn: u32) void {
+        if (comptime fp_simd_group_slots == 0) return;
+        const group = fpSimdGroup(insn);
+        self.el0_fp_simd[group] +|= 1;
+        self.el0_fp_simd_sample[group] = insn;
     }
 
     pub fn recordPairEl0(self: *InsnProfile, a: u8, b: u8) void {
@@ -531,6 +543,7 @@ pub fn printInsnReport(writer: *std.Io.Writer, insns: InsnProfile) !void {
     try printTopDecodedKindsForEl(writer, insns, 1);
     try printEl0GeneralReasons(writer, insns);
     try printEl0Generic(writer, insns);
+    try printEl0FpSimd(writer, insns);
     try printEl0Pairs(writer, insns);
     try printTopDecodedTransitions(writer, insns);
     try printTopDecodedTraces(writer, insns);
@@ -641,10 +654,26 @@ const pc_profile_probe_count: usize = 4;
 const pc_profile_top_count: usize = 32;
 const decoded_profile_kind_slots: usize = if (cpu_profile_options.enabled) 256 else 0;
 const generic_group_slots: usize = if (cpu_profile_options.enabled) 2048 else 0;
+const fp_simd_group_slots: usize = if (cpu_profile_options.enabled) 8192 else 0;
 const decoded_block_len_slots: usize = if (cpu_profile_options.enabled) 17 else 0;
 pub const decoded_trace_profile_insns: usize = 16;
 const decoded_trace_slots: usize = if (cpu_profile_options.enabled) 1024 else 0;
 const decoded_trace_probe_count: usize = 4;
+
+/// Keeps operation families separate without confusing FP operand fields with
+/// operation encoding. Scalar/vector class (31:28), vector Q (24), precision
+/// (23:22), and op (15:10) form the ordinary index. FMA has Ra in 15:10, so
+/// only its type, negate, and subtract bits identify its operation.
+fn fpSimdGroup(insn: u32) u16 {
+    const class = ((insn >> 28) & 0xf) << 9;
+    const q = ((insn >> 24) & 1) << 8;
+    const precision = ((insn >> 22) & 3) << 6;
+    const operation = if ((insn >> 24) == 0x1f)
+        ((insn >> 20) & 2) | ((insn >> 15) & 1)
+    else
+        (insn >> 10) & 0x3f;
+    return @intCast(class | q | precision | operation);
+}
 
 fn greater(_: void, lhs: Entry, rhs: Entry) bool {
     return lhs.count > rhs.count;
@@ -764,6 +793,33 @@ fn printEl0Generic(writer: *std.Io.Writer, insns: InsnProfile) !void {
         try writer.print(" 0x{x:0>8}={d}", .{ insns.el0_generic_sample[@intCast(entry.key)], entry.count });
     }
     try writer.print("\n", .{});
+}
+
+fn printEl0FpSimd(writer: *std.Io.Writer, insns: InsnProfile) !void {
+    if (comptime fp_simd_group_slots == 0) return;
+    var entries: [fp_simd_group_slots]Entry = undefined;
+    var len: usize = 0;
+    var total: u64 = 0;
+    for (insns.el0_fp_simd, 0..) |count, group| {
+        if (count == 0) continue;
+        total += count;
+        entries[len] = .{ .key = @intCast(group), .count = count };
+        len += 1;
+    }
+    std.mem.sort(Entry, entries[0..len], {}, greater);
+    try writer.print("tinyarm decoded-profile: el0_fp_simd total={d}", .{total});
+    for (entries[0..@min(len, 64)]) |entry| {
+        try writer.print(" 0x{x:0>8}={d}", .{ insns.el0_fp_simd_sample[@intCast(entry.key)], entry.count });
+    }
+    try writer.print("\n", .{});
+}
+
+test "FP/SIMD encoding groups preserve precision and not FMA Ra" {
+    const fma = 0x1f00_0000;
+    const other_ra = fma | (@as(u32, 31) << 10);
+    try std.testing.expectEqual(fpSimdGroup(fma), fpSimdGroup(other_ra));
+    try std.testing.expect(fpSimdGroup(fma) != fpSimdGroup(fma ^ 0x8000));
+    try std.testing.expect(fpSimdGroup(0x1e20_2800) != fpSimdGroup(0x1e61_2800));
 }
 
 fn printTopDecodedKindsForEl(writer: *std.Io.Writer, insns: InsnProfile, el: u2) !void {

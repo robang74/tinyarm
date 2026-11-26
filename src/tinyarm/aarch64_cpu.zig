@@ -6,6 +6,7 @@ const devices = @import("devices.zig");
 const memory = @import("memory.zig");
 const profile = @import("profile.zig");
 const simd_bypass = @import("aarch64_simd_bypass.zig");
+const native = @import("aarch64_native.zig");
 const fp = @import("aarch64_fp.zig");
 const unallocated = @import("aarch64_unallocated.zig");
 const smp = @import("smp.zig");
@@ -227,7 +228,7 @@ const PageCacheSlot = struct {
 /// A decoded kind's name, for profile reports.
 pub fn decodedKindName(kind: u8) []const u8 {
     if (kind >= std.enums.values(DecodedKind).len) return "unknown";
-    return @tagName(@as(DecodedKind, @enumFromInt(kind)));
+    return @tagName(@as(DecodedKind, @fromBackingInt(@intCast(kind))));
 }
 
 const DecodedKind = enum(u32) {
@@ -353,6 +354,12 @@ const DecodedKind = enum(u32) {
     vector_cmhs,
     vector_cmeq,
     vector_dup_general,
+    /// Scalar integer-to-float conversions (both source widths and both output
+    /// precisions), and scalar floating multiply-add/subtract families. These
+    /// reuse the same numerical handlers without the catch-all execution tail.
+    fp_fma,
+    fp_scvtf,
+    fp_ucvtf,
     /// Executed like `generic` (by the full decoder), from an encoding class
     /// that never changes the pc or the exception level: data processing,
     /// FP/SIMD and loads/stores. Unlike `generic` it does not end its block.
@@ -478,6 +485,25 @@ const LogicalImm64Op = enum {
     ands,
 };
 
+/// Native-only decoded operand locations. Each slot indexes u64 words from the
+/// start of Cpu, rather than using an architectural register number. SP uses
+/// explicit flags and its actual field, since compiler-selected layout need not
+/// place it near the register array. Canonical DecodedInsn records remain the
+/// sole representation for full, trace, AOT and fallback execution.
+const NativeOperandSlots = extern struct {
+    slots: [4]u8 = @splat(0),
+    flags: u8 = 0,
+    pad: [3]u8 = @splat(0),
+};
+const native_operand_active: u8 = 1 << 0;
+const native_operand_sp_base: u8 = 1 << 1;
+const native_operand_sp_source: u8 = 1 << 2;
+const native_operand_sp_destination: u8 = 1 << 3;
+const native_sp_marker: u8 = 0xff;
+comptime {
+    std.debug.assert(@sizeOf(NativeOperandSlots) == 8);
+}
+
 const DecodedBlock = struct {
     tag: u64 = tlb_invalid_tag,
     cache_epoch: u64 = 0,
@@ -499,7 +525,18 @@ const DecodedBlock = struct {
     /// Threaded code for user-scalar blocks: one handler per instruction plus
     /// a block-end handler at index `len`. Unset for other dispatch kinds.
     handlers: [if (threaded_dispatch) decoded_block_max_insns + 1 else 0]ThreadedHandler = undefined,
+    /// Kept alongside, rather than packed into, the canonical instructions.
+    /// Empty on other hosts and for instructions without a native fast path.
+    native_operands: [if (threaded_dispatch and builtin.cpu.arch == .aarch64) decoded_block_max_insns else 0]NativeOperandSlots = @splat(.{}),
 };
+
+inline fn nativeOperandsFor(block: *const DecodedBlock, index: u8) ?*const NativeOperandSlots {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        const slots = &block.native_operands[index];
+        if (slots.flags & native_operand_active != 0) return slots;
+    }
+    return null;
+}
 
 const threaded_dispatch = cpu_profile_options.threaded_dispatch_enabled and
     cpu_profile_options.decode_cache_enabled and
@@ -584,7 +621,8 @@ fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) T
             const terminates = comptime Cpu.decodedKindTerminates(kind);
             // Branches read the fall-through pc (BL) or overwrite it.
             if (terminates) cpu.pc = pc_before +% 4;
-            const may_invalidate = cpu.executeDecodedUserScalar(path, mem, kind, decoded, pc_before) catch |err| {
+            const native_slots = if (comptime path == .fast) nativeOperandsFor(block, index) else null;
+            const may_invalidate = cpu.executeDecodedUserScalarWithNative(path, mem, kind, decoded, pc_before, native_slots) catch |err| {
                 if (comptime path == .fast) {
                     if (err == error.ThreadedSlowPath) {
                         // A direct call would be inlined, bringing the calls
@@ -613,6 +651,12 @@ fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) T
 /// handler at i + 1 stays for slow paths.
 const superinstructions = threaded_dispatch;
 const superinsn_pairs = @import("superinsn_pairs.zig").pairs;
+// Additional operand-shaped native fusions, independent of profile-generated
+// pairs and of any guest PC. These are shared with general/kernel dispatch.
+const native_extra_pairs = .{
+    .{ .subs_imm64, .branch_conditional_ne },
+    .{ .subs_imm32, .branch_conditional_eq },
+};
 
 /// fused_pair_index[a][b]: 1 + index into fused_handlers, or 0.
 const fused_pair_index = blk: {
@@ -624,15 +668,23 @@ const fused_pair_index = blk: {
         const b: DecodedKind = pair[1];
         if (!Cpu.decodedKindIsUserScalarHot(a) or !Cpu.decodedKindIsUserScalarHot(b) or Cpu.decodedKindTerminates(a))
             @compileError("superinstruction pair needs two user-scalar kinds, the first not ending a block");
+        if (table[@backingInt(a)][@backingInt(b)] != 0) @compileError("duplicate superinstruction pair");
         table[@backingInt(a)][@backingInt(b)] = i + 1;
+    }
+    for (native_extra_pairs, 0..) |pair, i| {
+        const a: DecodedKind = pair[0];
+        const b: DecodedKind = pair[1];
+        if (table[@backingInt(a)][@backingInt(b)] != 0) @compileError("duplicate native superinstruction pair");
+        table[@backingInt(a)][@backingInt(b)] = superinsn_pairs.len + i + 1;
     }
     break :blk table;
 };
 
 const fused_handlers = blk: {
     @setEvalBranchQuota(1_000_000);
-    var handlers: [superinsn_pairs.len]ThreadedHandler = undefined;
+    var handlers: [superinsn_pairs.len + native_extra_pairs.len]ThreadedHandler = undefined;
     for (superinsn_pairs, 0..) |pair, i| handlers[i] = threadedFusedHandler(pair[0], pair[1]);
+    for (native_extra_pairs, 0..) |pair, i| handlers[superinsn_pairs.len + i] = threadedFusedHandler(pair[0], pair[1]);
     break :blk handlers;
 };
 
@@ -644,7 +696,39 @@ fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) Thread
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const pc_a = block.tag +% @as(u64, index) * 4;
-            const invalidate_a = cpu.executeDecodedUserScalar(.fast, mem, a, block.insns[index], pc_a) catch |err| {
+            const native_pair = comptime ((a == .cmp_imm64 or a == .cmp_imm32 or a == .cmn_imm64 or a == .cmn_imm32 or a == .cmp_shifted64 or a == .cmp_shifted32) and
+                (b == .branch_conditional_eq or b == .branch_conditional_ne or b == .branch_conditional_hs or b == .branch_conditional_lo or b == .branch_conditional_hi or b == .branch_conditional_ls or b == .branch_conditional));
+            if (comptime native_pair) {
+                const index_b = index + 1;
+                const pc_b = pc_a +% 4;
+                if (cpu.fusedCompareBranch(a, b, block.insns[index], block.insns[index_b])) |outcome| {
+                    cpu.pc = pc_b +% 4;
+                    cpu.nzcv = outcome.nzcv;
+                    if (outcome.taken) cpu.branchTo(pc_b, block.insns[index_b].insn, pc_b +% block.insns[index_b].op0);
+                    return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, true);
+                }
+            }
+            const arithmetic_pair = comptime ((a == .subs_imm64 or a == .subs_imm32 or a == .ands_imm64 or a == .ands_imm32) and
+                (b == .branch_conditional_eq or b == .branch_conditional_ne or b == .branch_conditional_hs or b == .branch_conditional_lo or b == .branch_conditional_hi or b == .branch_conditional_ls or b == .branch_conditional));
+            if (comptime arithmetic_pair) {
+                const index_b = index + 1;
+                const pc_b = pc_a +% 4;
+                if (cpu.fusedArithmeticBranch(a, b, block.insns[index], block.insns[index_b])) |outcome| {
+                    cpu.pc = pc_b +% 4;
+                    cpu.nzcv = outcome.nzcv;
+                    if (outcome.taken) cpu.branchTo(pc_b, block.insns[index_b].insn, pc_b +% block.insns[index_b].op0);
+                    return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, true);
+                }
+            }
+            const select_pair = comptime ((a == .cmp_imm64 or a == .cmp_imm32 or a == .cmn_imm64 or a == .cmn_imm32 or a == .cmp_shifted64 or a == .cmp_shifted32) and b == .cond_select);
+            if (comptime select_pair) {
+                const index_b = index + 1;
+                if (cpu.fusedCompareSelect(a, block.insns[index], block.insns[index_b])) |outcome| {
+                    cpu.nzcv = outcome.nzcv;
+                    return @call(.always_tail, block.handlers[index_b + 1], .{ cpu, mem, block, index_b + 1, left });
+                }
+            }
+            const invalidate_a = cpu.executeDecodedUserScalarWithNative(.fast, mem, a, block.insns[index], pc_a, nativeOperandsFor(block, index)) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(a)]).*;
                     return @call(.always_tail, full, .{ cpu, mem, block, index, left });
@@ -661,7 +745,7 @@ fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) Thread
             const pc_b = pc_a +% 4;
             const terminates = comptime Cpu.decodedKindTerminates(b);
             if (terminates) cpu.pc = pc_b +% 4;
-            const invalidate_b = cpu.executeDecodedUserScalar(.fast, mem, b, block.insns[index_b], pc_b) catch |err| {
+            const invalidate_b = cpu.executeDecodedUserScalarWithNative(.fast, mem, b, block.insns[index_b], pc_b, nativeOperandsFor(block, index_b)) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(b)]).*;
                     return @call(.always_tail, full, .{ cpu, mem, block, index_b, left });
@@ -691,15 +775,23 @@ const general_fused_pair_index = blk: {
     for (general_superinsn_pairs, 0..) |pair, i| {
         const a: DecodedKind = pair[0];
         if (Cpu.decodedKindTerminates(a)) @compileError("superinstruction pair: the first kind must not end a block");
+        if (table[@backingInt(a)][@backingInt(@as(DecodedKind, pair[1]))] != 0) @compileError("duplicate general superinstruction pair");
         table[@backingInt(a)][@backingInt(@as(DecodedKind, pair[1]))] = i + 1;
+    }
+    for (native_extra_pairs, 0..) |pair, i| {
+        const a: DecodedKind = pair[0];
+        const b: DecodedKind = pair[1];
+        if (table[@backingInt(a)][@backingInt(b)] != 0) @compileError("duplicate general native superinstruction pair");
+        table[@backingInt(a)][@backingInt(b)] = general_superinsn_pairs.len + i + 1;
     }
     break :blk table;
 };
 
 const general_fused_handlers = blk: {
     @setEvalBranchQuota(1_000_000);
-    var handlers: [general_superinsn_pairs.len]ThreadedHandler = undefined;
+    var handlers: [general_superinsn_pairs.len + native_extra_pairs.len]ThreadedHandler = undefined;
     for (general_superinsn_pairs, 0..) |pair, i| handlers[i] = threadedFusedGeneralHandler(pair[0], pair[1]);
+    for (native_extra_pairs, 0..) |pair, i| handlers[general_superinsn_pairs.len + i] = threadedFusedGeneralHandler(pair[0], pair[1]);
     break :blk handlers;
 };
 
@@ -716,6 +808,41 @@ fn threadedFusedGeneralHandler(comptime a: DecodedKind, comptime b: DecodedKind)
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const pc_a = block.tag +% @as(u64, index) * 4;
             if (writes_pc_a) cpu.pc = pc_a +% 4;
+            const native_pair = comptime (!Cpu.decodedKindMayChangeExecState(a) and
+                (a == .cmp_imm64 or a == .cmp_imm32 or a == .cmn_imm64 or a == .cmn_imm32 or a == .cmp_shifted64 or a == .cmp_shifted32) and
+                (b == .branch_conditional_eq or b == .branch_conditional_ne or b == .branch_conditional_hs or b == .branch_conditional_lo or b == .branch_conditional_hi or b == .branch_conditional_ls or b == .branch_conditional));
+            if (comptime native_pair) {
+                const index_b = index + 1;
+                const pc_b = pc_a +% 4;
+                if (cpu.fusedCompareBranch(a, b, block.insns[index], block.insns[index_b])) |outcome| {
+                    cpu.pc = pc_b +% 4;
+                    cpu.nzcv = outcome.nzcv;
+                    if (outcome.taken) cpu.branchTo(pc_b, block.insns[index_b].insn, pc_b +% block.insns[index_b].op0);
+                    return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, false);
+                }
+            }
+            const arithmetic_pair = comptime (!Cpu.decodedKindMayChangeExecState(a) and
+                (a == .subs_imm64 or a == .subs_imm32 or a == .ands_imm64 or a == .ands_imm32) and
+                (b == .branch_conditional_eq or b == .branch_conditional_ne or b == .branch_conditional_hs or b == .branch_conditional_lo or b == .branch_conditional_hi or b == .branch_conditional_ls or b == .branch_conditional));
+            if (comptime arithmetic_pair) {
+                const index_b = index + 1;
+                const pc_b = pc_a +% 4;
+                if (cpu.fusedArithmeticBranch(a, b, block.insns[index], block.insns[index_b])) |outcome| {
+                    cpu.pc = pc_b +% 4;
+                    cpu.nzcv = outcome.nzcv;
+                    if (outcome.taken) cpu.branchTo(pc_b, block.insns[index_b].insn, pc_b +% block.insns[index_b].op0);
+                    return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, false);
+                }
+            }
+            const select_pair = comptime (!Cpu.decodedKindMayChangeExecState(a) and
+                (a == .cmp_imm64 or a == .cmp_imm32 or a == .cmn_imm64 or a == .cmn_imm32 or a == .cmp_shifted64 or a == .cmp_shifted32) and b == .cond_select);
+            if (comptime select_pair) {
+                const index_b = index + 1;
+                if (cpu.fusedCompareSelect(a, block.insns[index], block.insns[index_b])) |outcome| {
+                    cpu.nzcv = outcome.nzcv;
+                    return @call(.always_tail, block.handlers[index_b + 1], .{ cpu, mem, block, index_b + 1, left });
+                }
+            }
             cpu.executeDecoded(.fast, mem, a, block.insns[index], pc_a) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_general_full_handler_table[@backingInt(a)]).*;
@@ -1570,7 +1697,12 @@ pub const DecodedCacheStorage = struct {
 
 pub const Cpu = struct {
     pc: u64 = boot.kernel_load_addr,
-    regs: [31]u64 = @splat(0),
+    /// X0..X30, a private always-zero ZR slot 31, and a native-only destination
+    /// sink 32 on ARM64 hosts. Architectural SP lives in sp/sp_el0, not here.
+    /// The sink can only be written by a native operand path; readReg masks
+    /// operands to 31, and the ordinary writeReg(31) still discards its value.
+    /// Public snapshots contain only the original 31 architectural registers.
+    regs: [if (builtin.cpu.arch == .aarch64) 33 else 31]u64 = @splat(0),
     sp: u64 = 0,
     sp_el0: u64 = 0,
     nzcv: u32 = 0,
@@ -2314,6 +2446,10 @@ pub const Cpu = struct {
         insn_profile.recordDecoded(pc_before, decoded.insn, kind, self.current_el);
         if (self.current_el == 0 and (decoded.kind() == .generic or decoded.kind() == .generic_inline))
             insn_profile.recordGenericEl0(decoded.insn);
+        if (self.current_el == 0 and
+            (decoded.kind() == .fp_simd or decoded.kind() == .fp_fma or
+                decoded.kind() == .fp_scvtf or decoded.kind() == .fp_ucvtf))
+            insn_profile.recordFpSimdEl0(decoded.insn);
         if (self.profile_has_last_decoded_kind) {
             insn_profile.recordDecodedTransition(self.profile_last_decoded_kind, kind);
         }
@@ -2334,11 +2470,11 @@ pub const Cpu = struct {
         }
         insn_profile.recordDecodedTrace(pc, block.len, kinds, insns, self.current_el, block.trace_kind != .none);
         if (self.current_el == 0 and block.exec_kind == .user_scalar) {
-            for (block.insns[0 .. block.len -| 1], block.insns[1..block.len]) |a, b|
+            for (block.insns[0..block.len -| 1], block.insns[1..block.len]) |a, b|
                 insn_profile.recordPairEl0(@intCast(@backingInt(a.kind())), @intCast(@backingInt(b.kind())));
         }
         if (self.current_el != 0) {
-            for (block.insns[0 .. block.len -| 1], block.insns[1..block.len]) |a, b|
+            for (block.insns[0..block.len -| 1], block.insns[1..block.len]) |a, b|
                 insn_profile.recordPairEl1(@intCast(@backingInt(a.kind())), @intCast(@backingInt(b.kind())));
         }
         if (self.current_el == 0) {
@@ -3018,6 +3154,10 @@ pub const Cpu = struct {
         if (self.branchConditionalDecodedHolds(decoded)) self.branchTo(pc_before, decoded.insn, pc_before +% decoded.op0);
     }
 
+    inline fn execBranchConditionalDecodedKind(self: *Cpu, decoded: DecodedInsn, pc_before: u64, comptime kind: DecodedKind) void {
+        if (self.branchConditionalDecodedHoldsKind(decoded, kind)) self.branchTo(pc_before, decoded.insn, pc_before +% decoded.op0);
+    }
+
     inline fn execBranchCompareDecoded(self: *Cpu, decoded: DecodedInsn, pc_before: u64, comptime width: u8, comptime is_nonzero: bool) void {
         const value = self.readReg(@intCast(decoded.op1 & 0x1f), width);
         if (is_nonzero) {
@@ -3028,8 +3168,14 @@ pub const Cpu = struct {
     }
 
     inline fn branchConditionalDecodedHolds(self: *const Cpu, decoded: DecodedInsn) bool {
-        const nzcv = self.nzcv;
         return switch (decoded.kind()) {
+            inline else => |kind| self.branchConditionalDecodedHoldsKind(decoded, kind),
+        };
+    }
+
+    inline fn branchConditionalDecodedHoldsKind(self: *const Cpu, decoded: DecodedInsn, comptime kind: DecodedKind) bool {
+        const nzcv = self.nzcv;
+        return switch (kind) {
             .branch_conditional_eq => (nzcv & flag_z) != 0,
             .branch_conditional_ne => (nzcv & flag_z) == 0,
             .branch_conditional_hs => (nzcv & flag_c) != 0,
@@ -3196,6 +3342,12 @@ pub const Cpu = struct {
     /// 28:25 differ). True when the instruction was executed.
     inline fn executeFpSimdHead(self: *Cpu, insn: u32) !bool {
         if (self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
+        return self.executeFpSimdHeadAfterAccessCheck(insn);
+    }
+
+    /// The decoded front ends have already checked permission for this exact
+    /// instruction. Only use this variant from them, never for a raw entry.
+    inline fn executeFpSimdHeadAfterAccessCheck(self: *Cpu, insn: u32) !bool {
         if (isHalfPrecisionScalarFp(insn)) return error.UnsupportedInstruction;
         if ((insn & 0xef00_0000) == 0x4e00_0000 and try self.tryExecuteCrypto(insn)) return true;
         if ((insn & 0xff00_0000) == 0xce00_0000 and try self.tryExecuteCryptoSha512Sha3(insn)) return true;
@@ -3206,6 +3358,13 @@ pub const Cpu = struct {
             return true;
         }
         return false;
+    }
+
+    /// The decoded front ends already guarded this exact FP/SIMD instruction,
+    /// so the already-checked head avoids a second CPACR/EL test per operation.
+    inline fn executeFpSimdAfterAccessCheck(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
+        if (try self.executeFpSimdHeadAfterAccessCheck(insn)) return;
+        return self.executeTail(mem, insn, pc_before);
     }
 
     /// An fp_simd instruction: execute's path for an FP/SIMD data-processing
@@ -4720,8 +4879,11 @@ pub const Cpu = struct {
         block.links = .{};
         if (threaded_dispatch and (block.dispatch == .user_scalar or block.dispatch == .general)) {
             const table = if (block.dispatch == .user_scalar) &threaded_handler_table else &threaded_general_handler_table;
-            for (block.insns[0..block.len], block.handlers[0..block.len]) |decoded, *handler| {
+            for (block.insns[0..block.len], block.handlers[0..block.len], 0..) |decoded, *handler, i| {
                 handler.* = table[@backingInt(decoded.kind())];
+                if (comptime builtin.cpu.arch == .aarch64) {
+                    block.native_operands[i] = if (block.dispatch == .user_scalar) Cpu.nativeOperandSlots(decoded) else .{};
+                }
             }
             block.handlers[block.len] = &threadedBlockEnd;
             if (superinstructions) {
@@ -5445,6 +5607,15 @@ pub const Cpu = struct {
         const scalar_data_kind = classifyScalarDataProcessing(insn);
         if (scalar_data_kind != .generic) return scalar_data_kind;
         const vector_kind = classifyVectorDataProcessing(insn);
+        // Scalar single/double forms can go straight to their existing
+        // numerical helpers instead of re-scanning the FP/SIMD tail per use.
+        // Other types, including unsupported half precision, retain their
+        // original catch-all validation and error behavior.
+        if (vector_kind == .generic and ((insn >> 22) & 3) <= 1) {
+            if ((insn & 0x7fbf_fc00) == 0x1e220000) return .fp_scvtf;
+            if ((insn & 0x7fbf_fc00) == 0x1e230000) return .fp_ucvtf;
+            if ((insn & 0xff00_0000) == 0x1f000000) return .fp_fma;
+        }
         if (vector_kind == .generic and genericStaysInBlock(insn))
             return if ((insn & 0x0e00_0000) == 0x0e00_0000) .fp_simd else .generic_inline;
         return vector_kind;
@@ -5677,7 +5848,7 @@ pub const Cpu = struct {
     /// trees; only debug tracing does): general handlers need not write it
     /// before running them.
     inline fn decodedKindIgnoresPc(kind: DecodedKind) bool {
-        return decodedKindIsPlainData(kind) or decodedKindIsPlainStore(kind) or kind == .fp_simd;
+        return decodedKindIsPlainData(kind) or decodedKindIsPlainStore(kind) or kind == .fp_simd or kind == .fp_scvtf or kind == .fp_ucvtf or kind == .fp_fma;
     }
 
     /// Kinds that may change power_down, irq_window or the cache epochs, which
@@ -5860,7 +6031,10 @@ pub const Cpu = struct {
     }
 
     inline fn decodedKindIsFpSimd(kind: DecodedKind) bool {
-        return (@backingInt(kind) >= @backingInt(DecodedKind.vector_multiple_structure) and
+        // The catch-all FP/SIMD kind is outside these dedicated vector ranges.
+        // It still has the same single permission-check contract, previously
+        // performed inside executeFpSimdHead for this caller.
+        return kind == .fp_scvtf or kind == .fp_ucvtf or kind == .fp_fma or kind == .fp_simd or (@backingInt(kind) >= @backingInt(DecodedKind.vector_multiple_structure) and
             @backingInt(kind) <= @backingInt(DecodedKind.vector_bif)) or
             (@backingInt(kind) >= @backingInt(DecodedKind.vector_add) and
                 @backingInt(kind) <= @backingInt(DecodedKind.vector_dup_general));
@@ -5990,6 +6164,9 @@ pub const Cpu = struct {
             // FP/SIMD: none of these changes the exception level, the
             // interrupt masks or the cache epochs; stores report code writes
             // like the scalar ones, and faults leave the block.
+            .fp_scvtf,
+            .fp_ucvtf,
+            .fp_fma,
             .fp_simd,
             .cmp_imm64,
             .cmp_imm32,
@@ -6073,7 +6250,10 @@ pub const Cpu = struct {
         if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
         switch (kind) {
             .generic, .generic_inline => try self.execute(mem, insn, pc_before),
-            .fp_simd => try self.executeFpSimd(mem, insn, pc_before),
+            .fp_scvtf => self.execSignedConvertToFloat(insn),
+            .fp_ucvtf => self.execUnsignedConvertToFloat(insn),
+            .fp_fma => try self.execFloatMulAdd(insn),
+            .fp_simd => try self.executeFpSimdAfterAccessCheck(mem, insn, pc_before),
             .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
             .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
             .cmn_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, false),
@@ -6189,14 +6369,13 @@ pub const Cpu = struct {
                 if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, self.pc);
                 self.branchTo(pc_before, insn, pc_before +% decoded.op0);
             },
-            .branch_conditional,
-            .branch_conditional_eq,
-            .branch_conditional_ne,
-            .branch_conditional_hs,
-            .branch_conditional_lo,
-            .branch_conditional_hi,
-            .branch_conditional_ls,
-            => self.execBranchConditionalDecoded(decoded, pc_before),
+            .branch_conditional => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional),
+            .branch_conditional_eq => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_eq),
+            .branch_conditional_ne => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_ne),
+            .branch_conditional_hs => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_hs),
+            .branch_conditional_lo => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_lo),
+            .branch_conditional_hi => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_hi),
+            .branch_conditional_ls => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_ls),
             .branch_compare => {
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
                 const width: u8 = if ((decoded.op1 & (1 << 5)) != 0) 64 else 32;
@@ -6274,6 +6453,140 @@ pub const Cpu = struct {
             .vector_cmeq => self.execVectorCompareEqual(insn),
             .vector_dup_general => try self.execVectorDup(insn),
         }
+    }
+
+    inline fn fusedBranchCondition(comptime kind: DecodedKind, decoded: DecodedInsn) ?native.BranchCondition {
+        return switch (kind) {
+            .branch_conditional_eq => .eq,
+            .branch_conditional_ne => .ne,
+            .branch_conditional_hs => .hs,
+            .branch_conditional_lo => .lo,
+            .branch_conditional_hi => .hi,
+            .branch_conditional_ls => .ls,
+            .branch_conditional => @fromBackingInt(@intCast(decoded.op1 & 0xf)),
+            else => null,
+        };
+    }
+
+    /// SUBS/ANDS-immediate and a conditional branch. Unlike CMP, a successful
+    /// native fast path also writes the arithmetic result to Rd. Rn=31 selects
+    /// SP for SUBS and ZR for ANDS; a flag-setting Rd=31 remains ZR.
+    inline fn fusedArithmeticBranch(self: *Cpu, comptime a: DecodedKind, comptime b: DecodedKind, first: DecodedInsn, second: DecodedInsn) ?native.ArithmeticOutcome {
+        const operation: native.ArithmeticOperation = switch (a) {
+            .subs_imm64, .subs_imm32 => .sub,
+            .ands_imm64, .ands_imm32 => .logical_and,
+            else => return null,
+        };
+        const cond = Cpu.fusedBranchCondition(b, second) orelse return null;
+        const width: u8 = if (comptime (a == .ands_imm32 or a == .subs_imm32)) 32 else 64;
+        const rn: u5 = @intCast((first.op1 >> 5) & 0x1f);
+        const lhs = if (comptime (a == .ands_imm64 or a == .ands_imm32))
+            (if (rn == 31) 0 else self.regs[rn])
+        else if (rn == 31)
+            self.currentSp()
+        else
+            self.regs[rn];
+        const outcome = native.arithmeticAndBranch(operation, width, cond, lhs, first.op0) orelse return null;
+        const rd: u5 = @intCast(first.op1 & 0x1f);
+        if (rd != 31) self.regs[rd] = outcome.value;
+        return outcome;
+    }
+
+    /// CMP/CMN followed by a conditional select. The false-side operand is
+    /// computed with the same wrapping arithmetic as execCondSelectDecoded;
+    /// the native comparison keeps flags live through the subsequent CSEL.
+    inline fn fusedCompareSelect(self: *Cpu, comptime a: DecodedKind, first: DecodedInsn, second: DecodedInsn) ?native.SelectOutcome {
+        const producer_width: u8 = switch (a) {
+            .cmp_imm64, .cmn_imm64, .cmp_shifted64 => 64,
+            .cmp_imm32, .cmn_imm32, .cmp_shifted32 => 32,
+            else => return null,
+        };
+        const operation: native.CompareOperation = switch (a) {
+            .cmn_imm64, .cmn_imm32 => .add,
+            else => .sub,
+        };
+        const producer = if (comptime (a == .cmp_shifted64 or a == .cmp_shifted32)) .{
+            .lhs = self.readReg(@intCast(first.op1 & 0x1f), producer_width),
+            .rhs = self.readReg(@intCast((first.op1 >> 5) & 0x1f), producer_width),
+        } else blk: {
+            const rn: u5 = @intCast((first.op1 >> 5) & 0x1f);
+            break :blk .{
+                .lhs = (if (rn == 31) self.currentSp() else self.regs[rn]) & (if (producer_width == 64) std.math.maxInt(u64) else std.math.maxInt(u32)),
+                .rhs = first.op0,
+            };
+        };
+        const operand = second.operand();
+        const rn: u5 = @intCast((operand >> 5) & 0x1f);
+        const rm: u5 = @intCast((operand >> 10) & 0x1f);
+        const width: u8 = if ((operand & (1 << 15)) != 0) 64 else 32;
+        const rhs = self.readReg(rm, width);
+        const other = if ((operand & (1 << 20)) != 0)
+            (if ((operand & (1 << 21)) != 0) 0 -% rhs else ~rhs)
+        else
+            (if ((operand & (1 << 21)) != 0) rhs +% 1 else rhs);
+        const on_true = self.readReg(rn, width);
+        const on_false = other & maskForWidth(width);
+        const condition: native.BranchCondition = @fromBackingInt(@intCast((operand >> 16) & 0xf));
+        const outcome = switch (producer_width) {
+            64 => switch (width) {
+                64 => native.compareAndSelect(operation, 64, 64, condition, producer.lhs, producer.rhs, on_true, on_false),
+                32 => native.compareAndSelect(operation, 64, 32, condition, producer.lhs, producer.rhs, on_true, on_false),
+                else => unreachable,
+            },
+            32 => switch (width) {
+                64 => native.compareAndSelect(operation, 32, 64, condition, producer.lhs, producer.rhs, on_true, on_false),
+                32 => native.compareAndSelect(operation, 32, 32, condition, producer.lhs, producer.rhs, on_true, on_false),
+                else => unreachable,
+            },
+            else => unreachable,
+        } orelse return null;
+        const rd: u5 = @intCast(operand & 0x1f);
+        self.writeReg(rd, width, outcome.value);
+        return outcome;
+    }
+
+    /// Native flag handling for a known immediate/register CMP/CMN followed
+    /// by a conditional branch. No result register or memory is changed here.
+    inline fn fusedCompareBranch(self: *Cpu, comptime a: DecodedKind, comptime b: DecodedKind, first: DecodedInsn, second: DecodedInsn) ?native.BranchOutcome {
+        const width: u8 = switch (a) {
+            .cmp_imm64, .cmn_imm64, .cmp_shifted64 => 64,
+            .cmp_imm32, .cmn_imm32, .cmp_shifted32 => 32,
+            else => return null,
+        };
+        const operation: native.CompareOperation = switch (a) {
+            .cmn_imm64, .cmn_imm32 => .add,
+            else => .sub,
+        };
+        const cond = Cpu.fusedBranchCondition(b, second) orelse return null;
+        const operands = if (comptime (a == .cmp_shifted64 or a == .cmp_shifted32)) .{
+            .lhs = self.readReg(@intCast(first.op1 & 0x1f), width),
+            .rhs = self.readReg(@intCast((first.op1 >> 5) & 0x1f), width),
+        } else blk: {
+            // Immediate ADD/SUB forms select SP for Rn = 31, and CMP/CMN
+            // write flags only. This matches execAddSubImmSpec exactly.
+            const rn: u5 = @intCast((first.op1 >> 5) & 0x1f);
+            break :blk .{
+                .lhs = (if (rn == 31) self.currentSp() else self.regs[rn]) & (if (width == 64) std.math.maxInt(u64) else std.math.maxInt(u32)),
+                .rhs = first.op0,
+            };
+        };
+        return switch (width) {
+            64 => native.compareAndBranch(operation, 64, cond, operands.lhs, operands.rhs),
+            32 => native.compareAndBranch(operation, 32, cond, operands.lhs, operands.rhs),
+            else => unreachable,
+        };
+    }
+
+    /// The optional ARM64 sidecar never changes the canonical executor's API.
+    /// Descriptor-less callers, including AOT, go straight to that executor.
+    inline fn executeDecodedUserScalarWithNative(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64, native_slots: ?*const NativeOperandSlots) !bool {
+        std.debug.assert(self.current_el == 0);
+        if (comptime path == .fast and builtin.cpu.arch == .aarch64) {
+            if (nativeOperandKindSupported(kind)) {
+                if (native_slots) |slots| return self.executeNativeOperand(mem, kind, decoded, slots);
+            }
+        }
+        return self.executeDecodedUserScalar(path, mem, kind, decoded, pc_before);
     }
 
     /// Executes one user-scalar instruction. `kind` is `decoded.kind()`; when
@@ -6471,14 +6784,13 @@ pub const Cpu = struct {
                 if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, self.pc);
                 self.branchTo(pc_before, insn, pc_before +% decoded.op0);
             },
-            .branch_conditional,
-            .branch_conditional_eq,
-            .branch_conditional_ne,
-            .branch_conditional_hs,
-            .branch_conditional_lo,
-            .branch_conditional_hi,
-            .branch_conditional_ls,
-            => self.execBranchConditionalDecoded(decoded, pc_before),
+            .branch_conditional => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional),
+            .branch_conditional_eq => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_eq),
+            .branch_conditional_ne => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_ne),
+            .branch_conditional_hs => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_hs),
+            .branch_conditional_lo => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_lo),
+            .branch_conditional_hi => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_hi),
+            .branch_conditional_ls => self.execBranchConditionalDecodedKind(decoded, pc_before, .branch_conditional_ls),
             .branch_compare => {
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
                 const width: u8 = if ((decoded.op1 & (1 << 5)) != 0) 64 else 32;
@@ -6510,11 +6822,23 @@ pub const Cpu = struct {
                 self.execBarrier(insn);
                 return self.decoded_epoch != decoded_epoch_before;
             },
+            .fp_scvtf => {
+                self.execSignedConvertToFloat(insn);
+                return false;
+            },
+            .fp_ucvtf => {
+                self.execUnsignedConvertToFloat(insn);
+                return false;
+            },
+            .fp_fma => {
+                try self.execFloatMulAdd(insn);
+                return false;
+            },
             .fp_simd => {
-                // FP/SIMD data processing cannot write memory or system state;
-                // the epoch check only guards that reasoning.
-                try self.executeFpSimd(mem, insn, pc_before);
-                return true;
+                // FP/SIMD data processing cannot change memory or code-cache
+                // state. Faults still leave before retiring this instruction.
+                try self.executeFpSimdAfterAccessCheck(mem, insn, pc_before);
+                return false;
             },
             .vector_and => self.execVectorAnd(insn),
             .vector_bic => self.execVectorBic(insn),
@@ -7835,13 +8159,13 @@ pub const Cpu = struct {
             self.debug_last_lower_sync_user_branch_pc = self.debug_last_user_branch_pc;
             self.debug_last_lower_sync_user_branch_insn = self.debug_last_user_branch_insn;
             self.debug_last_lower_sync_user_branch_target = self.debug_last_user_branch_target;
-            self.debug_last_lower_sync_regs = self.regs;
+            self.debug_last_lower_sync_regs = self.regs[0..31].*;
             self.debug_last_lower_sync_sp = self.currentSp();
             self.recordLowerSyncTrace(syndrome.elr, self.esr_el1, self.far_el1);
             if (syndrome.ec == esr_ec_unknown) {
                 self.debug_last_unknown_pc = syndrome.elr;
                 self.debug_last_unknown_insn = self.debug_insn;
-                self.debug_last_unknown_regs = self.regs;
+                self.debug_last_unknown_regs = self.regs[0..31].*;
                 self.debug_last_unknown_sp = self.currentSp();
             }
         }
@@ -9070,23 +9394,21 @@ pub const Cpu = struct {
             return;
         }
         if (is_double) {
-            const factor: f64 = @floatFromInt(@as(u128, 1) << @intCast(fbits));
             const value: f64 = if (unsigned)
                 @floatFromInt(self.readReg(rn, @intCast(width)))
             else if (is_64)
                 @floatFromInt(@as(i64, @bitCast(self.readReg(rn, 64))))
             else
                 @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(self.readReg(rn, 32))))));
-            self.vregs[rd] = @as(u64, @bitCast(value / factor));
+            self.vregs[rd] = @as(u64, @bitCast(value * exactReciprocalPowerOfTwo(f64, fbits)));
         } else {
-            const factor: f32 = @floatFromInt(@as(u128, 1) << @intCast(fbits));
             const value: f32 = if (unsigned)
                 @floatFromInt(self.readReg(rn, @intCast(width)))
             else if (is_64)
                 @floatFromInt(@as(i64, @bitCast(self.readReg(rn, 64))))
             else
                 @floatFromInt(@as(i32, @bitCast(@as(u32, @truncate(self.readReg(rn, 32))))));
-            self.vregs[rd] = @as(u32, @bitCast(value / factor));
+            self.vregs[rd] = @as(u32, @bitCast(value * exactReciprocalPowerOfTwo(f32, fbits)));
         }
     }
 
@@ -9754,7 +10076,7 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
-    fn execVectorTableLookup(self: *Cpu, insn: u32) !void {
+    fn execVectorTableLookupPortable(self: *Cpu, insn: u32) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rm: u5 = @intCast((insn >> 16) & 0x1f);
@@ -9777,6 +10099,37 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
+    fn execVectorTableLookup(self: *Cpu, insn: u32) !void {
+        // Only the directly sequential table-window needs no modulo lookup.
+        // All other shapes retain the exact portable operation below.
+        const op2 = (insn >> 22) & 0x3;
+        if (op2 != 0) return error.UnsupportedInstruction;
+        if (comptime builtin.cpu.arch == .aarch64) {
+            const rd: u5 = @intCast(insn & 0x1f);
+            const rn: u5 = @intCast((insn >> 5) & 0x1f);
+            const rm: u5 = @intCast((insn >> 16) & 0x1f);
+            const full = ((insn >> 30) & 1) != 0;
+            const num_regs: u8 = @as(u8, @intCast((insn >> 13) & 0x3)) + 1;
+            const extend = ((insn >> 12) & 1) != 0;
+            if (@as(u6, rn) + num_regs <= 32) {
+                const tables: *const [4]u128 = @ptrCast(&self.vregs[rn]);
+                const result: ?u128 = if (full and extend)
+                    native.tableLookup(num_regs, true, true, tables, self.vregs[rm], self.vregs[rd])
+                else if (full)
+                    native.tableLookup(num_regs, false, true, tables, self.vregs[rm], self.vregs[rd])
+                else if (extend)
+                    native.tableLookup(num_regs, true, false, tables, self.vregs[rm], self.vregs[rd])
+                else
+                    native.tableLookup(num_regs, false, false, tables, self.vregs[rm], self.vregs[rd]);
+                if (result) |value| {
+                    self.vregs[rd] = value;
+                    return;
+                }
+            }
+        }
+        return self.execVectorTableLookupPortable(insn);
+    }
+
     fn execVectorPermute(self: *Cpu, insn: u32) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
@@ -9787,6 +10140,29 @@ pub const Cpu = struct {
         if (size == 3 and !q) return error.UnsupportedInstruction;
 
         const elem_bits: u7 = @as(u7, 8) << size;
+        const operation: native.Permutation = switch (opcode) {
+            0x1 => .uzip1,
+            0x5 => .uzip2,
+            0x2 => .trn1,
+            0x6 => .trn2,
+            0x3 => .zip1,
+            0x7 => .zip2,
+            else => return error.UnsupportedInstruction,
+        };
+        // The vector-permute class was previously always evaluated lane by
+        // lane. Select the matching host operation on AArch64 and retain the
+        // complete portable reference path for other targets.
+        const native_result: ?u128 = switch (size) {
+            0 => if (q) native.permutation(operation, 8, self.vregs[rn], self.vregs[rm], true) else native.permutation(operation, 8, self.vregs[rn], self.vregs[rm], false),
+            1 => if (q) native.permutation(operation, 16, self.vregs[rn], self.vregs[rm], true) else native.permutation(operation, 16, self.vregs[rn], self.vregs[rm], false),
+            2 => if (q) native.permutation(operation, 32, self.vregs[rn], self.vregs[rm], true) else native.permutation(operation, 32, self.vregs[rn], self.vregs[rm], false),
+            3 => if (q) native.permutation(operation, 64, self.vregs[rn], self.vregs[rm], true) else null,
+            else => unreachable,
+        };
+        if (native_result) |value| {
+            self.vregs[rd] = value;
+            return;
+        }
         const lanes: usize = (if (q) @as(usize, 128) else 64) / @as(usize, elem_bits);
         const half = lanes / 2;
         var result: u128 = 0;
@@ -9836,6 +10212,17 @@ pub const Cpu = struct {
         if (size == 3) return error.UnsupportedInstruction;
         const dst_bits: u7 = @as(u7, 8) << size;
         const src_bits: u7 = dst_bits * 2;
+        const old_low: u64 = @truncate(self.vregs[rd]);
+        const native_result: ?u128 = switch (size) {
+            0 => if (q) native.truncateNarrow(16, .high, self.vregs[rn], old_low) else native.truncateNarrow(16, .low, self.vregs[rn], 0),
+            1 => if (q) native.truncateNarrow(32, .high, self.vregs[rn], old_low) else native.truncateNarrow(32, .low, self.vregs[rn], 0),
+            2 => if (q) native.truncateNarrow(64, .high, self.vregs[rn], old_low) else native.truncateNarrow(64, .low, self.vregs[rn], 0),
+            else => return error.UnsupportedInstruction,
+        };
+        if (native_result) |value| {
+            self.vregs[rd] = value;
+            return;
+        }
         const lanes: usize = 64 / @as(usize, dst_bits);
         var result: u128 = if (q) self.vregs[rd] & std.math.maxInt(u64) else 0;
         const base_index: usize = if (q) lanes else 0;
@@ -10331,10 +10718,22 @@ pub const Cpu = struct {
         const src_bits: u7 = dst_bits * 2;
         const imm: u7 = (@as(u7, immh) << 3) | immb;
         const shift: u8 = @as(u8, src_bits) - imm;
+        const rounding = opcode == 0x11 and shift > 0;
+        const old_low: u64 = @truncate(self.vregs[rd]);
+        const source = self.vregs[rn];
+        const native_result: ?u128 = if (shift == 0 or shift > dst_bits) null else switch (elem_shift) {
+            0 => if (q) (if (rounding) native.roundShiftRightNarrow(16, .high, source, @intCast(shift), old_low) else native.shiftRightNarrow(16, .high, source, @intCast(shift), old_low)) else if (rounding) native.roundShiftRightNarrow(16, .low, source, @intCast(shift), 0) else native.shiftRightNarrow(16, .low, source, @intCast(shift), 0),
+            1 => if (q) (if (rounding) native.roundShiftRightNarrow(32, .high, source, @intCast(shift), old_low) else native.shiftRightNarrow(32, .high, source, @intCast(shift), old_low)) else if (rounding) native.roundShiftRightNarrow(32, .low, source, @intCast(shift), 0) else native.shiftRightNarrow(32, .low, source, @intCast(shift), 0),
+            2 => if (q) (if (rounding) native.roundShiftRightNarrow(64, .high, source, @intCast(shift), old_low) else native.shiftRightNarrow(64, .high, source, @intCast(shift), old_low)) else if (rounding) native.roundShiftRightNarrow(64, .low, source, @intCast(shift), 0) else native.shiftRightNarrow(64, .low, source, @intCast(shift), 0),
+            else => unreachable,
+        };
+        if (native_result) |value| {
+            self.vregs[rd] = value;
+            return;
+        }
         const lanes: usize = 64 / @as(usize, dst_bits);
         const dst_base: usize = if (q) lanes else 0;
         const dst_mask = maskForBits(dst_bits);
-        const rounding = opcode == 0x11 and shift > 0;
 
         var result: u128 = if (q) self.vregs[rd] & std.math.maxInt(u64) else 0;
         for (0..lanes) |index| {
@@ -10395,6 +10794,20 @@ pub const Cpu = struct {
         const dst_bits: u7 = src_bits * 2;
         const imm: u7 = (@as(u7, immh) << 3) | immb;
         const shift: u6 = @intCast(imm - src_bits);
+        if (shift == 0) {
+            const part: native.Half = if (top) .high else .low;
+            const mode: native.Signedness = if (signed) .signed else .unsigned;
+            const extended: ?u128 = switch (elem_shift) {
+                0 => native.widen(8, part, mode, self.vregs[rn]),
+                1 => native.widen(16, part, mode, self.vregs[rn]),
+                2 => native.widen(32, part, mode, self.vregs[rn]),
+                else => unreachable,
+            };
+            if (extended) |value| {
+                self.vregs[rd] = value;
+                return;
+            }
+        }
         const lanes: usize = 64 / @as(usize, src_bits);
         const src_base: usize = if (top) lanes else 0;
         const dst_mask = maskForBits(dst_bits);
@@ -10414,6 +10827,17 @@ pub const Cpu = struct {
         const size: u3 = @intCast((insn >> 22) & 0x3);
         if (size == 3) return error.UnsupportedInstruction;
         const src_bits: u7 = @as(u7, 8) << size;
+        const part: native.Half = if (top) .high else .low;
+        const extended: ?u128 = switch (size) {
+            0 => native.shiftLongByWidth(8, part, self.vregs[rn]),
+            1 => native.shiftLongByWidth(16, part, self.vregs[rn]),
+            2 => native.shiftLongByWidth(32, part, self.vregs[rn]),
+            else => unreachable,
+        };
+        if (extended) |value| {
+            self.vregs[rd] = value;
+            return;
+        }
         const dst_bits: u7 = src_bits * 2;
         const lanes: usize = 64 / @as(usize, src_bits);
         const src_base: usize = if (top) lanes else 0;
@@ -11069,6 +11493,29 @@ pub const Cpu = struct {
 
     /// SMLAL/UMLAL, SMLSL/UMLSL, SMULL/UMULL (by element, and the "2" forms).
     fn execVectorLongByElement(self: *Cpu, insn: u32, op: LongByElementOp) !void {
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size != 1 and size != 2) return error.UnsupportedInstruction;
+        if (comptime builtin.cpu.arch == .aarch64) {
+            const rd: u5 = @intCast(insn & 0x1f);
+            const rn: u5 = @intCast((insn >> 5) & 0x1f);
+            const top = ((insn >> 30) & 1) != 0;
+            const signed = ((insn >> 29) & 1) == 0;
+            const element = byElementOperand(insn, size);
+            const src_bits: u7 = if (size == 1) 16 else 32;
+            const operation: native.LongByElement = switch (op) {
+                .mlal => if (signed) .smlal else .umlal,
+                .mlsl => if (signed) .smlsl else .umlsl,
+                .mull => if (signed) .smull else .umull,
+            };
+            if (native.longByElement(operation, src_bits, top, @intCast(element.index), self.vregs[rn], self.vregs[element.rm], self.vregs[rd])) |value| {
+                self.vregs[rd] = value;
+                return;
+            }
+        }
+        return self.execVectorLongByElementReference(insn, op);
+    }
+
+    fn execVectorLongByElementReference(self: *Cpu, insn: u32, op: LongByElementOp) !void {
         const rd: u5 = @intCast(insn & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const top = ((insn >> 30) & 1) != 0;
@@ -14211,8 +14658,125 @@ pub const Cpu = struct {
     }
 
     inline fn readReg(self: *Cpu, reg: u5, width: u8) u64 {
+        if (comptime builtin.cpu.arch == .aarch64) return self.regs[reg] & maskForWidth(width);
         if (reg == 31) return 0;
         return self.regs[reg] & maskForWidth(width);
+    }
+
+    fn nativeOperandKindSupported(kind: DecodedKind) bool {
+        if (comptime builtin.cpu.arch != .aarch64) return false;
+        return switch (kind) {
+            .add_imm64,
+            .sub_imm64,
+            .add_imm32,
+            .sub_imm32,
+            .add_reg64,
+            .sub_reg64,
+            .ldr_u8_unsigned,
+            .ldr_u16_unsigned,
+            .ldr_u32_unsigned,
+            .ldr_u64_unsigned,
+            => true,
+            else => false,
+        };
+    }
+
+    inline fn nativeRegisterLocation(reg: u5) u8 {
+        if (comptime @offsetOf(Cpu, "regs") % 8 != 0) @compileError("native register base must be u64 aligned");
+        const base = comptime @offsetOf(Cpu, "regs") / 8;
+        if (comptime base + 63 > std.math.maxInt(u8)) @compileError("native CPU slots no longer fit in u8");
+        return @as(u8, base) + @as(u8, reg);
+    }
+
+    inline fn nativeSourceSlot(reg: u5, comptime sp_form: bool) u8 {
+        if (comptime sp_form) if (reg == 31) return native_sp_marker;
+        return nativeRegisterLocation(reg);
+    }
+
+    inline fn nativeDestinationSlot(reg: u5, comptime sp_form: bool) u8 {
+        if (comptime sp_form) if (reg == 31) return native_sp_marker;
+        return if (reg == 31) nativeRegisterLocation(31) + 1 else nativeRegisterLocation(reg);
+    }
+
+    fn nativeOperandSlots(decoded: DecodedInsn) NativeOperandSlots {
+        if (comptime builtin.cpu.arch != .aarch64) return .{};
+        const rd: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        return switch (decoded.kind()) {
+            .add_imm64, .sub_imm64, .add_imm32, .sub_imm32 => .{
+                .slots = .{ nativeDestinationSlot(rd, true), nativeSourceSlot(rn, true), 0, 0 },
+                .flags = native_operand_active |
+                    (if (rn == 31) native_operand_sp_source else 0) |
+                    (if (rd == 31) native_operand_sp_destination else 0),
+            },
+            .add_reg64, .sub_reg64 => .{
+                .slots = .{ nativeDestinationSlot(rd, false), nativeSourceSlot(rn, false), nativeSourceSlot(rm, false), 0 },
+                .flags = native_operand_active,
+            },
+            .ldr_u8_unsigned, .ldr_u16_unsigned, .ldr_u32_unsigned, .ldr_u64_unsigned => .{
+                .slots = .{ nativeDestinationSlot(rd, false), nativeSourceSlot(rn, true), 0, 0 },
+                .flags = native_operand_active | (if (rn == 31) native_operand_sp_base else 0),
+            },
+            else => .{},
+        };
+    }
+
+    inline fn readNativeSlot(self: *Cpu, slot: u8) u64 {
+        std.debug.assert(slot != native_sp_marker);
+        const words: [*]const u64 = @ptrCast(self);
+        return words[slot];
+    }
+
+    inline fn writeNativeSlot(self: *Cpu, slot: u8, value: u64) void {
+        std.debug.assert(slot != native_sp_marker);
+        const words: [*]u64 = @ptrCast(self);
+        words[slot] = value;
+    }
+
+    inline fn executeNativeImmediate(self: *Cpu, decoded: DecodedInsn, slots: *const NativeOperandSlots, comptime width: u8, comptime subtract: bool) bool {
+        const mask = comptime maskForWidth(width);
+        const input = if (slots.flags & native_operand_sp_source != 0) self.sp_el0 else self.readNativeSlot(slots.slots[1]);
+        const lhs = input & mask;
+        const rhs = decoded.op0 & mask;
+        const result = (if (subtract) lhs -% rhs else lhs +% rhs) & mask;
+        if (slots.flags & native_operand_sp_destination != 0) {
+            self.sp_el0 = result;
+        } else {
+            self.writeNativeSlot(slots.slots[0], result);
+        }
+        return false;
+    }
+
+    inline fn executeNativeRegister(self: *Cpu, slots: *const NativeOperandSlots, comptime subtract: bool) bool {
+        const lhs = self.readNativeSlot(slots.slots[1]);
+        const rhs = self.readNativeSlot(slots.slots[2]);
+        self.writeNativeSlot(slots.slots[0], if (subtract) lhs -% rhs else lhs +% rhs);
+        return false;
+    }
+
+    inline fn executeNativeUnsignedLoad(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn, slots: *const NativeOperandSlots) !bool {
+        const base = if (slots.flags & native_operand_sp_base != 0) self.sp_el0 else self.readNativeSlot(slots.slots[1]);
+        if (slots.flags & native_operand_sp_base != 0 and (base & 0xf) != 0) return error.ThreadedSlowPath;
+        const value = try self.loadVia(.fast, mem, T, base +% decoded.op0);
+        self.writeNativeSlot(slots.slots[0], value);
+        return false;
+    }
+
+    inline fn executeNativeOperand(self: *Cpu, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, slots: *const NativeOperandSlots) !bool {
+        switch (kind) {
+            .add_imm64 => return self.executeNativeImmediate(decoded, slots, 64, false),
+            .sub_imm64 => return self.executeNativeImmediate(decoded, slots, 64, true),
+            .add_imm32 => return self.executeNativeImmediate(decoded, slots, 32, false),
+            .sub_imm32 => return self.executeNativeImmediate(decoded, slots, 32, true),
+            .add_reg64 => return self.executeNativeRegister(slots, false),
+            .sub_reg64 => return self.executeNativeRegister(slots, true),
+            .ldr_u8_unsigned => return self.executeNativeUnsignedLoad(mem, u8, decoded, slots),
+            .ldr_u16_unsigned => return self.executeNativeUnsignedLoad(mem, u16, decoded, slots),
+            .ldr_u32_unsigned => return self.executeNativeUnsignedLoad(mem, u32, decoded, slots),
+            .ldr_u64_unsigned => return self.executeNativeUnsignedLoad(mem, u64, decoded, slots),
+            else => unreachable,
+        }
     }
 
     /// addressBase for a MemPath. The .fast path leaves any misaligned SP to
@@ -15081,6 +15645,19 @@ fn floatFromLane(comptime F: type, bits: u64) F {
     return @bitCast(@as(@Int(.unsigned, @bitSizeOf(F)), @truncate(bits)));
 }
 
+/// An exact 2^-fbits factor for SCVTF/UCVTF with fixed-point scaling.
+/// Valid scaled results here remain finite and normal (or zero); the bounded
+/// inputs never reach a subnormal or overflow boundary. Multiplication by
+/// this exact reciprocal is therefore the same rounded result as division by
+/// 2^fbits under default FPCR, without converting the integer factor first.
+inline fn exactReciprocalPowerOfTwo(comptime F: type, fbits: u7) F {
+    std.debug.assert(fbits >= 1 and fbits <= 64);
+    const Int = @Int(.unsigned, @bitSizeOf(F));
+    const exponent: Int = @intCast((if (F == f64) @as(u16, 1023) else @as(u16, 127)) - fbits);
+    const bits: Int = exponent << (if (F == f64) @as(Int, 52) else @as(Int, 23));
+    return @bitCast(bits);
+}
+
 fn laneFromFloat(comptime F: type, value: F) u64 {
     return @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(value));
 }
@@ -15929,6 +16506,107 @@ test "aarch64 move add sub and flags" {
     try std.testing.expect((cpu.nzcv & flag_c) != 0);
 }
 
+test "aarch64 immediate flag branch end to end" {
+    // Exact encodings verified with llvm-objdump. Check destinations, all NZCV
+    // bits, both branch directions and the retired instruction count.
+    const Case = struct {
+        first: u32,
+        second: u32,
+        r0: u64 = 0,
+        r1: u64,
+        pc_offset: u64,
+        expected0: u64 = 0,
+        expected1: u64,
+        nzcv: u32,
+    };
+    const Observation = struct { pc: u64, counter: u64, r0: u64, r1: u64, nzcv: u32 };
+    const Probe = struct {
+        fn run(mem: *memory.MachineMemory, ram: []u8, case: Case) !Observation {
+            var cpu = Cpu.init(boot.ram_base_addr, 0);
+            cpu.current_el = 0;
+            cpu.regs[0] = case.r0;
+            cpu.regs[1] = case.r1;
+            writeInsn(ram, boot.ram_base_addr + 0, case.first);
+            writeInsn(ram, boot.ram_base_addr + 4, case.second);
+            writeInsn(ram, boot.ram_base_addr + 8, 0xd503_201f);
+            writeInsn(ram, boot.ram_base_addr + 12, 0xd503_201f);
+            writeInsn(ram, boot.ram_base_addr + 16, 0xd503_201f);
+            try cpu.runFor(mem, 2);
+            return .{ .pc = cpu.pc, .counter = cpu.insn_counter, .r0 = cpu.regs[0], .r1 = cpu.regs[1], .nzcv = cpu.nzcv };
+        }
+    };
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    try std.testing.expectEqual(DecodedKind.ands_imm32, Cpu.decodeInsnPayload(0x72010000).kind());
+    try std.testing.expectEqual(DecodedKind.ands_imm32, Cpu.decodeInsnPayload(0x7201001f).kind());
+    try std.testing.expectEqual(DecodedKind.ands_imm64, Cpu.decodeInsnPayload(0xf240003f).kind());
+    try std.testing.expectEqual(DecodedKind.subs_imm32, Cpu.decodeInsnPayload(0x7100_0421).kind());
+    try std.testing.expect(fused_pair_index[@backingInt(DecodedKind.subs_imm32)][@backingInt(DecodedKind.branch_conditional_eq)] != 0);
+    try std.testing.expect(general_fused_pair_index[@backingInt(DecodedKind.subs_imm32)][@backingInt(DecodedKind.branch_conditional_eq)] != 0);
+    const cases = [_]Case{
+        // SUBS X1, X1, #1; B.NE +12: taken, not taken, and negative result.
+        .{ .first = 0xf100_0421, .second = 0x5400_0061, .r1 = 2, .pc_offset = 16, .expected1 = 1, .nzcv = flag_c },
+        .{ .first = 0xf100_0421, .second = 0x5400_0061, .r1 = 1, .pc_offset = 8, .expected1 = 0, .nzcv = flag_c | flag_z },
+        .{ .first = 0xf100_0421, .second = 0x5400_0061, .r1 = 0, .pc_offset = 16, .expected1 = std.math.maxInt(u64), .nzcv = flag_n },
+        // SUBS W1, W1, #1: 32-bit zero-extension and sign-derived NZCV.
+        .{ .first = 0x7100_0421, .second = 0x5400_0061, .r1 = 1, .pc_offset = 8, .expected1 = 0, .nzcv = flag_c | flag_z },
+        .{ .first = 0x7100_0421, .second = 0x5400_0061, .r1 = 0, .pc_offset = 16, .expected1 = 0xffff_ffff, .nzcv = flag_n },
+        // TST X1, #1; B.EQ +12: both parities, preserving the input register.
+        .{ .first = 0xf240_003f, .second = 0x5400_0060, .r1 = 0, .pc_offset = 16, .expected1 = 0, .nzcv = flag_z },
+        .{ .first = 0xf240_003f, .second = 0x5400_0060, .r1 = 1, .pc_offset = 8, .expected1 = 1, .nzcv = 0 },
+        // ANDS W0, W0, #0x80000000; B.NE +12: 32-bit result and N.
+        .{ .first = 0x72010000, .second = 0x5400_0061, .r0 = 0x1_8000_0000, .r1 = 0, .pc_offset = 16, .expected0 = 0x8000_0000, .expected1 = 0, .nzcv = flag_n },
+        // The TST W variant also leaves its input unchanged.
+        .{ .first = 0x7201001f, .second = 0x5400_0061, .r0 = 0x1_8000_0000, .r1 = 0, .pc_offset = 16, .expected0 = 0x1_8000_0000, .expected1 = 0, .nzcv = flag_n },
+    };
+    for (cases) |case| {
+        const actual = try Probe.run(&fixture.mem, fixture.ram, case);
+        try std.testing.expectEqual(boot.ram_base_addr + case.pc_offset, actual.pc);
+        try std.testing.expectEqual(@as(u64, 2), actual.counter);
+        try std.testing.expectEqual(case.expected0, actual.r0);
+        try std.testing.expectEqual(case.expected1, actual.r1);
+        try std.testing.expectEqual(case.nzcv, actual.nzcv);
+    }
+}
+
+test "aarch64 native compare conditional select end to end" {
+    const Case = struct { second: u32, argument: u64, nzcv: u32, expected: u64 };
+    const cases = [_]Case{
+        .{ .second = 0x9a8f8165, .argument = 1, .nzcv = flag_n, .expected = 0xfedc_ba98_7654_3210 },
+        .{ .second = 0x9a8f8165, .argument = 128, .nzcv = flag_c, .expected = 0x1122_3344_5566_7788 },
+        .{ .second = 0x1a8f8165, .argument = 1, .nzcv = flag_n, .expected = 0x7654_3210 },
+        .{ .second = 0x1a8f8165, .argument = 128, .nzcv = flag_c, .expected = 0x5566_7788 },
+        .{ .second = 0x1a8f8565, .argument = 1, .nzcv = flag_n, .expected = 0x7654_3211 },
+        .{ .second = 0x5a8f8165, .argument = 1, .nzcv = flag_n, .expected = 0x89ab_cdef },
+        .{ .second = 0x5a8f8565, .argument = 1, .nzcv = flag_n, .expected = 0x89ab_cdf0 },
+    };
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    try std.testing.expectEqual(DecodedKind.cmp_imm32, Cpu.decodeInsnPayload(0x7101fc3f).kind());
+    try std.testing.expect(fused_pair_index[@backingInt(DecodedKind.cmp_imm32)][@backingInt(DecodedKind.cond_select)] != 0);
+    for (cases) |case| {
+        var cpu = Cpu.init(boot.ram_base_addr, 0);
+        cpu.aot_enabled = false;
+        cpu.threaded_enabled = true;
+        cpu.current_el = 0;
+        cpu.regs[1] = case.argument;
+        cpu.regs[11] = 0x1122_3344_5566_7788;
+        cpu.regs[15] = 0xfedc_ba98_7654_3210;
+        writeInsn(fixture.ram, boot.ram_base_addr, 0x7101fc3f);
+        writeInsn(fixture.ram, boot.ram_base_addr + 4, case.second);
+        writeInsn(fixture.ram, boot.ram_base_addr + 8, 0x1400_0001);
+        try std.testing.expectEqual(DecodedKind.cond_select, Cpu.decodeInsnPayload(case.second).kind());
+        try cpu.runFor(&fixture.mem, 3);
+        try std.testing.expectEqual(boot.ram_base_addr + 12, cpu.pc);
+        try std.testing.expectEqual(@as(u64, 3), cpu.insn_counter);
+        try std.testing.expectEqual(case.expected, cpu.regs[5]);
+        try std.testing.expectEqual(case.nzcv, cpu.nzcv);
+        try std.testing.expectEqual(@as(u64, 0xfedc_ba98_7654_3210), cpu.regs[15]);
+    }
+}
+
 test "aarch64 branches and compare branch" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
@@ -16320,6 +16998,96 @@ test "aarch64 vector modified immediate byte and mvni" {
 
     try std.testing.expectEqual(replicateElement(0x02, 8), cpu.vregs[31]);
     try std.testing.expectEqual(replicateElement(0xffff_ffff, 32), cpu.vregs[0]);
+}
+
+test "aarch64 decoded simple scalar FP instructions execute in a user block" {
+    const words = [_]u32{
+        0x1e63000f, // UCVTF D15, W0: the hottest measured conversion family.
+        0x1f5b7f9f, // FMADD D31, D28, D27, D31.
+        0x1e22002e, // SCVTF S14, W1.
+        0x14000001,
+    };
+    const kinds = [_]DecodedKind{ .fp_ucvtf, .fp_fma, .fp_scvtf };
+    for (words[0..3], kinds) |word, expected_kind| {
+        const decoded = Cpu.decodeInsnPayload(word);
+        try std.testing.expectEqual(expected_kind, decoded.kind());
+        try std.testing.expect(Cpu.decodedKindIsFpSimd(expected_kind));
+        try std.testing.expect(Cpu.decodedKindIsUserScalarHot(expected_kind));
+    }
+
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.current_el = 0;
+    cpu.aot_enabled = false;
+    cpu.cpacr_el1 = @as(u64, 3) << 20;
+    cpu.regs[0] = 16384;
+    cpu.regs[1] = 5;
+    cpu.vregs[28] = 0x3ff8_0000_0000_0000; // 1.5
+    cpu.vregs[27] = 0x4000_0000_0000_0000; // 2.0
+    cpu.vregs[31] = 0x3fe0_0000_0000_0000; // 0.5
+    cpu.nzcv = flag_c;
+    for (words, 0..) |word, index| {
+        const offset: u64 = @intCast(index * 4);
+        writeInsn(fixture.ram, boot.ram_base_addr + offset, word);
+    }
+    try cpu.runFor(&fixture.mem, words.len);
+
+    try std.testing.expectEqual(@as(u128, 0x40d0_0000_0000_0000), cpu.vregs[15]);
+    try std.testing.expectEqual(@as(u128, 0x400c_0000_0000_0000), cpu.vregs[31]);
+    try std.testing.expectEqual(@as(u128, 0x40a0_0000), cpu.vregs[14]);
+    try std.testing.expectEqual(flag_c, cpu.nzcv);
+    try std.testing.expectEqual(@as(u64, words.len), cpu.insn_counter);
+    try std.testing.expectEqual(boot.ram_base_addr + 16, cpu.pc);
+}
+
+test "aarch64 decoded FP/SIMD keeps one permission check and no epoch effect" {
+    const insn = 0x1e60_4020; // FMOV D0, D1.
+    const decoded = Cpu.decodeInsnPayload(insn);
+    try std.testing.expectEqual(DecodedKind.fp_simd, decoded.kind());
+    try std.testing.expect(Cpu.decodedKindIsFpSimd(DecodedKind.fp_simd));
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.current_el = 0;
+    cpu.aot_enabled = false;
+    cpu.vregs[1] = 0x3ff8_0000_0000_0000;
+    cpu.cpacr_el1 = 0;
+    try std.testing.expectError(error.FpAccessTrap, cpu.executeDecodedUserScalar(.fast, &fixture.mem, .fp_simd, decoded, boot.ram_base_addr));
+    // The raw helper retains its own permission check; the decoded front end
+    // above is the only path that uses the already-checked execution head.
+    try std.testing.expectError(error.FpAccessTrap, cpu.executeFpSimd(&fixture.mem, insn, boot.ram_base_addr));
+    try std.testing.expectEqual(@as(u128, 0), cpu.vregs[0]);
+    cpu.cpacr_el1 = @as(u64, 3) << 20;
+    const cache_epoch = cpu.cache_epoch;
+    const decoded_epoch = cpu.decoded_epoch;
+    try std.testing.expect(!(try cpu.executeDecodedUserScalar(.fast, &fixture.mem, .fp_simd, decoded, boot.ram_base_addr)));
+    try std.testing.expectEqual(cpu.vregs[1], cpu.vregs[0]);
+    try std.testing.expectEqual(cache_epoch, cpu.cache_epoch);
+    try std.testing.expectEqual(decoded_epoch, cpu.decoded_epoch);
+}
+
+test "exact scaled integer conversion matches the original division" {
+    const values = [_]i128{
+        0,           1,             -1,               2,                3,                     7,                    0x5555_5555,          0x7fff_ffff,          0x8000_0000,
+        0xffff_ffff, 0x1_0000_0000, 0x2000_0000_0001, 0x2000_0000_0003, 0x1234_5678_9abc_def0, std.math.minInt(i64), std.math.maxInt(i64), std.math.maxInt(u64),
+    };
+    inline for ([_]type{ f32, f64 }) |F| {
+        const Int = @Int(.unsigned, @bitSizeOf(F));
+        for (values) |integer| {
+            for (1..65) |index| {
+                const fbits: u7 = @intCast(index);
+                const original_factor: F = @floatFromInt(@as(u128, 1) << @intCast(fbits));
+                const value: F = @floatFromInt(integer);
+                const expected: Int = @bitCast(value / original_factor);
+                const reciprocal = exactReciprocalPowerOfTwo(F, fbits);
+                const actual: Int = @bitCast(value * reciprocal);
+                try std.testing.expectEqual(expected, actual);
+            }
+        }
+    }
 }
 
 test "aarch64 fmov between general and scalar fp registers" {
@@ -20591,4 +21359,313 @@ test "software crypto matches the host's crypto instructions" {
             try std.testing.expectEqual(host_crypto.op3("sha512su1 %[d].2d, %[n].2d, %[m].2d", d, n, m), sha512ScheduleUpdate1(d, n, m));
         }
     }
+}
+
+test "native zero-register slot preserves ZR reads and separate SP semantics" {
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    const private_zero_index: usize = 31;
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[private_zero_index]);
+    try std.testing.expectEqual(@as(u64, 0), cpu.readReg(31, 64));
+    cpu.current_el = 0;
+    cpu.sp_el0 = 0x4000;
+    cpu.sp = 0x5000;
+    cpu.writeReg(31, 64, 0xffff_ffff_ffff_ffff);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[private_zero_index]);
+    try std.testing.expectEqual(@as(u64, 0), cpu.readReg(31, 32));
+    try std.testing.expectEqual(@as(u64, 0x4000), cpu.readRegOrSp(31, 64));
+
+    cpu.writeRegOrSp(31, 64, 0x7000);
+    try std.testing.expectEqual(@as(u64, 0x7000), cpu.sp_el0);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[private_zero_index]);
+    cpu.current_el = 1;
+    cpu.writeRegOrSp(31, 32, 0x1_1234_5678);
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), cpu.sp);
+    try std.testing.expectEqual(@as(u64, 0x7000), cpu.sp_el0);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[private_zero_index]);
+
+    cpu.current_el = 0;
+    const add_sp = Cpu.decodeInsnPayload(0x9100_43ff); // ADD X31, X31, #16: SP form.
+    try std.testing.expectEqual(DecodedKind.add_imm64, add_sp.kind());
+    cpu.execAddImm64Decoded(add_sp);
+    try std.testing.expectEqual(@as(u64, 0x7010), cpu.sp_el0);
+    try std.testing.expectEqual(@as(u64, 0x1234_5678), cpu.sp);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[private_zero_index]);
+
+    cpu.regs[0] = 0x1122_3344;
+    cpu.regs[1] = 0x5566_7788;
+    const discard_xzr = Cpu.decodeInsnPayload(0xcb01_003f); // SUB XZR, X0, X1.
+    try std.testing.expectEqual(DecodedKind.sub_reg64, discard_xzr.kind());
+    cpu.execSubReg64Decoded(discard_xzr);
+    try std.testing.expectEqual(@as(u64, 0x1122_3344), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u64, 0x7010), cpu.sp_el0);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[private_zero_index]);
+}
+
+test "native operand sidecar matches canonical integer arithmetic" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var page: [4096]u8 = @splat(0);
+    var mem: memory.MachineMemory = .{ .low_ram = page[0..], .ram = page[0..0] };
+    var native_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer native_cpu.deinit();
+    var reference_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer reference_cpu.deinit();
+    native_cpu.current_el = 0;
+    reference_cpu.current_el = 0;
+
+    const Case = struct { kind: DecodedKind, imm: u64 };
+    const cases = [_]Case{
+        .{ .kind = .add_imm64, .imm = 0xfff },
+        .{ .kind = .sub_imm64, .imm = 0x123 },
+        .{ .kind = .add_imm32, .imm = 0xfff },
+        .{ .kind = .sub_imm32, .imm = 0x123 },
+        .{ .kind = .add_reg64, .imm = 0 },
+        .{ .kind = .sub_reg64, .imm = 0 },
+    };
+    for (cases, 0..) |case, case_index| {
+        for (0..32) |rd| {
+            for (0..32) |rn| {
+                for (0..32) |rm| {
+                    for (0..31) |i| {
+                        const value = @as(u64, @intCast(i + 1)) *% 0x1020_3040_5060_7080;
+                        native_cpu.regs[i] = value +% case_index;
+                        reference_cpu.regs[i] = value +% case_index;
+                    }
+                    const immediate = case.imm + rd * 3 + rn * 5 + rm * 7;
+                    native_cpu.sp_el0 = 0x1_ffff_ff00 +% immediate;
+                    reference_cpu.sp_el0 = native_cpu.sp_el0;
+                    native_cpu.nzcv = 0xa000_0000;
+                    reference_cpu.nzcv = native_cpu.nzcv;
+                    const decoded: DecodedInsn = .{
+                        .op0 = immediate,
+                        .insn = 0,
+                        .op1 = (@as(u32, @backingInt(case.kind)) << 24) | @as(u32, @intCast(rd)) | (@as(u32, @intCast(rn)) << 5) | (@as(u32, @intCast(rm)) << 10),
+                    };
+                    const slots = Cpu.nativeOperandSlots(decoded);
+                    try std.testing.expect(slots.flags & native_operand_active != 0);
+                    const pc_before = native_cpu.pc;
+                    const expected_pc = reference_cpu.pc;
+                    try std.testing.expect(!(try native_cpu.executeDecodedUserScalarWithNative(.fast, &mem, case.kind, decoded, pc_before, &slots)));
+                    try std.testing.expect(!(try reference_cpu.executeDecodedUserScalar(.full, &mem, case.kind, decoded, pc_before)));
+                    try std.testing.expectEqualSlices(u64, reference_cpu.regs[0..31], native_cpu.regs[0..31]);
+                    try std.testing.expectEqual(reference_cpu.sp_el0, native_cpu.sp_el0);
+                    try std.testing.expectEqual(reference_cpu.nzcv, native_cpu.nzcv);
+                    try std.testing.expectEqual(expected_pc, native_cpu.pc);
+                    try std.testing.expectEqual(@as(u64, 0), native_cpu.regs[31]);
+                }
+            }
+        }
+    }
+}
+
+test "native operand unsigned loads preserve widths and slow-path state" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var page: [4096]u8 = @splat(0);
+    const stored: u64 = 0x1122_3344_5566_7788;
+    std.mem.writeInt(u64, page[0x68..][0..8], stored, .little);
+    var mem: memory.MachineMemory = .{ .low_ram = page[0..], .ram = page[0..0] };
+    var native_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer native_cpu.deinit();
+    var reference_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer reference_cpu.deinit();
+    native_cpu.current_el = 0;
+    reference_cpu.current_el = 0;
+    const addr: u64 = 0x68;
+    native_cpu.readCacheEntry(addr).* = .{ .tag = native_cpu.pageCacheTag(addr), .paddr_base = 0, .page_ptr = page[0..].ptr };
+    reference_cpu.readCacheEntry(addr).* = .{ .tag = reference_cpu.pageCacheTag(addr), .paddr_base = 0, .page_ptr = page[0..].ptr };
+
+    const Case = struct { kind: DecodedKind, base: u32, bytes: u5, expected: u64 };
+    const cases = [_]Case{
+        .{ .kind = .ldr_u8_unsigned, .base = 0x3940_0000, .bytes = 1, .expected = 0x88 },
+        .{ .kind = .ldr_u16_unsigned, .base = 0x7940_0000, .bytes = 2, .expected = 0x7788 },
+        .{ .kind = .ldr_u32_unsigned, .base = 0xb940_0000, .bytes = 4, .expected = 0x5566_7788 },
+        .{ .kind = .ldr_u64_unsigned, .base = 0xf940_0000, .bytes = 8, .expected = stored },
+    };
+    for (cases) |case| {
+        for ([_]u5{ 31, 1, 31 }, [_]u5{ 1, 31, 31 }) |rd, rn| {
+            for (0..31) |i| {
+                native_cpu.regs[i] = 0xfedc_ba98_7654_3210 +% i;
+                reference_cpu.regs[i] = native_cpu.regs[i];
+            }
+            native_cpu.regs[1] = 0x60;
+            reference_cpu.regs[1] = 0x60;
+            native_cpu.sp_el0 = 0x60;
+            reference_cpu.sp_el0 = native_cpu.sp_el0;
+            const imm12: u32 = 8 / @as(u32, case.bytes);
+            const decoded = Cpu.decodeInsnPayload(case.base | (imm12 << 10) | (@as(u32, @intCast(rn)) << 5) | rd);
+            try std.testing.expectEqual(case.kind, decoded.kind());
+            try std.testing.expectEqual(@as(u64, 8), decoded.op0);
+            const slots = Cpu.nativeOperandSlots(decoded);
+            try std.testing.expect(slots.flags & native_operand_active != 0);
+            const pc_before = native_cpu.pc;
+            try std.testing.expect(!(try native_cpu.executeDecodedUserScalarWithNative(.fast, &mem, case.kind, decoded, pc_before, &slots)));
+            try std.testing.expect(!(try reference_cpu.executeDecodedUserScalar(.full, &mem, case.kind, decoded, pc_before)));
+            try std.testing.expectEqualSlices(u64, reference_cpu.regs[0..31], native_cpu.regs[0..31]);
+            try std.testing.expectEqual(reference_cpu.sp_el0, native_cpu.sp_el0);
+            try std.testing.expectEqual(reference_cpu.nzcv, native_cpu.nzcv);
+            try std.testing.expectEqual(reference_cpu.pc, native_cpu.pc);
+            try std.testing.expectEqual(@as(u64, 0), native_cpu.regs[31]);
+            if (rd == 31) try std.testing.expectEqual(case.expected, native_cpu.regs[32]);
+
+            if (rd == 31 and rn == 31) {
+                native_cpu.sp_el0 = 0x61;
+                const before_regs = native_cpu.regs;
+                const before_nzcv = native_cpu.nzcv;
+                const before_pc = native_cpu.pc;
+                try std.testing.expectError(error.ThreadedSlowPath, native_cpu.executeDecodedUserScalarWithNative(.fast, &mem, case.kind, decoded, pc_before, &slots));
+                try std.testing.expectEqual(before_regs, native_cpu.regs);
+                try std.testing.expectEqual(before_nzcv, native_cpu.nzcv);
+                try std.testing.expectEqual(before_pc, native_cpu.pc);
+                try std.testing.expectEqual(@as(u64, 0x61), native_cpu.sp_el0);
+                native_cpu.sp_el0 = 0x60;
+            }
+        }
+    }
+
+    const miss_decoded = Cpu.decodeInsnPayload(0xf940_043f); // LDR XZR, [X1,#8].
+    try std.testing.expectEqual(DecodedKind.ldr_u64_unsigned, miss_decoded.kind());
+    const miss_slots = Cpu.nativeOperandSlots(miss_decoded);
+    var miss_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer miss_cpu.deinit();
+    miss_cpu.current_el = 0;
+    miss_cpu.regs[1] = 0x60;
+    miss_cpu.sp_el0 = 0x60;
+    const before_regs = miss_cpu.regs;
+    try std.testing.expectError(error.ThreadedSlowPath, miss_cpu.executeDecodedUserScalarWithNative(.fast, &mem, .ldr_u64_unsigned, miss_decoded, miss_cpu.pc, &miss_slots));
+    try std.testing.expectEqual(before_regs, miss_cpu.regs);
+    try std.testing.expectEqual(@as(u64, 0x60), miss_cpu.sp_el0);
+}
+
+test "native vector table lookup CPU matches portable forms and wraparound" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var native_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer native_cpu.deinit();
+    var reference_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer reference_cpu.deinit();
+    native_cpu.current_el = 0;
+    reference_cpu.current_el = 0;
+
+    for (0..4) |count_index| {
+        inline for ([_]bool{ false, true }) |full| {
+            inline for ([_]bool{ false, true }) |extend| {
+                for ([_]u5{ 0, 1, 30, 31 }) |rn| {
+                    for ([_]u5{ 0, 1, 30, 31 }) |rm| {
+                        for ([_]u5{ rn, rm, 0, 1 }) |rd| {
+                            const desired: u32 = 0x0e00_0000 |
+                                (@as(u32, @intCast(count_index)) << 13) |
+                                (if (full) @as(u32, 1 << 30) else 0) |
+                                (if (extend) @as(u32, 1 << 12) else 0) |
+                                (@as(u32, rn) << 5) | (@as(u32, rm) << 16) | @as(u32, rd);
+                            for (0..32) |reg| {
+                                var value: u128 = 0;
+                                for (0..16) |lane| {
+                                    const byte: u8 = @intCast((reg * 13 + lane * 29 + count_index * 17) % 256);
+                                    value |= @as(u128, byte) << @intCast(lane * 8);
+                                }
+                                native_cpu.vregs[reg] = value;
+                                reference_cpu.vregs[reg] = value;
+                            }
+                            native_cpu.pc = 0x1234_0000 + count_index * 4;
+                            reference_cpu.pc = native_cpu.pc;
+                            native_cpu.sp_el0 = 0x8000;
+                            reference_cpu.sp_el0 = native_cpu.sp_el0;
+                            native_cpu.nzcv = 0x9000_0000;
+                            reference_cpu.nzcv = native_cpu.nzcv;
+                            try native_cpu.execVectorTableLookup(desired);
+                            try reference_cpu.execVectorTableLookupPortable(desired);
+                            try std.testing.expectEqual(reference_cpu.vregs, native_cpu.vregs);
+                            try std.testing.expectEqual(reference_cpu.pc, native_cpu.pc);
+                            try std.testing.expectEqual(reference_cpu.sp_el0, native_cpu.sp_el0);
+                            try std.testing.expectEqual(reference_cpu.nzcv, native_cpu.nzcv);
+                            try std.testing.expectEqualSlices(u64, reference_cpu.regs[0..31], native_cpu.regs[0..31]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Invalid table/extend encoding still errors before the fast path.
+    const invalid = 0x0e00_0000 | (@as(u32, 3) << 22);
+    const before = native_cpu.vregs;
+    try std.testing.expectError(error.UnsupportedInstruction, native_cpu.execVectorTableLookup(invalid));
+    try std.testing.expectEqual(before, native_cpu.vregs);
+}
+
+fn encodeLongByElementForTest(op: Cpu.LongByElementOp, signed: bool, top: bool, src_bits: u7, rn: u5, rm: u5, index: u3, rd: u5) u32 {
+    const size: u3 = if (src_bits == 16) 1 else 2;
+    const operation: u32 = switch (op) {
+        .mlal => 0x2000,
+        .mlsl => 0x6000,
+        .mull => 0xa000,
+    };
+    var insn = @as(u32, 0x0f00_0000) | operation | (@as(u32, size) << 22) |
+        (@as(u32, @intFromBool(!signed)) << 29) | (@as(u32, @intFromBool(top)) << 30) |
+        (@as(u32, rn) << 5) | (@as(u32, rm) << 16) | @as(u32, rd);
+    const it: u32 = index;
+    if (src_bits == 16) {
+        insn |= ((it >> 2) & 1) << 11;
+        insn |= ((it >> 1) & 1) << 21;
+        insn |= (it & 1) << 20;
+    } else {
+        insn |= ((it >> 1) & 1) << 11;
+        insn |= (it & 1) << 21;
+    }
+    return insn;
+}
+
+test "native vector long by element CPU matches portable forms and aliases" {
+    if (builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    var native_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer native_cpu.deinit();
+    var reference_cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer reference_cpu.deinit();
+    native_cpu.current_el = 0;
+    reference_cpu.current_el = 0;
+
+    const Shape = struct { bits: u7, indices: usize };
+    const Alias = struct { rn: u5, rm: u5, rd: u5 };
+    inline for ([_]Shape{ .{ .bits = 16, .indices = 8 }, .{ .bits = 32, .indices = 4 } }) |shape| {
+        inline for ([_]bool{ false, true }) |signed| {
+            inline for ([_]bool{ false, true }) |top| {
+                inline for ([_]Cpu.LongByElementOp{ .mlal, .mlsl, .mull }) |operation| {
+                    for ([_]Alias{ .{ .rn = 18, .rm = 6, .rd = 22 }, .{ .rn = 4, .rm = 4, .rd = 4 }, .{ .rn = 31, .rm = 31, .rd = 31 } }) |alias| {
+                        const rm: u5 = if (shape.bits == 16) alias.rm & 15 else alias.rm;
+                        for (0..shape.indices) |index| {
+                            const insn = encodeLongByElementForTest(operation, signed, top, shape.bits, alias.rn, rm, @intCast(index), alias.rd);
+                            const element = byElementOperand(insn, @intCast((insn >> 22) & 3));
+                            try std.testing.expectEqual(@as(usize, element.rm), rm);
+                            try std.testing.expectEqual(index, element.index);
+                            for (0..32) |reg| {
+                                var value: u128 = 0;
+                                for (0..16) |lane| {
+                                    const byte: u8 = @intCast((reg * 37 + lane * 41 + index * 29 + @as(usize, alias.rd) * 17 + (@as(usize, @intFromBool(signed)) + @as(usize, @intFromBool(top)) * 3) * 53) % 256);
+                                    value |= @as(u128, byte) << @intCast(lane * 8);
+                                }
+                                native_cpu.vregs[reg] = value;
+                                reference_cpu.vregs[reg] = value;
+                            }
+                            native_cpu.pc = 0x5640_0000 + index * 4;
+                            reference_cpu.pc = native_cpu.pc;
+                            native_cpu.sp_el0 = 0x1234_8000;
+                            reference_cpu.sp_el0 = native_cpu.sp_el0;
+                            native_cpu.nzcv = 0xa000_0000;
+                            reference_cpu.nzcv = native_cpu.nzcv;
+                            try native_cpu.execVectorLongByElement(insn, operation);
+                            try reference_cpu.execVectorLongByElementReference(insn, operation);
+                            try std.testing.expectEqual(reference_cpu.vregs, native_cpu.vregs);
+                            try std.testing.expectEqual(reference_cpu.pc, native_cpu.pc);
+                            try std.testing.expectEqual(reference_cpu.sp_el0, native_cpu.sp_el0);
+                            try std.testing.expectEqual(reference_cpu.nzcv, native_cpu.nzcv);
+                            try std.testing.expectEqualSlices(u64, reference_cpu.regs[0..31], native_cpu.regs[0..31]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const before = native_cpu.vregs;
+    try std.testing.expectError(error.UnsupportedInstruction, native_cpu.execVectorLongByElement(0x0f00_a000, .mull));
+    try std.testing.expectEqual(before, native_cpu.vregs);
 }

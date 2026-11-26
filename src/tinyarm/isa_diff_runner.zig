@@ -248,7 +248,7 @@ const Worker = struct {
         cpu.threaded_enabled = self.engine == .threaded or self.engine == .aot;
         cpu.current_el = 0;
         cpu.daif = 0;
-        cpu.regs = state.x;
+        cpu.regs[0..31].* = state.x;
         cpu.sp_el0 = state.sp;
         cpu.sp = vec_va + 0x800;
         cpu.nzcv = @truncate(state.nzcv & 0xf000_0000);
@@ -366,7 +366,7 @@ const Worker = struct {
                 std.log.debug("0x{x:0>8}: {s}", .{ case.words[0], name });
             }
         }
-        out.x = cpu.regs;
+        out.x[0..31].* = cpu.regs[0..31].*;
         out.sp = cpu.sp_el0;
         out.fpcr = cpu.fpcr;
         out.fpsr = @truncate(cpu.fpsr);

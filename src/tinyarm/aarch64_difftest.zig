@@ -80,7 +80,7 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
     var cpu = Cpu.init(code_base, 0);
     defer cpu.deinit();
     cpu.current_el = el;
-    cpu.regs = program.regs;
+    cpu.regs[0..31].* = program.regs;
     cpu.sp_el0 = data_base + 0x800;
     cpu.sp = data_base + 0x900;
     cpu.nzcv = program.nzcv;
@@ -95,7 +95,7 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
     if (engine == .aot and cpu.aot_blocks_installed == 0) return error.AotNotUsed;
 
     var state: State = .{
-        .regs = cpu.regs,
+        .regs = cpu.regs[0..31].*,
         .sp_el0 = cpu.sp_el0,
         .sp = cpu.sp,
         .nzcv = cpu.nzcv,

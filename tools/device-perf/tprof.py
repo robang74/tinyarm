@@ -35,8 +35,15 @@ if a.binary:
         if n in byname and ad: slides[((int(ad, 16) - byname[n]) // 0x4000) * 0x4000] += 1
     if slides:
         slide = slides.most_common(1)[0][0]
+        # Only map addresses into the supplied binary's code range. A global
+        # slide without this check attributes kernel frames and other images to
+        # arbitrary functions in this binary, including bogus recursive callers.
+        lo = saddrs[0] - 0x1000
+        hi = saddrs[-1] + 0x1000
         def resolve_addr(ad):
-            i = bisect.bisect_right(saddrs, int(ad, 16) - slide) - 1
+            pc = int(ad, 16) - slide
+            if pc < lo or pc > hi: return ad
+            i = bisect.bisect_right(saddrs, pc) - 1
             return syms[i][1] if i >= 0 else ad
 
 def category(f):
