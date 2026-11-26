@@ -5,8 +5,8 @@ ARG E2FSPROGS_VERSION=1.47.2
 # with the patches in assets/patches/linux applied in order (there are none:
 # it is stock). LOCALVERSION is appended to the release (uname -r), e.g.
 # "-vibeduo.1" -> 7.3.0-vibeduo.1.
-ARG LINUX_VERSION=7.3.1
-ARG LINUX_SHA256=fa595aad93734f829c963c2a90ef7c3673224fd7fdae7b49406e397cde2de231
+ARG LINUX_VERSION=7.3.5
+ARG LINUX_SHA256=8f293f83d54f0b7b9be56863ebc5e4ea79d73e530b4ae55c572be97ef39f0990
 ARG LINUX_LOCALVERSION=
 
 ARG LINUX_LOGLEVEL=7
