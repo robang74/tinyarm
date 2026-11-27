@@ -10,22 +10,26 @@ jobs:
   # runs them on the architecture they were taken from, the x86_64 job checks
   # that the emulator matches it on an x86_64 host too.
   test:
+    name: test (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-latest-arm
+          - label: aarch64, ubuntu-latest-arm
+            runner: ubuntu-latest-arm
             arch: aarch64
             test_flags: ""
           # Zig's own x86_64 backend (Debug) cannot do the tail calls of the
           # threaded interpreter; test an LLVM build with safety checks.
-          - runner: ubuntu-latest
+          - label: x86_64 safe, ubuntu-latest
+            runner: ubuntu-latest
             arch: x86_64
             test_flags: -Dtest-optimize=safe
           # Baseline x86_64 (no FMA, SSE4.1 or F16C): fused multiply-add,
           # rounding and half-precision conversion are compiler_rt calls
           # there, not instructions; the golden tables must hold anyway.
-          - runner: ubuntu-latest
+          - label: x86_64 baseline, ubuntu-latest
+            runner: ubuntu-latest
             arch: x86_64
             test_flags: -Dtarget=x86_64-linux -Dcpu=baseline -Dtest-optimize=safe
     runs-on: ${{ matrix.runner }}
@@ -48,6 +52,7 @@ jobs:
         run: zig build test -Dtest-optimize=fast
 
   init:
+    name: init (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
