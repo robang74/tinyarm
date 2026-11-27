@@ -1036,6 +1036,7 @@ L\name:
     and x9, x10, #(\bytes - 1)
     cbnz x9, Lcold
 .endif
+    mov x14, x10
     mov x12, x10
     TLB x21, 1
     \insn \width\()15, [x12]
@@ -1044,6 +1045,7 @@ L\name:
     mov w9, #\bytes
     strb w9, [x19, #FS_EXCL_SIZE]
     str x12, [x19, #FS_EXCL_HVA]
+    str x14, [x19, #FS_EXCL_VA]
     str x15, [x19, #FS_EXCL_VAL]
     WRITE_X x15
     NEXT
@@ -1058,28 +1060,38 @@ EXCLUSIVE_LOAD ldaxr16, ldarh, w, 2
 EXCLUSIVE_LOAD ldaxr32, ldar, w, 4
 EXCLUSIVE_LOAD ldaxr64, ldar, x, 8
 
-.macro EXCLUSIVE_STORE name, insn, width, bytes
+.macro EXCLUSIVE_STORE name, cas_insn, st_insn, width, bytes
 L\name:
     BASE
 .if \bytes > 1
     and x9, x10, #(\bytes - 1)
     cbnz x9, Lcold
 .endif
+    mov x14, x10
     mov x12, x10
     TLB x22, 1
     mov w13, #1
     ldrb w9, [x19, #FS_EXCL_VALID]
     cbz w9, 2f
+    ldr x9, [x19, #FS_EXCL_VA]
+    eor x9, x9, x14
+    lsr x9, x9, #6
+    cbnz x9, 2f
+    READ_X x15, IR_RD
+    tbnz x27, #FLAG_SMP, 3f
+    \st_insn \width\()15, [x12]
+    mov w13, #0
+    b 2f
+3:
     ldrb w9, [x19, #FS_EXCL_SIZE]
     eor w9, w9, #\bytes
-    cbnz w9, 2f
+    cbnz w9, Lcold
     ldr x9, [x19, #FS_EXCL_HVA]
     eor x9, x9, x12
-    cbnz x9, 2f
+    cbnz x9, Lcold
     ldr x14, [x19, #FS_EXCL_VAL]
     mov x11, x14
-    READ_X x15, IR_RD
-    \insn \width\()11, \width\()15, [x12]
+    \cas_insn \width\()11, \width\()15, [x12]
     eor x11, x11, x14
 .if \bytes < 8
     ubfx x11, x11, #0, #(\bytes * 8)
@@ -1089,22 +1101,24 @@ L\name:
 2:
     strb wzr, [x19, #FS_EXCL_VALID]
     str xzr, [x19, #FS_EXCL_HVA]
+    str xzr, [x19, #FS_EXCL_VA]
     WRITE_X x13, IR_RM
     NEXT
 .endmacro
 
-EXCLUSIVE_STORE stxr8, casb, w, 1
-EXCLUSIVE_STORE stxr16, cash, w, 2
-EXCLUSIVE_STORE stxr32, cas, w, 4
-EXCLUSIVE_STORE stxr64, cas, x, 8
-EXCLUSIVE_STORE stlxr8, casalb, w, 1
-EXCLUSIVE_STORE stlxr16, casalh, w, 2
-EXCLUSIVE_STORE stlxr32, casal, w, 4
-EXCLUSIVE_STORE stlxr64, casal, x, 8
+EXCLUSIVE_STORE stxr8, casb, strb, w, 1
+EXCLUSIVE_STORE stxr16, cash, strh, w, 2
+EXCLUSIVE_STORE stxr32, cas, str, w, 4
+EXCLUSIVE_STORE stxr64, cas, str, x, 8
+EXCLUSIVE_STORE stlxr8, casalb, stlrb, w, 1
+EXCLUSIVE_STORE stlxr16, casalh, stlrh, w, 2
+EXCLUSIVE_STORE stlxr32, casal, stlr, w, 4
+EXCLUSIVE_STORE stlxr64, casal, stlr, x, 8
 
 Lclrex:
     strb wzr, [x19, #FS_EXCL_VALID]
     str xzr, [x19, #FS_EXCL_HVA]
+    str xzr, [x19, #FS_EXCL_VA]
     NEXT
 
 Lbarrier_dmb:

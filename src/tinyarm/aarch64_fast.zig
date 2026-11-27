@@ -716,6 +716,8 @@ pub const FastState = extern struct {
     spsr_el1: u64 = 0,
     esr_el1: u64 = 0,
     far_el1: u64 = 0,
+    excl_va: u64 = 0,
+    _pad1: u64 = 0,
 };
 
 comptime {
@@ -768,7 +770,8 @@ comptime {
         std.debug.assert(@offsetOf(FastState, "spsr_el1") == 1544);
         std.debug.assert(@offsetOf(FastState, "esr_el1") == 1552);
         std.debug.assert(@offsetOf(FastState, "far_el1") == 1560);
-        std.debug.assert(@sizeOf(FastState) == 1568);
+        std.debug.assert(@offsetOf(FastState, "excl_va") == 1568);
+        std.debug.assert(@sizeOf(FastState) == 1584);
         std.debug.assert(@sizeOf(FastTlbEntry) == 16);
         std.debug.assert(@sizeOf(FastExecEntry) == 16);
         std.debug.assert(@sizeOf(FastRasEntry) == 32);
@@ -1053,16 +1056,33 @@ pub const FastEngine = struct {
             s.irq_sig_ptr = null;
         }
 
-        // Exclusive monitor: invalidate on re-entry if cpu invalidated it.
-        if (!cpu.exclusive_valid) {
-            s.excl_valid = 0;
-            s.excl_hva = 0;
-        }
+        // Exclusive monitor: mirror full state from Cpu.
+        syncExclFromCpu(s, cpu, mem);
 
         s.flags = computeFlags(cpu, exact);
         s.budget = if (exact) 1 else 2048;
         s.retired = 0;
         s.exact_rem = max_steps;
+    }
+
+    fn syncExclFromCpu(s: *FastState, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) void {
+        if (cpu.exclusive_valid) {
+            s.excl_valid = 1;
+            s.excl_va = cpu.exclusive_addr;
+            s.excl_size = cpu.exclusive_size;
+            s.excl_val = cpu.exclusive_value;
+            if (cpu.translateAddress(mem, cpu.exclusive_addr, .read)) |pa| {
+                if (mem.physicalPagePtr(pa)) |ptr| {
+                    s.excl_hva = @intFromPtr(ptr) + (pa & 0xfff);
+                } else s.excl_hva = 0;
+            } else |_| {
+                s.excl_hva = 0;
+            }
+        } else {
+            s.excl_valid = 0;
+            s.excl_hva = 0;
+            s.excl_va = 0;
+        }
     }
 
     fn syncToCpu(self: *FastEngine, cpu: *aarch64_cpu.Cpu) void {
@@ -1083,7 +1103,12 @@ pub const FastEngine = struct {
         cpu.tpidr_el1 = s.tpidr_el1;
         cpu.elr_el1 = s.elr_el1;
         cpu.spsr_el1 = s.spsr_el1;
-        if (s.excl_valid == 0) {
+        if (s.excl_valid != 0) {
+            cpu.exclusive_valid = true;
+            cpu.exclusive_addr = s.excl_va;
+            cpu.exclusive_size = s.excl_size;
+            cpu.exclusive_value = s.excl_val;
+        } else {
             cpu.exclusive_valid = false;
         }
     }
@@ -1127,10 +1152,7 @@ pub const FastEngine = struct {
         s.daif = @truncate(cpu.daif);
         s.icc_pmr = cpu.icc_pmr_el1;
         s.tlb_done = cpu.decoded_epoch;
-        if (!cpu.exclusive_valid) {
-            s.excl_valid = 0;
-            s.excl_hva = 0;
-        }
+        syncExclFromCpu(s, cpu, s.mem_ptr.?);
         s.flags = computeFlags(cpu, exact);
     }
 
@@ -1150,9 +1172,10 @@ pub const FastEngine = struct {
         return @intCast(((pa_page >> 12) *% 0x9e37_79b9_7f4a_7c15) >> (64 - 11));
     }
 
-    fn findOrDecodePage(self: *FastEngine, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, va_page: u64) !?*FastPage {
-        const paddr = cpu.translateAddress(mem, va_page, .execute) catch |err| {
-            cpu.debug_fault_addr = va_page;
+    fn findOrDecodePage(self: *FastEngine, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) !?*FastPage {
+        const va_page = pc & ~@as(u64, 0xfff);
+        const paddr = cpu.translateAddress(mem, pc, .execute) catch |err| {
+            cpu.debug_fault_addr = pc;
             cpu.debug_fault_access = .execute;
             return err;
         };
@@ -1330,7 +1353,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
     }
 
     const va_page = pc & ~@as(u64, 0xfff);
-    const pg = engine.findOrDecodePage(cpu, mem, va_page) catch |err| {
+    const pg = engine.findOrDecodePage(cpu, mem, pc) catch |err| {
         engine.syncToCpu(cpu);
         if (cpu.tryTakeSyncException(mem, pc, err)) {
             state.retired += 1;
@@ -1451,18 +1474,6 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     // Fill SoftTLB if this was a RAM load/store miss!
     if (mem_hint) |hint| {
         if (!hint.is_unpriv) engine.fillTlbForAccess(cpu, mem, hint.addr, hint.is_write);
-    }
-
-    // If exclusive store/load ran in Zig, mirror exclusive monitor back to FastState.
-    if (cpu.exclusive_valid) {
-        if (cpu.translateAddress(mem, cpu.exclusive_addr, .read)) |pa| {
-            if (mem.physicalPagePtr(pa)) |ptr| {
-                state.excl_valid = 1;
-                state.excl_size = cpu.exclusive_size;
-                state.excl_hva = @intFromPtr(ptr) + (pa & 0xfff);
-                state.excl_val = cpu.exclusive_value;
-            }
-        } else |_| {}
     }
 
     engine.refreshAfterSlow(cpu, exact);
@@ -2156,8 +2167,8 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 const base = if (sf != 0) @intFromEnum(FastOp.add_r64) else @intFromEnum(FastOp.add_r32);
                 return @enumFromInt(base + op_idx * 4 + sh_idx);
             }
-            // Add/Subtract (extended register)
-            if (op1 == 0 and (op2 & 0b1001) == 0b1001) {
+            // Add/Subtract (extended register): opt (bits 23:22) must be 00
+            if (op1 == 0 and op2 == 0b1001) {
                 const is_sub = ((word >> 30) & 1) != 0;
                 const setflags = ((word >> 29) & 1) != 0;
                 const opt = (word >> 13) & 7;
@@ -2345,6 +2356,8 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             if (size == 3 and opc == 2) return if (mode_bits == 0) .nop else .cold; // PRFUM
             const op = integerMemBase(size, opc) orelse return .cold;
             const load = opc != 0;
+            // CONSTRAINED UNPREDICTABLE writeback with Rt == Rn: match reference order via cold path.
+            if (load and mode_bits != 0 and rd == rn and rn != 31) return .cold;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
             return @enumFromInt(@intFromEnum(op) + mode_off);
         }
@@ -2406,7 +2419,9 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             const base = if (load) @intFromEnum(FastOp.vldp32_off) else @intFromEnum(FastOp.vstp32_off);
             return @enumFromInt(base + opc * 3 + mode_off);
         } else {
-            if (opc == 3 or (opc == 1 and !load)) return .cold;
+            if (opc == 3 or (opc == 1 and (!load or mode_bits == 0))) return .cold;
+            // CONSTRAINED UNPREDICTABLE writeback with Rt == Rn or Rt2 == Rn: match reference via cold path.
+            if (load and (mode_bits == 1 or mode_bits == 3) and (rd == rn or rt2 == rn) and rn != 31) return .cold;
             const scale: u3 = if (opc == 2) 3 else 2;
             ir.imm = sext(u64, (word >> 15) & 0x7f, 7) << scale;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
@@ -2625,8 +2640,8 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 const base = if (ftype == 0) @intFromEnum(FastOp.fcsel_s_eq) else @intFromEnum(FastOp.fcsel_d_eq);
                 return @enumFromInt(base + cond);
             }
-            // Scalar FP compare (FCMP / FCMPE): bit 13..10 = 1000, bit 2..0 = 0
-            if ((word & 0x0000_3c07) == 0x0000_2000) {
+            // Scalar FP compare (FCMP / FCMPE): bit 15..10 = 001000, bit 2..0 = 0
+            if ((word & 0x0000_fc07) == 0x0000_2000) {
                 const opc2 = (word >> 3) & 3;
                 if ((opc2 & 1) != 0) {
                     return if (ftype == 0) .fcmpz_s else .fcmpz_d;
@@ -2760,7 +2775,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         };
     }
     if ((word & 0xffff_fc00) == 0xcec0_8000) return .sha512su0;
-    if ((word & 0xffc0_0000) == 0xce00_0000) {
+    if ((word & 0xffc0_8000) == 0xce00_0000) {
         const op0_c = (word >> 21) & 3;
         if (op0_c == 0) return .eor3;
         if (op0_c == 1) return .bcax;
