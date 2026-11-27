@@ -34,6 +34,11 @@ DATA_VA = 0x0000001000010000
 DATA_MID = DATA_VA + 0x1000
 
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
+IMPLEMENTED_FEATURES = {
+    "ARMv8.0", "FEAT_LSE", "FEAT_CRC32", "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3",
+    "FEAT_JSCVT", "FEAT_RDM", "FEAT_DotProd", "FEAT_FCMA", "FEAT_LRCPC", "FEAT_LRCPC2", "FEAT_FlagM",
+    "FEAT_FlagM2", "FEAT_FRINTTS", "FEAT_SB",
+}
 REG_NAMES = re.compile(r"^(R[a-z]\w*|Rt2|X[a-z]\w*|Xt2)$")
 
 
@@ -328,7 +333,7 @@ def main():
     groups = {"spec": 0, "sb": 1, "feature": 2, "random": 3, "explicit": 4, "neighbor": 5}
     for idx, enc in enumerate(encodings):
         erng = random.Random(f"{args.seed}:{enc['name']}")
-        base = enc["feature"] == "ARMv8.0"
+        base = enc["feature"] in IMPLEMENTED_FEATURES
         main_words, sb_words = words_for(enc, args.budget if base else args.feature_budget, erng)
         for w in main_words:
             words.setdefault(w, (idx, groups["spec"] if base else groups["feature"]))

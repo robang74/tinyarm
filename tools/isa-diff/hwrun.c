@@ -76,9 +76,9 @@ static void load_case(ucontext_t *uc) {
     for (int i = 0; i < 31; i++) uc->uc_mcontext.regs[i] = s->x[i];
     uc->uc_mcontext.sp = s->sp;
     uc->uc_mcontext.pc = ISADIFF_INSN_VA;
-    // EL0t, NZCV from the case; DAIF, BTYPE, SSBS, DIT etc. stay as the
-    // kernel had them for this process.
-    uc->uc_mcontext.pstate = (uc->uc_mcontext.pstate & ~0xf0000c00ull) | (s->nzcv & 0xf0000000ull);
+    // EL0t, NZCV from the case; clear DIT (bit 24) and BTYPE (bits 11:10) so
+    // they cannot leak between cases; DAIF, SSBS etc. stay as the kernel set them.
+    uc->uc_mcontext.pstate = (uc->uc_mcontext.pstate & ~0xf1000c00ull) | (s->nzcv & 0xf0000000ull);
     struct fpsimd_context *fp = (struct fpsimd_context *)find_ctx(uc, FPSIMD_MAGIC);
     if (!fp) abort();
     fp->fpsr = 0;

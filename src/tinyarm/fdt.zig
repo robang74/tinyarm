@@ -10,11 +10,11 @@ const prop: u32 = 3;
 const end: u32 = 9;
 
 /// The emulated CPU's name, as the guest sees it in the device tree (the
-/// root and cpu node `compatible`, and `model`). ARMv8.0-A: the ID registers
-/// (aarch64_cpu.zig, readSysReg) advertise the v8.0 base plus a few optional
-/// extensions (CRC32, AES/PMULL/SHA1/SHA2/SHA3/SHA512, LSE atomics from v8.1,
-/// JSCVT from v8.3), not a later level: there is no PAN, RDM, LOR or VHE
-/// (v8.1), no PAuth, FCMA or LRCPC (v8.3).
+/// root and cpu node `compatible`, and `model`). ARMv8.0-A base with the
+/// extensions advertised in `aarch64_cpu.zig` (`readSysReg`): CRC32, LSE,
+/// LSE2, RDM, AES/PMULL/SHA1/SHA2/SHA3/SHA512, DotProd, DPB/DPB2, JSCVT,
+/// FCMA, LRCPC/LRCPC2, FlagM/FlagM2, DIT, FRINTTS and SB (no FP16, PAuth,
+/// PAN, LOR or VHE).
 pub const cpu_name = "tinyarm64-v8a";
 
 pub const Params = struct {

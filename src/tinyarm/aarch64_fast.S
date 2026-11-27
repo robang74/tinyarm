@@ -2896,17 +2896,21 @@ Lvld1r_\arr\()_\mode:
     VFP_CHECK
     BASE Lvcold3
     mov x12, x10
+.ifc \mode, post
+    add x13, x10, #\bytes
+.endif
+.ifc \mode, postr
+    READ_X x13, IR_RM, w11
+    add x13, x10, x13
+.endif
     TLB x21, \bytes, Lvcold3
     ld1r {v0.\arr}, [x12]
     ldrb w9, [x20, #IR_RD]
     str q0, [x19, x9, lsl #4]
 .ifc \mode, post
-    add x13, x10, #\bytes
     str x13, [x19, w14, uxtw #3]
 .endif
 .ifc \mode, postr
-    READ_X x13, IR_RM, w11
-    add x13, x10, x13
     str x13, [x19, w14, uxtw #3]
 .endif
     NEXT
@@ -3104,6 +3108,737 @@ Lv\dir\()2_\arr\()_\mode:
     VLDST2_ARR \dir, 2s, 16
     VLDST2_ARR \dir, 4s, 32
     VLDST2_ARR \dir, 2d, 32
+.endr
+
+/* ============================================================================
+ * V2e: ARMv8.1-v8.5 ISA passthrough
+ *      (LRCPC, LRCPC2, FlagM/FlagM2, SHA3 XAR, RDM, DotProd, FCMA)
+ * ============================================================================ */
+
+/* FEAT_LRCPC: LDAPR{B,H} (unaligned OK within 16B granule, flag-preserving check) */
+.macro RCPC_LOAD name, insn, width, bytes
+L\name:
+    BASE Lvcold3
+.if \bytes > 1
+    and x9, x10, #15
+    add x9, x9, #(\bytes - 1)
+    tbnz x9, #4, Lvcold3
+.endif
+    mov x12, x10
+    TLB x21, \bytes, Lvcold3
+    \insn \width\()15, [x12]
+    WRITE_X x15
+    NEXT
+.endmacro
+
+RCPC_LOAD ldapr8, ldaprb, w, 1
+RCPC_LOAD ldapr16, ldaprh, w, 2
+RCPC_LOAD ldapr32, ldapr, w, 4
+RCPC_LOAD ldapr64, ldapr, x, 8
+
+/* FEAT_LRCPC2: LDAPUR* / STLUR* (signed imm9, unaligned OK within 16B granule) */
+.macro RCPC2_MEM name, insn, width, bytes, dir
+L\name:
+    BASE Lvcold3
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+.if \bytes > 1
+    and x9, x12, #15
+    add x9, x9, #(\bytes - 1)
+    tbnz x9, #4, Lvcold3
+.endif
+.ifc \dir, load
+    TLB x21, \bytes, Lvcold3
+    \insn \width\()15, [x12]
+    WRITE_X x15
+.else
+    TLB x22, \bytes, Lvcold3
+    READ_X x15, IR_RD
+    \insn \width\()15, [x12]
+.endif
+    NEXT
+.endmacro
+
+RCPC2_MEM ldapur8, ldaprb, w, 1, load
+RCPC2_MEM ldapur16, ldaprh, w, 2, load
+RCPC2_MEM ldapur32, ldapr, w, 4, load
+RCPC2_MEM ldapur64, ldapr, x, 8, load
+RCPC2_MEM ldapursb32, ldapursb, w, 1, load
+RCPC2_MEM ldapursb64, ldapursb, x, 1, load
+RCPC2_MEM ldapursh32, ldapursh, w, 2, load
+RCPC2_MEM ldapursh64, ldapursh, x, 2, load
+RCPC2_MEM ldapursw64, ldapursw, x, 4, load
+RCPC2_MEM stlur8, stlrb, w, 1, store
+RCPC2_MEM stlur16, stlrh, w, 2, store
+RCPC2_MEM stlur32, stlr, w, 4, store
+RCPC2_MEM stlur64, stlr, x, 8, store
+
+/* FEAT_FlagM & FEAT_FlagM2: live host NZCV */
+Lcfinv:
+    cfinv
+    NEXT
+
+Lrmif:
+    READ_X x10, IR_RN
+    ldrb w11, [x20, #IR_RA]
+    ror x10, x10, x11
+    lsl x10, x10, #28
+    ldrb w12, [x20, #IR_RM]
+    lsl x12, x12, #28
+    mrs x13, nzcv
+    bic x13, x13, x12
+    and x10, x10, x12
+    orr x13, x13, x10
+    msr nzcv, x13
+    NEXT
+
+Lsetf8:
+    READ_X x10, IR_RN
+    setf8 w10
+    NEXT
+
+Lsetf16:
+    READ_X x10, IR_RN
+    setf16 w10
+    NEXT
+
+Laxflag:
+    mrs x9, nzcv
+    and x10, x9, #(1 << 28)
+    orr x11, x9, x10, lsl #2
+    bic x12, x9, x10, lsl #1
+    and x11, x11, #(1 << 30)
+    and x12, x12, #(1 << 29)
+    orr x10, x11, x12
+    msr nzcv, x10
+    NEXT
+
+Lxaflag:
+    mrs x9, nzcv
+    ubfx x10, x9, #30, #1
+    ubfx x11, x9, #29, #1
+    orr x12, x10, x11
+    eor x13, x12, #1
+    and x14, x10, x11
+    bic x15, x10, x11
+    lsl x13, x13, #31
+    orr x13, x13, x14, lsl #30
+    orr x13, x13, x12, lsl #29
+    orr x13, x13, x15, lsl #28
+    msr nzcv, x13
+    NEXT
+
+/* FEAT_SHA3: XAR Vd.2D, Vn.2D, Vm.2D, #imm6 */
+Lxar:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldrb w12, [x20, #IR_RA]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    eor v0.16b, v1.16b, v2.16b
+    umov x13, v0.d[0]
+    umov x14, v0.d[1]
+    ror x13, x13, x12
+    ror x14, x14, x12
+    ins v0.d[0], x13
+    ins v0.d[1], x14
+    str q0, [x19, x11, lsl #4]
+    NEXT
+
+/* FEAT_RDM: SQRDMLAH / SQRDMLSH (vector, scalar, by element) */
+.macro VRDM_VEC name, insn, arr
+L\name:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    \insn v0.\arr, v1.\arr, v2.\arr
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VRDM_VEC vsqrdmlah_4h, sqrdmlah, 4h
+VRDM_VEC vsqrdmlah_8h, sqrdmlah, 8h
+VRDM_VEC vsqrdmlah_2s, sqrdmlah, 2s
+VRDM_VEC vsqrdmlah_4s, sqrdmlah, 4s
+VRDM_VEC vsqrdmlsh_4h, sqrdmlsh, 4h
+VRDM_VEC vsqrdmlsh_8h, sqrdmlsh, 8h
+VRDM_VEC vsqrdmlsh_2s, sqrdmlsh, 2s
+VRDM_VEC vsqrdmlsh_4s, sqrdmlsh, 4s
+
+.macro VRDM_SCALAR name, insn, reg
+L\name:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    \insn \reg\()0, \reg\()1, \reg\()2
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VRDM_SCALAR ssqrdmlah_h, sqrdmlah, h
+VRDM_SCALAR ssqrdmlah_s, sqrdmlah, s
+VRDM_SCALAR ssqrdmlsh_h, sqrdmlsh, h
+VRDM_SCALAR ssqrdmlsh_s, sqrdmlsh, s
+
+.macro VRDM_ELEM name, insn, arr, lreg
+L\name:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldrh w12, [x20, #IR_AUX]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    add x10, x19, x10, lsl #4
+    ldr \lreg\()2, [x10, x12]
+    \insn v0.\arr, v1.\arr, v2.\lreg\()[0]
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VRDM_ELEM vsqrdmlah_e_4h, sqrdmlah, 4h, h
+VRDM_ELEM vsqrdmlah_e_8h, sqrdmlah, 8h, h
+VRDM_ELEM vsqrdmlah_e_2s, sqrdmlah, 2s, s
+VRDM_ELEM vsqrdmlah_e_4s, sqrdmlah, 4s, s
+VRDM_ELEM vsqrdmlsh_e_4h, sqrdmlsh, 4h, h
+VRDM_ELEM vsqrdmlsh_e_8h, sqrdmlsh, 8h, h
+VRDM_ELEM vsqrdmlsh_e_2s, sqrdmlsh, 2s, s
+VRDM_ELEM vsqrdmlsh_e_4s, sqrdmlsh, 4s, s
+
+.macro VRDM_SELEM name, insn, lreg
+L\name:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldrh w12, [x20, #IR_AUX]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    add x10, x19, x10, lsl #4
+    ldr \lreg\()2, [x10, x12]
+    \insn \lreg\()0, \lreg\()1, v2.\lreg\()[0]
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VRDM_SELEM ssqrdmlah_e_h, sqrdmlah, h
+VRDM_SELEM ssqrdmlah_e_s, sqrdmlah, s
+VRDM_SELEM ssqrdmlsh_e_h, sqrdmlsh, h
+VRDM_SELEM ssqrdmlsh_e_s, sqrdmlsh, s
+
+/* FEAT_DotProd: SDOT / UDOT (vector & by element) */
+.macro VDOT_VEC name, insn, darr, sarr
+L\name:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    \insn v0.\darr, v1.\sarr, v2.\sarr
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VDOT_VEC vsdot_2s, sdot, 2s, 8b
+VDOT_VEC vsdot_4s, sdot, 4s, 16b
+VDOT_VEC vudot_2s, udot, 2s, 8b
+VDOT_VEC vudot_4s, udot, 4s, 16b
+
+.macro VDOT_ELEM name, insn, darr, sarr
+L\name:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldrh w12, [x20, #IR_AUX]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    add x10, x19, x10, lsl #4
+    ldr s2, [x10, x12]
+    \insn v0.\darr, v1.\sarr, v2.4b[0]
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VDOT_ELEM vsdot_e_2s, sdot, 2s, 8b
+VDOT_ELEM vsdot_e_4s, sdot, 4s, 16b
+VDOT_ELEM vudot_e_2s, udot, 2s, 8b
+VDOT_ELEM vudot_e_4s, udot, 4s, 16b
+
+/* FEAT_FCMA: FCADD / FCMLA (vector & by element) */
+.macro VFCADD_ROT name, arr, rot
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fcadd v0.\arr, v1.\arr, v2.\arr, #\rot
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VFCADD_ROT vfcadd90_2s, 2s, 90
+VFCADD_ROT vfcadd90_4s, 4s, 90
+VFCADD_ROT vfcadd90_2d, 2d, 90
+VFCADD_ROT vfcadd270_2s, 2s, 270
+VFCADD_ROT vfcadd270_4s, 4s, 270
+VFCADD_ROT vfcadd270_2d, 2d, 270
+
+.macro VFCMLA_ROT name, arr, rot
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fcmla v0.\arr, v1.\arr, v2.\arr, #\rot
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VFCMLA_ROT vfcmla0_2s, 2s, 0
+VFCMLA_ROT vfcmla0_4s, 4s, 0
+VFCMLA_ROT vfcmla0_2d, 2d, 0
+VFCMLA_ROT vfcmla90_2s, 2s, 90
+VFCMLA_ROT vfcmla90_4s, 4s, 90
+VFCMLA_ROT vfcmla90_2d, 2d, 90
+VFCMLA_ROT vfcmla180_2s, 2s, 180
+VFCMLA_ROT vfcmla180_4s, 4s, 180
+VFCMLA_ROT vfcmla180_2d, 2d, 180
+VFCMLA_ROT vfcmla270_2s, 2s, 270
+VFCMLA_ROT vfcmla270_4s, 4s, 270
+VFCMLA_ROT vfcmla270_2d, 2d, 270
+
+.macro VFCMLA_ELEM name, rot
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldrh w12, [x20, #IR_AUX]
+    ldr q0, [x19, x11, lsl #4]
+    ldr q1, [x19, x9, lsl #4]
+    add x10, x19, x10, lsl #4
+    ldr d2, [x10, x12]
+    fcmla v0.4s, v1.4s, v2.s[0], #\rot
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VFCMLA_ELEM vfcmla_e0_4s, 0
+VFCMLA_ELEM vfcmla_e90_4s, 90
+VFCMLA_ELEM vfcmla_e180_4s, 180
+VFCMLA_ELEM vfcmla_e270_4s, 270
+
+/* ============================================================================
+ * V2f: High-impact real-world cold-op bypasses
+ * ============================================================================ */
+
+Lvcold4:
+    b Lcold
+
+.purgem VFP_CHECK
+.macro VFP_CHECK
+    tbnz x27, #FLAG_FP_TRAP, Lvcold4
+.endmacro
+.purgem FP_ARITH_CHECK
+.macro FP_ARITH_CHECK
+    tbnz x27, #FLAG_FP_TRAP, Lvcold4
+    tbnz x27, #FLAG_FP_SPECIAL, Lvcold4
+.endmacro
+
+/* Scalar FP conditional compare (FCCMP / FCCMPE) */
+.macro FP_CCMP name, r, cc
+L\name:
+    FP_ARITH_CHECK
+    b.\cc 1f
+    ldrb w9, [x20, #IR_RA]
+    lsl w9, w9, #28
+    msr nzcv, x9
+    NEXT
+1:
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fcmp \r\()1, \r\()2
+    NEXT
+.endmacro
+
+.irp cc, eq, ne, hs, lo, mi, pl, vs, vc, hi, ls, ge, lt, gt, le, al
+    FP_CCMP fccmp_s_\cc, s, \cc
+    FP_CCMP fccmp_d_\cc, d, \cc
+.endr
+FP_CCMP fccmp_s_nv, s, al
+FP_CCMP fccmp_d_nv, d, al
+
+/* Scalar FP -> unsigned int with explicit rounding (FCVT{N,P,M,A}U) */
+.macro FP_TO_INT3 name, insn, ireg, freg
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldr q1, [x19, x9, lsl #4]
+    \insn \ireg\()14, \freg\()1
+    WRITE_X x14
+    NEXT
+.endmacro
+
+FP_TO_INT3 fcvtnu_ws, fcvtnu, w, s
+FP_TO_INT3 fcvtnu_xs, fcvtnu, x, s
+FP_TO_INT3 fcvtnu_wd, fcvtnu, w, d
+FP_TO_INT3 fcvtnu_xd, fcvtnu, x, d
+FP_TO_INT3 fcvtpu_ws, fcvtpu, w, s
+FP_TO_INT3 fcvtpu_xs, fcvtpu, x, s
+FP_TO_INT3 fcvtpu_wd, fcvtpu, w, d
+FP_TO_INT3 fcvtpu_xd, fcvtpu, x, d
+FP_TO_INT3 fcvtmu_ws, fcvtmu, w, s
+FP_TO_INT3 fcvtmu_xs, fcvtmu, x, s
+FP_TO_INT3 fcvtmu_wd, fcvtmu, w, d
+FP_TO_INT3 fcvtmu_xd, fcvtmu, x, d
+FP_TO_INT3 fcvtau_ws, fcvtau, w, s
+FP_TO_INT3 fcvtau_xs, fcvtau, x, s
+FP_TO_INT3 fcvtau_wd, fcvtau, w, d
+FP_TO_INT3 fcvtau_xd, fcvtau, x, d
+
+/* Scalar FRINTI/FRINTX & FCVT half-precision & scalar AdvSIMD SCVTF/UCVTF/FCVTZS/FCVTZU */
+.macro FP_UNARY3 name, insn, dreg, sreg
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    \insn \dreg\()0, \sreg\()1
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+FP_UNARY3 frinti_s, frinti, s, s
+FP_UNARY3 frinti_d, frinti, d, d
+FP_UNARY3 frintx_s, frintx, s, s
+FP_UNARY3 frintx_d, frintx, d, d
+FP_UNARY3 fcvt_sh, fcvt, s, h
+FP_UNARY3 fcvt_dh, fcvt, d, h
+FP_UNARY3 fcvt_hs, fcvt, h, s
+FP_UNARY3 fcvt_hd, fcvt, h, d
+FP_UNARY3 sscvtf_s, scvtf, s, s
+FP_UNARY3 sscvtf_d, scvtf, d, d
+FP_UNARY3 sucvtf_s, ucvtf, s, s
+FP_UNARY3 sucvtf_d, ucvtf, d, d
+FP_UNARY3 sfcvtzs_s, fcvtzs, s, s
+FP_UNARY3 sfcvtzs_d, fcvtzs, d, d
+FP_UNARY3 sfcvtzu_s, fcvtzu, s, s
+FP_UNARY3 sfcvtzu_d, fcvtzu, d, d
+
+/* Scalar FABD & Scalar Pairwise FADDP */
+Lsfabd_s:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fabd s0, s1, s2
+    str q0, [x19, x11, lsl #4]
+    NEXT
+
+Lsfabd_d:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fabd d0, d1, d2
+    str q0, [x19, x11, lsl #4]
+    NEXT
+
+Lsfaddp_s:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    faddp s0, v1.2s
+    str q0, [x19, x11, lsl #4]
+    NEXT
+
+Lsfaddp_d:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    faddp d0, v1.2d
+    str q0, [x19, x11, lsl #4]
+    NEXT
+
+/* Vector FP extras: FABD, FCVT{N,M,P,A}U, FRINTI/FRINTX */
+.macro VF3_V2F name, insn, t
+Lv\name\()_\t:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    \insn v0.\t, v1.\t, v2.\t
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+.macro VF2_V2F name, insn, t
+Lv\name\()_\t:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    \insn v0.\t, v1.\t
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+.irp t, 2s, 4s, 2d
+    VF3_V2F fabd, fabd, \t
+    VF2_V2F fcvtnu, fcvtnu, \t
+    VF2_V2F fcvtmu, fcvtmu, \t
+    VF2_V2F fcvtpu, fcvtpu, \t
+    VF2_V2F fcvtau, fcvtau, \t
+    VF2_V2F frinti, frinti, \t
+    VF2_V2F frintx, frintx, \t
+.endr
+
+/* Vector FCVTL/FCVTL2 & FCVTN/FCVTN2 */
+.macro VFCVTLN name, insn, darr, sarr, load_dst
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+.if \load_dst
+    ldr q0, [x19, x11, lsl #4]
+.endif
+    ldr q1, [x19, x9, lsl #4]
+    \insn v0.\darr, v1.\sarr
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VFCVTLN vfcvtl_4s,  fcvtl,  4s, 4h, 0
+VFCVTLN vfcvtl2_4s, fcvtl2, 4s, 8h, 0
+VFCVTLN vfcvtl_2d,  fcvtl,  2d, 2s, 0
+VFCVTLN vfcvtl2_2d, fcvtl2, 2d, 4s, 0
+VFCVTLN vfcvtn_4h,  fcvtn,  4h, 4s, 0
+VFCVTLN vfcvtn2_8h, fcvtn2, 8h, 4s, 1
+VFCVTLN vfcvtn_2s,  fcvtn,  2s, 2d, 0
+VFCVTLN vfcvtn2_4s, fcvtn2, 4s, 2d, 1
+
+/* Vector FMAXV/FMINV/FMAXNMV/FMINNMV (4S) */
+.macro VFMAXV4S name, insn
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    \insn s0, v1.4s
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VFMAXV4S vfmaxv_4s,   fmaxv
+VFMAXV4S vfminv_4s,   fminv
+VFMAXV4S vfmaxnmv_4s, fmaxnmv
+VFMAXV4S vfminnmv_4s, fminnmv
+
+/* LSE CASP (32-bit & 64-bit pair native caspal) */
+.macro LSE_CASP name, w, bytes
+L\name:
+    BASE Lvcold4
+    and x9, x10, #(\bytes - 1)
+    cbnz x9, Lvcold4
+    mov x12, x10
+    TLB x22, \bytes, Lvcold4
+    ldrb w9, [x20, #IR_RM]
+    add x9, x19, x9, lsl #3
+    ldp x0, x1, [x9]
+    ldrb w10, [x20, #IR_RA]
+    add x10, x19, x10, lsl #3
+    ldp x2, x3, [x10]
+    caspal \w\()0, \w\()1, \w\()2, \w\()3, [x12]
+    stp x0, x1, [x9]
+    NEXT
+.endmacro
+
+LSE_CASP casp32, w, 8
+LSE_CASP casp64, x, 16
+
+/* AdvSIMD LD1/ST1 single-element lane (B/H/S/D x off/post-imm[pre]/post-reg[post]) */
+.macro VLDST1_LANE dir, sz, ldinsn, stinsn, reg, bytes, mode
+Lv\dir\()1l_\sz\()_\mode:
+    VFP_CHECK
+    BASE Lvcold4
+    mov x12, x10
+.ifc \mode, pre
+    add x13, x10, #\bytes
+.endif
+.ifc \mode, post
+    READ_X x13, IR_RM, w11
+    add x13, x10, x13
+.endif
+.ifc \dir, ld
+    TLB x21, \bytes, Lvcold4
+    \ldinsn \reg\()15, [x12]
+    ldrb w9, [x20, #IR_RD]
+    ldrh w11, [x20, #IR_AUX]
+    add x9, x19, x9, lsl #4
+    \stinsn \reg\()15, [x9, x11]
+.else
+    TLB x22, \bytes, Lvcold4
+    ldrb w9, [x20, #IR_RD]
+    ldrh w11, [x20, #IR_AUX]
+    add x9, x19, x9, lsl #4
+    \ldinsn \reg\()15, [x9, x11]
+    \stinsn \reg\()15, [x12]
+.endif
+.ifc \mode, pre
+    str x13, [x19, w14, uxtw #3]
+.endif
+.ifc \mode, post
+    str x13, [x19, w14, uxtw #3]
+.endif
+    NEXT
+.endmacro
+
+.macro VLDST1_LANE_SZ dir, sz, ldinsn, stinsn, reg, bytes
+    VLDST1_LANE \dir, \sz, \ldinsn, \stinsn, \reg, \bytes, off
+    VLDST1_LANE \dir, \sz, \ldinsn, \stinsn, \reg, \bytes, pre
+    VLDST1_LANE \dir, \sz, \ldinsn, \stinsn, \reg, \bytes, post
+.endmacro
+
+.irp dir, ld, st
+    VLDST1_LANE_SZ \dir, b, ldrb, strb, w, 1
+    VLDST1_LANE_SZ \dir, h, ldrh, strh, w, 2
+    VLDST1_LANE_SZ \dir, s, ldr,  str,  w, 4
+    VLDST1_LANE_SZ \dir, d, ldr,  str,  x, 8
+.endr
+
+/* AdvSIMD LD3 / ST3 & LD4 / ST4 multiple structures */
+.macro VLDST3_ONE dir, arr, bytes, mode
+Lv\dir\()3_\arr\()_\mode:
+    VFP_CHECK
+    BASE Lvcold4
+    mov x12, x10
+.ifc \mode, post
+    add x13, x10, #\bytes
+.endif
+.ifc \mode, postr
+    READ_X x13, IR_RM, w11
+    add x13, x10, x13
+.endif
+.ifc \dir, ld
+    TLB x21, \bytes, Lvcold4
+    ldrb w9, [x20, #IR_RD]
+    add x9, x19, x9, lsl #4
+    ld3 {v16.\arr, v17.\arr, v18.\arr}, [x12]
+    st1 {v16.16b, v17.16b, v18.16b}, [x9]
+.else
+    TLB x22, \bytes, Lvcold4
+    ldrb w9, [x20, #IR_RD]
+    add x9, x19, x9, lsl #4
+    ld1 {v16.16b, v17.16b, v18.16b}, [x9]
+    st3 {v16.\arr, v17.\arr, v18.\arr}, [x12]
+.endif
+    WRITEBACK \mode
+    NEXT
+.endmacro
+
+.macro VLDST4_ONE dir, arr, bytes, mode
+Lv\dir\()4_\arr\()_\mode:
+    VFP_CHECK
+    BASE Lvcold4
+    mov x12, x10
+.ifc \mode, post
+    add x13, x10, #\bytes
+.endif
+.ifc \mode, postr
+    READ_X x13, IR_RM, w11
+    add x13, x10, x13
+.endif
+.ifc \dir, ld
+    TLB x21, \bytes, Lvcold4
+    ldrb w9, [x20, #IR_RD]
+    add x9, x19, x9, lsl #4
+    ld4 {v16.\arr, v17.\arr, v18.\arr, v19.\arr}, [x12]
+    st1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x9]
+.else
+    TLB x22, \bytes, Lvcold4
+    ldrb w9, [x20, #IR_RD]
+    add x9, x19, x9, lsl #4
+    ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [x9]
+    st4 {v16.\arr, v17.\arr, v18.\arr, v19.\arr}, [x12]
+.endif
+    WRITEBACK \mode
+    NEXT
+.endmacro
+
+.irp dir, ld, st
+    VLDST3_ONE \dir, 8b,  24, off
+    VLDST3_ONE \dir, 8b,  24, post
+    VLDST3_ONE \dir, 8b,  24, postr
+    VLDST3_ONE \dir, 16b, 48, off
+    VLDST3_ONE \dir, 16b, 48, post
+    VLDST3_ONE \dir, 16b, 48, postr
+    VLDST3_ONE \dir, 4h,  24, off
+    VLDST3_ONE \dir, 4h,  24, post
+    VLDST3_ONE \dir, 4h,  24, postr
+    VLDST3_ONE \dir, 8h,  48, off
+    VLDST3_ONE \dir, 8h,  48, post
+    VLDST3_ONE \dir, 8h,  48, postr
+    VLDST3_ONE \dir, 2s,  24, off
+    VLDST3_ONE \dir, 2s,  24, post
+    VLDST3_ONE \dir, 2s,  24, postr
+    VLDST3_ONE \dir, 4s,  48, off
+    VLDST3_ONE \dir, 4s,  48, post
+    VLDST3_ONE \dir, 4s,  48, postr
+    VLDST3_ONE \dir, 2d,  48, off
+    VLDST3_ONE \dir, 2d,  48, post
+    VLDST3_ONE \dir, 2d,  48, postr
+.endr
+
+.irp dir, ld, st
+    VLDST4_ONE \dir, 8b,  32, off
+    VLDST4_ONE \dir, 8b,  32, post
+    VLDST4_ONE \dir, 8b,  32, postr
+    VLDST4_ONE \dir, 16b, 64, off
+    VLDST4_ONE \dir, 16b, 64, post
+    VLDST4_ONE \dir, 16b, 64, postr
+    VLDST4_ONE \dir, 4h,  32, off
+    VLDST4_ONE \dir, 4h,  32, post
+    VLDST4_ONE \dir, 4h,  32, postr
+    VLDST4_ONE \dir, 8h,  64, off
+    VLDST4_ONE \dir, 8h,  64, post
+    VLDST4_ONE \dir, 8h,  64, postr
+    VLDST4_ONE \dir, 2s,  32, off
+    VLDST4_ONE \dir, 2s,  32, post
+    VLDST4_ONE \dir, 2s,  32, postr
+    VLDST4_ONE \dir, 4s,  64, off
+    VLDST4_ONE \dir, 4s,  64, post
+    VLDST4_ONE \dir, 4s,  64, postr
+    VLDST4_ONE \dir, 2d,  64, off
+    VLDST4_ONE \dir, 2d,  64, post
+    VLDST4_ONE \dir, 2d,  64, postr
 .endr
 
 .cfi_endproc

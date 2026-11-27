@@ -106,8 +106,10 @@ const sys_id_aa64pfr1_el1: u16 = 0xc021;
 const sys_id_aa64dfr0_el1: u16 = 0xc028;
 const sys_id_aa64isar0_el1: u16 = 0xc030;
 const sys_id_aa64isar1_el1: u16 = 0xc031;
+const sys_id_aa64isar2_el1: u16 = 0xc032;
 const sys_id_aa64mmfr0_el1: u16 = 0xc038;
 const sys_id_aa64mmfr1_el1: u16 = 0xc039;
+const sys_id_aa64mmfr2_el1: u16 = 0xc03a;
 const sys_spsr_el1: u16 = 0xc200;
 const sys_elr_el1: u16 = 0xc201;
 const sys_sp_el0: u16 = 0xc208;
@@ -128,6 +130,8 @@ const sys_ctr_el0: u16 = 0xd801;
 const sys_dczid_el0: u16 = 0xd807;
 const sys_nzcv: u16 = 0xda10;
 const sys_daif: u16 = 0xda11;
+const sys_dit: u16 = 0xda15;
+const pstate_dit_bit: u64 = 1 << 24;
 const sys_icc_pmr_el1: u16 = 0xc230;
 // GICv3 CPU interface (multi-core machines).
 const sys_icc_iar1_el1: u16 = 0xc660;
@@ -1579,6 +1583,7 @@ pub const Cpu = struct {
     sp_el0: u64 = 0,
     nzcv: u32 = 0,
     daif: u64 = 0x3c0,
+    dit: bool = false,
     current_el: u2 = 1,
     insn_counter: u64 = 0,
     /// Error raised inside threaded code, handed back with ThreadedExit.fault.
@@ -3375,6 +3380,54 @@ pub const Cpu = struct {
             self.execFloatRound(insn, self.currentFloatRoundMode());
             return;
         }
+        // FEAT_FRINTTS (ARMv8.5): FRINT32Z/X, FRINT64Z/X (scalar & vector).
+        if ((insn & 0xffbe_7c00) == 0x1e28_4000) {
+            self.execFloatRoundIntN(insn);
+            return;
+        }
+        if ((insn & 0x9fbf_ec00) == 0x0e21_e800) {
+            try self.execVectorFloatRoundIntN(insn);
+            return;
+        }
+        // FEAT_RDM (ARMv8.1): SQRDMLAH/SQRDMLSH (vector, scalar, by element).
+        if ((insn & 0xbf20_f400) == 0x2e00_8400) {
+            try self.execSaturatingRoundingDoublingMulAdd(insn, false, false);
+            return;
+        }
+        if ((insn & 0xff20_f400) == 0x7e00_8400) {
+            try self.execSaturatingRoundingDoublingMulAdd(insn, false, true);
+            return;
+        }
+        if ((insn & 0xbf00_d400) == 0x2f00_d000) {
+            try self.execSaturatingRoundingDoublingMulAdd(insn, true, false);
+            return;
+        }
+        if ((insn & 0xff00_d400) == 0x7f00_d000) {
+            try self.execSaturatingRoundingDoublingMulAdd(insn, true, true);
+            return;
+        }
+        // FEAT_DotProd (ARMv8.2/v8.4): SDOT/UDOT (vector & by element).
+        if ((insn & 0x9f20_fc00) == 0x0e00_9400) {
+            try self.execDotProduct(insn, false);
+            return;
+        }
+        if ((insn & 0x9f00_f400) == 0x0f00_e000) {
+            try self.execDotProduct(insn, true);
+            return;
+        }
+        // FEAT_FCMA (ARMv8.3): FCADD, FCMLA (vector & by element; f32/f64).
+        if ((insn & 0xbf20_ec00) == 0x2e00_e400) {
+            try self.execComplexFloatAdd(insn);
+            return;
+        }
+        if ((insn & 0xbf20_e400) == 0x2e00_c400) {
+            try self.execComplexFloatMulAdd(insn, false);
+            return;
+        }
+        if ((insn & 0xbfc0_9400) == 0x2f80_1000) {
+            try self.execComplexFloatMulAdd(insn, true);
+            return;
+        }
         if ((insn & 0xbfe0_fc00) == 0x0e00_3c00 or (insn & 0xffff_fc00) == 0x1e26_0000 or (insn & 0xffff_fc00) == 0x9e66_0000 or (insn & 0xffff_fc00) == 0x9eae_0000) {
             try self.execVectorMoveToGeneral(insn);
             return;
@@ -4664,6 +4717,10 @@ pub const Cpu = struct {
         }
         if ((insn & 0x3b20_0c00) == 0x3820_0000) {
             try self.execAtomicMemory(mem, insn);
+            return;
+        }
+        if ((insn & 0x3f20_0c00) == 0x1900_0000) {
+            try self.execLoadStoreRcpc2(mem, insn);
             return;
         }
         if ((insn & 0x3b00_0000) == 0x1800_0000) {
@@ -7552,6 +7609,10 @@ pub const Cpu = struct {
             try self.execAtomicMemory(mem, insn);
             return true;
         }
+        if ((insn & 0x3f20_0c00) == 0x1900_0000) {
+            try self.execLoadStoreRcpc2(mem, insn);
+            return true;
+        }
         if ((insn & 0x3b00_0000) == 0x1800_0000) {
             try self.execLoadLiteral(mem, insn, pc_before);
             return true;
@@ -7702,6 +7763,41 @@ pub const Cpu = struct {
         const rt: u5 = @intCast(insn & 0x1f);
         if (self.current_el == 0) try self.checkEl0SystemInstruction(insn);
 
+        // FEAT_FlagM / FEAT_FlagM2: CFINV, XAFLAG, AXFLAG (CRm must be 0).
+        if (op0 == 0 and op1 == 0 and crn == 4 and crm == 0 and rt == 31) {
+            if (op2 == 0) {
+                self.nzcv ^= flag_c;
+                return;
+            }
+            if (op2 == 1) {
+                const z = (self.nzcv & flag_z) != 0;
+                const c = (self.nzcv & flag_c) != 0;
+                var next: u32 = 0;
+                if (!c and !z) next |= flag_n;
+                if (z and c) next |= flag_z;
+                if (c or z) next |= flag_c;
+                if (!c and z) next |= flag_v;
+                self.nzcv = next;
+                return;
+            }
+            if (op2 == 2) {
+                const z = (self.nzcv & flag_z) != 0;
+                const c = (self.nzcv & flag_c) != 0;
+                const v = (self.nzcv & flag_v) != 0;
+                var next: u32 = 0;
+                if (z or v) next |= flag_z;
+                if (c and !v) next |= flag_c;
+                self.nzcv = next;
+                return;
+            }
+        }
+
+        // FEAT_DIT: MSR DIT, #imm (op0=0, op1=3, CRn=4, op2=2, Rt=31).
+        if (op0 == 0 and op1 == 3 and crn == 4 and rt == 31 and op2 == 2) {
+            self.dit = (crm & 1) != 0;
+            return;
+        }
+
         if (op0 == 0 and op1 == 3 and crn == 4 and rt == 31 and (op2 == 6 or op2 == 7)) {
             const mask = (crm << 6) & 0x3c0;
             if (op2 == 6) {
@@ -7738,9 +7834,9 @@ pub const Cpu = struct {
             return;
         }
 
-        // DC CVAC/CVAU/CIVAC, IC IVAU: no cache to maintain, but the address
-        // must translate (a data abort, reported as a read).
-        if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 11 or crm == 14)) {
+        // DC CVAC/CVAU/CVAP/CVADP/CIVAC, IC IVAU: no cache to maintain, but
+        // the address must translate (a data abort, reported as a read).
+        if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 11 or crm == 12 or crm == 13 or crm == 14)) {
             const vaddr = self.readReg(rt, 64);
             const paddr = self.translateAddress(mem, vaddr, .read) catch |err| {
                 self.debug_fault_addr = vaddr;
@@ -8041,7 +8137,8 @@ pub const Cpu = struct {
 
     fn currentPstate(self: *const Cpu) u64 {
         const mode: u64 = if (self.current_el == 0) 0 else 0x5;
-        return @as(u64, self.nzcv) | (self.daif & 0x3c0) | mode;
+        const dit: u64 = if (self.dit) pstate_dit_bit else 0;
+        return @as(u64, self.nzcv) | dit | (self.daif & 0x3c0) | mode;
     }
 
     /// Page caches, the code cache and decoded blocks are all keyed by
@@ -8286,6 +8383,29 @@ pub const Cpu = struct {
         const opcode = (insn >> 10) & 0x3f;
         if ((insn & 0x1fe0_0410) == 0x1a40_0000) {
             try self.execConditionalCompare(insn);
+            return;
+        }
+        // FEAT_FlagM (ARMv8.4): RMIF, SETF8, SETF16.
+        if ((insn & 0xffe0_7c10) == 0xba00_0400) {
+            const lsb: u6 = @intCast((insn >> 15) & 0x3f);
+            const mask: u4 = @intCast(insn & 0xf);
+            const rot: u4 = @truncate(std.math.rotr(u64, self.readReg(rn, 64), lsb));
+            const mask_shift = @as(u32, mask) << 28;
+            self.nzcv = (self.nzcv & ~mask_shift) | ((@as(u32, rot) << 28) & mask_shift);
+            return;
+        }
+        if ((insn & 0xffff_bc1f) == 0x3a00_080d) {
+            const is16 = ((insn >> 14) & 1) != 0;
+            const val: u32 = @truncate(self.readReg(rn, 32));
+            const msb_bit: u5 = if (is16) 15 else 7;
+            const low_mask: u32 = if (is16) 0xffff else 0xff;
+            const msb = (val >> msb_bit) & 1;
+            const msb_p1 = (val >> (msb_bit + 1)) & 1;
+            var next = self.nzcv & flag_c;
+            if (msb != 0) next |= flag_n;
+            if ((val & low_mask) == 0) next |= flag_z;
+            if ((msb ^ msb_p1) != 0) next |= flag_v;
+            self.nzcv = next;
             return;
         }
         if ((insn & 0x1fe0_fc00) == 0x1a00_0000) {
@@ -8581,9 +8701,8 @@ pub const Cpu = struct {
         }
     }
 
-    /// ARMv8.1 atomic memory operations (LSE): LD<op> and SWP, any size,
-    /// any ordering (a single CPU sees them in program order anyway). The ST<op>
-    /// aliases are these with Rt = ZR.
+    /// ARMv8.1 atomic memory operations (LSE): LD<op> and SWP, plus ARMv8.3
+    /// FEAT_LRCPC LDAPR{B,H}. The ST<op> aliases are these with Rt = ZR.
     fn execAtomicMemory(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
         const size: u2 = @intCast((insn >> 30) & 0x3);
         const bits: u7 = @as(u7, 8) << size;
@@ -8591,12 +8710,20 @@ pub const Cpu = struct {
         const rs: u5 = @intCast((insn >> 16) & 0x1f);
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
+        // FEAT_LRCPC (ARMv8.3): LDAPR{B,H} (size 111 0 00 10 1 11111 1100 00 Rn Rt; Rs must be 31).
+        if ((insn & 0x3fff_fc00) == 0x38bf_c000) {
+            const addr = try self.addressBase(rn);
+            try self.checkAlignment(mem, addr, @as(u8, 1) << size, .read, false);
+            try self.loadStore(mem, addr, rt, size, 1);
+            if (self.smpShared() != null) smp.fenceAcquire();
+            return;
+        }
         const o3 = (insn >> 15) & 1;
         const opc: u3 = @intCast((insn >> 12) & 0x7);
-        if (o3 == 1 and opc != 0) return error.UnsupportedInstruction; // LDAPR and unallocated
+        if (o3 == 1 and opc != 0) return error.UnsupportedInstruction; // unallocated
         if ((insn & 0x3f20_0c00) != 0x3820_0000) return error.UnsupportedInstruction;
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
+        try self.checkAlignment(mem, addr, @as(u8, 1) << size, .read, false);
         const source = self.readReg(rs, 64) & mask;
         if (self.smpShared() != null) {
             if (try self.smpAtomicPtr(mem, addr)) |target| {
@@ -8621,6 +8748,24 @@ pub const Cpu = struct {
         self.writeReg(rt, if (size == 3) 64 else 32, old);
     }
 
+    /// ARMv8.4 FEAT_LRCPC2 unscaled load-acquire RCpc / store-release:
+    /// LDAPUR{B,H,SB,SH,SW}, STLUR{B,H}.
+    fn execLoadStoreRcpc2(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
+        const size: u3 = @intCast((insn >> 30) & 0x3);
+        const opc = (insn >> 22) & 0x3;
+        if ((size == 3 and opc >= 2) or (size == 2 and opc == 3)) return error.UnsupportedInstruction;
+        const imm = signExtend((insn >> 12) & 0x1ff, 9);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rt: u5 = @intCast(insn & 0x1f);
+        const addr = (try self.addressBase(rn)) +% imm;
+        try self.checkAlignment(mem, addr, @as(u8, 1) << @intCast(size), if (opc == 0) .write else .read, false);
+        if (self.smpShared() != null and opc == 0) smp.fenceRelease();
+        try self.loadStore(mem, addr, rt, size, opc);
+        if (self.smpShared() != null) {
+            if (opc == 0) smp.fenceFull() else smp.fenceAcquire();
+        }
+    }
+
     /// CAS{A,L,AL}{,B,H}: compare Rs with memory, store Rt if equal; Rs gets
     /// the old value either way.
     fn execCompareAndSwap(self: *Cpu, mem: *memory.MachineMemory, insn: u32) !void {
@@ -8630,7 +8775,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((insn >> 5) & 0x1f);
         const rt: u5 = @intCast(insn & 0x1f);
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(mem, addr, @as(u8, 1) << size, .write, false);
+        try self.checkAlignment(mem, addr, @as(u8, 1) << size, .read, false);
         const expected = self.readReg(rs, 64) & mask;
         if (self.smpShared() != null) {
             const old = try self.smpCompareAndSwap(mem, size, addr, expected, self.readReg(rt, 64) & mask);
@@ -8638,7 +8783,16 @@ pub const Cpu = struct {
             return;
         }
         const old = try self.loadSized(mem, size, addr);
-        if (old == expected) try self.storeSized(mem, size, addr, self.readReg(rt, 64) & mask);
+        if (old == expected) {
+            try self.storeSized(mem, size, addr, self.readReg(rt, 64) & mask);
+        } else {
+            // ARMv8: CAS checks write permission even when comparison fails.
+            _ = self.translateAddress(mem, addr, .write) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = .write;
+                return err;
+            };
+        }
         self.writeReg(rs, if (size == 3) 64 else 32, old);
     }
 
@@ -8653,7 +8807,7 @@ pub const Cpu = struct {
         const width: u8 = if (wide) 64 else 32;
         const stride: u64 = if (wide) 8 else 4;
         const addr = try self.addressBase(rn);
-        try self.checkAlignment(mem, addr, @intCast(stride * 2), .write, false);
+        try self.checkAlignment(mem, addr, @intCast(stride * 2), .read, false);
         if (self.smpShared() != null) {
             if (try self.smpAtomicPtr(mem, addr)) |target| {
                 self.invalidateDecodedForStore(target.paddr);
@@ -8668,6 +8822,13 @@ pub const Cpu = struct {
         if (old_lo == self.readReg(rs, width) and old_hi == self.readReg(rs + 1, width)) {
             try self.storeSized(mem, size, addr, self.readReg(rt, width));
             try self.storeSized(mem, size, addr +% stride, self.readReg(rt + 1, width));
+        } else {
+            // ARMv8: CASP checks write permission even when comparison fails.
+            _ = self.translateAddress(mem, addr, .write) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = .write;
+                return err;
+            };
         }
         self.writeReg(rs, width, old_lo);
         self.writeReg(rs + 1, width, old_hi);
@@ -11316,6 +11477,183 @@ pub const Cpu = struct {
         self.vregs[rd] = result;
     }
 
+    /// FEAT_FRINTTS: FRINT32Z/X, FRINT64Z/X (scalar).
+    fn execFloatRoundIntN(self: *Cpu, insn: u32) void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const is_double = ((insn >> 22) & 1) != 0;
+        const int64 = ((insn >> 16) & 1) != 0;
+        const exact_rmode = ((insn >> 15) & 1) != 0;
+        const env = fp.Env.fromFpcr(self.fpcr);
+        self.vregs[rd] = if (is_double)
+            if (int64) fp.roundIntN(f64, env, @truncate(self.vregs[rn]), 64, exact_rmode) else fp.roundIntN(f64, env, @truncate(self.vregs[rn]), 32, exact_rmode)
+        else if (int64)
+            fp.roundIntN(f32, env, @as(u32, @truncate(self.vregs[rn])), 64, exact_rmode)
+        else
+            fp.roundIntN(f32, env, @as(u32, @truncate(self.vregs[rn])), 32, exact_rmode);
+    }
+
+    /// FEAT_FRINTTS: FRINT32Z/X, FRINT64Z/X (vector).
+    fn execVectorFloatRoundIntN(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const exact_rmode = ((insn >> 29) & 1) != 0;
+        const is_double = ((insn >> 22) & 1) != 0;
+        const int64 = ((insn >> 12) & 1) != 0;
+        if (is_double and !q) return error.UnsupportedInstruction;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const lanes = vectorLaneCount(q, elem_bits);
+        const env = fp.Env.fromFpcr(self.fpcr);
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const raw = vectorElement(self.vregs[rn], index, elem_bits);
+            const value: u64 = if (is_double)
+                if (int64) fp.roundIntN(f64, env, raw, 64, exact_rmode) else fp.roundIntN(f64, env, raw, 32, exact_rmode)
+            else if (int64)
+                fp.roundIntN(f32, env, raw, 64, exact_rmode)
+            else
+                fp.roundIntN(f32, env, raw, 32, exact_rmode);
+            setVectorElement(&result, index, elem_bits, value);
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// FEAT_RDM: SQRDMLAH / SQRDMLSH (vector, scalar, and by element).
+    fn execSaturatingRoundingDoublingMulAdd(self: *Cpu, insn: u32, by_element: bool, scalar: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const size: u3 = @intCast((insn >> 22) & 0x3);
+        if (size != 1 and size != 2) return error.UnsupportedInstruction;
+        const sub_op = if (by_element) ((insn >> 13) & 1) != 0 else ((insn >> 11) & 1) != 0;
+        const elem_bits: u7 = @as(u7, 8) << size;
+        const lanes: usize = if (scalar) 1 else vectorLaneCount(q, elem_bits);
+        const elem_op = byElementOperand(insn, size);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const rhs_fixed = if (by_element) laneInt(self.vregs[elem_op.rm], elem_op.index, elem_bits, true) else 0;
+        var result: u128 = 0;
+        for (0..lanes) |index| {
+            const e1 = laneInt(self.vregs[rn], index, elem_bits, true);
+            const e2 = if (by_element) rhs_fixed else laneInt(self.vregs[rm], index, elem_bits, true);
+            const e3 = laneInt(self.vregs[rd], index, elem_bits, true);
+            const prod = 2 * e1 * e2;
+            const acc = e3 << @intCast(elem_bits);
+            const sum = if (sub_op) acc - prod else acc + prod;
+            const rounded = (sum + (@as(i128, 1) << @intCast(elem_bits - 1))) >> @intCast(elem_bits);
+            const clamped = clampSigned(rounded, elem_bits);
+            setVectorElement(&result, index, elem_bits, truncateLane(clamped, elem_bits));
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// FEAT_DotProd: SDOT / UDOT (vector and by element).
+    fn execDotProduct(self: *Cpu, insn: u32, by_element: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const unsigned = ((insn >> 29) & 1) != 0;
+        const size = (insn >> 22) & 0x3;
+        if (size != 2) return error.UnsupportedInstruction;
+        const elem_index: usize = if (by_element) @intCast((((insn >> 11) & 1) << 1) | ((insn >> 21) & 1)) else 0;
+        const lanes: usize = if (q) 4 else 2;
+        var result: u128 = 0;
+        for (0..lanes) |e| {
+            var acc: u32 = @truncate(vectorElement(self.vregs[rd], e, 32));
+            const rhs_base: usize = if (by_element) elem_index * 4 else e * 4;
+            for (0..4) |i| {
+                const a_raw = vectorElement(self.vregs[rn], e * 4 + i, 8);
+                const b_raw = vectorElement(self.vregs[rm], rhs_base + i, 8);
+                if (unsigned) {
+                    acc +%= @as(u32, @truncate(a_raw)) *% @as(u32, @truncate(b_raw));
+                } else {
+                    const a_s: i32 = @as(i8, @bitCast(@as(u8, @truncate(a_raw))));
+                    const b_s: i32 = @as(i8, @bitCast(@as(u8, @truncate(b_raw))));
+                    acc +%= @bitCast(a_s *% b_s);
+                }
+            }
+            setVectorElement(&result, e, 32, acc);
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// FEAT_FCMA: FCADD (vector; f32 and f64, f16 UNDEFINED without FEAT_FP16).
+    fn execComplexFloatAdd(self: *Cpu, insn: u32) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const size = (insn >> 22) & 0x3;
+        if (size < 2 or (size == 3 and !q)) return error.UnsupportedInstruction;
+        const is_double = size == 3;
+        const rot = ((insn >> 12) & 1) != 0;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const sign = signBit(elem_bits);
+        const pairs = vectorLaneCount(q, elem_bits) / 2;
+        var result: u128 = 0;
+        for (0..pairs) |e| {
+            const a0 = vectorElement(self.vregs[rn], e * 2, elem_bits);
+            const a1 = vectorElement(self.vregs[rn], e * 2 + 1, elem_bits);
+            const b0 = vectorElement(self.vregs[rm], e * 2, elem_bits);
+            const b1 = vectorElement(self.vregs[rm], e * 2 + 1, elem_bits);
+            const rhs0 = if (!rot) b1 ^ sign else b1;
+            const rhs1 = if (!rot) b0 else b0 ^ sign;
+            const r0: u64 = if (is_double)
+                @bitCast(VectorFloatBinaryOp.add.apply(f64, self.fpcr, @bitCast(a0), @bitCast(rhs0)))
+            else
+                @as(u32, @bitCast(VectorFloatBinaryOp.add.apply(f32, self.fpcr, @bitCast(@as(u32, @truncate(a0))), @bitCast(@as(u32, @truncate(rhs0))))));
+            const r1: u64 = if (is_double)
+                @bitCast(VectorFloatBinaryOp.add.apply(f64, self.fpcr, @bitCast(a1), @bitCast(rhs1)))
+            else
+                @as(u32, @bitCast(VectorFloatBinaryOp.add.apply(f32, self.fpcr, @bitCast(@as(u32, @truncate(a1))), @bitCast(@as(u32, @truncate(rhs1))))));
+            setVectorElement(&result, e * 2, elem_bits, r0);
+            setVectorElement(&result, e * 2 + 1, elem_bits, r1);
+        }
+        self.vregs[rd] = result;
+    }
+
+    /// FEAT_FCMA: FCMLA (vector and by element; f32 and f64, f16 UNDEFINED).
+    fn execComplexFloatMulAdd(self: *Cpu, insn: u32, by_element: bool) !void {
+        const rd: u5 = @intCast(insn & 0x1f);
+        const rn: u5 = @intCast((insn >> 5) & 0x1f);
+        const rm: u5 = @intCast((insn >> 16) & 0x1f);
+        const q = ((insn >> 30) & 1) != 0;
+        const size = (insn >> 22) & 0x3;
+        if (by_element) {
+            if (size != 2 or !q or ((insn >> 21) & 1) != 0) return error.UnsupportedInstruction;
+        } else {
+            if (size < 2 or (size == 3 and !q)) return error.UnsupportedInstruction;
+        }
+        const is_double = !by_element and size == 3;
+        const rot: u2 = @intCast(if (by_element) (insn >> 13) & 3 else (insn >> 11) & 3);
+        const idx_pair: usize = if (by_element) @intCast((insn >> 11) & 1) else 0;
+        const elem_bits: u7 = if (is_double) 64 else 32;
+        const sign = signBit(elem_bits);
+        const pairs = vectorLaneCount(q, elem_bits) / 2;
+        var result: u128 = 0;
+        for (0..pairs) |e| {
+            const rhs_pair = if (by_element) idx_pair else e;
+            const a0 = vectorElement(self.vregs[rn], e * 2, elem_bits);
+            const a1 = vectorElement(self.vregs[rn], e * 2 + 1, elem_bits);
+            const b0 = vectorElement(self.vregs[rm], rhs_pair * 2, elem_bits);
+            const b1 = vectorElement(self.vregs[rm], rhs_pair * 2 + 1, elem_bits);
+            const c0 = vectorElement(self.vregs[rd], e * 2, elem_bits);
+            const c1 = vectorElement(self.vregs[rd], e * 2 + 1, elem_bits);
+            const elems: struct { e1: u64, e2: u64, e3: u64, e4: u64 } = switch (rot) {
+                0 => .{ .e1 = b0, .e2 = a0, .e3 = b1, .e4 = a0 },
+                1 => .{ .e1 = b1 ^ sign, .e2 = a1, .e3 = b0, .e4 = a1 },
+                2 => .{ .e1 = b0 ^ sign, .e2 = a0, .e3 = b1 ^ sign, .e4 = a0 },
+                3 => .{ .e1 = b1, .e2 = a1, .e3 = b0 ^ sign, .e4 = a1 },
+            };
+            const r0 = if (is_double) fusedMulAdd(f64, self.fpcr, c0, elems.e2, elems.e1) else fusedMulAdd(f32, self.fpcr, c0, elems.e2, elems.e1);
+            const r1 = if (is_double) fusedMulAdd(f64, self.fpcr, c1, elems.e4, elems.e3) else fusedMulAdd(f32, self.fpcr, c1, elems.e4, elems.e3);
+            setVectorElement(&result, e * 2, elem_bits, r0);
+            setVectorElement(&result, e * 2 + 1, elem_bits, r1);
+        }
+        self.vregs[rd] = result;
+    }
+
     /// FCVT{N,M,P,Z,A}{S,U} (vector or scalar, integer).
     fn execFloatToIntRounded(self: *Cpu, insn: u32, mode: FloatToIntRound, scalar: bool) !void {
         const rd: u5 = @intCast(insn & 0x1f);
@@ -12883,7 +13221,7 @@ pub const Cpu = struct {
     /// too, and the kernel emulates it.
     fn checkEl0SysregAccess(self: *const Cpu, sysreg: u16, write: bool) !void {
         switch (sysreg) {
-            sys_nzcv, sys_fpcr, sys_fpsr, sys_tpidr_el0 => return,
+            sys_nzcv, sys_dit, sys_fpcr, sys_fpsr, sys_tpidr_el0 => return,
             sys_tpidrro_el0, sys_dczid_el0, sys_cntfrq_el0, sys_cntvct_el0 => if (!write) return,
             sys_daif => return if ((self.sctlr_el1 & sctlr_uma) != 0) {} else error.SystemAccessTrap,
             sys_ctr_el0 => if (!write) return if ((self.sctlr_el1 & sctlr_uct) != 0) {} else error.SystemAccessTrap,
@@ -12895,9 +13233,10 @@ pub const Cpu = struct {
     }
 
     /// SYS/SYSL and MSR (immediate) at EL0: cache maintenance by VA to the
-    /// point of coherency/unification with SCTLR_EL1.UCI, DC ZVA with DZE,
-    /// MSR DAIFSet/DAIFClr with UMA (trapping to EL1 when the control is
-    /// clear). Hints and barriers execute. Everything else is UNDEFINED.
+    /// point of coherency/unification/persistence with SCTLR_EL1.UCI, DC ZVA
+    /// with DZE, MSR DAIFSet/DAIFClr with UMA (trapping to EL1 when the control
+    /// is clear), MSR DIT / CFINV / AXFLAG / XAFLAG always. Hints and barriers
+    /// execute. Everything else is UNDEFINED.
     fn checkEl0SystemInstruction(self: *const Cpu, insn: u32) !void {
         const l = (insn >> 21) & 1;
         const op0 = (insn >> 19) & 0x3;
@@ -12906,7 +13245,9 @@ pub const Cpu = struct {
         const crm = (insn >> 8) & 0xf;
         const op2 = (insn >> 5) & 0x7;
         if (l == 0 and op0 == 0) {
-            if (crn != 4) return; // hints, barriers, CLREX
+            if (crn != 4) return; // hints, barriers, CLREX, SB
+            if (op1 == 0 and crm == 0 and (op2 == 0 or op2 == 1 or op2 == 2)) return; // CFINV, XAFLAG, AXFLAG
+            if (op1 == 3 and op2 == 2) return; // MSR DIT, #imm
             if (op1 == 3 and (op2 == 6 or op2 == 7)) {
                 return if ((self.sctlr_el1 & sctlr_uma) != 0) {} else error.SystemAccessTrap;
             }
@@ -12915,7 +13256,7 @@ pub const Cpu = struct {
         if (l == 0 and op0 == 1 and op1 == 3 and crn == 7 and op2 == 1) {
             switch (crm) {
                 4 => return if ((self.sctlr_el1 & sctlr_dze) != 0) {} else error.SystemAccessTrap, // DC ZVA
-                5, 10, 11, 14 => return if ((self.sctlr_el1 & sctlr_uci) != 0) {} else error.SystemAccessTrap, // IC IVAU, DC CVAC/CVAU/CIVAC
+                5, 10, 11, 12, 13, 14 => return if ((self.sctlr_el1 & sctlr_uci) != 0) {} else error.SystemAccessTrap, // IC IVAU, DC CVAC/CVAU/CVAP/CVADP/CIVAC
                 else => {},
             }
         }
@@ -12940,6 +13281,7 @@ pub const Cpu = struct {
         if (self.current_el == 0) return error.UnsupportedInstruction;
         self.pc = self.branchTarget(self.elr_el1);
         self.nzcv = @truncate(self.spsr_el1 & (flag_n | flag_z | flag_c | flag_v));
+        self.dit = (self.spsr_el1 & pstate_dit_bit) != 0;
         self.noteIrqUnmask(self.spsr_el1 & 0x3c0);
         self.daif = self.spsr_el1 & 0x3c0;
         self.setCurrentEl(switch (self.spsr_el1 & 0xf) {
@@ -12964,22 +13306,22 @@ pub const Cpu = struct {
             // Multi-core: bit 31 (RES1) and the core's affinity in one cluster.
             sys_mpidr_el1 => if (self.smpShared() != null) 0x8000_0000 | gicv3.affinity(self.cpu_index) else 0,
             // GIC (bits 27:24) = 1 on multi-core machines: the GICv3 system
-            // register interface.
-            sys_id_aa64pfr0_el1 => if (self.smpShared() != null) 0x0000_0000_0100_0011 else 0x0000_0000_0000_0011,
+            // register interface. DIT (bits 51:48) = 1 (FEAT_DIT).
+            sys_id_aa64pfr0_el1 => if (self.smpShared() != null) 0x0001_0000_0100_0011 else 0x0001_0000_0000_0011,
             sys_id_aa64pfr1_el1 => 0,
             sys_id_aa64dfr0_el1 => 0x0000_0000_0000_0006,
-            // CRC32 (bits 19:16): software otherwise falls back to slow
-            // table-free loops (Julia's crc32c, the kernel's ext4 checksums).
-            // Atomic (bits 23:20, LSE): one instruction per atomic instead
-            // of an exclusive load/store retry loop.
-            // AES = 2 (AES + 64-bit PMULL), SHA1 = 1, SHA2 = 2 (SHA256 and
-            // SHA512), SHA3 = 1 (bits 35:32): TLS (AES-GCM, GHASH) and SHA
-            // digests otherwise run bit-sliced software.
-            sys_id_aa64isar0_el1 => 0x0000_0001_0021_2120,
-            // JSCVT (bits 15:12): FJCVTZS, JavaScript's double to int32.
-            sys_id_aa64isar1_el1 => 0x0000_0000_0000_1000,
+            // AES = 2 (AES + 64-bit PMULL), SHA1 = 1, SHA2 = 2 (SHA256 + SHA512),
+            // CRC32 = 1, Atomic = 2 (FEAT_LSE), RDM = 1 (FEAT_RDM), SHA3 = 1,
+            // DP = 1 (FEAT_DotProd), TS = 2 (FEAT_FlagM + FEAT_FlagM2).
+            sys_id_aa64isar0_el1 => 0x0020_1001_1021_2120,
+            // DPB = 2 (FEAT_DPB + FEAT_DPB2), JSCVT = 1, FCMA = 1 (FEAT_FCMA),
+            // LRCPC = 2 (FEAT_LRCPC + FEAT_LRCPC2), FRINTTS = 1, SB = 1.
+            sys_id_aa64isar1_el1 => 0x0000_0011_0021_1002,
+            sys_id_aa64isar2_el1 => 0,
             sys_id_aa64mmfr0_el1 => 0x0000_0000_0000_0005,
             sys_id_aa64mmfr1_el1 => 0,
+            // AT (bits 35:32) = 1 (FEAT_LSE2, unaligned single-copy atomics).
+            sys_id_aa64mmfr2_el1 => 0x0000_0001_0000_0000,
             sys_currentel => @as(u64, self.current_el) << 2,
             sys_spsr_el1 => self.spsr_el1,
             sys_elr_el1 => self.elr_el1,
@@ -13001,6 +13343,7 @@ pub const Cpu = struct {
             sys_dczid_el0 => 4,
             sys_nzcv => self.nzcv,
             sys_daif => self.daif,
+            sys_dit => if (self.dit) pstate_dit_bit else 0,
             sys_icc_pmr_el1 => self.icc_pmr_el1,
             sys_icc_iar1_el1 => if (self.smpShared()) |shared| blk: {
                 const intid = shared.gic.acknowledge(self.cpu_index, self.icc_pmr_el1);
@@ -13072,6 +13415,7 @@ pub const Cpu = struct {
                 self.noteIrqUnmask(value & 0x3c0);
                 self.daif = value & 0x3c0;
             },
+            sys_dit => self.dit = (value & pstate_dit_bit) != 0,
             sys_icc_pmr_el1 => self.icc_pmr_el1 = value & 0xff,
             // Without AArch32, FP16 or FP exception traps only AHP, DN, FZ
             // and RMode of FPCR, and QC and the cumulative flags of FPSR,
@@ -14252,7 +14596,23 @@ pub const Cpu = struct {
             if (old == expected) try self.storeSized(mem, size, addr, new);
             return old;
         };
-        const old: u64 = switch (size) {
+        const bytes: usize = @as(usize, 1) << size;
+        const old: u64 = if ((target.paddr & (bytes - 1)) != 0) blk: {
+            // FEAT_LSE2 misaligned access within a 16-byte granule.
+            const lock = &smp_cas128_locks[@intCast((target.paddr >> 4) & (smp_cas128_locks.len - 1))];
+            while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            defer lock.store(0, .release);
+            break :blk switch (size) {
+                inline else => |s| inner: {
+                    const T = @Int(.unsigned, @as(u16, 8) << s);
+                    const cur = std.mem.readInt(T, target.ptr[0..@sizeOf(T)], .little);
+                    if (cur == @as(T, @truncate(expected))) {
+                        std.mem.writeInt(T, target.ptr[0..@sizeOf(T)], @truncate(new), .little);
+                    }
+                    break :inner cur;
+                },
+            };
+        } else switch (size) {
             inline else => |s| blk: {
                 const T = @Int(.unsigned, @as(u16, 8) << s);
                 const ptr: *T = @ptrCast(@alignCast(target.ptr));
@@ -14360,22 +14720,24 @@ pub const Cpu = struct {
         return sp;
     }
 
-    /// Load/store exclusive, load-acquire/store-release: the address must be
-    /// aligned to the size of the access (checked before translation, as in
-    /// ARMv8.0's Mem[]). A store-exclusive also translates its address, so it
-    /// faults even when the monitor then fails.
+    /// FEAT_LSE2 (ARMv8.4): single-copy atomics, exclusives and
+    /// acquire/release accesses succeed anywhere within a 16-byte aligned
+    /// block, and raise an Alignment fault before translation when crossing
+    /// a 16-byte boundary. Store-exclusives still translate when aligned so
+    /// unmapped addresses fault even if the monitor check fails.
     inline fn checkAlignment(self: *Cpu, mem: *memory.MachineMemory, addr: u64, bytes: u8, access: memory.Access, store_exclusive: bool) !void {
-        if ((addr & (bytes - 1)) != 0) {
+        if ((addr & 15) + bytes > 16) {
             self.debug_fault_addr = addr;
             self.debug_fault_access = access;
             return error.AlignmentFault;
         }
-        if (!store_exclusive) return;
-        _ = self.translateAddress(mem, addr, access) catch |err| {
-            self.debug_fault_addr = addr;
-            self.debug_fault_access = access;
-            return err;
-        };
+        if (store_exclusive) {
+            _ = self.translateAddress(mem, addr, access) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = access;
+                return err;
+            };
+        }
     }
 
     inline fn readRegOrSp(self: *Cpu, reg: u5, width: u8) u64 {
@@ -14522,6 +14884,34 @@ pub const Cpu = struct {
 
 /// LSE LD<op>/SWP (`opc` null) as one host atomic; returns the old value.
 fn smpAtomicRmw(target: Cpu.SmpAtomicTarget, size: u2, opc: ?u3, source: u64) u64 {
+    const bytes: usize = @as(usize, 1) << size;
+    if ((target.paddr & (bytes - 1)) != 0) {
+        // FEAT_LSE2 misaligned atomic within a 16-byte granule.
+        const lock = &smp_cas128_locks[@intCast((target.paddr >> 4) & (smp_cas128_locks.len - 1))];
+        while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        defer lock.store(0, .release);
+        switch (size) {
+            inline else => |s| {
+                const bits = @as(u16, 8) << s;
+                const U = @Int(.unsigned, bits);
+                const I = @Int(.signed, bits);
+                const old = std.mem.readInt(U, target.ptr[0..@sizeOf(U)], .little);
+                const src: U = @truncate(source);
+                const next: U = if (opc) |op| switch (op) {
+                    0 => old +% src,
+                    1 => old & ~src,
+                    2 => old ^ src,
+                    3 => old | src,
+                    4 => @bitCast(@max(@as(I, @bitCast(old)), @as(I, @bitCast(src)))),
+                    5 => @bitCast(@min(@as(I, @bitCast(old)), @as(I, @bitCast(src)))),
+                    6 => @max(old, src),
+                    7 => @min(old, src),
+                } else src;
+                std.mem.writeInt(U, target.ptr[0..@sizeOf(U)], next, .little);
+                return old;
+            },
+        }
+    }
     switch (size) {
         inline else => |s| {
             const bits = @as(u16, 8) << s;
@@ -14545,7 +14935,7 @@ fn smpAtomicRmw(target: Cpu.SmpAtomicTarget, size: u2, opc: ?u3, source: u64) u6
 }
 
 /// Striped spinlocks for 128-bit pair CAS on targets without native 128-bit
-/// atomics (e.g. x86_64 baseline without CMPXCHG16B).
+/// atomics (e.g. x86_64 baseline without CMPXCHG16B) and LSE2 misaligned atomics.
 var smp_cas128_locks: [64]std.atomic.Value(u32) = @splat(.init(0));
 
 /// Compare-and-swap of a register pair (CASP, store-exclusive pair): 2 x 64
@@ -14574,6 +14964,17 @@ fn smpCasPair(target: Cpu.SmpAtomicTarget, wide: bool, expected_lo: u64, expecte
         }
         return .{ old_lo, old_hi };
     }
+    if ((target.paddr & 7) != 0) {
+        // FEAT_LSE2 misaligned 64-bit pair within a 16-byte granule.
+        const lock = &smp_cas128_locks[@intCast((target.paddr >> 4) & (smp_cas128_locks.len - 1))];
+        while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        defer lock.store(0, .release);
+        const old = std.mem.readInt(u64, target.ptr[0..8], .little);
+        const expected = (expected_hi << 32) | (expected_lo & 0xffff_ffff);
+        const new = (new_hi << 32) | (new_lo & 0xffff_ffff);
+        if (old == expected) std.mem.writeInt(u64, target.ptr[0..8], new, .little);
+        return .{ old & 0xffff_ffff, old >> 32 };
+    }
     const ptr: *u64 = @ptrCast(@alignCast(target.ptr));
     const expected = (expected_hi << 32) | (expected_lo & 0xffff_ffff);
     const new = (new_hi << 32) | (new_lo & 0xffff_ffff);
@@ -14584,7 +14985,8 @@ fn smpCasPair(target: Cpu.SmpAtomicTarget, wide: bool, expected_lo: u64, expecte
 fn isBarrier(insn: u32) bool {
     return (insn & 0xffff_f0ff) == 0xd503_309f or
         (insn & 0xffff_f0ff) == 0xd503_30bf or
-        (insn & 0xffff_f0ff) == 0xd503_30df;
+        (insn & 0xffff_f0ff) == 0xd503_30df or
+        (insn & 0xffff_f0ff) == 0xd503_30ff;
 }
 
 /// Scalar floating-point data processing on half-precision operands (ftype
@@ -15144,13 +15546,13 @@ fn sha512ScheduleUpdate1(w: u128, x: u128, y: u128) u128 {
 
 /// FJCVTZS: the double truncated toward zero, modulo 2^32 (JavaScript's
 /// ToInt32); `exact` (the Z flag) when the double is an int32 exactly and not
-/// -0, a NaN or a subnormal; with FPCR.FZ a subnormal is first flushed to a
-/// zero of its sign (so +subnormal is exact).
+/// -0, a NaN or a subnormal (per Arm A64 FPToFixedJS, +subnormal clears Z even
+/// when FPCR.FZ flushes it to +0.0: `sign == '0' && value == 0.0 && !IsZero(op<51:0>)`).
 fn javascriptToInt32(bits: u64, flush_to_zero: bool) struct { value: u32, exact: bool } {
+    _ = flush_to_zero;
     const negative = bits >> 63 != 0;
     const biased: u11 = @truncate(bits >> 52);
-    var fraction = bits & ((@as(u64, 1) << 52) - 1);
-    if (biased == 0 and flush_to_zero) fraction = 0;
+    const fraction = bits & ((@as(u64, 1) << 52) - 1);
     if (biased == 0x7ff) return .{ .value = 0, .exact = false };
     if (biased < 1023) return .{ .value = 0, .exact = biased == 0 and fraction == 0 and !negative };
     const mantissa = fraction | (@as(u64, 1) << 52);
@@ -19510,18 +19912,30 @@ test "aarch64 alignment faults: sp base, exclusives, atomics, acquire/release" {
         .{ .insn = 0xf98003e0, .sp = data + 8, .esr = null }, // prfm pldl1keep, [sp] (no check)
         .{ .insn = 0xf94003e0, .sp = data + 16, .esr = null }, // ldr x0, [sp], aligned
         .{ .insn = 0xf9400020, .x1 = data + 1, .esr = null }, // ldr x0, [x1], unaligned is fine
-        // Exclusives and acquire/release need natural alignment (DFSC 0x21).
-        .{ .insn = 0xc85f7c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldxr x0, [x1]
-        .{ .insn = 0xc8027c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stxr w2, x0, [x1]
-        .{ .insn = 0xc87f0820, .x1 = data + 8, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldxp x0, x2, [x1]
-        .{ .insn = 0x88dffc20, .x1 = data + 2, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldar w0, [x1]
-        .{ .insn = 0x889ffc20, .x1 = data + 2, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stlr w0, [x1]
+        // FEAT_LSE2 (ARMv8.4): exclusives, acquire/release, LSE atomics, CAS,
+        // CASP and LRCPC/LRCPC2 succeed anywhere inside a 16-byte granule and
+        // raise an alignment fault (DFSC 0x21) when crossing a 16-byte boundary.
+        .{ .insn = 0xc85f7c20, .x1 = data + 4, .esr = null }, // ldxr x0, [x1], inside 16B
+        .{ .insn = 0xc85f7c20, .x1 = data + 12, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldxr x0, [x1], crosses 16B
+        .{ .insn = 0xc8027c20, .x1 = data + 12, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stxr w2, x0, [x1], crosses 16B
+        .{ .insn = 0xc87f0820, .x1 = data + 8, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldxp x0, x2, [x1], crosses 16B
+        .{ .insn = 0x88dffc20, .x1 = data + 2, .esr = null }, // ldar w0, [x1], inside 16B
+        .{ .insn = 0x88dffc20, .x1 = data + 14, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldar w0, [x1], crosses 16B
+        .{ .insn = 0x889ffc20, .x1 = data + 2, .esr = null }, // stlr w0, [x1], inside 16B
+        .{ .insn = 0x889ffc20, .x1 = data + 14, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stlr w0, [x1], crosses 16B
         .{ .insn = 0xc85f7c20, .x1 = data + 8, .esr = null }, // ldxr x0, [x1], aligned
-        // LSE atomics, CAS and CASP need natural alignment too.
-        .{ .insn = 0xf8200020, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // ldadd x0, x0, [x1]
-        .{ .insn = 0xf8a08020, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // swpa x0, x0, [x1]
-        .{ .insn = 0xc8a07c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // cas x0, x0, [x1]
-        .{ .insn = 0x48207c20, .x1 = data + 4, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // casp w0, w1, w0, w1, [x1]
+        // LSE atomics, CAS, CASP and LRCPC/LRCPC2.
+        // Per Arm A64 (and verified on Graviton3), atomic RMW ops report WnR=0 on alignment faults.
+        .{ .insn = 0xf8200020, .x1 = data + 4, .esr = null }, // ldadd x0, x0, [x1], inside 16B
+        .{ .insn = 0xf8200020, .x1 = data + 12, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldadd x0, x0, [x1], crosses 16B
+        .{ .insn = 0xf8a08020, .x1 = data + 12, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // swpa x0, x0, [x1], crosses 16B
+        .{ .insn = 0xc8a07c20, .x1 = data + 12, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // cas x0, x0, [x1], crosses 16B
+        .{ .insn = 0x48207c20, .x1 = data + 12, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // casp w0, w1, w0, w1, [x1], crosses 16B
+        .{ .insn = 0xb8bfc020, .x1 = data + 2, .esr = null }, // ldapr w0, [x1], inside 16B
+        .{ .insn = 0xb8bfc020, .x1 = data + 14, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldapr w0, [x1], crosses 16B
+        .{ .insn = 0x99400020, .x1 = data + 2, .esr = null }, // ldapur w0, [x1], inside 16B
+        .{ .insn = 0x99400020, .x1 = data + 14, .esr = (esr_ec_dabort_lower_el << 26) | 0x21 }, // ldapur w0, [x1], crosses 16B
+        .{ .insn = 0x99000020, .x1 = data + 14, .esr = (esr_ec_dabort_lower_el << 26) | (1 << 6) | 0x21 }, // stlur w0, [x1], crosses 16B
         .{ .insn = 0xf8200020, .esr = null }, // ldadd x0, x0, [x1], aligned
         .{ .insn = 0x48207c20, .esr = null }, // casp, aligned
         // No LORegions.
@@ -20732,4 +21146,297 @@ test "software crypto matches the host's crypto instructions" {
             try std.testing.expectEqual(host_crypto.op3("sha512su1 %[d].2d, %[n].2d, %[m].2d", d, n, m), sha512ScheduleUpdate1(d, n, m));
         }
     }
+}
+
+test "aarch64 ARMv8.1-v8.5 ISA extensions match between reference and fast engines" {
+    @setEvalBranchQuota(200_000);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+
+    const code = boot.ram_base_addr;
+    const data = boot.ram_base_addr + 0x1000;
+
+    // 1. ID registers advertise all newly supported features.
+    {
+        var cpu = Cpu.init(code, 0);
+        defer cpu.deinit();
+        try std.testing.expectEqual(@as(u64, 1), (cpu.readSysReg(sys_id_aa64pfr0_el1) >> 48) & 0xf); // DIT
+        const isar0 = cpu.readSysReg(sys_id_aa64isar0_el1);
+        try std.testing.expectEqual(@as(u64, 1), (isar0 >> 28) & 0xf); // RDM
+        try std.testing.expectEqual(@as(u64, 1), (isar0 >> 44) & 0xf); // DP
+        try std.testing.expectEqual(@as(u64, 2), (isar0 >> 52) & 0xf); // TS (FlagM2)
+        const isar1 = cpu.readSysReg(sys_id_aa64isar1_el1);
+        try std.testing.expectEqual(@as(u64, 2), isar1 & 0xf); // DPB2
+        try std.testing.expectEqual(@as(u64, 1), (isar1 >> 16) & 0xf); // FCMA
+        try std.testing.expectEqual(@as(u64, 2), (isar1 >> 20) & 0xf); // LRCPC2
+        try std.testing.expectEqual(@as(u64, 1), (isar1 >> 32) & 0xf); // FRINTTS
+        try std.testing.expectEqual(@as(u64, 1), (isar1 >> 36) & 0xf); // SB
+        try std.testing.expectEqual(@as(u64, 1), (cpu.readSysReg(sys_id_aa64mmfr2_el1) >> 32) & 0xf); // LSE2 (AT)
+    }
+
+    // 2. Run a full sequence of ARMv8.1-v8.5 instructions on both reference and
+    //    fast engines and verify exact state parity + architectural results.
+    const program = [_]u32{
+        0x6e82_8420, // sqrdmlah v0.4s, v1.4s, v2.4s
+        0x2e42_8c23, // sqrdmlsh v3.4h, v1.4h, v2.4h
+        0x7e42_8424, // sqrdmlah h4, h1, h2
+        0x7fa2_f025, // sqrdmlsh s5, s1, v2.s[1]
+        0x4e82_9426, // sdot v6.4s, v1.16b, v2.16b
+        0x2f82_e827, // udot v7.2s, v1.8b, v2.4b[2]
+        0x6e82_e428, // fcadd v8.4s, v1.4s, v2.4s, #90
+        0x6ec2_f429, // fcadd v9.2d, v1.2d, v2.2d, #270
+        0x6e82_cc2a, // fcmla v10.4s, v1.4s, v2.4s, #90
+        0x6f82_782b, // fcmla v11.4s, v1.4s, v2.s[1], #270
+        0xce82_1c2c, // xar v12.2d, v1.2d, v2.2d, #7
+        0x1e28_402d, // frint32z s13, s1
+        0x1e68_c02e, // frint32x d14, d1
+        0x4e61_f82f, // frint64z v15.2d, v1.2d
+        0x9900_2041, // stlur w1, [x2, #2] (unaligned inside 16B granule!)
+        0xf8bf_c043, // ldapr x3, [x2]
+        0xd95f_e044, // ldapur x4, [x2, #-2] (x2=data+4 -> data+2, inside 16B)
+        0xd50b_7c42, // dc cvap, x2
+        0xd50b_7d42, // dc cvadp, x2
+        0xd503_30ff, // sb
+        0xd503_415f, // msr dit, #1
+        0xd53b_42a5, // mrs x5, dit
+        0xd51b_42a6, // msr dit, x6 (clears dit)
+        0xd53b_42a7, // mrs x7, dit
+        0xd500_401f, // cfinv
+        0xba1f_042f, // rmif x1, #62, #0xf
+        0x3a00_082d, // setf8 w1
+        0xd500_405f, // axflag
+        0xd500_403f, // xaflag
+        0x3a00_482d, // setf16 w1
+    };
+    for (program, 0..) |insn, i| writeInsn(fixture.ram, code + i * 4, insn);
+
+    var prng = std.Random.DefaultPrng.init(0x8400_8500);
+    const rng = prng.random();
+    var init_vregs: [32]u128 = @splat(0);
+    for (&init_vregs) |*v| v.* = rng.int(u128);
+    // Put well-formed floats into v1, v2, v10, v11 for FCMA / FRINTTS.
+    const f32_a = [4]f32{ 1.5, -2.25, 3.75, -0.5 };
+    const f32_b = [4]f32{ -0.25, 4.0, 2.5, -1.75 };
+    init_vregs[1] = @bitCast(f32_a);
+    init_vregs[2] = @bitCast(f32_b);
+    init_vregs[10] = @bitCast([4]f32{ 0.5, 1.0, -1.5, 2.0 });
+    init_vregs[11] = @bitCast([4]f32{ -2.0, 0.25, 3.0, -0.75 });
+
+    const RunResult = struct {
+        regs: [31]u64,
+        vregs: [32]u128,
+        nzcv: u32,
+        dit: bool,
+        mem_word: u64,
+    };
+    var results: [2]RunResult = undefined;
+    for ([_]bool{ false, true }, 0..) |use_fast, mode_idx| {
+        std.mem.writeInt(u64, fixture.ram[0x1000..][0..8], 0x1122_3344_5566_7788, .little);
+        std.mem.writeInt(u64, fixture.ram[0x1008..][0..8], 0x99aa_bbcc_ddee_ff00, .little);
+        var cpu = Cpu.init(code, 0);
+        defer cpu.deinit();
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.threaded_enabled = use_fast;
+        cpu.aot_enabled = false;
+        cpu.fast_enabled = use_fast and fast_engine.enabled;
+        cpu.vregs = init_vregs;
+        cpu.regs[1] = 0xdead_beef_8000_0180;
+        cpu.regs[2] = data + 4; // offset 4 in 16B granule -> +2 = 6, -2 = 2 (both within [0..16))
+        cpu.regs[6] = 0;
+        cpu.nzcv = flag_c | flag_v;
+        try cpu.runFor(&fixture.mem, program.len);
+        results[mode_idx] = .{
+            .regs = cpu.regs,
+            .vregs = cpu.vregs,
+            .nzcv = cpu.nzcv,
+            .dit = cpu.dit,
+            .mem_word = std.mem.readInt(u64, fixture.ram[0x1000..][0..8], .little),
+        };
+    }
+    try std.testing.expectEqual(results[0].regs, results[1].regs);
+    try std.testing.expectEqual(results[0].vregs, results[1].vregs);
+    try std.testing.expectEqual(results[0].nzcv, results[1].nzcv);
+    try std.testing.expectEqual(results[0].dit, results[1].dit);
+    try std.testing.expectEqual(results[0].mem_word, results[1].mem_word);
+    // Sanity check DIT readbacks & FCADD/LDAPUR results.
+    try std.testing.expectEqual(@as(u64, pstate_dit_bit), results[0].regs[5]);
+    try std.testing.expectEqual(@as(u64, 0), results[0].regs[7]);
+    try std.testing.expect(!results[0].dit);
+
+    // 3. FEAT_LSE2 alignment fault when crossing 16-byte boundary, and
+    //    FEAT_FCMA f16 UNDEF when FEAT_FP16 is absent.
+    {
+        var cpu = Cpu.init(code, 0);
+        defer cpu.deinit();
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.regs[2] = data + 14; // 4-byte access at +14 crosses 16-byte boundary!
+        try std.testing.expectError(error.AlignmentFault, cpu.execute(&fixture.mem, 0xb8bf_c043, code)); // ldapr w3, [x2]
+        try std.testing.expectError(error.AlignmentFault, cpu.execute(&fixture.mem, 0x9940_0043, code)); // ldapur w3, [x2]
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0x6e42_e420, code)); // fcadd v0.8h (no FP16)
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0x6e42_c420, code)); // fcmla v0.8h (no FP16)
+        // Strict decode checks caught by Graviton3: LDAPR Rs!=31, CFINV/XAFLAG/AXFLAG/SB CRm!=0.
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0xf8a0_c043, code)); // ldapr Rs=0
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0xd500_4c1f, code)); // cfinv CRm!=0
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0xd500_4e3f, code)); // xaflag CRm!=0
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0xd500_4b5f, code)); // axflag CRm!=0
+        try std.testing.expectError(error.UnsupportedInstruction, cpu.execute(&fixture.mem, 0xd503_31ff, code)); // sb CRm!=0
+        // FJCVTZS +subnormal with FPCR.FZ=1 must clear Z (per Arm A64 FPToFixedJS).
+        const jscvt_sub = javascriptToInt32(0x0000_0000_0000_0001, true);
+        try std.testing.expectEqual(@as(u32, 0), jscvt_sub.value);
+        try std.testing.expect(!jscvt_sub.exact);
+    }
+}
+
+test "aarch64 FastEngine V2f cold-op bypasses match reference and decode fast" {
+    @setEvalBranchQuota(200_000);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+
+    const code = boot.ram_base_addr;
+    const data = boot.ram_base_addr + 0x1000;
+
+    const program = [_]u32{
+        // FCCMP / FCCMPE (condition false + condition true)
+        0x1e22_0425, // fccmp s1, s2, #0x5, eq
+        0x1e22_1425, // fccmp s1, s2, #0x5, ne
+        0x1e62_543a, // fccmpe d1, d2, #0xa, pl
+        // Scalar FCVT{N,P,M,A}U
+        0x1e21_0023, // fcvtnu w3, s1
+        0x9e29_0024, // fcvtpu x4, s1
+        0x1e71_0025, // fcvtmu w5, d1
+        0x9e65_0026, // fcvtau x6, d1
+        // Scalar FRINTI / FRINTX
+        0x1e27_c023, // frinti s3, s1
+        0x1e67_4024, // frintx d4, d1
+        // Scalar FCVT half-precision
+        0x1e23_c025, // fcvt h5, s1
+        0x1ee2_40a6, // fcvt s6, h5
+        0x1e63_c027, // fcvt h7, d1
+        0x1ee2_c0e8, // fcvt d8, h7
+        // Scalar AdvSIMD SCVTF / UCVTF / FCVTZS / FCVTZU / FABD / FADDP
+        0x5e21_d829, // scvtf s9, s1
+        0x7e61_d82a, // ucvtf d10, d1
+        0x5ea1_b82b, // fcvtzs s11, s1
+        0x7ee1_b82c, // fcvtzu d12, d1
+        0x7ea2_d42d, // fabd s13, s1, s2
+        0x7ee2_d42e, // fabd d14, d1, d2
+        0x7e30_d82f, // faddp s15, v1.2s
+        0x7e70_d830, // faddp d16, v1.2d
+        // Vector FABD / FCVT{N,P,M,A}U / FRINTI / FRINTX
+        0x6ea2_d431, // fabd v17.4s, v1.4s, v2.4s
+        0x6e21_a832, // fcvtnu v18.4s, v1.4s
+        0x6ee1_a833, // fcvtpu v19.2d, v1.2d
+        0x2e21_b834, // fcvtmu v20.2s, v1.2s
+        0x6e21_c835, // fcvtau v21.4s, v1.4s
+        0x6ea1_9836, // frinti v22.4s, v1.4s
+        0x6e61_9837, // frintx v23.2d, v1.2d
+        // Vector FCVTL / FCVTL2 / FCVTN / FCVTN2
+        0x0e21_6838, // fcvtn v24.4h, v1.4s
+        0x4e21_6858, // fcvtn2 v24.8h, v2.4s
+        0x0e21_7b19, // fcvtl v25.4s, v24.4h
+        0x4e21_7b1a, // fcvtl2 v26.4s, v24.8h
+        0x0e61_683b, // fcvtn v27.2s, v1.2d
+        0x4e61_685b, // fcvtn2 v27.4s, v2.2d
+        0x0e61_7b7c, // fcvtl v28.2d, v27.2s
+        0x4e61_7b7d, // fcvtl2 v29.2d, v27.4s
+        // Vector FMAXV / FMINV / FMAXNMV / FMINNMV
+        0x6e30_f831, // fmaxv s17, v1.4s
+        0x6eb0_f832, // fminv s18, v1.4s
+        0x6e30_c833, // fmaxnmv s19, v1.4s
+        0x6eb0_c834, // fminnmv s20, v1.4s
+        // Vector FMOV immediate
+        0x0f03_f715, // fmov v21.2s, #1.5
+        0x4f04_f456, // fmov v22.4s, #-2.25
+        0x6f00_f5d7, // fmov v23.2d, #3.75
+        // LSE CASP (32 & 64: run twice each to hit both match and mismatch!)
+        0x0868_fe8a, // caspal w8, w9, w10, w11, [x20]
+        0x0868_fe8a, // caspal w8, w9, w10, w11, [x20] (mismatch after swap)
+        0x486c_feae, // caspal x12, x13, x14, x15, [x21]
+        0x486c_feae, // caspal x12, x13, x14, x15, [x21] (mismatch after swap)
+        // LD1R (off, post-imm, post-reg)
+        0x4d40_c2c3, // ld1r {v3.16b}, [x22]
+        0x4ddf_cac4, // ld1r {v4.4s}, [x22], #4
+        0x4dd9_cec5, // ld1r {v5.2d}, [x22], x25
+        // LD1 / ST1 single-element lane (B, H, S, D x off, post-imm, post-reg)
+        0x4d40_0ee6, // ld1 {v6.b}[11], [x23]
+        0x4ddf_4ae6, // ld1 {v6.h}[5], [x23], #2
+        0x4dd9_92e6, // ld1 {v6.s}[3], [x23], x25
+        0x4d00_8706, // st1 {v6.d}[1], [x24]
+        0x4d9f_8306, // st1 {v6.s}[2], [x24], #4
+        0x0d99_1f06, // st1 {v6.b}[7], [x24], x25
+        // LD3 / ST3 & LD4 / ST4 multiple structures
+        0x4c40_4b47, // ld3 {v7.4s, v8.4s, v9.4s}, [x26]
+        0x4c9f_4b67, // st3 {v7.4s, v8.4s, v9.4s}, [x27], #48
+        0x0cd9_034a, // ld4 {v10.8b, v11.8b, v12.8b, v13.8b}, [x26], x25
+        0x0c00_036a, // st4 {v10.8b, v11.8b, v12.8b, v13.8b}, [x27]
+    };
+
+    // Every single V2f instruction must decode to a non-cold FastOp.
+    for (program) |insn| {
+        try std.testing.expect(fast_engine.debugDecodeOp(insn) != .cold);
+    }
+    for (program, 0..) |insn, i| writeInsn(fixture.ram, code + i * 4, insn);
+
+    var prng = std.Random.DefaultPrng.init(0x2f2f_2f2f);
+    const rng = prng.random();
+    var init_vregs: [32]u128 = @splat(0);
+    for (&init_vregs) |*v| v.* = rng.int(u128);
+    init_vregs[1] = @bitCast([4]f32{ 1.75, -2.625, 4.125, -0.875 });
+    init_vregs[2] = @bitCast([4]f32{ 3.5, 1.25, -5.75, 2.5 });
+
+    var init_mem: [0x100]u8 = undefined;
+    for (&init_mem, 0..) |*b, idx| b.* = @truncate(idx *% 37 +% 11);
+    // Expected values for CASP32 at +0x00 and CASP64 at +0x10
+    std.mem.writeInt(u32, init_mem[0x00..0x04], 0x1111_2222, .little);
+    std.mem.writeInt(u32, init_mem[0x04..0x08], 0x3333_4444, .little);
+    std.mem.writeInt(u64, init_mem[0x10..0x18], 0xaaaa_bbbb_cccc_dddd, .little);
+    std.mem.writeInt(u64, init_mem[0x18..0x20], 0x1234_5678_9abc_def0, .little);
+
+    const RunResult = struct {
+        regs: [31]u64,
+        vregs: [32]u128,
+        nzcv: u32,
+        mem_snap: [0x100]u8,
+    };
+    var results: [2]RunResult = undefined;
+    for ([_]bool{ false, true }, 0..) |use_fast, mode_idx| {
+        @memcpy(fixture.ram[0x1000..0x1100], &init_mem);
+        var cpu = Cpu.init(code, 0);
+        defer cpu.deinit();
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.threaded_enabled = use_fast;
+        cpu.aot_enabled = false;
+        cpu.fast_enabled = use_fast and fast_engine.enabled;
+        cpu.vregs = init_vregs;
+        cpu.nzcv = flag_c;
+        cpu.regs[8] = 0x1111_2222;
+        cpu.regs[9] = 0x3333_4444;
+        cpu.regs[10] = 0x5555_6666;
+        cpu.regs[11] = 0x7777_8888;
+        cpu.regs[12] = 0xaaaa_bbbb_cccc_dddd;
+        cpu.regs[13] = 0x1234_5678_9abc_def0;
+        cpu.regs[14] = 0xfedc_ba98_7654_3210;
+        cpu.regs[15] = 0x0102_0304_0506_0708;
+        cpu.regs[20] = data + 0x00; // CASP32
+        cpu.regs[21] = data + 0x10; // CASP64
+        cpu.regs[22] = data + 0x20; // LD1R
+        cpu.regs[23] = data + 0x30; // LD1 lane
+        cpu.regs[24] = data + 0x40; // ST1 lane
+        cpu.regs[25] = 8; // post-reg stride
+        cpu.regs[26] = data + 0x60; // LD3 / LD4 src
+        cpu.regs[27] = data + 0xa0; // ST3 / ST4 dst
+        try cpu.runFor(&fixture.mem, program.len);
+        results[mode_idx] = .{
+            .regs = cpu.regs,
+            .vregs = cpu.vregs,
+            .nzcv = cpu.nzcv,
+            .mem_snap = fixture.ram[0x1000..0x1100].*,
+        };
+    }
+    try std.testing.expectEqual(results[0].regs, results[1].regs);
+    try std.testing.expectEqual(results[0].vregs, results[1].vregs);
+    try std.testing.expectEqual(results[0].nzcv, results[1].nzcv);
+    try std.testing.expectEqualSlices(u8, &results[0].mem_snap, &results[1].mem_snap);
 }

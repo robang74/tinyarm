@@ -65,6 +65,11 @@ assert REC.size == REC_SIZE
 INSN_VA = 0x1000000800
 SIGNAMES = {0: "NONE", 4: "SIGILL", 5: "SIGTRAP", 7: "SIGBUS", 11: "SIGSEGV", 14: "TIMEOUT", 31: "SIGSYS"}
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
+IMPLEMENTED_FEATURES = {
+    "ARMv8.0", "FEAT_LSE", "FEAT_CRC32", "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3",
+    "FEAT_JSCVT", "FEAT_RDM", "FEAT_DotProd", "FEAT_FCMA", "FEAT_LRCPC", "FEAT_LRCPC2", "FEAT_FlagM",
+    "FEAT_FlagM2", "FEAT_FRINTTS", "FEAT_SB",
+}
 SYSTEM_MNEMONICS = {"MRS", "MSR", "SYS", "SYSL", "DC", "IC", "AT", "TLBI", "HINT", "CLREX", "DMB", "DSB", "ISB"}
 ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr", "hint-nop",
            "monitor-impdef"}
@@ -287,7 +292,7 @@ def verdict_of(word):
         res = (None, "UNALLOCATED")
     else:
         e = G["encs"][idx]
-        if e["feature"] != "ARMv8.0":
+        if e["feature"] not in IMPLEMENTED_FEATURES:
             res = (idx, "FEATURE:" + e["feature"])
         else:
             res = (idx, asl.evaluate(e["decode"], asl.word_fields(e, word)) or "UNKNOWN")

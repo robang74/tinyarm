@@ -81,8 +81,10 @@ fn dataProcessingRegister(insn: u32) bool {
         };
     }
     switch (op2) {
-        // Add/subtract with carry (RMIF, SETF: FEAT_FlagM).
-        0b0000 => return bits(insn, 15, 10) != 0,
+        // Add/subtract with carry, plus FEAT_FlagM (RMIF, SETF8, SETF16).
+        0b0000 => return bits(insn, 15, 10) != 0 and
+            (insn & 0xffe0_7c10) != 0xba00_0400 and
+            (insn & 0xffff_bc1f) != 0x3a00_080d,
         // Conditional compare: S = 1, o2 = 0, o3 = 0.
         0b0010 => return s == 0 or bit(insn, 10) == 1 or bit(insn, 4) == 1,
         // Conditional select: S = 0, op2 < 2.
@@ -124,15 +126,18 @@ fn branchSystem(insn: u32) bool {
         if (l == 0 and op0 == 0) {
             const op1 = bits(insn, 18, 16);
             const crn = bits(insn, 15, 12);
+            const crm = bits(insn, 11, 8);
             const op2 = bits(insn, 7, 5);
             const rt = bits(insn, 4, 0);
             return switch (crn) {
                 // Hints: every encoding is allocated (unknown ones are NOPs).
                 0b0010 => rt != 31 or op1 != 0b011,
-                // Barriers: CLREX, DSB, DMB, ISB.
-                0b0011 => rt != 31 or op1 != 0b011 or !(op2 == 0b010 or op2 == 0b100 or op2 == 0b101 or op2 == 0b110),
-                // MSR (immediate): SPSel, DAIFSet, DAIFClr.
-                0b0100 => rt != 31 or !((op1 == 0b000 and op2 == 0b101) or (op1 == 0b011 and (op2 == 0b110 or op2 == 0b111))),
+                // Barriers: CLREX, DSB, DMB, ISB, SB (FEAT_SB, CRm = 0).
+                0b0011 => rt != 31 or op1 != 0b011 or !(op2 == 0b010 or op2 == 0b100 or op2 == 0b101 or op2 == 0b110 or (op2 == 0b111 and crm == 0)),
+                // MSR (immediate): SPSel, DAIFSet, DAIFClr, DIT (FEAT_DIT),
+                // CFINV (FEAT_FlagM, CRm = 0), XAFLAG/AXFLAG (FEAT_FlagM2, CRm = 0).
+                0b0100 => rt != 31 or !((op1 == 0b000 and ((crm == 0 and (op2 == 0b000 or op2 == 0b001 or op2 == 0b010)) or op2 == 0b101)) or
+                    (op1 == 0b011 and (op2 == 0b010 or op2 == 0b110 or op2 == 0b111))),
                 else => true,
             };
         }
@@ -261,7 +266,8 @@ fn scalarFloat(insn: u32) bool {
     }
     if (op3 & 0b11111 == 0b10000) {
         // Data-processing (1 source): FMOV, FABS, FNEG, FSQRT, FCVT,
-        // FRINT{N,P,M,Z,A,X,I}; half precision only as an FCVT source.
+        // FRINT{N,P,M,Z,A,X,I}, FRINT{32,64}{Z,X} (FEAT_FRINTTS);
+        // half precision only as an FCVT source.
         const opcode = bits(insn, 20, 15);
         if (opcode >= 0b000100 and opcode <= 0b000111) {
             const opc = opcode & 0b11;
@@ -271,6 +277,7 @@ fn scalarFloat(insn: u32) bool {
         return switch (opcode) {
             0b000000, 0b000001, 0b000010, 0b000011 => false,
             0b001000, 0b001001, 0b001010, 0b001011, 0b001100, 0b001110, 0b001111 => false,
+            0b010000, 0b010001, 0b010010, 0b010011 => false,
             else => true,
         };
     }
@@ -333,7 +340,7 @@ test "unallocated encodings found by isa-diff" {
         0xd503be2a, 0xd5c0cc0f, 0xd50244ff, 0xd503307f, 0xd503363f, 0xd5062f7f, // system space
         0x08a1a1c3, 0x88e7a59e, 0x48207820, // CAS/CASAL/CASP with Rt2 != 11111
         0x5e8663c2, 0x5eca0101, 0x5e4c20de, // SHA three-register with size != 00
-        0x1e6a4127, 0x1e36c377, 0x1e7e414c, // FRINT32Z, FP dp1 opcode, FJCVTZS with bits 15:10 set
+        0x1e6a4127, 0x1e36c377, 0x1e7e414c, // unallocated FP dp1 opcodes, FJCVTZS with bits 15:10 set
     };
     for (unallocated) |insn| {
         if (!isUnallocated(insn)) {
@@ -360,6 +367,8 @@ test "unallocated encodings found by isa-diff" {
         0x1e202820, 0x1e602820, 0x1e214020, 0x1ee24020, 0x1e624020, 0x1e204020, 0x1e27c020, // fadd s/d, fneg, fcvt s<-h, fcvt s<-d, fmov, frinti
         0x1e220020, 0x9e660020, 0x9eaf0020, 0x9e380020, 0x1e02fc20, 0x9e590020, // scvtf, fmov x<-d, fmov d[1], fcvtzs, scvtf fixed, fcvtzu fixed
         0x1e202008, 0x1e201000, 0x1e600c20, 0x1e604c20, 0x1e224c20, // fcmp #0, fmov #2.0, fcsel
+        0xd500401f, 0xd500403f, 0xd500405f, 0xba01840f, 0x3a00080d, 0x3a00480d, // cfinv, xaflag, axflag, rmif, setf8, setf16
+        0xd50330ff, 0xd503415f, 0x1e284020, 0x1e68c020, 0x1e294020, 0x1e69c020, // sb, msr dit #1, frint32/64 scalar
     };
     for (allocated) |insn| {
         if (isUnallocated(insn)) {

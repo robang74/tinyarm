@@ -361,8 +361,17 @@ def decode_bit_masks(immN, imms, immr, immediate, M):
     return ("tuple", [wmask, tmask])
 
 
+TINYARM_HAVE = {
+    "HaveCRCExt", "HaveAtomicExt", "HaveLSE2Ext", "HaveAESExt", "HaveSHA256Ext", "HaveSHA512Ext", "HaveSHA3Ext",
+    "HaveQRDMLAHExt", "HaveDOTPExt", "HaveFCADDExt", "HaveFJCVTZSExt", "HaveRCPCExt", "HaveRCPC2Ext",
+    "HaveFlagManipulateExt", "HaveFlagFormatExt", "HaveFrintExt", "HaveSBExt", "HaveDITExt", "HaveDPBExt", "HaveDPB2Ext",
+}
+
+
 def builtin(name, args):
     short = name.split(".")[-1]
+    if short in TINYARM_HAVE:
+        return True
     if short.startswith("Have") or short in ("IsFeatureImplemented", "Halted", "HaltingAllowed", "ELUsingAArch32",
                                              "EL2Enabled", "IsInHost", "UsingAArch32"):
         return False

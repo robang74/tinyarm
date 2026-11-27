@@ -44,23 +44,27 @@ import asl  # noqa: E402
 import gen  # noqa: E402
 
 A64_CLASSES = ("general", "float", "fpsimd", "advsimd", "system")
-FEATURES = {"ARMv8.0", "FEAT_LSE", "FEAT_CRC32", "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3", "FEAT_JSCVT"}
+FEATURES = {
+    "ARMv8.0", "FEAT_LSE", "FEAT_CRC32", "FEAT_AES", "FEAT_SHA1", "FEAT_SHA256", "FEAT_SHA512", "FEAT_SHA3",
+    "FEAT_JSCVT", "FEAT_RDM", "FEAT_DotProd", "FEAT_FCMA", "FEAT_LRCPC", "FEAT_LRCPC2", "FEAT_FlagM",
+    "FEAT_FlagM2", "FEAT_FRINTTS", "FEAT_SB",
+}
 POINTERS = (24, 25, 26, 27)
 INDEXES = (9, 10, 11)
 PROTECTED = set(POINTERS) | set(INDEXES)
 FREE = [r for r in range(31) if r not in PROTECTED]
-MEMORY = re.compile(r"ldst|memop|comswap|asisdls|loadlit")
+MEMORY = re.compile(r"ldst|memop|comswap|asisdls|loadlit|ldapstl")
 BRANCH_FILES = {"b_cond.xml": "imm19", "b_uncond.xml": "imm26", "bl.xml": "imm26", "cbz.xml": "imm19",
                 "cbnz.xml": "imm19", "tbz.xml": "imm14", "tbnz.xml": "imm14"}
 EXCLUDED_FILES = {"blr.xml", "br.xml", "ret.xml", "brk.xml", "dcps1.xml", "dcps2.xml", "dcps3.xml", "drps.xml",
                   "eret.xml", "hlt.xml", "hvc.xml", "smc.xml", "svc.xml", "sys.xml", "sysl.xml", "udf_perm_undef.xml",
                   "mrs.xml", "msr_reg.xml", "msr_imm.xml", "wfe.xml", "wfi.xml"}
-# System register accesses EL0 may make (MRS/MSR Xt, <reg>): NZCV, TPIDR_EL0,
+# System register accesses EL0 may make (MRS/MSR Xt, <reg>): NZCV, DIT, TPIDR_EL0,
 # and writes of FPCR and FPSR. Reads of those two would differ for reasons
 # outside the instructions: tinyarm does not accumulate FPSR's exception
 # flags, and the hardware keeps FPCR bits (FZ16, AArch32 Len/Stride) that an
 # ARMv8.0 CPU without AArch32 has RES0.
-SYSREG_WORDS = [0xd53b4200, 0xd51b4200, 0xd51b4400, 0xd51b4420, 0xd53bd040, 0xd51bd040]
+SYSREG_WORDS = [0xd53b4200, 0xd51b4200, 0xd53b42a0, 0xd51b42a0, 0xd51b4400, 0xd51b4420, 0xd53bd040, 0xd51bd040]
 
 
 def field_value(enc, f, rng, memory):
@@ -153,10 +157,13 @@ def main():
     ap.add_argument("--streams", type=int, default=1_000_000)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--max-len", type=int, default=48)
+    ap.add_argument("--exclude-features", default="", help="comma-separated feature names to omit (e.g. for an ARMv8.4 host)")
     args = ap.parse_args()
     rng = random.Random(args.seed)
+    excluded_features = {s.strip() for s in args.exclude_features.split(",") if s.strip()}
+    active_features = FEATURES - excluded_features
     encs = [e for e in json.load(open(args.encodings))
-            if e["instr_class"] in A64_CLASSES and e["feature"] in FEATURES and e["file"] not in EXCLUDED_FILES]
+            if e["instr_class"] in A64_CLASSES and e["feature"] in active_features and e["file"] not in EXCLUDED_FILES]
     branches = [e for e in encs if e["file"] in BRANCH_FILES]
     memory = [e for e in encs if MEMORY.search(e["name"]) and e["file"] not in BRANCH_FILES]
     other = [e for e in encs if e not in branches and e not in memory]
@@ -242,11 +249,11 @@ def main():
                     i += 2
                     continue
                 else:
-                    # PRFM (imm / unscaled / reg) + DC CVAC / CVAU / IC IVAU (all valid on POINTERS)
+                    # PRFM (imm / unscaled / reg) + DC CVAC / CVAP / CVADP / IC IVAU (all valid on POINTERS)
                     base = rng.choice(POINTERS)
                     idxr = rng.choice(INDEXES)
                     prfop = rng.choice((0, 1, 2, 16, 17, 18))
-                    choice = rng.randrange(5)
+                    choice = rng.randrange(7)
                     if choice == 0:
                         w = 0xf9800000 | (rng.randrange(16) << 10) | (base << 5) | prfop  # PRFM imm
                     elif choice == 1:
@@ -256,6 +263,10 @@ def main():
                         w = 0xf8a00800 | (idxr << 16) | (opt << 13) | (rng.randrange(2) << 12) | (base << 5) | prfop  # PRFM reg
                     elif choice == 3:
                         w = 0xd50b7a20 | base  # DC CVAC
+                    elif choice == 4:
+                        w = 0xd50b7c20 | base  # DC CVAP
+                    elif choice == 5:
+                        w = 0xd50b7d20 | base  # DC CVADP
                     else:
                         w = 0xd50b7520 | base  # IC IVAU
                     words.append(w)

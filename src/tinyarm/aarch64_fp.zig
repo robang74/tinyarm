@@ -454,6 +454,48 @@ pub fn fromUnsigned(comptime F: type, env: Env, value: u128, fbits: u7) u64 {
     return round(F, env, false, value, -@as(i32, fbits));
 }
 
+/// FPRoundIntN (FEAT_FRINTTS: FRINT32Z/X, FRINT64Z/X): round `bits` to an
+/// integral floating-point value that fits in a signed `intsize`-bit integer
+/// (32 or 64), using FPCR.RMode when `exact_rmode` is true or round-toward-zero
+/// otherwise. NaN, infinity, and out-of-range results return -2^(intsize-1).
+pub fn roundIntN(comptime F: type, env: Env, bits: u64, comptime intsize: u7, exact_rmode: bool) u64 {
+    const f = Format(F);
+    const overflow_exp: u64 = @intCast((f.bias - 1) + intsize);
+    const overflow_result: u64 = f.sign | (overflow_exp << f.mant);
+    const a = flushInput(F, env, bits);
+    if (isNaN(F, a) or isInf(F, a)) return overflow_result;
+    if (isZero(F, a)) return zero(F, negative(F, a));
+
+    const x = unpackFinite(F, a);
+    const msb_exp = x.exp + bitLen(x.sig) - 1;
+    if (msb_exp >= intsize) return overflow_result;
+
+    const int_val: i128 = if (x.exp >= 0) blk: {
+        const mag = @as(i128, x.sig) << @intCast(x.exp);
+        break :blk if (x.neg) -mag else mag;
+    } else blk: {
+        const shift: i32 = -x.exp;
+        const mag_int: u128 = if (shift >= 128) 0 else @as(u128, x.sig) >> @intCast(shift);
+        const rem_info: struct { inexact: bool, order: std.math.Order } = if (shift >= 128)
+            .{ .inexact = true, .order = .lt }
+        else r: {
+            const s: u7 = @intCast(shift);
+            const rem = @as(u128, x.sig) & ((@as(u128, 1) << s) - 1);
+            const half = @as(u128, 1) << (s - 1);
+            break :r .{ .inexact = rem != 0, .order = std.math.order(rem, half) };
+        };
+        const mode: Rounding = if (exact_rmode) env.rmode else .zero;
+        const rounded_mag = mag_int + @intFromBool(roundsUp(mode, x.neg, mag_int, rem_info.order, rem_info.inexact));
+        break :blk if (x.neg) -@as(i128, @intCast(rounded_mag)) else @as(i128, @intCast(rounded_mag));
+    };
+
+    const min_val = -(@as(i128, 1) << (intsize - 1));
+    const max_val = (@as(i128, 1) << (intsize - 1)) - 1;
+    if (int_val < min_val or int_val > max_val) return overflow_result;
+    if (int_val == 0) return zero(F, x.neg);
+    return round(F, env.withRounding(.zero), x.neg, @intCast(@abs(int_val)), 0);
+}
+
 test "directed rounding of products and sums" {
     const rz = Env.fromFpcr(3 << 22);
     const rp = Env.fromFpcr(1 << 22);
@@ -501,4 +543,27 @@ test "exact division and square root" {
     const three: u64 = @bitCast(@as(f64, 3.0));
     try std.testing.expectEqual(@as(u64, 0x3fd5_5555_5555_5555), div(f64, rz, one, three));
     try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 1.4142135623730949))), sqrt(f64, rz, @bitCast(@as(f64, 2.0))));
+}
+
+test "roundIntN (FRINT32/FRINT64) boundaries, NaN, Inf, and signed zero" {
+    const rn = Env.fromFpcr(0);
+    const rp = Env.fromFpcr(1 << 22);
+    // NaN / Inf -> -2^(intsize-1)
+    try std.testing.expectEqual(@as(u64, 0xcf00_0000), roundIntN(f32, rn, 0x7fc0_0001, 32, false));
+    try std.testing.expectEqual(@as(u64, 0xdf00_0000), roundIntN(f32, rn, 0x7f80_0000, 64, true));
+    try std.testing.expectEqual(@as(u64, 0xc1e0_0000_0000_0000), roundIntN(f64, rn, 0xfff0_0000_0000_0000, 32, false));
+    try std.testing.expectEqual(@as(u64, 0xc3e0_0000_0000_0000), roundIntN(f64, rn, 0x7ff8_0000_0000_0000, 64, true));
+    // -0.0 and -0.4 -> -0.0
+    try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), roundIntN(f64, rn, @bitCast(@as(f64, -0.0)), 32, true));
+    try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), roundIntN(f64, rn, @bitCast(@as(f64, -0.4)), 32, true));
+    // 2^31 - 0.5 overflows under FRINT32X(RN) -> -2^31, fits under FRINT32Z -> 2^31 - 1
+    const edge_hi: u64 = @bitCast(@as(f64, 2147483647.5));
+    try std.testing.expectEqual(@as(u64, 0xc1e0_0000_0000_0000), roundIntN(f64, rn, edge_hi, 32, true));
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 2147483647.0))), roundIntN(f64, rn, edge_hi, 32, false));
+    // -2^31 - 0.5 fits under FRINT32X(RN) (ties to even -> -2^31) and FRINT32Z (-2^31)
+    const edge_lo: u64 = @bitCast(@as(f64, -2147483648.5));
+    try std.testing.expectEqual(@as(u64, 0xc1e0_0000_0000_0000), roundIntN(f64, rn, edge_lo, 32, true));
+    // +1.2 under RP -> +2.0 (X), +1.0 (Z)
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 2.0))), roundIntN(f64, rp, @bitCast(@as(f64, 1.2)), 64, true));
+    try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, 1.0))), roundIntN(f64, rp, @bitCast(@as(f64, 1.2)), 64, false));
 }

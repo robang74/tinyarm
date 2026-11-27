@@ -1,5 +1,31 @@
 # isa-diff findings
 
+## Sweep of 2026-11-27 (v1.4.0): Graviton3 (Neoverse-V1), ARMv8.1–v8.5 ISA + FastEngine V2e/V2f
+
+Hardware parity and fuzzing sweep on AWS Graviton3 (`c7g.2xlarge`, 8-core Neoverse-V1, ARMv8.4-A, Linux `7.0.0-1018-aws`, A64 XML 2023-03) after adding ARMv8.1–v8.5 user-space ISA extensions (`FEAT_RDM`, `FEAT_DotProd`, `FEAT_FCMA`, `FEAT_LRCPC`, `FEAT_LRCPC2`, `FEAT_LSE2`, `FEAT_FlagM`, `FEAT_FlagM2`, `FEAT_DIT`, `FEAT_DPB`, `FEAT_DPB2`, `FEAT_SB`, `FEAT_FRINTTS`), `FastEngine` V2e passthrough for the new extensions, and `FastEngine` V2f cold-op bypasses (fixing pre-existing `LD1R` dead-code masks + adding `FCCMP`/`FCCMPE`, `FCVT{N,P,M,A}U`, `FRINTI`/`FRINTX`, `FCVT` half-precision, scalar AdvSIMD FP, `FABD`, scalar `FADDP`, `FCVTL`/`FCVTN`, `FMAXV`/`FMINV`, vector `FMOV` imm, `CASP`, `LD1`/`ST1` single-element lane, and `LD3`/`ST3`/`LD4`/`ST4`, bringing real-world `.text` native `FastEngine` coverage to 99.9993% across 6.68M instructions):
+
+- **Without ARM64-on-ARM64 passthrough (`reference`, `interpreter`, `threaded`):** **0 unexpected emulator defects, 0 engine divergences** after fixing the 5 defects caught below.
+- **With ARM64-on-ARM64 passthrough (`fast`):** **0 unexpected emulator defects, 0 engine divergences** across all 16.90M cases (59M+ executed instructions) from the very first run.
+- **ARMv8.5-only features (`FEAT_FRINTTS`, `FEAT_FlagM2`, `FEAT_SB`):** Graviton3 is ARMv8.4-A and raises `SIGILL` on these 15 encodings (`hw-undef` in the single-instruction report); all 15 were differentially verified against real Apple M1 Max (ARMv8.5-A) hardware with **0 mismatches** across 146,000+ `FRINT32/64` edge/random inputs (9 FPCR modes) and all 16 NZCV states for `AXFLAG`/`XAFLAG`/`CFINV`/`SB`.
+
+| sweep | cases | engines tested | unexpected emulator defects | engine divergences |
+|---|---:|---|---:|---:|
+| single instructions, seed 301 (1,837 encodings, 5.52M words incl. 4.00M random + 45.7k `--neighbors 2`, 6 states) | 12,904,138 | `reference`, `interpreter`, `threaded`, `fast` | 0 (18 host-version/Graviton3-specific: 15 v8.5 `FRINTTS`/`FlagM2`/`SB` + SVE + `mrs ssbs` + `DIC=1` `ic ivau`) | 0 |
+| streams, seed 302 (46.1M instructions, 1,254 ARMv8.0–v8.4 encodings, 48 states) | 4,000,000 | `reference`, `interpreter`, `threaded`, `fast` | 0 (1 CONSTRAINED UNPREDICTABLE `LDP_Q` synchronous Data Abort partial-register value) | 0 |
+
+Reports: `results/2026-11-27-graviton3-v140-single/`, `results/2026-11-27-graviton3-v140-streams/`.
+
+### Defects caught and fixed before v1.4.0
+
+1. **`FEAT_LSE2` alignment check priority and LSE RMW `WnR` bit** (30,694 `signal` + 1,711 `lse2-alignment` + 83,700 `esr` single-instruction mismatches). `checkAlignment` translated before checking the 16-byte boundary, raising `SIGSEGV` instead of `SIGBUS` on unmapped 16B-crossing addresses, and passed `.write` (`WnR=1`) on LSE read-modify-write atomics (`LD*`/`SWP`/`CAS`/`CASP`). Fix: check `(addr & 15) + bytes > 16` before translation (still translating afterwards for store-exclusives so failed monitors fault on unmapped addresses) and pass `.read` (`WnR=0`) for LSE RMW atomics.
+2. **`LDAPR{B,H}` (`FEAT_LRCPC`) accepted `Rs != 31`** (122 `hw-undef` cases). `bits[20:16]` is fixed to `11111` (`0x3fff_fc00 == 0x38bf_c000`); non-31 values raise `SIGILL` on hardware. Fixed in `aarch64_cpu.zig` and `aarch64_fast.zig`.
+3. **`CFINV`, `XAFLAG`, `AXFLAG`, and `SB` accepted `CRm != 0`** (229 `hw-undef` cases). All four encodings require `CRm == 0000`. Fixed in `aarch64_unallocated.zig`, `aarch64_cpu.zig`, and `aarch64_fast.zig`.
+4. **`CAS` / `CASP` skipped write-permission check when `old != expected`** (24 `signal` cases on read-only code page). Per Arm A64, `CAS`/`CASP` must raise `PermissionFault` (`SIGSEGV`, `WnR=1`) on a read-only page even when comparison fails. Fixed in `execCompareAndSwap` and `execCompareAndSwapPair`.
+5. **`FJCVTZS +subnormal` with `FPCR.FZ = 1` set `Z = 1`** (199 `nzcv` + 7 `gpr` stream cases). Per Arm A64 `FPToFixedJS` (`sign == '0' && value == 0.0 && !IsZero(op<51:0>) => z = '0'`) and Neoverse-V1 hardware, `+subnormal` must clear `Z` even under `FPCR.FZ = 1` (Apple Silicon has a silicon erratum returning `Z = 1`). Fixed `javascriptToInt32` in `aarch64_cpu.zig` and updated the 2 Apple-recorded cases in `aarch64_golden_cases.zig`.
+6. **Harness fix (`tools/isa-diff/hwrun.c`):** `load_case` did not clear `PSTATE.DIT` (bit 24) between cases, causing streams executing `msr dit` to leak `0x1000000` into subsequent `mrs xN, dit` streams. Cleared bit 24 (`~0xf1000c00ull`) in `hwrun.c`.
+
+---
+
 ## Sweep of 2026-11-27 (v1.3.2): Graviton3 (Neoverse-V1), non-passthrough vs FastEngine v2
 
 Hardware parity and fuzzing sweep on AWS Graviton3 (`c7g.2xlarge`, 8-core Neoverse-V1, Linux `7.0.0-1018-aws`, A64 XML 2023-03) after `FastEngine` v2 (`SharedFastPagePool`, decoupled `FS_EXEC_GEN`, 8K SoftTLB / 16K exec cache, and new compiler/Julia/OpenBLAS passthrough ops `mrs_cntfrq_el0`, `wfe`, `saddp_d`, `vfmla_e`/`vfmls_e`/`vfmul_e`, `vld2`/`vst2`):

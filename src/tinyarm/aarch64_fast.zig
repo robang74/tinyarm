@@ -625,6 +625,90 @@ pub const FastOp = enum(u16) {
     vst2_4s_off, vst2_4s_post, vst2_4s_postr,
     vst2_2d_off, vst2_2d_post, vst2_2d_postr,
 
+    // V2e: ARMv8.1-v8.5 ISA passthrough (LRCPC, LRCPC2, FlagM/FlagM2, SHA3 XAR, RDM, DotProd, FCMA)
+    ldapr8, ldapr16, ldapr32, ldapr64,
+    ldapur8, ldapur16, ldapur32, ldapur64,
+    ldapursb32, ldapursb64, ldapursh32, ldapursh64, ldapursw64,
+    stlur8, stlur16, stlur32, stlur64,
+    cfinv, rmif, setf8, setf16, axflag, xaflag, xar,
+    vsqrdmlah_4h, vsqrdmlah_8h, vsqrdmlah_2s, vsqrdmlah_4s,
+    vsqrdmlsh_4h, vsqrdmlsh_8h, vsqrdmlsh_2s, vsqrdmlsh_4s,
+    ssqrdmlah_h, ssqrdmlah_s, ssqrdmlsh_h, ssqrdmlsh_s,
+    vsqrdmlah_e_4h, vsqrdmlah_e_8h, vsqrdmlah_e_2s, vsqrdmlah_e_4s,
+    vsqrdmlsh_e_4h, vsqrdmlsh_e_8h, vsqrdmlsh_e_2s, vsqrdmlsh_e_4s,
+    ssqrdmlah_e_h, ssqrdmlah_e_s, ssqrdmlsh_e_h, ssqrdmlsh_e_s,
+    vsdot_2s, vsdot_4s, vudot_2s, vudot_4s,
+    vsdot_e_2s, vsdot_e_4s, vudot_e_2s, vudot_e_4s,
+    vfcadd90_2s, vfcadd90_4s, vfcadd90_2d,
+    vfcadd270_2s, vfcadd270_4s, vfcadd270_2d,
+    vfcmla0_2s, vfcmla0_4s, vfcmla0_2d,
+    vfcmla90_2s, vfcmla90_4s, vfcmla90_2d,
+    vfcmla180_2s, vfcmla180_4s, vfcmla180_2d,
+    vfcmla270_2s, vfcmla270_4s, vfcmla270_2d,
+    vfcmla_e0_4s, vfcmla_e90_4s, vfcmla_e180_4s, vfcmla_e270_4s,
+
+    // V2f: High-impact real-world cold-op bypasses
+    fccmp_s_eq, fccmp_s_ne, fccmp_s_hs, fccmp_s_lo, fccmp_s_mi, fccmp_s_pl, fccmp_s_vs, fccmp_s_vc,
+    fccmp_s_hi, fccmp_s_ls, fccmp_s_ge, fccmp_s_lt, fccmp_s_gt, fccmp_s_le, fccmp_s_al, fccmp_s_nv,
+    fccmp_d_eq, fccmp_d_ne, fccmp_d_hs, fccmp_d_lo, fccmp_d_mi, fccmp_d_pl, fccmp_d_vs, fccmp_d_vc,
+    fccmp_d_hi, fccmp_d_ls, fccmp_d_ge, fccmp_d_lt, fccmp_d_gt, fccmp_d_le, fccmp_d_al, fccmp_d_nv,
+    fcvtnu_ws, fcvtnu_xs, fcvtnu_wd, fcvtnu_xd,
+    fcvtpu_ws, fcvtpu_xs, fcvtpu_wd, fcvtpu_xd,
+    fcvtmu_ws, fcvtmu_xs, fcvtmu_wd, fcvtmu_xd,
+    fcvtau_ws, fcvtau_xs, fcvtau_wd, fcvtau_xd,
+    frinti_s, frinti_d, frintx_s, frintx_d,
+    fcvt_sh, fcvt_dh, fcvt_hs, fcvt_hd,
+    sscvtf_s, sscvtf_d, sucvtf_s, sucvtf_d,
+    sfcvtzs_s, sfcvtzs_d, sfcvtzu_s, sfcvtzu_d,
+    sfabd_s, sfabd_d, sfaddp_s, sfaddp_d,
+    vfabd_2s, vfabd_4s, vfabd_2d,
+    vfcvtnu_2s, vfcvtnu_4s, vfcvtnu_2d,
+    vfcvtmu_2s, vfcvtmu_4s, vfcvtmu_2d,
+    vfcvtpu_2s, vfcvtpu_4s, vfcvtpu_2d,
+    vfcvtau_2s, vfcvtau_4s, vfcvtau_2d,
+    vfrinti_2s, vfrinti_4s, vfrinti_2d,
+    vfrintx_2s, vfrintx_4s, vfrintx_2d,
+    vfcvtl_4s, vfcvtl2_4s, vfcvtl_2d, vfcvtl2_2d,
+    vfcvtn_4h, vfcvtn2_8h, vfcvtn_2s, vfcvtn2_4s,
+    vfmaxv_4s, vfminv_4s, vfmaxnmv_4s, vfminnmv_4s,
+    casp32, casp64,
+    vld1l_b_off, vld1l_b_pre, vld1l_b_post,
+    vld1l_h_off, vld1l_h_pre, vld1l_h_post,
+    vld1l_s_off, vld1l_s_pre, vld1l_s_post,
+    vld1l_d_off, vld1l_d_pre, vld1l_d_post,
+    vst1l_b_off, vst1l_b_pre, vst1l_b_post,
+    vst1l_h_off, vst1l_h_pre, vst1l_h_post,
+    vst1l_s_off, vst1l_s_pre, vst1l_s_post,
+    vst1l_d_off, vst1l_d_pre, vst1l_d_post,
+    vld3_8b_off, vld3_8b_post, vld3_8b_postr,
+    vld3_16b_off, vld3_16b_post, vld3_16b_postr,
+    vld3_4h_off, vld3_4h_post, vld3_4h_postr,
+    vld3_8h_off, vld3_8h_post, vld3_8h_postr,
+    vld3_2s_off, vld3_2s_post, vld3_2s_postr,
+    vld3_4s_off, vld3_4s_post, vld3_4s_postr,
+    vld3_2d_off, vld3_2d_post, vld3_2d_postr,
+    vst3_8b_off, vst3_8b_post, vst3_8b_postr,
+    vst3_16b_off, vst3_16b_post, vst3_16b_postr,
+    vst3_4h_off, vst3_4h_post, vst3_4h_postr,
+    vst3_8h_off, vst3_8h_post, vst3_8h_postr,
+    vst3_2s_off, vst3_2s_post, vst3_2s_postr,
+    vst3_4s_off, vst3_4s_post, vst3_4s_postr,
+    vst3_2d_off, vst3_2d_post, vst3_2d_postr,
+    vld4_8b_off, vld4_8b_post, vld4_8b_postr,
+    vld4_16b_off, vld4_16b_post, vld4_16b_postr,
+    vld4_4h_off, vld4_4h_post, vld4_4h_postr,
+    vld4_8h_off, vld4_8h_post, vld4_8h_postr,
+    vld4_2s_off, vld4_2s_post, vld4_2s_postr,
+    vld4_4s_off, vld4_4s_post, vld4_4s_postr,
+    vld4_2d_off, vld4_2d_post, vld4_2d_postr,
+    vst4_8b_off, vst4_8b_post, vst4_8b_postr,
+    vst4_16b_off, vst4_16b_post, vst4_16b_postr,
+    vst4_4h_off, vst4_4h_post, vst4_4h_postr,
+    vst4_8h_off, vst4_8h_post, vst4_8h_postr,
+    vst4_2s_off, vst4_2s_post, vst4_2s_postr,
+    vst4_4s_off, vst4_4s_post, vst4_4s_postr,
+    vst4_2d_off, vst4_2d_post, vst4_2d_postr,
+
     count,
 };
 
@@ -1740,7 +1824,8 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
             if (classifyMemMissFast(insn, state)) |hint| {
                 const va = hint.addr;
                 const page_ok = (va & 0xfff) + hint.bytes <= 4096;
-                const align_ok = !hint.need_align or (va & (hint.bytes - 1)) == 0;
+                const align_ok = (!hint.need_align or (va & (hint.bytes - 1)) == 0) and
+                    (!hint.need_align16 or (va & 15) + hint.bytes <= 16);
                 if (page_ok and align_ok) {
                     const saved_el = cpu.current_el;
                     if (hint.is_unpriv) cpu.current_el = 0;
@@ -1875,6 +1960,7 @@ const MemHint = struct {
     is_write: bool,
     is_unpriv: bool = false,
     need_align: bool = false,
+    need_align16: bool = false,
 };
 
 fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
@@ -1886,10 +1972,10 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
             const rt: u5 = @intCast(word & 31);
             return .{ .addr = state.x[rt] & ~@as(u64, 63), .bytes = 64, .is_write = true };
         }
-        // DC CVAC/CVAU/CIVAC (crm = 10, 11, 14) / IC IVAU (crm = 5, UP only)
+        // DC CVAC/CVAU/CVAP/CVADP/CIVAC (crm = 10, 11, 12, 13, 14) / IC IVAU (crm = 5, UP only)
         if ((word & 0xffff_f0e0) == 0xd50b_7020) {
             const crm = (word >> 8) & 15;
-            if (crm == 10 or crm == 11 or crm == 14 or (crm == 5 and (state.flags & flag_smp) == 0)) {
+            if (crm == 10 or crm == 11 or crm == 12 or crm == 13 or crm == 14 or (crm == 5 and (state.flags & flag_smp) == 0)) {
                 if (state.el == 0 and (state.sctlr_el1 & (1 << 26)) == 0) return null;
                 const rt: u5 = @intCast(word & 31);
                 return .{ .addr = state.x[rt], .bytes = 1, .is_write = false };
@@ -1973,15 +2059,31 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
         const o2 = (word >> 23) & 1;
         const l = (word >> 22) & 1;
         const o1 = (word >> 21) & 1;
+        const is_casp = o2 == 0 and o1 == 1 and size < 2;
+        if (is_casp) {
+            return .{ .addr = base, .bytes = if (size == 1) 16 else 8, .is_write = true, .need_align = true };
+        }
         const is_cas = o2 == 1 and o1 == 1;
         return .{ .addr = base, .bytes = @as(u64, 1) << size, .is_write = (l == 0) or is_cas, .need_align = true };
+    }
+    // FEAT_LRCPC: LDAPR{B,H} (Rs must be 31)
+    if ((word & 0x3fff_fc00) == 0x38bf_c000) {
+        const size: u3 = @intCast((word >> 30) & 3);
+        return .{ .addr = base, .bytes = @as(u64, 1) << size, .is_write = false, .need_align16 = true };
+    }
+    // FEAT_LRCPC2: LDAPUR* / STLUR*
+    if ((word & 0x3f20_0c00) == 0x1900_0000) {
+        const size: u3 = @intCast((word >> 30) & 3);
+        const opc = (word >> 22) & 3;
+        const imm9: i64 = @as(i9, @bitCast(@as(u9, @truncate(word >> 12))));
+        return .{ .addr = base +% @as(u64, @bitCast(imm9)), .bytes = @as(u64, 1) << size, .is_write = opc == 0, .need_align16 = true };
     }
     // LSE atomics (LDADD/SWP/etc.)
     if ((word & 0x3b20_0c00) == 0x3820_0000) {
         const size: u3 = @intCast((word >> 30) & 3);
         return .{ .addr = base, .bytes = @as(u64, 1) << size, .is_write = true, .need_align = true };
     }
-    // AdvSIMD LD1/ST1/LD2/ST2 multiple
+    // AdvSIMD LD1/ST1/LD2/ST2/LD3/ST3/LD4/ST4 multiple
     if ((word & 0xbf20_0000) == 0x0c00_0000) {
         if ((state.flags & flag_fp_trap) != 0) return null;
         const q = (word >> 30) & 1;
@@ -1990,17 +2092,31 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
         const count: u64 = switch (opcode) {
             7 => 1,
             8, 10 => 2,
-            6 => 3,
-            2 => 4,
+            4, 6 => 3,
+            0, 2 => 4,
             else => return null,
         };
         return .{ .addr = base, .bytes = count * (if (q != 0) @as(u64, 16) else 8), .is_write = !is_load };
     }
     // AdvSIMD LD1R
-    if ((word & 0xbf3f_f000) == 0x0d40_c000 or (word & 0xbf20_f000) == 0x0dc0_c000) {
+    if ((word & 0xbfff_f000) == 0x0d40_c000 or (word & 0xbfe0_f000) == 0x0dc0_c000) {
         if ((state.flags & flag_fp_trap) != 0) return null;
         const size: u3 = @intCast((word >> 10) & 3);
         return .{ .addr = base, .bytes = @as(u64, 1) << size, .is_write = false };
+    }
+    // AdvSIMD LD1/ST1 single-element lane
+    if ((word & 0xbf20_0000) == 0x0d00_0000) {
+        if ((state.flags & flag_fp_trap) != 0) return null;
+        const is_load = ((word >> 22) & 1) != 0;
+        const opc3 = (word >> 13) & 7;
+        const sz2 = (word >> 10) & 3;
+        const bytes: u64 = switch (opc3) {
+            0 => 1,
+            2 => 2,
+            4 => if (sz2 == 0) 4 else if (sz2 == 1) 8 else return null,
+            else => return null,
+        };
+        return .{ .addr = base, .bytes = bytes, .is_write = !is_load };
     }
     return null;
 }
@@ -2199,6 +2315,12 @@ inline fn setBranchTarget(ir: *FastInsn, pg: *FastPage, idx: usize, rel_bytes: i
     } else {
         ir.imm = @bitCast(dest_bytes);
     }
+}
+
+pub fn debugDecodeOp(word: u32) FastOp {
+    var pg: FastPage = undefined;
+    var targets: [page_insns / 32]u32 = @splat(0);
+    return decodeInsn(word, &pg, 0, &targets);
 }
 
 fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u32) FastOp {
@@ -2400,15 +2522,20 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 if (crm_op2 != 3) return .nop;
                 return .cold;
             }
-            // Barriers (DMB = op2 5, CLREX = op2 2, DSB = op2 4, ISB = op2 6)
+            // Barriers (CLREX = op2 2, DSB = op2 4, DMB = op2 5, ISB = op2 6, SB = op2 7 & CRm = 0)
             if ((word & 0xffff_f01f) == 0xd503_301f) {
                 const op2 = (word >> 5) & 7;
                 if (op2 == 2) return .clrex;
                 if (op2 == 4) return .barrier_dsb;
                 if (op2 == 5) return .barrier_dmb;
                 if (op2 == 6) return .barrier_isb;
+                if (op2 == 7 and ((word >> 8) & 15) == 0) return .nop; // FEAT_SB
                 return .cold;
             }
+            // FEAT_FlagM / FEAT_FlagM2: CFINV, XAFLAG, AXFLAG (exact CRm = 0 encodings)
+            if (word == 0xd500_401f) return .cfinv;
+            if (word == 0xd500_403f) return .xaflag;
+            if (word == 0xd500_405f) return .axflag;
             // MSR DAIFSet / DAIFClr (immediate): 0xd503_40df / 0xd503_40ff
             if ((word & 0xffff_f0df) == 0xd503_40df) {
                 ir.ra = @intCast((word >> 8) & 15);
@@ -2419,10 +2546,10 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.rd = @intCast(rd);
                 return .dc_zva;
             }
-            // DC CVAC/CVAU/CIVAC (crm = 10, 11, 14) & IC IVAU (crm = 5)
+            // DC CVAC/CVAU/CVAP/CVADP/CIVAC (crm = 10, 11, 12, 13, 14) & IC IVAU (crm = 5)
             if ((word & 0xffff_f0e0) == 0xd50b_7020) {
                 const crm = (word >> 8) & 15;
-                if (crm == 10 or crm == 11 or crm == 14) {
+                if (crm == 10 or crm == 11 or crm == 12 or crm == 13 or crm == 14) {
                     ir.rd = @intCast(rd);
                     return .dc_cvac;
                 }
@@ -2528,6 +2655,17 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.aux = @intCast(((opt & 4) << 8) | imm3);
                 const idx_ext: usize = @as(usize, sf) * 4 + @as(usize, @intFromBool(is_sub)) * 2 + @intFromBool(setflags);
                 return @enumFromInt(@intFromEnum(FastOp.add_ext32) + idx_ext);
+            }
+            // FEAT_FlagM: RMIF, SETF8, SETF16
+            if ((word & 0xffe0_7c10) == 0xba00_0400) {
+                ir.rn = @intCast(rn);
+                ir.ra = @intCast((word >> 15) & 0x3f); // lsb
+                ir.rm = @intCast(word & 0xf); // mask
+                return .rmif;
+            }
+            if ((word & 0xffff_bc1f) == 0x3a00_080d) {
+                ir.rn = @intCast(rn);
+                return if (((word >> 14) & 1) != 0) .setf16 else .setf8;
             }
             // Add/Subtract (with carry)
             if (op1 == 1 and op2 == 0b0000 and (word & 0x0000_fc00) == 0) {
@@ -2831,7 +2969,44 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             ir.ra = @intCast(rd); // input new Rt
             return @enumFromInt(@intFromEnum(FastOp.cas8) + size);
         }
+        // CASP: o2=0, o1=1, size < 2, rt2=31, even Rs/Rt < 30
+        if (o2 == 0 and o1 == 1 and size < 2 and rt2 == 31 and (rm & 1) == 0 and (rd & 1) == 0 and rm < 30 and rd < 30) {
+            ir.rm = @intCast(rm);
+            ir.ra = @intCast(rd);
+            return if (size == 1) .casp64 else .casp32;
+        }
         return .cold;
+    }
+
+    // 7a. FEAT_LRCPC: LDAPR{B,H} (Rs must be 31)
+    if ((word & 0x3fff_fc00) == 0x38bf_c000) {
+        const size = (word >> 30) & 3;
+        ir.rn = mapRnSp(rn);
+        ir.rd = mapRdZr(rd);
+        return @enumFromInt(@intFromEnum(FastOp.ldapr8) + size);
+    }
+
+    // 7b. FEAT_LRCPC2: LDAPUR* / STLUR*
+    if ((word & 0x3f20_0c00) == 0x1900_0000) {
+        const size = (word >> 30) & 3;
+        const opc = (word >> 22) & 3;
+        if ((size == 3 and opc >= 2) or (size == 2 and opc == 3)) return .cold;
+        ir.rn = mapRnSp(rn);
+        ir.imm = sext(u64, (word >> 12) & 0x1ff, 9);
+        if (opc == 0) {
+            ir.rd = @intCast(rd);
+            return @enumFromInt(@intFromEnum(FastOp.stlur8) + size);
+        }
+        ir.rd = mapRdZr(rd);
+        if (opc == 1) return @enumFromInt(@intFromEnum(FastOp.ldapur8) + size);
+        return switch ((size << 2) | opc) {
+            (0 << 2) | 3 => .ldapursb32,
+            (0 << 2) | 2 => .ldapursb64,
+            (1 << 2) | 3 => .ldapursh32,
+            (1 << 2) | 2 => .ldapursh64,
+            (2 << 2) | 2 => .ldapursw64,
+            else => .cold,
+        };
     }
 
     // 7. LSE Atomics: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/LDUMAX/LDUMIN/SWP
@@ -2859,15 +3034,20 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         const load = ((word >> 22) & 1) != 0;
         const opcode = (word >> 12) & 15;
         if (!post and rm != 0) return .cold;
-        if (opcode == 8) { // LD2 / ST2
+        if (opcode == 8 or opcode == 4 or opcode == 0) { // LD2/ST2 (8), LD3/ST3 (4), LD4/ST4 (0)
             const size = (word >> 10) & 3;
             const a7 = arr7(size, q) orelse return .cold;
-            if (rd + 2 > 32) return .cold;
+            const nregs: u32 = if (opcode == 8) 2 else if (opcode == 4) 3 else 4;
+            if (rd + nregs > 32) return .cold;
             ir.rd = v_slot + @as(u8, @intCast(rd));
             ir.rn = mapRnSp(rn);
             ir.rm = @intCast(rm);
             const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
-            const base = if (load) @intFromEnum(FastOp.vld2_8b_off) else @intFromEnum(FastOp.vst2_8b_off);
+            const base = switch (nregs) {
+                2 => if (load) @intFromEnum(FastOp.vld2_8b_off) else @intFromEnum(FastOp.vst2_8b_off),
+                3 => if (load) @intFromEnum(FastOp.vld3_8b_off) else @intFromEnum(FastOp.vst3_8b_off),
+                else => if (load) @intFromEnum(FastOp.vld4_8b_off) else @intFromEnum(FastOp.vst4_8b_off),
+            };
             return @enumFromInt(base + a7 * 3 + mode);
         }
         const count: u32 = switch (opcode) {
@@ -2887,7 +3067,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
     }
 
     // 9. AdvSIMD LD1R (replicate single element to all lanes: off, post-imm, post-reg)
-    if ((word & 0xbf3f_f000) == 0x0d40_c000 or (word & 0xbf20_f000) == 0x0dc0_c000) {
+    if ((word & 0xbfff_f000) == 0x0d40_c000 or (word & 0xbfe0_f000) == 0x0dc0_c000) {
         const q = (word >> 30) & 1;
         const post = ((word >> 23) & 1) != 0;
         const size = (word >> 10) & 3;
@@ -2897,6 +3077,41 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.rm = @intCast(rm);
         const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
         return @enumFromInt(@intFromEnum(FastOp.vld1r_8b_off) + arr * 3 + mode);
+    }
+
+    // 10. AdvSIMD LD1/ST1 single-element lane (B/H/S/D x off/post-imm/post-reg)
+    if ((word & 0xbf20_0000) == 0x0d00_0000) {
+        const q = (word >> 30) & 1;
+        const post = ((word >> 23) & 1) != 0;
+        const load = ((word >> 22) & 1) != 0;
+        if (!post and rm != 0) return .cold;
+        const opc3 = (word >> 13) & 7;
+        const s_bit = (word >> 12) & 1;
+        const sz2 = (word >> 10) & 3;
+        var esz: usize = 0;
+        var byte_off: u16 = 0;
+        if (opc3 == 0) {
+            esz = 0;
+            byte_off = @intCast((q << 3) | (s_bit << 2) | sz2);
+        } else if (opc3 == 2 and (sz2 & 1) == 0) {
+            esz = 1;
+            byte_off = @intCast(((q << 2) | (s_bit << 1) | (sz2 >> 1)) * 2);
+        } else if (opc3 == 4 and sz2 == 0) {
+            esz = 2;
+            byte_off = @intCast(((q << 1) | s_bit) * 4);
+        } else if (opc3 == 4 and sz2 == 1 and s_bit == 0) {
+            esz = 3;
+            byte_off = @intCast(q * 8);
+        } else {
+            return .cold;
+        }
+        ir.rd = v_slot + @as(u8, @intCast(rd));
+        ir.rn = mapRnSp(rn);
+        ir.rm = @intCast(rm);
+        ir.aux = byte_off;
+        const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
+        const base = if (load) @intFromEnum(FastOp.vld1l_b_off) else @intFromEnum(FastOp.vst1l_b_off);
+        return @enumFromInt(base + esz * 3 + mode);
     }
 
     return .cold;
@@ -2991,6 +3206,13 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     else => .cold,
                 };
             }
+            // Scalar FP conditional compare (FCCMP / FCCMPE): bit 11..10 = 01
+            if ((word & 0x0000_0c00) == 0x0000_0400) {
+                const cond = (word >> 12) & 15;
+                ir.ra = @intCast(word & 15);
+                const base = if (ftype == 0) @intFromEnum(FastOp.fccmp_s_eq) else @intFromEnum(FastOp.fccmp_d_eq);
+                return @enumFromInt(base + cond);
+            }
             // Scalar FP conditional select (FCSEL): bit 11..10 = 11
             if ((word & 0x0000_0c00) == 0x0000_0c00) {
                 const cond = (word >> 12) & 15;
@@ -3021,14 +3243,23 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     3 => if (ftype == 0) .fsqrt_s else .fsqrt_d,
                     4 => if (ftype == 1) .fcvt_sd else .cold, // FCVT S, D
                     5 => if (ftype == 0) .fcvt_ds else .cold, // FCVT D, S
+                    7 => if (ftype == 0) .fcvt_hs else .fcvt_hd, // FCVT H, S/D
                     8 => if (ftype == 0) .frintn_s else .frintn_d,
                     9 => if (ftype == 0) .frintp_s else .frintp_d,
                     10 => if (ftype == 0) .frintm_s else .frintm_d,
                     11 => if (ftype == 0) .frintz_s else .frintz_d,
                     12 => if (ftype == 0) .frinta_s else .frinta_d,
+                    14 => if (ftype == 0) .frintx_s else .frintx_d,
+                    15 => if (ftype == 0) .frinti_s else .frinti_d,
                     else => .cold,
                 };
             }
+        }
+        // FCVT S, H (0x1ee2_4000) and FCVT D, H (0x1ee2_c000): ftype == 3
+        if (bit21 == 1 and sf == 0 and ftype == 3 and (word & 0x0000_7c00) == 0x0000_4000) {
+            const opcode = (word >> 15) & 0x3f;
+            if (opcode == 4) return .fcvt_sh;
+            if (opcode == 5) return .fcvt_dh;
         }
 
         // Conversion between FP and Integer + FMOV GPR<->FP + FJCVTZS: bit 21 = 1, bit 15..10 = 0
@@ -3079,11 +3310,18 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                             else => .cold,
                         };
                     }
+                    return switch (rmode) {
+                        0 => @enumFromInt(@intFromEnum(FastOp.fcvtnu_ws) + slot),
+                        1 => @enumFromInt(@intFromEnum(FastOp.fcvtpu_ws) + slot),
+                        2 => @enumFromInt(@intFromEnum(FastOp.fcvtmu_ws) + slot),
+                        else => .cold,
+                    };
                 }
-                // FCVTAS: rmode == 0, opcode == 4
-                if (rmode == 0 and opcode == 4) {
+                // FCVTAS / FCVTAU: rmode == 0, opcode == 4 or 5
+                if (rmode == 0 and (opcode == 4 or opcode == 5)) {
                     ir.rd = mapRdZr(rd);
-                    return @enumFromInt(@intFromEnum(FastOp.fcvtas_ws) + ftype * 2 + sf);
+                    const base = if (opcode == 4) @intFromEnum(FastOp.fcvtas_ws) else @intFromEnum(FastOp.fcvtau_ws);
+                    return @enumFromInt(base + ftype * 2 + sf);
                 }
             }
         }
@@ -3138,9 +3376,132 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         if (op0_c == 1) return .bcax;
         return .cold;
     }
+    // FEAT_SHA3: XAR Vd.2D, Vn.2D, Vm.2D, #imm6
+    if ((word & 0xffe0_0000) == 0xce80_0000) {
+        ir.ra = @intCast((word >> 10) & 0x3f);
+        return .xar;
+    }
+
+    // FEAT_RDM: SQRDMLAH / SQRDMLSH (vector, scalar, by element)
+    if ((word & 0xbf20_f400) == 0x2e00_8400) {
+        if (size != 1 and size != 2) return .cold;
+        const sub_op = ((word >> 11) & 1) != 0;
+        const idx4 = ((size - 1) << 1) | q;
+        const base: FastOp = if (sub_op) .vsqrdmlsh_4h else .vsqrdmlah_4h;
+        return @enumFromInt(@intFromEnum(base) + idx4);
+    }
+    if ((word & 0xff20_f400) == 0x7e00_8400) {
+        if (size != 1 and size != 2) return .cold;
+        const sub_op = ((word >> 11) & 1) != 0;
+        const base: FastOp = if (sub_op) .ssqrdmlsh_h else .ssqrdmlah_h;
+        return @enumFromInt(@intFromEnum(base) + (size - 1));
+    }
+    if ((word & 0xbf00_d400) == 0x2f00_d000) {
+        if (size != 1 and size != 2) return .cold;
+        const sub_op = ((word >> 13) & 1) != 0;
+        const h_bit = (word >> 11) & 1;
+        const l_bit = (word >> 21) & 1;
+        const m_bit = (word >> 20) & 1;
+        if (size == 1) {
+            ir.rm = v_slot + @as(u8, @intCast((word >> 16) & 0xf));
+            ir.aux = @intCast(((h_bit << 2) | (l_bit << 1) | m_bit) * 2);
+        } else {
+            ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
+        }
+        const idx4 = ((size - 1) << 1) | q;
+        const base: FastOp = if (sub_op) .vsqrdmlsh_e_4h else .vsqrdmlah_e_4h;
+        return @enumFromInt(@intFromEnum(base) + idx4);
+    }
+    if ((word & 0xff00_d400) == 0x7f00_d000) {
+        if (size != 1 and size != 2) return .cold;
+        const sub_op = ((word >> 13) & 1) != 0;
+        const h_bit = (word >> 11) & 1;
+        const l_bit = (word >> 21) & 1;
+        const m_bit = (word >> 20) & 1;
+        if (size == 1) {
+            ir.rm = v_slot + @as(u8, @intCast((word >> 16) & 0xf));
+            ir.aux = @intCast(((h_bit << 2) | (l_bit << 1) | m_bit) * 2);
+        } else {
+            ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
+        }
+        const base: FastOp = if (sub_op) .ssqrdmlsh_e_h else .ssqrdmlah_e_h;
+        return @enumFromInt(@intFromEnum(base) + (size - 1));
+    }
+
+    // FEAT_DotProd: SDOT / UDOT (vector & by element)
+    if ((word & 0x9f20_fc00) == 0x0e00_9400) {
+        if (size != 2) return .cold;
+        const base: FastOp = if (u != 0) .vudot_2s else .vsdot_2s;
+        return @enumFromInt(@intFromEnum(base) + q);
+    }
+    if ((word & 0x9f00_f400) == 0x0f00_e000) {
+        if (size != 2) return .cold;
+        const h_bit = (word >> 11) & 1;
+        const l_bit = (word >> 21) & 1;
+        ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
+        const base: FastOp = if (u != 0) .vudot_e_2s else .vsdot_e_2s;
+        return @enumFromInt(@intFromEnum(base) + q);
+    }
+
+    // FEAT_FCMA: FCADD, FCMLA (vector & by element; f32/f64)
+    if ((word & 0xbf20_ec00) == 0x2e00_e400) {
+        if (size < 2 or (size == 3 and q == 0)) return .cold;
+        const fa: usize = if (size == 3) 2 else q;
+        const rot = (word >> 12) & 1;
+        const base: FastOp = if (rot != 0) .vfcadd270_2s else .vfcadd90_2s;
+        return @enumFromInt(@intFromEnum(base) + fa);
+    }
+    if ((word & 0xbf20_e400) == 0x2e00_c400) {
+        if (size < 2 or (size == 3 and q == 0)) return .cold;
+        const fa: usize = if (size == 3) 2 else q;
+        const rot = (word >> 11) & 3;
+        const base: FastOp = switch (rot) {
+            0 => .vfcmla0_2s,
+            1 => .vfcmla90_2s,
+            2 => .vfcmla180_2s,
+            else => .vfcmla270_2s,
+        };
+        return @enumFromInt(@intFromEnum(base) + fa);
+    }
+    if ((word & 0xbfc0_9400) == 0x2f80_1000) {
+        const l_bit = (word >> 21) & 1;
+        if (q == 0 or l_bit != 0) return .cold;
+        const h_bit = (word >> 11) & 1;
+        ir.aux = @intCast(h_bit * 8);
+        const rot = (word >> 13) & 3;
+        return @enumFromInt(@intFromEnum(FastOp.vfcmla_e0_4s) + rot);
+    }
 
     // AdvSIMD Scalar Pairwise ADDP Dd, Vn.2D: 0x5ef1_b800
     if ((word & 0xffff_fc00) == 0x5ef1_b800) return .saddp_d;
+    // AdvSIMD Scalar Pairwise FADDP Sd/Dd: 0x7e30_d800 / 0x7e70_d800
+    if ((word & 0xffbf_fc00) == 0x7e30_d800) return if (((word >> 22) & 1) != 0) .sfaddp_d else .sfaddp_s;
+    // AdvSIMD Scalar FP Two-reg Misc: SCVTF/UCVTF/FCVTZS/FCVTZU (S/D)
+    if ((word & 0xdfbf_fc00) == 0x5e21_d800) {
+        const is_d = ((word >> 22) & 1) != 0;
+        return if (u != 0) (if (is_d) .sucvtf_d else .sucvtf_s) else (if (is_d) .sscvtf_d else .sscvtf_s);
+    }
+    if ((word & 0xdfbf_fc00) == 0x5ea1_b800) {
+        const is_d = ((word >> 22) & 1) != 0;
+        return if (u != 0) (if (is_d) .sfcvtzu_d else .sfcvtzu_s) else (if (is_d) .sfcvtzs_d else .sfcvtzs_s);
+    }
+    // AdvSIMD Scalar FABD (S/D): 0x7ea0_d400 / 0x7ee0_d400
+    if ((word & 0xffa0_fc00) == 0x7ea0_d400) return if (((word >> 22) & 1) != 0) .sfabd_d else .sfabd_s;
+    // AdvSIMD Vector FMAXV/FMINV/FMAXNMV/FMINNMV (4S only: Q=1, sz=0)
+    if ((word & 0xff7f_cc00) == 0x6e30_c800) {
+        const is_min = ((word >> 23) & 1) != 0;
+        const is_num = ((word >> 12) & 3) == 0;
+        if (is_num) return if (is_min) .vfminnmv_4s else .vfmaxnmv_4s;
+        if (((word >> 12) & 3) == 3) return if (is_min) .vfminv_4s else .vfmaxv_4s;
+    }
+    // AdvSIMD Vector FCVTL/FCVTL2 (0x0e21_7800) & FCVTN/FCVTN2 (0x0e21_6800)
+    if ((word & 0xbfbf_ec00) == 0x0e21_6800) {
+        const is_long = ((word >> 12) & 1) != 0;
+        const is_d = ((word >> 22) & 1) != 0;
+        const idx4 = (@as(usize, @intFromBool(is_d)) << 1) | q;
+        const base: FastOp = if (is_long) .vfcvtl_4s else .vfcvtn_4h;
+        return @enumFromInt(@intFromEnum(base) + idx4);
+    }
 
     // AdvSIMD FP multiply / FMA by element (FMLA, FMLS, FMUL): (word & 0xbf80_3400) == 0x0f80_1000
     if ((word & 0xbf80_3400) == 0x0f80_1000) {
@@ -3233,6 +3594,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             if (u == 0 and sz_bit == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfadd_2s) + fa);
             if (u == 0 and sz_bit == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfsub_2s) + fa);
             if (u == 1 and sz_bit == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfaddp_2s) + fa);
+            if (u == 1 and sz_bit == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfabd_2s) + fa);
             if (u == 1 and sz_bit == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfmul_2s) + fa);
             if (u == 0 and sz_bit == 0 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcmeq_2s) + fa);
             if (u == 1 and sz_bit == 0 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcmge_2s) + fa);
@@ -3317,16 +3679,22 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 if (u == 0 and opc == 0x0e) return @enumFromInt(@intFromEnum(FastOp.vfcmlt0_2s) + fa);
                 if (u == 0 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrintp_2s) + fa);
                 if (u == 0 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrintz_2s) + fa);
+                if (u == 1 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrinti_2s) + fa);
                 if (u == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtps_2s) + fa);
+                if (u == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtpu_2s) + fa);
                 if (u == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtzs_2s) + fa);
                 if (u == 1 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtzu_2s) + fa);
             } else {
                 if (u == 0 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrintn_2s) + fa);
                 if (u == 1 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrinta_2s) + fa);
                 if (u == 0 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrintm_2s) + fa);
+                if (u == 1 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrintx_2s) + fa);
                 if (u == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtns_2s) + fa);
+                if (u == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtnu_2s) + fa);
                 if (u == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtms_2s) + fa);
+                if (u == 1 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtmu_2s) + fa);
                 if (u == 0 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcvtas_2s) + fa);
+                if (u == 1 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcvtau_2s) + fa);
                 if (u == 0 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vscvtf_2s) + fa);
                 if (u == 1 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vucvtf_2s) + fa);
             }
@@ -3504,6 +3872,18 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             }
             ir.imm = v64;
             return if (q != 0) .vmovi_2d else .vmovi_d;
+        }
+        if (cmode == 15) {
+            // FMOV Vd.2S/4S, #imm (u=0) or FMOV Vd.2D, #imm (u=1, q=1)
+            if (u == 0) {
+                ir.imm = decodeFpImm(imm8, false) << 32;
+                return @enumFromInt(@intFromEnum(FastOp.vmovi_8b) + q);
+            }
+            if (q != 0) {
+                ir.imm = decodeFpImm(imm8, true);
+                return .vmovi_2d;
+            }
+            return .cold;
         }
         const c3 = cmode >> 1;
         var val: u32 = 0;

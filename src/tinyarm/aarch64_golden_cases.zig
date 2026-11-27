@@ -16473,7 +16473,8 @@ pub const cases = [_]T.Case{
     .{ .insn = 0x1e7e0020, .in = 66, .fpcr = 0x1000000, .x0 = 0x80000000, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 67, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 68, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
-    .{ .insn = 0x1e7e0020, .in = 69, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x4 },
+    // Arm A64 FPToFixedJS (and Neoverse-V1) clears Z on +subnormal even under FPCR.FZ=1 (Apple Silicon returns Z=1).
+    .{ .insn = 0x1e7e0020, .in = 69, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 70, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 71, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 76, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x4 },
@@ -16501,7 +16502,8 @@ pub const cases = [_]T.Case{
     .{ .insn = 0x1e7e0020, .in = 114, .fpcr = 0x1000000, .x0 = 0x80000000, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 115, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 116, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
-    .{ .insn = 0x1e7e0020, .in = 117, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x4 },
+    // Arm A64 FPToFixedJS (and Neoverse-V1) clears Z on +subnormal even under FPCR.FZ=1 (Apple Silicon returns Z=1).
+    .{ .insn = 0x1e7e0020, .in = 117, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 118, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 119, .fpcr = 0x1000000, .x0 = 0x0, .nzcv = 0x0 },
     .{ .insn = 0x1e7e0020, .in = 120, .fpcr = 0x1000000, .x0 = 0xfff0, .nzcv = 0x4 },
