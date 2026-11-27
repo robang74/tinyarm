@@ -2298,6 +2298,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             const base = if (load) @intFromEnum(FastOp.vldr8_off) else @intFromEnum(FastOp.vstr8_off);
             return @enumFromInt(base + @as(usize, sz_idx) * 6);
         } else {
+            if (size == 3 and opc == 2) return .nop; // PRFM (unsigned immediate)
             const op = integerMemBase(size, opc) orelse return .cold;
             const load = opc != 0;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
@@ -2341,6 +2342,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             const base = if (load) @intFromEnum(FastOp.vldr8_off) else @intFromEnum(FastOp.vstr8_off);
             return @enumFromInt(base + @as(usize, sz_idx) * 6 + mode_off);
         } else {
+            if (size == 3 and opc == 2) return if (mode_bits == 0) .nop else .cold; // PRFUM
             const op = integerMemBase(size, opc) orelse return .cold;
             const load = opc != 0;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
@@ -2372,6 +2374,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             const base = if (load) @intFromEnum(FastOp.vldr8_off) else @intFromEnum(FastOp.vstr8_off);
             return @enumFromInt(base + @as(usize, sz_idx) * 6 + mode_off);
         } else {
+            if (size == 3 and opc == 2) return .nop; // PRFM (register)
             const op = integerMemBase(size, opc) orelse return .cold;
             const load = opc != 0;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
@@ -2543,11 +2546,10 @@ fn integerMemBase(size: u32, opc: u32) ?FastOp {
             3 => .ldr64_off,
             else => null,
         },
-        2 => switch (size) { // LDRS 64-bit (or PRFM if size == 3)
+        2 => switch (size) { // LDRS 64-bit (PRFM handled by callers)
             0 => .ldrsb64_off,
             1 => .ldrsh64_off,
             2 => .ldrsw64_off,
-            3 => .nop, // PRFM
             else => null,
         },
         3 => switch (size) { // LDRS 32-bit
