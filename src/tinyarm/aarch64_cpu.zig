@@ -14536,15 +14536,35 @@ fn smpAtomicRmw(target: Cpu.SmpAtomicTarget, size: u2, opc: ?u3, source: u64) u6
     }
 }
 
+/// Striped spinlocks for 128-bit pair CAS on targets without native 128-bit
+/// atomics (e.g. x86_64 baseline without CMPXCHG16B).
+var smp_cas128_locks: [64]std.atomic.Value(u32) = @splat(.init(0));
+
 /// Compare-and-swap of a register pair (CASP, store-exclusive pair): 2 x 64
 /// bits as one 128-bit operation, 2 x 32 as one 64-bit. Returns the old pair.
 fn smpCasPair(target: Cpu.SmpAtomicTarget, wide: bool, expected_lo: u64, expected_hi: u64, new_lo: u64, new_hi: u64) [2]u64 {
     if (wide) {
-        const ptr: *u128 = @ptrCast(@alignCast(target.ptr));
-        const expected = (@as(u128, expected_hi) << 64) | expected_lo;
-        const new = (@as(u128, new_hi) << 64) | new_lo;
-        const old = @cmpxchgStrong(u128, ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
-        return .{ @truncate(old), @truncate(old >> 64) };
+        const has_atomic_u128 = comptime (builtin.target.cpu.arch != .x86_64 or
+            std.Target.x86.featureSetHas(builtin.cpu.features, .cx16)) and
+            !builtin.target.cpu.arch.isWasm();
+        if (has_atomic_u128) {
+            const ptr: *u128 = @ptrCast(@alignCast(target.ptr));
+            const expected = (@as(u128, expected_hi) << 64) | expected_lo;
+            const new = (@as(u128, new_hi) << 64) | new_lo;
+            const old = @cmpxchgStrong(u128, ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
+            return .{ @truncate(old), @truncate(old >> 64) };
+        }
+        const lock = &smp_cas128_locks[@intCast((target.paddr >> 4) & (smp_cas128_locks.len - 1))];
+        while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+        defer lock.store(0, .release);
+        const ptr: *[2]u64 = @ptrCast(@alignCast(target.ptr));
+        const old_lo = @atomicLoad(u64, &ptr[0], .seq_cst);
+        const old_hi = @atomicLoad(u64, &ptr[1], .seq_cst);
+        if (old_lo == expected_lo and old_hi == expected_hi) {
+            @atomicStore(u64, &ptr[0], new_lo, .seq_cst);
+            @atomicStore(u64, &ptr[1], new_hi, .seq_cst);
+        }
+        return .{ old_lo, old_hi };
     }
     const ptr: *u64 = @ptrCast(@alignCast(target.ptr));
     const expected = (expected_hi << 32) | (expected_lo & 0xffff_ffff);
