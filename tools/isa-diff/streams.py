@@ -127,7 +127,13 @@ def make_states(rng):
         x = []
         for i in range(31):
             if i in POINTERS:
-                x.append(gen.DATA_MID + (POINTERS.index(i) - 2) * 0x200)
+                if k % 4 == 0 and i == POINTERS[0]:
+                    # Cross-page boundary pointer (tests SoftTLB cross-page slow path)
+                    x.append(gen.DATA_VA + 0xFFC)
+                elif k % 4 == 0 and i == POINTERS[1]:
+                    x.append(gen.DATA_VA + 0xFF8)
+                else:
+                    x.append(gen.DATA_MID + (POINTERS.index(i) - 2) * 0x200)
             elif i in INDEXES:
                 x.append(r.randrange(8))
             else:
@@ -173,22 +179,119 @@ def main():
     for _ in range(args.streams):
         length = min(args.max_len, max(2, int(rng.expovariate(1 / 12))))
         words = []
-        for i in range(length):
+        branch_patches = []  # (idx, enc, field, disp)
+        ret_indices = set()
+        i = 0
+        while i < length:
             roll = rng.random()
-            if roll < 0.06:
-                e, ws = pools[rng.choice(branches)[ "name"]]
+            # Explicit structured idioms for fast-engine fusion, RAS, indirect
+            # branches, PRFM (all forms), and cache-maintenance ops.
+            if roll < 0.04 and i + 3 <= length:
+                kind = rng.randrange(5)
+                if kind == 0:
+                    # BL +2; B +2; RET  (exercises 16-entry RAS push + pop without looping)
+                    words.extend([0x94000002, 0x14000002, 0xd65f03c0])
+                    ret_indices.add(i + 2)
+                    i += 3
+                    continue
+                elif kind == 1:
+                    # ADR xT, +disp; BR xT (forward indirect branch inside stream)
+                    reg = rng.choice(FREE)
+                    disp = rng.randint(2, length - i) * 4
+                    adr = 0x10000000 | ((disp & 3) << 29) | (((disp >> 2) & 0x7ffff) << 5) | reg
+                    br = 0xd61f0000 | (reg << 5)
+                    branch_patches.append((i, None, "adr", disp // 4))
+                    words.extend([adr, br])
+                    ret_indices.add(i + 1)
+                    i += 2
+                    continue
+                elif kind == 2:
+                    # Fusible SUBS/ANDS + B.cond (optionally preceded by a branch targeting the B.cond!)
+                    rd = rng.choice(FREE + [31])
+                    rn = rng.choice(FREE)
+                    imm = rng.randrange(0, 64)
+                    cond = rng.randrange(16)
+                    disp = rng.randint(1, max(1, length - (i + 1)))
+                    if rng.random() < 0.5:
+                        op1 = (0xf1000000 if rng.random() < 0.5 else 0x71000000) | (imm << 10) | (rn << 5) | rd
+                    else:
+                        rm = rng.choice(FREE)
+                        op1 = (0xeb000000 if rng.random() < 0.5 else 0x6b000000) | (rm << 16) | (rn << 5) | rd
+                    bcond = 0x54000000 | ((disp & 0x7ffff) << 5) | cond
+                    if i + 3 <= length and rng.random() < 0.4:
+                        # Branch targeting the SECOND insn of the fusible pair (must suppress fusion!)
+                        branch_patches.append((i + 2, None, "bcond", disp))
+                        words.extend([0x54000040 | rng.randrange(16), op1, bcond])
+                        i += 3
+                    else:
+                        branch_patches.append((i + 1, None, "bcond", disp))
+                        words.extend([op1, bcond])
+                        i += 2
+                    continue
+                elif kind == 3:
+                    # Fusible ADRP + ADD / ADRP + LDR from the mapped code page
+                    reg = rng.choice(FREE)
+                    dst = rng.choice(FREE)
+                    adrp = 0x90000000 | reg  # page offset 0 -> CODE_VA
+                    off = rng.choice((0, 4, 8, 16, 64, 0x800))
+                    if rng.random() < 0.5:
+                        op2 = 0x91000000 | ((off & 0xfff) << 10) | (reg << 5) | dst
+                    else:
+                        op2 = (0xf9400000 if rng.random() < 0.5 else 0xb9400000) | (((off >> 3) & 0xfff) << 10) | (reg << 5) | dst
+                    words.extend([adrp, op2])
+                    i += 2
+                    continue
+                else:
+                    # PRFM (imm / unscaled / reg) + DC CVAC / CVAU / IC IVAU (all valid on POINTERS)
+                    base = rng.choice(POINTERS)
+                    idxr = rng.choice(INDEXES)
+                    prfop = rng.choice((0, 1, 2, 16, 17, 18))
+                    choice = rng.randrange(5)
+                    if choice == 0:
+                        w = 0xf9800000 | (rng.randrange(16) << 10) | (base << 5) | prfop  # PRFM imm
+                    elif choice == 1:
+                        w = 0xf8800000 | (rng.randrange(16) << 12) | (base << 5) | prfop  # PRFUM
+                    elif choice == 2:
+                        opt = rng.choice((2, 3, 6, 7))
+                        w = 0xf8a00800 | (idxr << 16) | (opt << 13) | (rng.randrange(2) << 12) | (base << 5) | prfop  # PRFM reg
+                    elif choice == 3:
+                        w = 0xd50b7a20 | base  # DC CVAC
+                    else:
+                        w = 0xd50b7520 | base  # IC IVAU
+                    words.append(w)
+                    i += 1
+                    continue
+            if roll < 0.10:
+                e, ws = pools[rng.choice(branches)["name"]]
                 word = rng.choice(ws)
                 field = BRANCH_FILES[e["file"]]
-                word = set_field(e, word, field, rng.randint(1, length - i))
-            elif roll < 0.08:
+                disp = rng.randint(1, length - i)
+                word = set_field(e, word, field, disp)
+                branch_patches.append((i, e, field, disp))
+            elif roll < 0.12:
                 word = rng.choice(SYSREG_WORDS) | rng.choice(FREE)
-            elif roll < 0.38:
+            elif roll < 0.42:
                 e, ws = pools[rng.choice(memory)["name"]]
                 word = rng.choice(ws)
             else:
                 e, ws = pools[rng.choice(other)["name"]]
                 word = rng.choice(ws)
             words.append(word)
+            i += 1
+        # Keep streams acyclic: never let an earlier branch jump directly onto
+        # a RET slot (whose x30 might hold an earlier BL return address).
+        if ret_indices:
+            for bidx, benc, bfield, bdisp in branch_patches:
+                if (bidx + bdisp) in ret_indices:
+                    ndisp = bdisp + 1
+                    if benc is not None:
+                        words[bidx] = set_field(benc, words[bidx], bfield, ndisp)
+                    elif bfield == "bcond":
+                        words[bidx] = (words[bidx] & 0xff00001f) | ((ndisp & 0x7ffff) << 5)
+                    elif bfield == "adr":
+                        b = ndisp * 4
+                        reg = words[bidx] & 31
+                        words[bidx] = 0x10000000 | ((b & 3) << 29) | (((b >> 2) & 0x7ffff) << 5) | reg
         cases.append((len(pool_words), len(words), rng.randrange(len(states))))
         pool_words.extend(words)
 

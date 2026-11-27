@@ -1,5 +1,46 @@
 # isa-diff findings
 
+## Sweep of 2026-11-27: Graviton3 (Neoverse-V1), non-passthrough vs ARM64-on-ARM64 passthrough
+
+Hardware parity sweep on an AWS Graviton3 instance (`c7g.2xlarge`, 8-core Neoverse-V1, Linux `7.0.0-1018-aws`, A64 XML 2023-03) testing both execution modes:
+
+- **Without ARM64-on-ARM64 passthrough:** `reference`, `interpreter`, `threaded`, and `aot`.
+- **With ARM64-on-ARM64 passthrough:** `fast` (native assembly `FastEngine`, production non-exact mode exercising `fastTlbFill`, `exec_cache`, 16-entry RAS, and macro-op fusion) and `aot_fast` (hybrid AOT + `FastEngine` dispatch).
+
+The fuzzer was revised prior to this sweep (following arXiv 2105.14273 and targeting decode-mask / fast-path boundaries):
+
+- `gen.py`: added machine state 5 (`rm-tbi`: `RMode=RM|DN`, TBI0-tagged pointers, 4 KiB page-crossing pointers), explicit register-aliasing tuples (`Rd==Rn`, `Rt==Rt2`, `Rs==Rt`, `Rn==31`), and Hamming-1 fixed-bit boundary mutations (`--neighbors 2`, 42,315 boundary words).
+- `streams.py`: added 4 KiB page-crossing base pointers (`DATA_VA + 0xFF8/0xFFC`), structured macro-op fusion sequences (`SUBS/ANDS + B.cond` including mid-pair branch targets that must suppress fusion, `ADRP + ADD/LDR`), forward `BL + B + RET` (16-entry RAS), forward `ADR + BR` (indirect branch), `PRFM` (immediate, unscaled, register-offset), and `DC CVAC`/`IC IVAU`.
+
+| sweep | cases | engines tested | unexpected emulator defects | engine divergences |
+|---|---:|---|---:|---:|
+| single instructions, seed 101 (1,837 encodings, 5.26M words, 6 states, `--neighbors 2`) | 11,357,092 | `reference`, `interpreter`, `threaded`, `fast` | 0 | 0 (231,694 in `fast` before fixes below) |
+| streams, seed 102 (46.1M instructions) | 4,000,000 | `reference`, `interpreter`, `threaded`, `fast` | 0 | 0 non-timeout (5,821 in `fast` before fixes below) |
+| AOT: 4,000 streams compiled as EL0 regions, 12 states each, seed 103 | 48,000 | `reference`, `aot`, `aot_fast` (52,196 AOT blocks) | 0 | 0 |
+
+Reports: `results/2026-11-27-graviton3-single/`, `results/2026-11-27-graviton3-streams/`, `results/2026-11-27-graviton3-aot/`.
+
+### Defects found and fixed in `FastEngine` (ARM64-on-ARM64 passthrough)
+
+Non-passthrough engines (`reference`, `interpreter`, `threaded`, `aot`) had zero new emulator defects across all 15.4M cases. The initial sweep caught 7 defects in `FastEngine`, all fixed and re-verified on Graviton3:
+
+1. **Instruction-fetch fault `FAR_EL1` was page-aligned** (193,121 single + 2,610 stream divergences). `FastEngine.findOrDecodePage` translated `va_page = pc & ~0xfff` and stored `va_page` into `cpu.debug_fault_addr` instead of `pc`, reporting a page-aligned `FAR_EL1` on instruction-fetch faults. Fix: pass the full `pc` to `findOrDecodePage` and record `cpu.debug_fault_addr = pc`.
+2. **`ADD`/`SUB` (extended register) accepted unallocated `opt != 00`** (~28k single divergences). `decodeInsn` checked `(op2 & 0b1001) == 0b1001` instead of `op2 == 0b1001`, executing encodings with reserved bits `23:22` (`01`/`10`/`11`) instead of raising `SIGILL`.
+3. **`LDNP` accepted unallocated `opc == 1` (`LDNPSW`)** (~2k single divergences). `decodeLoadStore` allowed `opc == 1` when `mode_bits == 0` (non-temporal pair); `LDNPSW` does not exist in A64. Fix: reject `opc == 1` when `!load or mode_bits == 0`.
+4. **`FCMP`/`FCMPE` omitted bits `15:14 == 00`** (~75 single divergences). `decodeFpSimd` masked `0x0000_3c07` instead of `0x0000_fc07`, executing unallocated encodings where bits `15:14 != 0`.
+5. **`SHA3` (`EOR3`/`BCAX`) omitted bit `15 == 0`** (~1.9k single divergences). `decodeFpSimd` masked `0xffc0_0000` instead of `0xffc0_8000`, executing unallocated encodings with bit 15 set.
+6. **Writeback loads with `Rt == Rn` / `Rt2 == Rn`** (5,168 single divergences). CONSTRAINED UNPREDICTABLE in ARMv8; `FastEngine` wrote `Rn` before `Rt`, whereas `reference` writes `Rt` before `Rn`. Fix: delegate pre/post-index integer loads with `Rt == Rn` (or `Rt2 == Rn`) to `.cold` to match `reference` with zero hot-path overhead.
+7. **Exclusive monitor (`LDXR`/`STXR`) sync and granule semantics** (~3k stream divergences). `FastEngine` checked exact HVA and `CAS` against `excl_val` even in single-core mode, and `syncToCpu`/`syncFromCpu` did not bidirectionally sync `cpu.exclusive_valid`/`exclusive_addr`. Fix: track guest `excl_va` in `FastState`, sync bidirectionally with `Cpu`, check the 64-byte reservation granule `(excl_va ^ addr) >> 6 == 0` matching `reference`, and use plain/release stores in single-core mode while keeping `CAS` (with `.cold` fallback on size/address mismatch) under `FLAG_SMP`.
+
+### Expected / hardware-specific differences on Graviton3
+
+- `hw-unalloc-exec` (132,179 single cases): Neoverse-V1 implements SVE, which `spec.py` excludes ("non-SVE A64 encodings"); uniformly random words hitting SVE encodings execute on Graviton3 and correctly UNDEF on tinyarm.
+- `SYS_CR_systeminstrs` `ic ivau, x0` (2 single cases): Neoverse-V1 sets `CTR_EL0.DIC = 1` (instruction cache invalidation not required to PoU), so `ic ivau` executes as a NOP without faulting on unmapped `x0`, whereas ARMv8.0 (`DIC = 0`) faults on translation.
+- `LD1_asisdlse_R4_4v` (1 stream case): `ld1 {v13.2d-v16.2d}, [x25]` faulting with `SIGSEGV` at the unmapped page boundary `0x1000012000`; partial register values on a synchronous Data Abort in multi-register loads are UNKNOWN (CONSTRAINED UNPREDICTABLE) per ARMv8.
+- 4 stream cases (`pc: 3`, `signal: 1`) / 7 `fast` stream divergences were `TIMEOUT`s caused by random branches landing directly onto an `ADR + BR` slot whose register held a backward address (fixed in `streams.py` by also excluding `BR` slots from random branch targets).
+
+---
+
 ## Sweep of 2026-10-22: master a0d65bf
 
 The first sweep after the performance work (fast kinds, superinstructions,

@@ -128,6 +128,16 @@ def make_states(rng):
     # 4: pointers with FPCR RMode=RZ | AHP, all flags set.
     x = list(states[0][1][0])
     states.append(("ptr-rz", (x, DATA_MID - 0x80, 0xF0000000, (3 << 22) | (1 << 26), vregs(5))))
+
+    # 5: RMode=RM | DN + TBI0-tagged pointers + 4 KiB page-boundary pointers.
+    x = list(states[0][1][0])
+    x[0] = DATA_VA + 0xFF8   # crosses 4 KiB page boundary for 16B accesses
+    x[2] = DATA_VA + 0xFFC   # crosses 4 KiB page boundary for 8B/16B accesses
+    x[4] = DATA_VA + 0xFFF   # crosses 4 KiB page boundary for 2B/4B/8B/16B accesses
+    x[6] = (0x5A << 56) | DATA_MID          # TBI0-tagged positive pointer
+    x[8] = (0xFF << 56) | (DATA_MID + 0x80) # TBI0-tagged 0xff top byte (bit 55 = 0)
+    x[10] = (0xA5 << 56) | (CODE_VA + 0x804) # TBI0-tagged code pointer (for BR/BLR/RET)
+    states.append(("rm-tbi", (x, DATA_VA + 0xFF0, 0xA0000000, (2 << 22) | (1 << 25), vregs(6))))
     return states
 
 
@@ -263,10 +273,21 @@ def words_for(enc, budget, rng):
                 rec(i + 1, acc + [v])
         rec(0, [])
     else:
-        # Every value of every field at least once, then random combinations.
+        # Every value of every field at least once, plus explicit register-aliasing
+        # tuples (Rd==Rn, Rt==Rt2, Rs==Rt, Rn==31, etc.), then random combinations.
         for i, s in enumerate(sets):
             for v in s:
                 emit([v if j == i else rng.choice(sets[j]) for j in range(len(sets))])
+        reg_idxs = [i for i, f in enumerate(fields) if REG_NAMES.match(f["name"]) and f["width"] == 5]
+        if len(reg_idxs) >= 2:
+            for rval in (0, 1, 30, 31):
+                vals = [rval if j in reg_idxs else rng.choice(sets[j]) for j in range(len(sets))]
+                emit(vals)
+            for a_i in range(len(reg_idxs)):
+                for b_i in range(a_i + 1, len(reg_idxs)):
+                    rval = rng.choice((0, 1, 2, 30, 31))
+                    vals = [rval if j in (reg_idxs[a_i], reg_idxs[b_i]) else rng.choice(sets[j]) for j in range(len(sets))]
+                    emit(vals)
         attempts = 0
         while len(out) < budget and attempts < budget * 4:
             attempts += 1
@@ -291,6 +312,7 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--budget", type=int, default=1500, help="words per ARMv8.0 encoding")
     ap.add_argument("--feature-budget", type=int, default=60, help="words per later-feature encoding")
+    ap.add_argument("--neighbors", type=int, default=2, help="Hamming-1 fixed-bit flips per encoding (boundary fuzzing)")
     ap.add_argument("--random", type=int, default=0, help="uniformly random words to add")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--only", default=None, help="regex on encoding names")
@@ -303,7 +325,7 @@ def main():
     states = make_states(rng)
 
     words = {}  # word -> (enc index, group)
-    groups = {"spec": 0, "sb": 1, "feature": 2, "random": 3, "explicit": 4}
+    groups = {"spec": 0, "sb": 1, "feature": 2, "random": 3, "explicit": 4, "neighbor": 5}
     for idx, enc in enumerate(encodings):
         erng = random.Random(f"{args.seed}:{enc['name']}")
         base = enc["feature"] == "ARMv8.0"
@@ -312,6 +334,13 @@ def main():
             words.setdefault(w, (idx, groups["spec"] if base else groups["feature"]))
         for w in sb_words:
             words.setdefault(w, (idx, groups["sb"] if base else groups["feature"]))
+        # Hamming-1 mutations of fixed mask bits probe unallocated-encoding boundaries.
+        if args.neighbors > 0 and main_words:
+            fixed_bits = [b for b in range(32) if (enc["mask"] >> b) & 1]
+            for bit in fixed_bits:
+                for _ in range(args.neighbors if base else 1):
+                    w = erng.choice(main_words) ^ (1 << bit)
+                    words.setdefault(w, (0xFFFF, groups["neighbor"]))
     if args.words:
         for line in open(args.words):
             line = line.split("#")[0].strip()
@@ -324,7 +353,7 @@ def main():
     cases = []
     for w in sorted(words):
         idx, group = words[w]
-        for s in range(len(states)) if group != groups["random"] else (0,):
+        for s in range(len(states)) if group not in (groups["random"], groups["neighbor"]) else (0,):
             cases.append((w, s, idx))
     rng.shuffle(cases)  # spread slow cases across workers
 

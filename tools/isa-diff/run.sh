@@ -49,14 +49,14 @@ case "${1:-}" in
     python3 -I "$here/gen.py" "$out/encodings.json" "$out/cases.bin" --words "$here/privileged.txt" "$@"
     ;;
 esac
-engines="reference interpreter threaded"
+engines=${ISA_DIFF_ENGINES:-"reference interpreter threaded fast"}
 if [ "$mode" = aot ]; then
     mv "$out/cases.bin" "$out/streams.bin"
     mv "$out/cases.bin.meta.json" "$out/streams.bin.meta.json"
     python3 -I "$here/aot.py" "$out/streams.bin" "$out/aot_regions.zig" "$out/cases.bin" \
         --streams "${AOT_STREAMS:-4000}" --states "${AOT_STATES:-12}"
     (cd "$root" && zig build isa-diff -Dtarget=aarch64-linux -Daot-blocks="$out/aot_regions.zig" -p "$out/linux")
-    engines="reference aot"
+    engines=${ISA_DIFF_ENGINES:-"reference aot aot_fast"}
 else
     (cd "$root" && zig build isa-diff -Dtarget=aarch64-linux -p "$out/linux")
 fi
@@ -77,7 +77,7 @@ job="gcc -O2 -fno-stack-protector -Wall -o hwrun hwrun.c &&
     for e in $engines; do ./isa-diff-runner cases.bin \$e.results --engine \$e || exit 1; done &&
     python3 -I compare.py encodings.json cases.bin hw.results$results report"
 if [ "$mode" = streams ]; then
-    job="$job && for e in reference threaded; do python3 -I minimize.py encodings.json cases.bin hw.results \$e.results report/minimized-\$e --engine \$e || exit 1; done"
+    job="$job && for e in reference threaded fast; do [ -f \$e.results ] && python3 -I minimize.py encodings.json cases.bin hw.results \$e.results report/minimized-\$e --engine \$e || true; done"
 fi
 printf '%s\n' "$job" | on_host 'cat > job.sh && rm -f job.status && (nohup sh -c "sh job.sh; echo \$? > job.status" > job.log 2>&1 < /dev/null &)'
 seen=0

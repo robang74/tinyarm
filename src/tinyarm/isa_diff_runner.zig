@@ -15,11 +15,12 @@
 //! Built with -Daot-blocks, `--engine aot` is the threaded engine with the
 //! compiled regions on (tools/isa-diff/aot.py makes regions of streams).
 //!
-//! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot] [--threads N]
+//! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot|fast|aot_fast] [--threads N]
 const std = @import("std");
 const boot = @import("boot.zig");
 const memory = @import("memory.zig");
 const aarch64 = @import("aarch64_cpu.zig");
+const fast_engine = @import("aarch64_fast.zig");
 const Cpu = aarch64.Cpu;
 
 const code_va: u64 = 0x0000_0010_0000_0000;
@@ -130,7 +131,7 @@ comptime {
     std.debug.assert(@sizeOf(Result) == 848);
 }
 
-const Engine = enum { reference, interpreter, threaded, aot };
+const Engine = enum { reference, interpreter, threaded, aot, fast, aot_fast };
 
 /// AOT blocks installed over the run (`--engine aot`), to show the regions
 /// really ran.
@@ -156,6 +157,7 @@ const Worker = struct {
     ram: []u8,
     mem: memory.MachineMemory,
     decoded_cache: *aarch64.DecodedCacheStorage,
+    fast_eng: ?*fast_engine.FastEngine = null,
     template: [data_size]u8,
     serial: u64 = 1,
     engine: Engine,
@@ -165,11 +167,16 @@ const Worker = struct {
     fn init(engine: Engine) !*Worker {
         const a = std.heap.page_allocator;
         const self = try a.create(Worker);
+        const fe: ?*fast_engine.FastEngine = if ((engine == .fast or engine == .aot_fast) and fast_engine.enabled)
+            try fast_engine.FastEngine.create(a)
+        else
+            null;
         self.* = .{
             .low = try a.alloc(u8, @intCast(boot.low_ram_size)),
             .ram = try a.alloc(u8, ram_size),
             .mem = undefined,
             .decoded_cache = try a.create(aarch64.DecodedCacheStorage),
+            .fast_eng = fe,
             .template = undefined,
             .engine = engine,
         };
@@ -179,10 +186,12 @@ const Worker = struct {
         self.mem = .{ .low_ram = self.low, .ram = self.ram };
         for (&self.template, 0..) |*b, i| b.* = dataByte(i);
         self.buildPageTables();
-        // UDF #0 around the tested word; `b .` throughout the vector page.
+        // UDF #0 around the tested word; `wfi` (for fast/aot_fast non-exact exit)
+        // or `b .` throughout the vector page.
         @memset(self.ram[code_off..][0..0x1000], 0);
+        const vec_word: u32 = if (engine == .fast or engine == .aot_fast) 0xd503_207f else 0x1400_0000;
         var off: usize = 0;
-        while (off < 0x1000) : (off += 4) std.mem.writeInt(u32, self.ram[vec_off + off ..][0..4], 0x1400_0000, .little);
+        while (off < 0x1000) : (off += 4) std.mem.writeInt(u32, self.ram[vec_off + off ..][0..4], vec_word, .little);
         return self;
     }
 
@@ -244,8 +253,10 @@ const Worker = struct {
         cpu.block_generation = s;
         cpu.block_validity = s << 2;
         self.decoded_cache.code_write_epoch[@intCast(((boot.ram_base_addr + code_off) >> 12) & 0xffff)] = s;
-        cpu.aot_enabled = self.engine == .aot;
-        cpu.threaded_enabled = self.engine == .threaded or self.engine == .aot;
+        cpu.aot_enabled = self.engine == .aot or self.engine == .aot_fast;
+        cpu.threaded_enabled = self.engine == .threaded or self.engine == .aot or self.engine == .aot_fast;
+        cpu.fast_enabled = self.engine == .fast or self.engine == .aot_fast;
+        cpu.fast_engine = self.fast_eng;
         cpu.current_el = 0;
         cpu.daif = 0;
         cpu.regs = state.x;
@@ -288,6 +299,25 @@ const Worker = struct {
                     };
                     cpu.power_down = false;
                     cpu.wfi_wait = false;
+                    if (cpu.insn_counter == before) break;
+                }
+            },
+            .fast, .aot_fast => {
+                // Run in production non-exact fast mode (>= 1_000_000 budget)
+                // so fastTlbFill, exec_cache, RAS, and macro-op fusion are all
+                // exercised. Exceptions land on WFI in the vector page and exit
+                // immediately; infinite loops (e.g. `b .`) hit fastPoll and stop.
+                var iters: usize = 0;
+                while (iters < 16 and cpu.insn_counter < 200_000 and cpu.current_el == 0) : (iters += 1) {
+                    const before = cpu.insn_counter;
+                    cpu.runForWithHooks(&self.mem, 2_000_000, wfi_hooks) catch |err| {
+                        err_name = @errorName(err);
+                        break;
+                    };
+                    const was_wfi = cpu.wfi_wait;
+                    cpu.power_down = false;
+                    cpu.wfi_wait = false;
+                    if (!was_wfi and cpu.current_el == 0) break;
                     if (cpu.insn_counter == before) break;
                 }
             },
@@ -418,7 +448,7 @@ fn workerMain(engine: Engine, states: []const State, cases: Cases, results: []Re
 }
 
 fn usage() error{Usage} {
-    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot] [--threads N]\n", .{});
+    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot|fast|aot_fast] [--threads N]\n", .{});
     return error.Usage;
 }
 
@@ -477,5 +507,5 @@ pub fn main(init: std.process.Init) !void {
     defer out.close(io);
     try out.writeStreamingAll(io, std.mem.sliceAsBytes(results));
     std.debug.print("isa-diff-runner: {d} cases, engine {t}, {d} threads\n", .{ ncases, engine, threads });
-    if (engine == .aot) std.debug.print("isa-diff-runner: {d} AOT blocks installed\n", .{aot_installed.load(.monotonic)});
+    if (engine == .aot or engine == .aot_fast) std.debug.print("isa-diff-runner: {d} AOT blocks installed\n", .{aot_installed.load(.monotonic)});
 }
