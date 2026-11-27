@@ -1,11 +1,12 @@
 //! Native AArch64-on-AArch64 fast execution engine for TinyARM.
 //!
-//! Uses a page-indexed 32-byte IR decoded on demand per 4 KiB physical page,
-//! a 4-bank 4096-entry SoftTLB with single-addend HVA translation and O(1)
-//! generation invalidation, a 16-entry Return Address Stack, a 4096-entry
-//! cross-page exec cache, live hardware NZCV flags, and native ARM64
-//! passthrough for scalar ALU/FP, AdvSIMD NEON, Crypto (AES/SHA/PMULL/SHA3),
-//! CRC32, and LSE atomics — all without JIT or W+X memory.
+//! Uses a page-indexed 32-byte IR decoded on demand per 4 KiB physical page
+//! into a shared read-only page pool, a 4-bank 8192-entry SoftTLB with
+//! single-addend HVA translation and O(1) generation invalidation, a 16-entry
+//! Return Address Stack, a 16384-entry cross-page exec cache with decoupled
+//! exec generation, live hardware NZCV flags, and native ARM64 passthrough
+//! for scalar ALU/FP, AdvSIMD NEON, Crypto (AES/SHA/PMULL/SHA3), CRC32, and
+//! LSE atomics — all without JIT or W+X memory.
 //!
 //! Only active on `aarch64` hosts when `-Darm64-fast=true` (the default on
 //! aarch64). Other targets (wasm32, x86_64) compile a tiny stub and keep
@@ -604,6 +605,26 @@ pub const FastOp = enum(u16) {
     mrs_elr_el1, msr_elr_el1, mrs_spsr_el1, msr_spsr_el1,
     mrs_esr_el1, mrs_far_el1, msr_tpidrro_el0,
 
+    // V2d: Compiler / OpenBLAS / Julia hot ops
+    mrs_cntfrq_el0, wfe, saddp_d,
+    vfmla_e_2s, vfmla_e_4s, vfmla_e_2d,
+    vfmls_e_2s, vfmls_e_4s, vfmls_e_2d,
+    vfmul_e_2s, vfmul_e_4s, vfmul_e_2d,
+    vld2_8b_off, vld2_8b_post, vld2_8b_postr,
+    vld2_16b_off, vld2_16b_post, vld2_16b_postr,
+    vld2_4h_off, vld2_4h_post, vld2_4h_postr,
+    vld2_8h_off, vld2_8h_post, vld2_8h_postr,
+    vld2_2s_off, vld2_2s_post, vld2_2s_postr,
+    vld2_4s_off, vld2_4s_post, vld2_4s_postr,
+    vld2_2d_off, vld2_2d_post, vld2_2d_postr,
+    vst2_8b_off, vst2_8b_post, vst2_8b_postr,
+    vst2_16b_off, vst2_16b_post, vst2_16b_postr,
+    vst2_4h_off, vst2_4h_post, vst2_4h_postr,
+    vst2_8h_off, vst2_8h_post, vst2_8h_postr,
+    vst2_2s_off, vst2_2s_post, vst2_2s_postr,
+    vst2_4s_off, vst2_4s_post, vst2_4s_postr,
+    vst2_2d_off, vst2_2d_post, vst2_2d_postr,
+
     count,
 };
 
@@ -625,13 +646,13 @@ pub const flag_fp_special: u64 = 1 << 3;
 pub const flag_smp: u64 = 1 << 4;
 pub const flag_exact: u64 = 1 << 5;
 
-pub const tlb_entries: usize = 1 << 12; // 4096
+pub const tlb_entries: usize = 1 << 13; // 8192 (32 MB data span)
 pub const tlb_mask: usize = tlb_entries - 1;
-pub const exec_entries: usize = 1 << 12; // 4096
+pub const exec_entries: usize = 1 << 14; // 16384 (64 MB code span)
 pub const exec_mask: usize = exec_entries - 1;
 pub const page_insns: usize = 1024;
-pub const max_pages: usize = 1024;
-pub const page_buckets: usize = 2048;
+pub const max_pages: usize = 8192;
+pub const page_buckets: usize = 16384;
 
 pub const FastInsn = extern struct {
     imm: u64 = 0,
@@ -717,7 +738,7 @@ pub const FastState = extern struct {
     esr_el1: u64 = 0,
     far_el1: u64 = 0,
     excl_va: u64 = 0,
-    _pad1: u64 = 0,
+    exec_gen: u64 = 1,
 };
 
 comptime {
@@ -771,23 +792,288 @@ comptime {
         std.debug.assert(@offsetOf(FastState, "esr_el1") == 1552);
         std.debug.assert(@offsetOf(FastState, "far_el1") == 1560);
         std.debug.assert(@offsetOf(FastState, "excl_va") == 1568);
+        std.debug.assert(@offsetOf(FastState, "exec_gen") == 1576);
         std.debug.assert(@sizeOf(FastState) == 1584);
         std.debug.assert(@sizeOf(FastTlbEntry) == 16);
         std.debug.assert(@sizeOf(FastExecEntry) == 16);
         std.debug.assert(@sizeOf(FastRasEntry) == 32);
+        std.debug.assert(2 * tlb_entries * @sizeOf(FastTlbEntry) == (1 << (13 - 7)) << 12);
     }
 }
 
+const FastPageState = enum(u8) {
+    free = 0,
+    stale,
+    decoding,
+    published,
+};
+
 const FastPage = struct {
     pa_page: u64 = 0,
-    decoded_epoch: u64 = 0,
-    el: u8 = 0,
-    in_use: bool = false,
+    page_write_epoch: u64 = 0,
     next: u16 = no_page,
+    state: FastPageState = .free,
+    accessed: bool = false,
     insns: [page_insns + 1]FastInsn = undefined,
 };
 
 const no_page: u16 = 0xffff;
+
+/// Shared read-only pool of predecoded 4 KiB physical code pages.
+/// On SMP machines one pool is shared across all cores (in `smp.Shared`),
+/// avoiding N-way duplication and decoding each shared library page once.
+/// Pages are immutable while published and only recycled after a quiescent
+/// barrier ensures no core is executing assembly instructions.
+const CoreFastSlot = struct {
+    in_fast: std.atomic.Value(u32) = .init(0),
+    _pad: [124]u8 = undefined,
+};
+
+pub const SharedFastPagePool = struct {
+    allocator: std.mem.Allocator,
+    cpu_count: u32 = 1,
+    reclaim_requested: std.atomic.Value(u32) align(128) = .init(0),
+    pool_epoch: std.atomic.Value(u32) = .init(1),
+    lock: std.atomic.Value(u32) align(128) = .init(0),
+    core_in_fast: [smp.max_cpus]CoreFastSlot align(128) = @splat(.{}),
+    pages: [max_pages]?*FastPage = @splat(null),
+    buckets: [page_buckets]u16 = @splat(no_page),
+    allocated: u16 = 0,
+    free_head: u16 = no_page,
+    clock_hand: u16 = 0,
+
+    pub fn create(allocator: std.mem.Allocator, cpu_count: u32) !*SharedFastPagePool {
+        const self = try allocator.create(SharedFastPagePool);
+        self.* = .{
+            .allocator = allocator,
+            .cpu_count = @max(1, @min(cpu_count, smp.max_cpus)),
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *SharedFastPagePool) void {
+        for (&self.pages) |*slot| {
+            if (slot.*) |pg| {
+                self.allocator.destroy(pg);
+                slot.* = null;
+            }
+        }
+        self.allocator.destroy(self);
+    }
+
+    inline fn acquireLock(self: *SharedFastPagePool) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    inline fn releaseLock(self: *SharedFastPagePool) void {
+        self.lock.store(0, .release);
+    }
+
+    inline fn paBucket(pa_page: u64) usize {
+        return @intCast(((pa_page >> 12) *% 0x9e37_79b9_7f4a_7c15) >> (64 - 14));
+    }
+
+    /// Resets the pool (caller must ensure no core is executing assembly,
+    /// e.g. single-core resetCaches or snapshot restore).
+    pub fn reset(self: *SharedFastPagePool) void {
+        self.acquireLock();
+        defer self.releaseLock();
+        @memset(&self.buckets, no_page);
+        self.free_head = no_page;
+        var i: u16 = 0;
+        while (i < self.allocated) : (i += 1) {
+            if (self.pages[i]) |pg| {
+                pg.state = .free;
+                pg.accessed = false;
+                pg.next = self.free_head;
+                self.free_head = i;
+            }
+        }
+        self.clock_hand = 0;
+        _ = self.pool_epoch.fetchAdd(1, .seq_cst);
+    }
+
+    /// Unlinks any cached FastPage for `pa_page` without overwriting its
+    /// memory (reclaimed safely at the next quiescent barrier).
+    pub fn invalidateCodePage(self: *SharedFastPagePool, pa_page: u64) void {
+        self.acquireLock();
+        defer self.releaseLock();
+        const bucket = paBucket(pa_page);
+        var link = &self.buckets[bucket];
+        while (link.* != no_page) {
+            const idx = link.*;
+            const pg = self.pages[idx].?;
+            if (pg.pa_page == pa_page) {
+                link.* = pg.next;
+                pg.state = .stale;
+                pg.next = no_page;
+            } else {
+                link = &pg.next;
+            }
+        }
+    }
+
+    /// Quiescent Clock (second-chance) reclamation. Caller holds `self.lock`
+    /// and its own `core_in_fast` must already be 0.
+    fn reclaimLocked(self: *SharedFastPagePool) void {
+        if (self.cpu_count > 1) {
+            self.reclaim_requested.store(1, .seq_cst);
+            var waited: usize = 0;
+            while (true) : (waited += 1) {
+                var any_active = false;
+                for (0..self.cpu_count) |c| {
+                    if (self.core_in_fast[c].in_fast.load(.seq_cst) != 0) {
+                        any_active = true;
+                        break;
+                    }
+                }
+                if (!any_active) break;
+                if (comptime !builtin.single_threaded) {
+                    if ((waited & 255) == 255) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                } else {
+                    std.atomic.spinLoopHint();
+                }
+            }
+        }
+
+        // First collect any already-unlinked stale pages (never touch .free or .decoding!).
+        var freed: usize = 0;
+        var i: u16 = 0;
+        while (i < self.allocated) : (i += 1) {
+            const pg = self.pages[i] orelse continue;
+            if (pg.state == .stale) {
+                pg.state = .free;
+                pg.accessed = false;
+                pg.next = self.free_head;
+                self.free_head = i;
+                freed += 1;
+            }
+        }
+
+        // Clock sweep published pages until at least max_pages / 4 slots are free.
+        const target_free: usize = max_pages / 4;
+        var steps: usize = 0;
+        const max_steps: usize = @as(usize, self.allocated) * 2 + 1;
+        while (freed < target_free and steps < max_steps and self.allocated > 0) : (steps += 1) {
+            const idx = self.clock_hand;
+            self.clock_hand = @intCast((@as(usize, idx) + 1) % self.allocated);
+            const pg = self.pages[idx] orelse continue;
+            if (pg.state != .published) continue;
+            if (pg.accessed) {
+                pg.accessed = false;
+                continue;
+            }
+            // Unlink from hash bucket and return to free list.
+            const b = paBucket(pg.pa_page);
+            var link = &self.buckets[b];
+            while (link.* != no_page) {
+                if (link.* == idx) {
+                    link.* = pg.next;
+                    break;
+                }
+                link = &self.pages[link.*].?.next;
+            }
+            pg.state = .free;
+            pg.next = self.free_head;
+            self.free_head = idx;
+            freed += 1;
+        }
+
+        _ = self.pool_epoch.fetchAdd(1, .seq_cst);
+        if (self.cpu_count > 1) {
+            self.reclaim_requested.store(0, .seq_cst);
+        }
+    }
+
+    fn getOrDecode(
+        self: *SharedFastPagePool,
+        pa_page: u64,
+        page_ptr: [*]const u8,
+        cur_write_epoch: u64,
+        hit_out: ?*bool,
+    ) !*FastPage {
+        const bucket = paBucket(pa_page);
+
+        self.acquireLock();
+        var link = &self.buckets[bucket];
+        while (link.* != no_page) {
+            const idx = link.*;
+            const pg = self.pages[idx].?;
+            if (pg.pa_page == pa_page) {
+                if (pg.page_write_epoch == cur_write_epoch) {
+                    pg.accessed = true;
+                    self.releaseLock();
+                    if (hit_out) |h| h.* = true;
+                    return pg;
+                }
+                // Stale page: unlink without overwriting memory until reclaim.
+                link.* = pg.next;
+                pg.state = .stale;
+                pg.next = no_page;
+                continue;
+            }
+            link = &pg.next;
+        }
+
+        // Claim a free slot (reclaiming via quiescent Clock sweep if full).
+        if (self.free_head == no_page and self.allocated >= max_pages) {
+            self.reclaimLocked();
+        }
+        const slot_idx: u16 = if (self.free_head != no_page) blk: {
+            const idx = self.free_head;
+            self.free_head = self.pages[idx].?.next;
+            break :blk idx;
+        } else blk: {
+            const idx = self.allocated;
+            self.allocated += 1;
+            break :blk idx;
+        };
+        const pg = self.pages[slot_idx] orelse blk: {
+            const p = self.allocator.create(FastPage) catch |err| {
+                self.releaseLock();
+                return err;
+            };
+            p.* = .{};
+            self.pages[slot_idx] = p;
+            break :blk p;
+        };
+        pg.state = .decoding; // Pinned against reclaimLocked() while decoding outside the lock.
+        pg.next = no_page;
+        self.releaseLock();
+
+        // Decode outside the lock so other cores keep hitting the cache in parallel.
+        decodePage(pg, page_ptr);
+
+        self.acquireLock();
+        // Check if another core decoded and published the same page concurrently.
+        var cur = self.buckets[bucket];
+        while (cur != no_page) {
+            const existing = self.pages[cur].?;
+            if (existing.pa_page == pa_page and existing.page_write_epoch == cur_write_epoch) {
+                existing.accessed = true;
+                pg.state = .free;
+                pg.next = self.free_head;
+                self.free_head = slot_idx;
+                self.releaseLock();
+                if (hit_out) |h| h.* = true;
+                return existing;
+            }
+            cur = existing.next;
+        }
+
+        pg.pa_page = pa_page;
+        pg.page_write_epoch = cur_write_epoch;
+        pg.state = .published;
+        pg.accessed = true;
+        pg.next = self.buckets[bucket];
+        self.buckets[bucket] = slot_idx;
+        self.releaseLock();
+        if (hit_out) |h| h.* = false;
+        return pg;
+    }
+};
 
 pub const FastEngine = struct {
     state: FastState = .{},
@@ -795,17 +1081,16 @@ pub const FastEngine = struct {
     tlb: [4][tlb_entries]FastTlbEntry = @splat(@splat(.{})),
     // 2 Exec cache banks: [0]=EL0, [1]=EL1
     exec_cache: [2][exec_entries]FastExecEntry = @splat(@splat(.{})),
-    // Page pool (lazily allocated per slot)
-    pages: [max_pages]?*FastPage = @splat(null),
-    buckets: [page_buckets]u16 = @splat(no_page),
-    next_evict: u16 = 0,
+    // Shared (SMP) or privately owned (UP) read-only decoded page pool
+    pool: *SharedFastPagePool,
+    owns_pool: bool = true,
+    seen_pool_epoch: u32 = 1,
     seen_decoded_epoch: u64 = 0,
     seen_cache_epoch: u64 = 0,
     allocator: std.mem.Allocator = std.heap.page_allocator,
 
-    // Exact-mode temporary patch tracking
-    patch_ir: ?*FastInsn = null,
-    patch_saved_offset: u32 = 0,
+    // Exact-mode private scratch page (lazily allocated only when exact == true)
+    exact_scratch: ?*FastPage = null,
 
     // Hooks / error propagation for the active runChunk call
     active_hooks: ?aarch64_cpu.Cpu.StepHooks = null,
@@ -816,6 +1101,8 @@ pub const FastEngine = struct {
 
     // Temporary profiling (disabled in release)
     stat_resolves: u64 = 0,
+    stat_page_hits: u64 = 0,
+    stat_page_decodes: u64 = 0,
     stat_cold_total: u64 = 0,
     stat_cold_tlb: u64 = 0,
     stat_cold_words: [4096]struct { word: u32 = 0, count: u64 = 0 } = @splat(.{}),
@@ -843,8 +1130,9 @@ pub const FastEngine = struct {
     pub fn dumpColdStats(self: *const FastEngine) void {
         if (comptime !enable_cold_stats) return;
         if (self.stat_cold_total == 0 and self.stat_resolves == 0) return;
-        std.debug.print("FAST_STATS resolves={d} cold_total={d} cold_tlb={d} cold_op={d}\n", .{
-            self.stat_resolves, self.stat_cold_total, self.stat_cold_tlb, self.stat_cold_total - self.stat_cold_tlb,
+        std.debug.print("FAST_STATS resolves={d} page_hits={d} decodes={d} cold_total={d} cold_tlb={d} cold_op={d}\n", .{
+            self.stat_resolves, self.stat_page_hits, self.stat_page_decodes,
+            self.stat_cold_total, self.stat_cold_tlb, self.stat_cold_total - self.stat_cold_tlb,
         });
         var top: [25]struct { word: u32 = 0, count: u64 = 0 } = @splat(.{});
         for (self.stat_cold_words) |e| {
@@ -864,103 +1152,141 @@ pub const FastEngine = struct {
     }
 
     pub fn create(allocator: std.mem.Allocator) !*FastEngine {
+        return createWithPool(allocator, null);
+    }
+
+    pub fn createWithPool(allocator: std.mem.Allocator, shared_pool: ?*SharedFastPagePool) !*FastEngine {
+        const pool = shared_pool orelse try SharedFastPagePool.create(allocator, 1);
+        errdefer if (shared_pool == null) pool.destroy();
         const self = try allocator.create(FastEngine);
-        self.* = .{ .allocator = allocator };
+        self.* = .{
+            .allocator = allocator,
+            .pool = pool,
+            .owns_pool = shared_pool == null,
+            .seen_pool_epoch = pool.pool_epoch.load(.acquire),
+        };
         if (comptime enabled) {
             std.debug.assert(tinyarm_fast_offsets[@intFromEnum(FastOp.count)] == 0xdeadbeef);
         }
         return self;
     }
 
+    pub fn attachSharedPool(self: *FastEngine, shared_pool: *SharedFastPagePool) void {
+        if (self.pool == shared_pool) return;
+        if (self.owns_pool) self.pool.destroy();
+        self.pool = shared_pool;
+        self.owns_pool = false;
+        self.seen_pool_epoch = shared_pool.pool_epoch.load(.acquire);
+        self.bumpExecGen();
+    }
+
+    pub fn detachSharedPool(self: *FastEngine) void {
+        if (self.owns_pool) return;
+        const owned = SharedFastPagePool.create(self.allocator, 1) catch @panic("failed to allocate FastEngine private page pool");
+        self.pool = owned;
+        self.owns_pool = true;
+        self.seen_pool_epoch = owned.pool_epoch.load(.acquire);
+        self.bumpExecGen();
+    }
+
     pub fn destroy(self: *FastEngine) void {
         self.dumpColdStats();
-        for (&self.pages) |*slot| {
-            if (slot.*) |pg| {
-                self.allocator.destroy(pg);
-                slot.* = null;
-            }
+        if (self.exact_scratch) |sc| {
+            self.allocator.destroy(sc);
+            self.exact_scratch = null;
+        }
+        if (self.owns_pool) {
+            self.pool.destroy();
         }
         self.allocator.destroy(self);
     }
 
     pub fn resetCaches(self: *FastEngine) void {
-        self.clearPatch();
         for (&self.tlb) |*bank| @memset(bank, .{});
         for (&self.exec_cache) |*bank| @memset(bank, .{});
-        @memset(&self.buckets, no_page);
-        for (&self.pages) |slot| {
-            if (slot) |pg| {
-                pg.in_use = false;
-                pg.next = no_page;
-            }
-        }
-        self.next_evict = 0;
+        if (self.owns_pool) self.pool.reset();
+        self.seen_pool_epoch = self.pool.pool_epoch.load(.acquire);
         self.state.tlb_gen = 1;
+        self.state.exec_gen = 1;
         self.clearRas();
     }
 
     pub fn flushTlb(self: *FastEngine) void {
-        self.bumpGen();
+        self.bumpTlbGen();
     }
 
     pub fn flushTlbUserPage(self: *FastEngine, va: u64) void {
-        const idx: usize = @intCast((va >> 12) & tlb_mask);
-        for (&self.tlb) |*bank| bank[idx].tag = 0;
-        self.exec_cache[0][idx].tag = 0;
-        self.exec_cache[1][idx].tag = 0;
+        const tlb_idx: usize = @intCast((va >> 12) & tlb_mask);
+        for (&self.tlb) |*bank| bank[tlb_idx].tag = 0;
+        const ec_idx: usize = @intCast((va >> 12) & exec_mask);
+        self.exec_cache[0][ec_idx].tag = 0;
+        self.exec_cache[1][ec_idx].tag = 0;
         self.clearRas();
     }
 
     pub fn invalidateCodePage(self: *FastEngine, pa_page: u64) void {
-        const bucket = paBucket(pa_page);
-        var link = &self.buckets[bucket];
-        var removed = false;
-        while (link.* != no_page) {
-            const idx = link.*;
-            const pg = self.pages[idx].?;
-            if (pg.pa_page == pa_page) {
-                link.* = pg.next;
-                pg.in_use = false;
-                pg.next = no_page;
-                removed = true;
-            } else {
-                link = &pg.next;
-            }
-        }
-        if (removed) self.bumpGen();
+        self.pool.invalidateCodePage(pa_page);
+        self.bumpExecGen();
     }
 
     pub fn invalidateAllCode(self: *FastEngine) void {
-        @memset(&self.buckets, no_page);
-        for (&self.pages) |slot| {
-            if (slot) |pg| {
-                pg.in_use = false;
-                pg.next = no_page;
-            }
-        }
-        self.bumpGen();
+        if (self.owns_pool) self.pool.reset();
+        self.bumpExecGen();
     }
 
-    inline fn bumpGen(self: *FastEngine) void {
+    /// Invalidates ONLY this core's exec_cache + RAS (never flushes data TLBs!).
+    pub inline fn bumpExecGen(self: *FastEngine) void {
+        self.state.exec_gen += 1;
+        if (self.state.exec_gen >= 4096) {
+            for (&self.exec_cache) |*bank| @memset(bank, .{});
+            self.state.exec_gen = 1;
+        }
+        self.clearRas();
+    }
+
+    /// Invalidates data TLBs AND exec_cache + RAS (for real TLB flushes).
+    inline fn bumpTlbGen(self: *FastEngine) void {
         self.state.tlb_gen += 1;
         if (self.state.tlb_gen >= 4096) {
             for (&self.tlb) |*bank| @memset(bank, .{});
-            for (&self.exec_cache) |*bank| @memset(bank, .{});
             self.state.tlb_gen = 1;
         }
-        self.clearRas();
+        self.bumpExecGen();
+    }
+
+    inline fn leaveAssembly(self: *FastEngine, cpu: *const aarch64_cpu.Cpu) void {
+        if (self.pool.cpu_count > 1) {
+            self.pool.core_in_fast[cpu.cpu_index].in_fast.store(0, .release);
+        }
+    }
+
+    /// Pins this core in assembly execution so `SharedFastPagePool` cannot
+    /// recycle any published `FastPage` until `leaveAssembly` is called.
+    /// Returns true if a quiescent reclaim occurred since `seen_pool_epoch`.
+    inline fn enterAssembly(self: *FastEngine, cpu: *const aarch64_cpu.Cpu) bool {
+        if (self.pool.cpu_count > 1) {
+            const idx = cpu.cpu_index;
+            while (true) {
+                while (self.pool.reclaim_requested.load(.acquire) != 0) {
+                    std.atomic.spinLoopHint();
+                }
+                self.pool.core_in_fast[idx].in_fast.store(1, .seq_cst);
+                if (self.pool.reclaim_requested.load(.seq_cst) == 0) break;
+                self.pool.core_in_fast[idx].in_fast.store(0, .release);
+            }
+        }
+        const pe = self.pool.pool_epoch.load(.acquire);
+        if (pe != self.seen_pool_epoch) {
+            self.bumpExecGen();
+            self.seen_pool_epoch = pe;
+            return true;
+        }
+        return false;
     }
 
     inline fn clearRas(self: *FastEngine) void {
         self.state.ras_sp = 0;
         for (&self.state.ras) |*e| e.pc = 1;
-    }
-
-    inline fn clearPatch(self: *FastEngine) void {
-        if (self.patch_ir) |ir| {
-            ir.offset = self.patch_saved_offset;
-            self.patch_ir = null;
-        }
     }
 
     /// Runs the native ARM64 assembly engine for up to `max_steps` (or until an
@@ -986,10 +1312,10 @@ pub const FastEngine = struct {
         // When AOT blocks are active in hybrid mode, yield slightly sooner so execution
         // re-enters AOT regions promptly once leaving unprofiled/JIT/SIMD code.
         const hybrid_aot = cpu.aot_enabled and @import("aot_blocks").regions.len > 0;
-        self.max_polls = if (hooks != null or hybrid_aot) 2 else 8;
+        self.max_polls = if (hooks != null or hybrid_aot) 2 else 16;
 
         tinyarm_fast_run(&self.state);
-        self.clearPatch();
+        self.leaveAssembly(cpu);
         self.syncToCpu(cpu);
         cpu.insn_counter = self.run_start_insn +% self.state.retired;
 
@@ -1009,11 +1335,11 @@ pub const FastEngine = struct {
         const s = &self.state;
         // Sync epochs if Cpu invalidated caches while outside fast engine.
         if (cpu.cache_epoch != self.seen_cache_epoch) {
-            self.bumpGen();
+            self.bumpTlbGen();
             self.seen_cache_epoch = cpu.cache_epoch;
         }
         if (cpu.decoded_epoch != self.seen_decoded_epoch) {
-            self.invalidateAllCode();
+            self.bumpExecGen();
             self.seen_decoded_epoch = cpu.decoded_epoch;
         }
 
@@ -1116,11 +1442,11 @@ pub const FastEngine = struct {
     fn refreshAfterSlow(self: *FastEngine, cpu: *aarch64_cpu.Cpu, exact: bool) void {
         const s = &self.state;
         if (cpu.cache_epoch != self.seen_cache_epoch) {
-            self.bumpGen();
+            self.bumpTlbGen();
             self.seen_cache_epoch = cpu.cache_epoch;
         }
         if (cpu.decoded_epoch != self.seen_decoded_epoch) {
-            self.invalidateAllCode();
+            self.bumpExecGen();
             self.seen_decoded_epoch = cpu.decoded_epoch;
         }
         const prev_el = s.el;
@@ -1168,10 +1494,6 @@ pub const FastEngine = struct {
         return f;
     }
 
-    inline fn paBucket(pa_page: u64) usize {
-        return @intCast(((pa_page >> 12) *% 0x9e37_79b9_7f4a_7c15) >> (64 - 11));
-    }
-
     fn findOrDecodePage(self: *FastEngine, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) !?*FastPage {
         const va_page = pc & ~@as(u64, 0xfff);
         const paddr = cpu.translateAddress(mem, pc, .execute) catch |err| {
@@ -1181,7 +1503,6 @@ pub const FastEngine = struct {
         };
         const pa_page = paddr & ~@as(u64, 0xfff);
         const page_ptr = mem.physicalPagePtr(pa_page) orelse return error.UnmappedAddress;
-        const el: u8 = cpu.current_el;
 
         // Track code page so stores to it miss TLB_W and invalidate cleanly!
         _ = cpu.trackDecodedCodePage(pa_page);
@@ -1190,47 +1511,17 @@ pub const FastEngine = struct {
         self.tlb[1][slot_idx].tag = 0;
         self.tlb[3][slot_idx].tag = 0;
 
-        const bucket = paBucket(pa_page);
-        var cur = self.buckets[bucket];
-        while (cur != no_page) {
-            const pg = self.pages[cur].?;
-            if (pg.pa_page == pa_page and pg.el == el and pg.decoded_epoch == cpu.decoded_epoch) {
-                return pg;
-            }
-            cur = pg.next;
+        const cw_slot: usize = @intCast((pa_page >> 12) & (cpu.code_write_epoch.len - 1));
+        const cur_write_epoch = if (cpu.smp != null)
+            @atomicLoad(u64, &cpu.code_write_epoch[cw_slot], .acquire)
+        else
+            cpu.code_write_epoch[cw_slot];
+
+        var was_hit = false;
+        const pg = try self.pool.getOrDecode(pa_page, page_ptr, cur_write_epoch, if (comptime enable_cold_stats) &was_hit else null);
+        if (comptime enable_cold_stats) {
+            if (was_hit) self.stat_page_hits += 1 else self.stat_page_decodes += 1;
         }
-
-        // Allocate or evict a page slot.
-        const idx = self.next_evict;
-        self.next_evict = @intCast((@as(usize, idx) + 1) % max_pages);
-        const pg = self.pages[idx] orelse blk: {
-            const p = try self.allocator.create(FastPage);
-            p.* = .{};
-            self.pages[idx] = p;
-            break :blk p;
-        };
-        if (pg.in_use) {
-            // Unlink from old bucket and bump generation so exec_cache/RAS never hold stale ptrs.
-            const old_b = paBucket(pg.pa_page);
-            var link = &self.buckets[old_b];
-            while (link.* != no_page) {
-                if (link.* == idx) {
-                    link.* = pg.next;
-                    break;
-                }
-                link = &self.pages[link.*].?.next;
-            }
-            self.bumpGen();
-        }
-
-        pg.pa_page = pa_page;
-        pg.decoded_epoch = cpu.decoded_epoch;
-        pg.el = el;
-        pg.in_use = true;
-        pg.next = self.buckets[bucket];
-        self.buckets[bucket] = idx;
-
-        decodePage(pg, page_ptr);
         return pg;
     }
 
@@ -1254,8 +1545,7 @@ pub const FastEngine = struct {
         };
     }
 
-    fn applyExactPatch(self: *FastEngine, pg: *FastPage, start_idx: usize) ?[*]FastInsn {
-        self.clearPatch();
+    fn applyExactPatch(self: *FastEngine, pg: *const FastPage, start_idx: usize) ?[*]FastInsn {
         const s = &self.state;
         if (s.retired >= s.exact_rem) return null;
         const rem = s.exact_rem - s.retired;
@@ -1263,6 +1553,7 @@ pub const FastEngine = struct {
             // Execute single remaining instruction directly via Zig to avoid fused-pair overshoot.
             const cpu = s.cpu_ptr.?;
             const mem = s.mem_ptr.?;
+            self.leaveAssembly(cpu);
             self.syncToCpu(cpu);
             cpu.stepInstructionHot(mem) catch |err| {
                 self.active_err = err;
@@ -1272,21 +1563,36 @@ pub const FastEngine = struct {
             self.refreshAfterSlow(cpu, true);
             return null;
         }
+        const scratch = self.exact_scratch orelse blk: {
+            const p = self.allocator.create(FastPage) catch |err| {
+                self.active_err = err;
+                return null;
+            };
+            self.exact_scratch = p;
+            break :blk p;
+        };
         var stop_idx = start_idx + @min(rem, page_insns - start_idx);
         // Never stop in the middle of a fused pair: if stop_idx - 1 is fused, stop 1 earlier!
         if (stop_idx > start_idx and stop_idx <= page_insns and (pg.insns[stop_idx - 1].flags & ir_flag_fused) != 0) {
             stop_idx -= 1;
             if (stop_idx == start_idx) {
-                // First instruction itself is fused and rem == 1 handled above; rem >= 2 so stop_idx > start_idx.
                 stop_idx = start_idx + 2;
             }
         }
-        if (stop_idx < page_insns) {
-            self.patch_ir = &pg.insns[stop_idx];
-            self.patch_saved_offset = pg.insns[stop_idx].offset;
-            pg.insns[stop_idx].offset = opOffset(.budget_stop);
+        // Copy only the active page into private scratch and fix in-page branch pointers.
+        scratch.insns = pg.insns;
+        const src_base = @intFromPtr(&pg.insns[0]);
+        const dst_base = @intFromPtr(&scratch.insns[0]);
+        for (scratch.insns[0..page_insns]) |*ir| {
+            if ((ir.flags & ir_flag_inpage) != 0) {
+                ir.imm = (ir.imm -% src_base) +% dst_base;
+            }
         }
-        return @ptrCast(&pg.insns[start_idx]);
+        if (stop_idx < page_insns) {
+            scratch.insns[stop_idx].offset = opOffset(.budget_stop);
+        }
+        s.cur_insns = &scratch.insns;
+        return @ptrCast(&scratch.insns[start_idx]);
     }
 };
 
@@ -1324,7 +1630,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
     const mem = state.mem_ptr.?;
     const exact = (state.flags & flag_exact) != 0;
 
-    engine.clearPatch();
+    engine.leaveAssembly(cpu);
 
     if (exact and state.retired >= state.exact_rem) return null;
     if (cpu.power_down or cpu.wfi_wait or cpu.irq_window) return null;
@@ -1332,7 +1638,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
 
     if (!exact) {
         // Quick async/budget check on resolve
-        if (state.budget <= 0) {
+        if (state.budget <= 0 or engine.pool.reclaim_requested.load(.acquire) != 0) {
             if (fastPoll(state) == 0) return null;
         }
     }
@@ -1353,31 +1659,39 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
     }
 
     const va_page = pc & ~@as(u64, 0xfff);
-    const pg = engine.findOrDecodePage(cpu, mem, pc) catch |err| {
-        engine.syncToCpu(cpu);
-        if (cpu.tryTakeSyncException(mem, pc, err)) {
-            state.retired += 1;
-            engine.refreshAfterSlow(cpu, exact);
-            if (exact and state.retired >= state.exact_rem) return null;
-            return fastResolve(state);
+    while (true) {
+        const pg = engine.findOrDecodePage(cpu, mem, pc) catch |err| {
+            engine.syncToCpu(cpu);
+            if (cpu.tryTakeSyncException(mem, pc, err)) {
+                state.retired += 1;
+                engine.refreshAfterSlow(cpu, exact);
+                if (exact and state.retired >= state.exact_rem) return null;
+                return fastResolve(state);
+            }
+            engine.active_err = err;
+            return null;
+        } orelse return null;
+
+        const pe_before = engine.pool.pool_epoch.load(.acquire);
+        if (engine.enterAssembly(cpu) or engine.pool.pool_epoch.load(.acquire) != pe_before) {
+            engine.leaveAssembly(cpu);
+            continue;
         }
-        engine.active_err = err;
-        return null;
-    } orelse return null;
 
-    // Populate exec_cache for this EL
-    const el_idx: usize = if (cpu.current_el != 0) 1 else 0;
-    const ec_slot: usize = @intCast((va_page >> 12) & exec_mask);
-    engine.exec_cache[el_idx][ec_slot] = .{
-        .tag = va_page | state.tlb_gen,
-        .insns = &pg.insns,
-    };
+        // Populate exec_cache for this EL (tagged with exec_gen, decoupled from tlb_gen)
+        const el_idx: usize = if (cpu.current_el != 0) 1 else 0;
+        const ec_slot: usize = @intCast((va_page >> 12) & exec_mask);
+        engine.exec_cache[el_idx][ec_slot] = .{
+            .tag = va_page | state.exec_gen,
+            .insns = &pg.insns,
+        };
 
-    state.cur_va = va_page;
-    state.cur_insns = &pg.insns;
-    const insn_idx: usize = @intCast((pc & 0xfff) >> 2);
-    if (exact) return engine.applyExactPatch(pg, insn_idx);
-    return @ptrCast(&pg.insns[insn_idx]);
+        state.cur_va = va_page;
+        state.cur_insns = &pg.insns;
+        const insn_idx: usize = @intCast((pc & 0xfff) >> 2);
+        if (exact) return engine.applyExactPatch(pg, insn_idx);
+        return @ptrCast(&pg.insns[insn_idx]);
+    }
 }
 
 fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
@@ -1388,28 +1702,34 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     const exact = (state.flags & flag_exact) != 0;
     const insn = ir.word;
 
-    engine.clearPatch();
-
-    // ZERO-COPY FAST PATHS (no 1.6 KB register sync, no cpu.execute()!):
+    // ZERO-COPY FAST PATHS (stay pinned in assembly: zero atomic stores unless reclaim_requested!):
     if (!exact and ir.offset != opOffset(.cold)) {
         // 1. SMP IC IVAU: verify read translation & invalidate code page ONLY if tracked!
+        //    Must unpin (`leaveAssembly`) before calling `smpInvalidateDecodedAt`, which
+        //    acquires `pool.lock` (avoids AB-BA deadlock with `reclaimLocked`).
         if ((insn & 0xffff_ffe0) == 0xd50b_7520) {
             if (state.el != 0 or (state.sctlr_el1 & (1 << 26)) != 0) {
                 const rt: u5 = @intCast(insn & 31);
                 const va = state.x[rt];
                 if (cpu.translateAddress(mem, va, .read)) |paddr| {
                     const prev_dec = cpu.decoded_epoch;
-                    cpu.smpInvalidateDecodedAt(paddr);
+                    if (cpu.isTrackedCodePage(paddr)) {
+                        engine.leaveAssembly(cpu);
+                        cpu.smpInvalidateDecodedAt(paddr);
+                        state.retired += 1;
+                        state.pc = state.pc +% 4;
+                        if (cpu.decoded_epoch != engine.seen_decoded_epoch) {
+                            engine.bumpExecGen();
+                            engine.seen_decoded_epoch = cpu.decoded_epoch;
+                            state.tlb_done = cpu.decoded_epoch;
+                        }
+                        return fastResolve(state);
+                    }
                     state.retired += 1;
                     const next_pc = state.pc +% 4;
                     state.pc = next_pc;
-                    if (cpu.decoded_epoch == prev_dec and (next_pc & ~@as(u64, 0xfff)) == state.cur_va) {
+                    if (cpu.decoded_epoch == prev_dec and (next_pc & ~@as(u64, 0xfff)) == state.cur_va and engine.pool.reclaim_requested.load(.acquire) == 0) {
                         return state.cur_insns.? + ((next_pc & 0xfff) >> 2);
-                    }
-                    if (cpu.decoded_epoch != engine.seen_decoded_epoch) {
-                        engine.invalidateAllCode();
-                        engine.seen_decoded_epoch = cpu.decoded_epoch;
-                        state.tlb_done = cpu.decoded_epoch;
                     }
                     return fastResolve(state);
                 } else |_| {}
@@ -1439,7 +1759,8 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
                                     .addend = @intFromPtr(page_ptr) -% @as(usize, @truncate(va_page)),
                                 };
                                 engine.recordColdStat(insn, true);
-                                return @ptrCast(ir);
+                                if (engine.pool.reclaim_requested.load(.acquire) == 0) return @ptrCast(ir);
+                                return fastResolve(state);
                             }
                         }
                     } else |_| {}
@@ -1447,6 +1768,9 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
             }
         }
     }
+
+    // Slow path: unpin from assembly before executing arbitrary Zig instruction / MMIO.
+    engine.leaveAssembly(cpu);
 
     // Sync full register state to Cpu and execute this single instruction via TinyARM's exact Zig executor!
     engine.syncToCpu(cpu);
@@ -1485,8 +1809,11 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     if (!exact and cpu.pc == pc_before +% 4 and cpu.current_el == prev_el and cpu.decoded_epoch == prev_decoded) {
         const cur_va = state.cur_va;
         if ((cpu.pc & ~@as(u64, 0xfff)) == cur_va) {
-            const insns = state.cur_insns.?;
-            return insns + ((cpu.pc & 0xfff) >> 2);
+            if (!engine.enterAssembly(cpu)) {
+                const insns = state.cur_insns.?;
+                return insns + ((cpu.pc & 0xfff) >> 2);
+            }
+            engine.leaveAssembly(cpu);
         }
     }
     return fastResolve(state);
@@ -1497,10 +1824,21 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
     const cpu = state.cpu_ptr.?;
     const mem = state.mem_ptr.?;
 
+    const was_wfe = state.budget <= -512;
     // Approximate retired instruction count for normal mode (~8 insns per backedge/cross-page)
-    state.retired +%= 16384;
+    state.retired +%= if (was_wfe) 1024 else 16384;
     cpu.insn_counter = engine.run_start_insn +% state.retired;
     state.budget = 2048;
+
+    // Yield immediately if another core requested shared page-pool reclamation.
+    if (engine.pool.reclaim_requested.load(.acquire) != 0) return 0;
+
+    // Yield host core on sustained SMP WFE spinlocks (matches Cpu.waitHint cadence).
+    if (was_wfe) {
+        if (comptime !builtin.single_threaded) {
+            std.Thread.yield() catch {};
+        }
+    }
 
     // Check SMP requests (TLB shootdowns, code epoch, stop, pause)
     if (cpu.smpShared()) |shared| {
@@ -1643,7 +1981,7 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
         const size: u3 = @intCast((word >> 30) & 3);
         return .{ .addr = base, .bytes = @as(u64, 1) << size, .is_write = true, .need_align = true };
     }
-    // AdvSIMD LD1/ST1 multiple
+    // AdvSIMD LD1/ST1/LD2/ST2 multiple
     if ((word & 0xbf20_0000) == 0x0c00_0000) {
         if ((state.flags & flag_fp_trap) != 0) return null;
         const q = (word >> 30) & 1;
@@ -1651,7 +1989,7 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
         const opcode = (word >> 12) & 15;
         const count: u64 = switch (opcode) {
             7 => 1,
-            10 => 2,
+            8, 10 => 2,
             6 => 3,
             2 => 4,
             else => return null,
@@ -1732,12 +2070,15 @@ fn decodeFpImm(imm8: u32, comptime is_double: bool) u64 {
 fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
     var targets: [page_insns / 32]u32 = @splat(0);
     var ops: [page_insns]FastOp = @splat(.cold);
+    var has_nop = false;
 
     for (0..page_insns) |i| {
         const word = std.mem.readInt(u32, page_bytes[i * 4 ..][0..4], .little);
         pg.insns[i] = .{ .word = word };
-        ops[i] = decodeInsn(word, pg, i, &targets);
-        pg.insns[i].offset = opOffset(ops[i]);
+        const op = decodeInsn(word, pg, i, &targets);
+        ops[i] = op;
+        if (op == .nop) has_nop = true;
+        pg.insns[i].offset = opOffset(op);
     }
     pg.insns[page_insns] = .{ .offset = opOffset(.page_end) };
 
@@ -1831,16 +2172,19 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         }
     }
 
-    // Skip NOPs at in-page branch targets
-    for (0..page_insns) |j| {
-        const ir = &pg.insns[j];
-        if ((ir.flags & ir_flag_inpage) != 0) {
-            var target: [*]FastInsn = @ptrFromInt(ir.imm);
-            const end_ptr: [*]FastInsn = @ptrCast(&pg.insns[page_insns]);
-            while (target != end_ptr and target[0].offset == opOffset(.nop)) {
-                target += 1;
+    // Skip NOPs at in-page branch targets (only scan if page contained any NOP)
+    if (has_nop) {
+        const nop_off = opOffset(.nop);
+        for (0..page_insns) |j| {
+            const ir = &pg.insns[j];
+            if ((ir.flags & ir_flag_inpage) != 0) {
+                var target: [*]FastInsn = @ptrFromInt(ir.imm);
+                const end_ptr: [*]FastInsn = @ptrCast(&pg.insns[page_insns]);
+                while (target != end_ptr and target[0].offset == nop_off) {
+                    target += 1;
+                }
+                ir.imm = @intFromPtr(target);
             }
-            ir.imm = @intFromPtr(target);
         }
     }
 }
@@ -2051,8 +2395,9 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
             // Hints (NOP, YIELD, SEV, SEVL, BTI, PACIASP/AUTIASP-as-NOP etc.)
             if ((word & 0xffff_f01f) == 0xd503_201f) {
                 const crm_op2 = (word >> 5) & 0x7f;
-                // Exclude WFI (3), WFE (2), and leave safe NOP hints fast!
-                if (crm_op2 != 2 and crm_op2 != 3) return .nop;
+                if (crm_op2 == 2) return .wfe;
+                // Exclude WFI (3), and leave safe NOP hints fast!
+                if (crm_op2 != 3) return .nop;
                 return .cold;
             }
             // Barriers (DMB = op2 5, CLREX = op2 2, DSB = op2 4, ISB = op2 6)
@@ -2107,6 +2452,7 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                         0xda21 => .mrs_fpsr,
                         0xd801 => .mrs_ctr_el0,
                         0xd807 => .mrs_dczid,
+                        0xdf00 => .mrs_cntfrq_el0,
                         0xdf02 => .mrs_cntvct,
                         else => .cold,
                     };
@@ -2506,12 +2852,24 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         return .cold;
     }
 
-    // 8. AdvSIMD LD1 / ST1 multiple structures (1..4 contiguous regs, 8B or 16B)
+    // 8. AdvSIMD LD1/ST1 (1..4 contiguous regs) and LD2/ST2 (2 regs) multiple structures
     if ((word & 0xbf20_0000) == 0x0c00_0000) {
         const q = (word >> 30) & 1;
         const post = ((word >> 23) & 1) != 0;
         const load = ((word >> 22) & 1) != 0;
         const opcode = (word >> 12) & 15;
+        if (!post and rm != 0) return .cold;
+        if (opcode == 8) { // LD2 / ST2
+            const size = (word >> 10) & 3;
+            const a7 = arr7(size, q) orelse return .cold;
+            if (rd + 2 > 32) return .cold;
+            ir.rd = v_slot + @as(u8, @intCast(rd));
+            ir.rn = mapRnSp(rn);
+            ir.rm = @intCast(rm);
+            const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
+            const base = if (load) @intFromEnum(FastOp.vld2_8b_off) else @intFromEnum(FastOp.vst2_8b_off);
+            return @enumFromInt(base + a7 * 3 + mode);
+        }
         const count: u32 = switch (opcode) {
             7 => 1,
             10 => 2,
@@ -2520,7 +2878,6 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             else => return .cold,
         };
         if (rd + count > 32) return .cold;
-        if (!post and rm != 0) return .cold;
         ir.rd = v_slot + @as(u8, @intCast(rd));
         ir.rn = mapRnSp(rn);
         ir.rm = @intCast(rm);
@@ -2780,6 +3137,30 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         if (op0_c == 0) return .eor3;
         if (op0_c == 1) return .bcax;
         return .cold;
+    }
+
+    // AdvSIMD Scalar Pairwise ADDP Dd, Vn.2D: 0x5ef1_b800
+    if ((word & 0xffff_fc00) == 0x5ef1_b800) return .saddp_d;
+
+    // AdvSIMD FP multiply / FMA by element (FMLA, FMLS, FMUL): (word & 0xbf80_3400) == 0x0f80_1000
+    if ((word & 0xbf80_3400) == 0x0f80_1000) {
+        const opc4 = (word >> 12) & 15;
+        if (opc4 == 1 or opc4 == 5 or opc4 == 9) {
+            const is_double = ((word >> 22) & 1) != 0;
+            const l_bit = (word >> 21) & 1;
+            if (is_double and (q == 0 or l_bit != 0)) return .cold;
+            const h_bit = (word >> 11) & 1;
+            const lane: u16 = if (is_double) @intCast(h_bit) else @intCast((h_bit << 1) | l_bit);
+            ir.aux = if (is_double) lane * 8 else lane * 4;
+            const fa: usize = if (is_double) 2 else q;
+            const base: FastOp = switch (opc4) {
+                1 => .vfmla_e_2s,
+                5 => .vfmls_e_2s,
+                9 => .vfmul_e_2s,
+                else => unreachable,
+            };
+            return @enumFromInt(@intFromEnum(base) + fa);
+        }
     }
 
     // ---- 3. AdvSIMD NEON ----

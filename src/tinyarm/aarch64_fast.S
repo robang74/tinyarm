@@ -183,8 +183,9 @@ Lcross_page:
     tbnz w9, #31, Lcross_slow
 
     /* Direct-mapped 4096-entry exec_cache lookup (16 bytes/entry) */
-    and x10, x13, #0xfffffffffffff000
-    orr x10, x10, x23
+    ldr x10, [x19, #FS_EXEC_GEN]
+    and x11, x13, #0xfffffffffffff000
+    orr x10, x11, x10
     ubfx x9, x13, #12, #EXEC_BITS
     ldr x14, [x19, #FS_EXEC_CACHE]
     add x14, x14, x9, lsl #4
@@ -2521,7 +2522,7 @@ Lrax1:
     tbnz x27, #FLAG_FP_SPECIAL, Lvcold3
 .endmacro
 
-/* Unprivileged LDTR/STTR: uses EL0 TLB bank (x21/x22 - 0x20000 at EL1) */
+/* Unprivileged LDTR/STTR: uses EL0 TLB bank (x21/x22 - 2*tlb_entries*16 at EL1) */
 .macro UNPRIV_MEM name, insn, width, bytes, dir
 L\name:
     BASE Lvcold3
@@ -2530,7 +2531,7 @@ L\name:
 .ifc \dir, load
     mov x15, x21
     tbz x27, #FLAG_EL1, 1f
-    sub x15, x15, #0x20, lsl #12
+    sub x15, x15, #TLB_EL_STRIDE_LSL12, lsl #12
 1:
     TLB x15, \bytes, Lvcold3
     \insn \width\()14, [x12]
@@ -2538,7 +2539,7 @@ L\name:
 .else
     mov x15, x22
     tbz x27, #FLAG_EL1, 1f
-    sub x15, x15, #0x20, lsl #12
+    sub x15, x15, #TLB_EL_STRIDE_LSL12, lsl #12
 1:
     TLB x15, \bytes, Lvcold3
     READ_X x14, IR_RD
@@ -2998,6 +2999,113 @@ Lmsr_tpidrro_el0:
     str x14, [x19, #FS_TPIDRRO_EL0]
     NEXT
 
+/* V2d: Compiler / OpenBLAS / Julia hot ops */
+Lmrs_cntfrq_el0:
+    mov w14, #0xaca0
+    movk w14, #0x03b9, lsl #16
+    WRITE_X x14
+    NEXT
+
+Lwfe:
+    tbz x27, #FLAG_SMP, Lvcold3
+    yield
+    ldr w9, [x19, #FS_BUDGET]
+    sub w9, w9, #16
+    str w9, [x19, #FS_BUDGET]
+    cbz w9, Lpoll_wfe
+    tbnz w9, #31, Lpoll_wfe
+    NEXT
+
+Lpoll_wfe:
+    add x20, x20, #IR_SIZE
+    mov w9, #-1024
+    str w9, [x19, #FS_BUDGET]
+    b Lpoll
+
+Lsaddp_d:
+    VFP_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    addp d0, v1.2d
+    str q0, [x19, x11, lsl #4]
+    NEXT
+
+/* AdvSIMD FP multiply / FMA by element (.2s, .4s, .2d) */
+.macro VF_ELEM name, insn, arr, lreg, is_acc
+L\name:
+    FP_ARITH_CHECK
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldrh w12, [x20, #IR_AUX]
+    ldr q1, [x19, x9, lsl #4]
+    add x10, x19, x10, lsl #4
+    ldr \lreg\()2, [x10, x12]
+.if \is_acc
+    ldr q0, [x19, x11, lsl #4]
+.endif
+    \insn v0.\arr, v1.\arr, v2.\lreg\()[0]
+    str q0, [x19, x11, lsl #4]
+    NEXT
+.endmacro
+
+VF_ELEM vfmla_e_2s, fmla, 2s, s, 1
+VF_ELEM vfmla_e_4s, fmla, 4s, s, 1
+VF_ELEM vfmla_e_2d, fmla, 2d, d, 1
+VF_ELEM vfmls_e_2s, fmls, 2s, s, 1
+VF_ELEM vfmls_e_4s, fmls, 4s, s, 1
+VF_ELEM vfmls_e_2d, fmls, 2d, d, 1
+VF_ELEM vfmul_e_2s, fmul, 2s, s, 0
+VF_ELEM vfmul_e_4s, fmul, 4s, s, 0
+VF_ELEM vfmul_e_2d, fmul, 2d, d, 0
+
+/* AdvSIMD LD2 / ST2 multiple structures (7 arrangements x 3 modes) */
+.macro VLDST2_ONE dir, arr, bytes, mode
+Lv\dir\()2_\arr\()_\mode:
+    VFP_CHECK
+    BASE Lvcold3
+    mov x12, x10
+.ifc \mode, post
+    add x13, x10, #\bytes
+.endif
+.ifc \mode, postr
+    READ_X x13, IR_RM, w11
+    add x13, x10, x13
+.endif
+.ifc \dir, ld
+    TLB x21, \bytes, Lvcold3
+    ldrb w9, [x20, #IR_RD]
+    add x9, x19, x9, lsl #4
+    ld2 {v16.\arr, v17.\arr}, [x12]
+    st1 {v16.16b, v17.16b}, [x9]
+.else
+    TLB x22, \bytes, Lvcold3
+    ldrb w9, [x20, #IR_RD]
+    add x9, x19, x9, lsl #4
+    ld1 {v16.16b, v17.16b}, [x9]
+    st2 {v16.\arr, v17.\arr}, [x12]
+.endif
+    WRITEBACK \mode
+    NEXT
+.endmacro
+
+.macro VLDST2_ARR dir, arr, bytes
+    VLDST2_ONE \dir, \arr, \bytes, off
+    VLDST2_ONE \dir, \arr, \bytes, post
+    VLDST2_ONE \dir, \arr, \bytes, postr
+.endmacro
+
+.irp dir, ld, st
+    VLDST2_ARR \dir, 8b, 16
+    VLDST2_ARR \dir, 16b, 32
+    VLDST2_ARR \dir, 4h, 16
+    VLDST2_ARR \dir, 8h, 32
+    VLDST2_ARR \dir, 2s, 16
+    VLDST2_ARR \dir, 4s, 32
+    VLDST2_ARR \dir, 2d, 32
+.endr
+
 .cfi_endproc
 
 /* ============================================================================
@@ -3037,6 +3145,7 @@ SYM(tinyarm_fast_offsets):
 #define FAST_BHSD(op)    FAST_OFFSETS op, b, h, s, d
 #define FAST_VF3(op)     FAST_OFFSETS op, 2s, 4s, 2d
 #define FAST_LD1R(op)    FAST_OFFSETS op, 8b_off, 8b_post, 8b_postr, 16b_off, 16b_post, 16b_postr, 4h_off, 4h_post, 4h_postr, 8h_off, 8h_post, 8h_postr, 2s_off, 2s_post, 2s_postr, 4s_off, 4s_post, 4s_postr, 1d_off, 1d_post, 1d_postr, 2d_off, 2d_post, 2d_postr
+#define FAST_LDST2(op)   FAST_OFFSETS op, 8b_off, 8b_post, 8b_postr, 16b_off, 16b_post, 16b_postr, 4h_off, 4h_post, 4h_postr, 8h_off, 8h_post, 8h_postr, 2s_off, 2s_post, 2s_postr, 4s_off, 4s_post, 4s_postr, 2d_off, 2d_post, 2d_postr
 
 #include "aarch64_fast_ops.inc"
     .long 0xdeadbeef

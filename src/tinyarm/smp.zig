@@ -24,6 +24,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cpu_profile_options = @import("cpu_profile_options");
 const aarch64_cpu = @import("aarch64_cpu.zig");
+const fast_engine = @import("aarch64_fast.zig");
 const memory = @import("memory.zig");
 const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
@@ -152,6 +153,8 @@ pub const Shared = struct {
     pause_seq: std.atomic.Value(u32) = .init(0),
     /// Decoded epochs for all cores (see the file comment).
     decoded_epoch: std.atomic.Value(u64) = .init(1),
+    /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
+    fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
 
     /// Builds the machine around the boot core, which keeps its own storage
@@ -179,8 +182,13 @@ pub const Shared = struct {
             .mem = mem,
             .bus = bus,
             .gic = .init(io, cpu_count),
+            .fast_pages = if (comptime fast_engine.enabled)
+                try fast_engine.SharedFastPagePool.create(allocator, cpu_count)
+            else
+                null,
             .start_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds(),
         };
+        errdefer if (self.fast_pages) |pool| pool.destroy();
         self.gic.kick = .{ .context = self, .func = kickFromGic };
         self.cpus[0] = boot_cpu;
         var created: u32 = 1;
@@ -231,6 +239,10 @@ pub const Shared = struct {
             self.allocator.destroy(cpu);
         }
         self.cpus[0].detachSmp();
+        if (self.fast_pages) |pool| {
+            pool.destroy();
+            self.fast_pages = null;
+        }
         for (self.per_cpu[1..]) |*per| per.waker.close();
         self.allocator.free(self.per_cpu);
         self.allocator.destroy(self);

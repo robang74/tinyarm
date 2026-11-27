@@ -702,3 +702,13 @@ FAST_OP(msr_spsr_el1)
 FAST_OP(mrs_esr_el1)
 FAST_OP(mrs_far_el1)
 FAST_OP(msr_tpidrro_el0)
+
+/* V2d: Compiler / OpenBLAS / Julia hot ops */
+FAST_OP(mrs_cntfrq_el0)
+FAST_OP(wfe)
+FAST_OP(saddp_d)
+FAST_VF3(vfmla_e)
+FAST_VF3(vfmls_e)
+FAST_VF3(vfmul_e)
+FAST_LDST2(vld2)
+FAST_LDST2(vst2)

@@ -82,6 +82,7 @@
 #define FS_ESR_EL1      1552
 #define FS_FAR_EL1      1560
 #define FS_EXCL_VA      1568
+#define FS_EXEC_GEN     1576
 
 /* FastState.flags bit positions (kept live in x27) */
 #define FLAG_EL1        0
@@ -92,7 +93,8 @@
 #define FLAG_EXACT      5
 
 /* TLB and Exec Cache sizing */
-#define TLB_BITS        12
-#define EXEC_BITS       12
+#define TLB_BITS        13
+#define EXEC_BITS       14
+#define TLB_EL_STRIDE_LSL12 (1 << (TLB_BITS - 7))
 
 #endif

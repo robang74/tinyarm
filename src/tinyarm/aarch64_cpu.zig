@@ -2072,7 +2072,8 @@ pub const Cpu = struct {
                 (hooks == null or hooks.?.interval > 1);
             if (fast_eligible and (!self.aot_enabled or aot_blocks.len == 0)) {
                 const fe = self.fast_engine orelse blk: {
-                    const created = try fast_engine.FastEngine.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                    const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
+                    const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse std.heap.page_allocator, shared_pool);
                     self.fast_engine = created;
                     break :blk created;
                 };
@@ -2116,7 +2117,8 @@ pub const Cpu = struct {
 
             if (prefer_fast and !self.power_down and !self.wfi_wait and !self.irq_window and steps < max_steps) {
                 const fe = self.fast_engine orelse blk: {
-                    const created = try fast_engine.FastEngine.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                    const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
+                    const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse std.heap.page_allocator, shared_pool);
                     self.fast_engine = created;
                     break :blk created;
                 };
@@ -13847,21 +13849,23 @@ pub const Cpu = struct {
     /// Code in physical page `paddr` changed: blocks decoded from it before
     /// now are stale (on every CPU, once it syncs its decoded epoch).
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
-        const prev_epoch = self.decoded_epoch;
+        const pa_page = paddr & ~min_page_mask;
         self.bumpDecodedEpoch();
-        if (self.fast_engine) |fe| {
-            if (self.decoded_epoch == prev_epoch +% 1 and fe.seen_decoded_epoch == prev_epoch) {
-                fe.invalidateCodePage(paddr & ~min_page_mask);
-            } else {
-                fe.invalidateAllCode();
-            }
-            fe.seen_decoded_epoch = self.decoded_epoch;
-            fe.state.tlb_done = self.decoded_epoch;
-        }
-        if (self.smpShared() != null) {
+        if (self.smpShared()) |shared| {
             _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, self.decoded_epoch, .seq_cst);
+            if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
+            if (self.fast_engine) |fe| {
+                fe.bumpExecGen();
+                fe.seen_decoded_epoch = self.decoded_epoch;
+                fe.state.tlb_done = self.decoded_epoch;
+            }
         } else {
             self.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
+            if (self.fast_engine) |fe| {
+                fe.invalidateCodePage(pa_page);
+                fe.seen_decoded_epoch = self.decoded_epoch;
+                fe.state.tlb_done = self.decoded_epoch;
+            }
         }
     }
 
@@ -13955,6 +13959,9 @@ pub const Cpu = struct {
     pub fn attachSmp(self: *Cpu, shared: *smp.Shared, index: u32) void {
         self.smp = shared;
         self.cpu_index = index;
+        if (self.fast_engine) |fe| {
+            if (shared.fast_pages) |pool| fe.attachSharedPool(pool);
+        }
         if (index == 0) {
             shared.decoded_epoch.store(self.decoded_epoch, .seq_cst);
             return;
@@ -13973,6 +13980,7 @@ pub const Cpu = struct {
     }
 
     pub fn detachSmp(self: *Cpu) void {
+        if (self.fast_engine) |fe| fe.detachSharedPool();
         self.smp = null;
         self.cpu_index = 0;
     }
