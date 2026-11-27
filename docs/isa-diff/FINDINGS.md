@@ -1,5 +1,25 @@
 # isa-diff findings
 
+## Sweep of 2026-11-27 (v1.3.2): Graviton3 (Neoverse-V1), non-passthrough vs FastEngine v2
+
+Hardware parity and fuzzing sweep on AWS Graviton3 (`c7g.2xlarge`, 8-core Neoverse-V1, Linux `7.0.0-1018-aws`, A64 XML 2023-03) after `FastEngine` v2 (`SharedFastPagePool`, decoupled `FS_EXEC_GEN`, 8K SoftTLB / 16K exec cache, and new compiler/Julia/OpenBLAS passthrough ops `mrs_cntfrq_el0`, `wfe`, `saddp_d`, `vfmla_e`/`vfmls_e`/`vfmul_e`, `vld2`/`vst2`):
+
+- **Without ARM64-on-ARM64 passthrough (`-Darm64-fast=false`):** `reference`, `interpreter`, `threaded` — **0 unexpected emulator defects, 0 engine divergences**.
+- **With ARM64-on-ARM64 passthrough (`-Darm64-fast=true`):** `fast` (`FastEngine` v2) — **0 unexpected emulator defects, 0 engine divergences** after fixing 1 decode-mask defect caught by Hamming-1 boundary fuzzing below.
+
+| sweep | cases | engines tested | unexpected emulator defects | engine divergences |
+|---|---:|---|---:|---:|
+| single instructions, seed 201 (1,837 encodings, 5.24M words incl. 4.40M random + 42.9k `--neighbors 2`, 6 states) | 9,216,911 | `reference`, `interpreter`, `threaded` (`-Darm64-fast=false`), `fast` (`-Darm64-fast=true`) | 0 | 0 (2 in `fast` before `saddp_d` fix) |
+| streams, seed 202 (46.1M instructions, 48 states) | 4,000,000 | `reference`, `interpreter`, `threaded` (`-Darm64-fast=false`), `fast` (`-Darm64-fast=true`) | 0 | 0 |
+
+Reports: `results/2026-11-27-graviton3-v132-single/`, `results/2026-11-27-graviton3-v132-streams/`.
+
+### Defect caught and fixed before v1.3.2
+
+1. **`ADDP Dd, Vn.2D` (`saddp_d`) decode mask bit 10** (2 single-instruction divergences on `0x5ef1be2d` and `0x5ef1bc40`). `decodeFpSimd` checked `(word & 0xffff_fc00) == 0x5ef1_bc00` instead of `0x5ef1_b800`, accepting unallocated bit-10 encodings instead of raising `SIGILL` (and missing valid `ADDP Dd, Vn.2D`). Fixed to `0x5ef1_b800` and re-verified on Graviton3 (0 divergences across all 13.22M cases).
+
+---
+
 ## Sweep of 2026-11-27: Graviton3 (Neoverse-V1), non-passthrough vs ARM64-on-ARM64 passthrough
 
 Hardware parity sweep on an AWS Graviton3 instance (`c7g.2xlarge`, 8-core Neoverse-V1, Linux `7.0.0-1018-aws`, A64 XML 2023-03) testing both execution modes:
