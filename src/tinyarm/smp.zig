@@ -72,6 +72,9 @@ pub const PerCpu = struct {
     /// highest it has acted on.
     tlb_request: std.atomic.Value(u64) = .init(0),
     tlb_done: std.atomic.Value(u64) = .init(0),
+    /// Highest decoded-code epoch this core has synced (cleared stale exec_cache /
+    /// RAS / decoded blocks up to). Waited on by DSB after IC IVAU / IC IALLUIS.
+    code_done: std.atomic.Value(u64) = .init(1),
     /// TLBIs by VA for this core: a ring of user pages in the order of this
     /// core's own sequence (tlb_seq). A slot holds its sequence number once
     /// the page in it is complete; full_flush_page asks for a full flush.
@@ -152,6 +155,10 @@ pub const Shared = struct {
     pause_requested: std.atomic.Value(bool) = .init(false),
     pause_seq: std.atomic.Value(u32) = .init(0),
     /// Decoded epochs for all cores (see the file comment).
+    /// `decoded_epoch_alloc` allocates the next epoch before `code_write_epoch`
+    /// and `fast_pages` are invalidated; `decoded_epoch` is published only after
+    /// both are updated so no reader can sync an epoch and still hit stale code.
+    decoded_epoch_alloc: std.atomic.Value(u64) = .init(1),
     decoded_epoch: std.atomic.Value(u64) = .init(1),
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
@@ -341,7 +348,9 @@ pub const Shared = struct {
     /// keeps running its device hooks meanwhile.
     pub fn park(self: *Shared, cpu: *aarch64_cpu.Cpu, hooks: ?aarch64_cpu.Cpu.StepHooks) !void {
         const per = &self.per_cpu[cpu.cpu_index];
-        per.power.store(.off, .release);
+        // Only transition .on -> .off (CPU_OFF); never clobber an already-pending
+        // CPU_ON (.on_pending) that arrived before a newly spawned core entered park().
+        _ = per.power.cmpxchgStrong(.on, .off, .seq_cst, .seq_cst);
         while (!self.stop.load(.seq_cst)) {
             per.running.store(0, .seq_cst);
             const seq = per.wake.load(.seq_cst);
@@ -409,9 +418,12 @@ pub const Shared = struct {
         const boot_cpu = self.cpus[0];
         for (self.cpus[0..self.cpu_count], 0..) |cpu, index| {
             cpu.attachSmp(self, @intCast(index));
-            // TLB request generations restart with this machine.
+            // TLB and I-cache shootdown generations restart with this machine.
             cpu.smp_tlb_done = 0;
             cpu.smp_tlbi_targets = 0;
+            cpu.smp_ic_generation = 0;
+            cpu.smp_ic_last_page = std.math.maxInt(u64);
+            cpu.smp_ic_targets = 0;
             // Published on TTBR/TCR writes, which a restored core has not
             // made: without it ASID-scoped shootdowns would skip the core.
             cpu.smpPublishAsid();
@@ -528,6 +540,7 @@ pub const Shared = struct {
             if (pending == 0 or self.stop.load(.monotonic)) break;
             if (wait_began == null) wait_began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
             cpu.smpServiceTlb();
+            cpu.smpSyncDecodedEpoch();
             spins += 1;
             if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
@@ -536,6 +549,31 @@ pub const Shared = struct {
             per.stats.tlb_waits += 1;
             const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
             per.stats.tlb_wait_ns += @intCast(@max(now - begin, 0));
+        }
+    }
+
+    /// DSB after broadcast IC IVAU / IC IALLUIS: waits until every target
+    /// core has synced decoded_epoch >= `generation` (flushing its exec_cache,
+    /// RAS, and decoded blocks) or stopped running guest code. Services both
+    /// TLB and code flushes on `cpu` meanwhile so mutual waits cannot deadlock.
+    pub fn waitCodeFlush(self: *Shared, cpu: *aarch64_cpu.Cpu, generation: u64, targets: u64) void {
+        var pending = targets;
+        var spins: u32 = 0;
+        while (pending != 0) {
+            var mask = pending;
+            while (mask != 0) {
+                const index: u32 = @intCast(@ctz(mask));
+                mask &= mask - 1;
+                const per = &self.per_cpu[index];
+                if (per.code_done.load(.seq_cst) >= generation or per.running.load(.seq_cst) == 0) {
+                    pending &= ~(@as(u64, 1) << @intCast(index));
+                }
+            }
+            if (pending == 0 or self.stop.load(.monotonic)) break;
+            cpu.smpServiceTlb();
+            cpu.smpSyncDecodedEpoch();
+            spins += 1;
+            if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
         }
     }
 
@@ -721,4 +759,385 @@ pub inline fn fenceRelease() void {
         .x86_64 => asm volatile ("" ::: .{ .memory = true }),
         else => fenceFull(),
     }
+}
+
+fn emitTestMovz64(rd: u5, imm16: u16, shift: u6) u32 {
+    return 0xd280_0000 | (@as(u32, shift / 16) << 21) | (@as(u32, imm16) << 5) | rd;
+}
+
+fn emitTestMovk64(rd: u5, imm16: u16, shift: u6) u32 {
+    return 0xf280_0000 | (@as(u32, shift / 16) << 21) | (@as(u32, imm16) << 5) | rd;
+}
+
+fn emitTestLoadImm64(buf: *[64]u32, idx: *usize, rd: u5, val: u64) void {
+    buf[idx.*] = emitTestMovz64(rd, @truncate(val), 0);
+    idx.* += 1;
+    inline for (.{ 16, 32, 48 }) |sh| {
+        const part: u16 = @truncate(val >> sh);
+        if (part != 0) {
+            buf[idx.*] = emitTestMovk64(rd, part, sh);
+            idx.* += 1;
+        }
+    }
+}
+
+fn emitTestBcond(cond: u4, rel: i32) u32 {
+    return 0x5400_0000 | ((@as(u32, @bitCast(rel)) & 0x7_ffff) << 5) | cond;
+}
+
+fn emitTestB(rel: i32) u32 {
+    return 0x1400_0000 | (@as(u32, @bitCast(rel)) & 0x03ff_ffff);
+}
+
+fn runSmpCrossCoreJitTest(fast_enabled: bool, use_ialluis: bool) !void {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ram_base: u64 = @import("boot.zig").ram_base_addr;
+    const ram_size: usize = 256 * 1024;
+    const core0_pc: u64 = ram_base + 0x0000;
+    const core1_pc: u64 = ram_base + 0x1000;
+    const jit_page: u64 = ram_base + 0x2000; // Shared 4 KiB JIT page (warm helper at +0, slots at +0x100..+0xf00)
+    const mbox_pub: u64 = ram_base + 0x4000; // packed: (seq << 48) | slot_addr
+    const mbox_ack: u64 = ram_base + 0x4008; // Core 1 acks seq
+    const mbox_err: u64 = ram_base + 0x4010; // Non-zero if mismatch
+    const rounds: u16 = 64;
+
+    const ram = try allocator.alloc(u8, ram_size);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{
+        .low_ram = &.{},
+        .ram = ram,
+        .devices = &bus,
+    };
+
+    // Warm helper at jit_page + 0: `add x0, x0, #1; ret`
+    try mem.writeInt(u32, jit_page + 0, 0x9100_0400);
+    try mem.writeInt(u32, jit_page + 4, 0xd65f_03c0);
+    // Slots jit_page + 0x100..0xf80 remain 0x0000_0000 (UDF #0!) until Core 0 writes them.
+
+    // Core 0 program:
+    //   PSCI CPU_ON(1, core1_pc, 0)
+    //   for x20 = 1..rounds:
+    //     slot = jit_page + 0x100 + ((x20 & 31) << 6)
+    //     w2 = 0xd2800000 | (x20 << 5)   // movz x0, #round
+    //     w3 = 0xd65f03c0                // ret
+    //     str w2, [slot]; str w3, [slot+4]
+    //     dc cvau, slot; dsb ish; (ic ivau, slot | ic ialluis); dsb ish; isb
+    //     stlr (x20 << 48) | slot, [mbox_pub]
+    //     wait until ldar [mbox_ack] == x20 (or [mbox_err] != 0)
+    //   PSCI SYSTEM_OFF
+    var c0: [64]u32 = undefined;
+    var n0: usize = 0;
+    // PSCI CPU_ON: x0 = 0xc400_0003, x1 = 1, x2 = core1_pc, x3 = 0, hvc #0
+    emitTestLoadImm64(&c0, &n0, 0, 0xc400_0003);
+    c0[n0] = emitTestMovz64(1, 1, 0);
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 2, core1_pc);
+    c0[n0] = emitTestMovz64(3, 0, 0);
+    n0 += 1;
+    c0[n0] = 0xd400_0002; // hvc #0
+    n0 += 1;
+    // Constants: x19 = jit_page + 0x100, x21 = mbox_pub, x22 = mbox_ack, x23 = 0xd2800000, x24 = 0xd65f03c0, x25 = rounds
+    emitTestLoadImm64(&c0, &n0, 19, jit_page + 0x100);
+    emitTestLoadImm64(&c0, &n0, 21, mbox_pub);
+    emitTestLoadImm64(&c0, &n0, 22, mbox_ack);
+    emitTestLoadImm64(&c0, &n0, 23, 0xd280_0000);
+    emitTestLoadImm64(&c0, &n0, 24, 0xd65f_03c0);
+    c0[n0] = emitTestMovz64(25, rounds, 0);
+    n0 += 1;
+    c0[n0] = emitTestMovz64(20, 1, 0); // round = 1
+    n0 += 1;
+    c0[n0] = emitTestMovz64(26, 31, 0); // mask 31 (so slots are allocated then overwritten!)
+    n0 += 1;
+
+    const c0_loop = n0;
+    c0[n0] = 0x8a1a_0284; // and x4, x20, x26
+    n0 += 1;
+    c0[n0] = 0xd37a_e484; // lsl x4, x4, #6 (ubfm x4, x4, #58, #57)
+    n0 += 1;
+    c0[n0] = 0x8b04_0264; // add x4, x19, x4 (slot addr)
+    n0 += 1;
+    c0[n0] = 0xaa14_16e2; // orr x2, x23, x20, lsl #5  -> movz x0, #round
+    n0 += 1;
+    c0[n0] = 0xb900_0082; // str w2, [x4, #0]
+    n0 += 1;
+    c0[n0] = 0xb900_0498; // str w24, [x4, #4]
+    n0 += 1;
+    c0[n0] = 0xd50b_7b24; // dc cvau, x4
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = if (use_ialluis) 0xd508_711f else 0xd50b_7524; // ic ialluis / ic ivau, x4
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = 0xd503_3fdf; // isb
+    n0 += 1;
+    c0[n0] = 0xaa14_c085; // orr x5, x4, x20, lsl #48
+    n0 += 1;
+    c0[n0] = 0xc89f_fea5; // stlr x5, [x21]
+    n0 += 1;
+    const c0_wait = n0;
+    c0[n0] = 0xc8df_fec6; // ldar x6, [x22] (mbox_ack)
+    n0 += 1;
+    c0[n0] = 0xeb14_00df; // cmp x6, x20
+    n0 += 1;
+    c0[n0] = emitTestBcond(1, @as(i32, @intCast(c0_wait)) - @as(i32, @intCast(n0))); // b.ne c0_wait
+    n0 += 1;
+    c0[n0] = 0x9100_0694; // add x20, x20, #1
+    n0 += 1;
+    c0[n0] = 0xeb19_029f; // cmp x20, x25
+    n0 += 1;
+    c0[n0] = emitTestBcond(13, @as(i32, @intCast(c0_loop)) - @as(i32, @intCast(n0))); // b.le c0_loop
+    n0 += 1;
+    // PSCI SYSTEM_OFF: x0 = 0x8400_0008, hvc #0
+    emitTestLoadImm64(&c0, &n0, 0, 0x8400_0008);
+    c0[n0] = 0xd400_0002; // hvc #0
+    n0 += 1;
+
+    for (c0[0..n0], 0..) |word, i| {
+        try mem.writeInt(u32, core0_pc + i * 4, word);
+    }
+
+    // Core 1 program (NO ISB anywhere!):
+    //   x19 = jit_page (warm helper), x20 = 0 (last_seq), x21 = mbox_pub, x22 = mbox_ack, x23 = mbox_err, x24 = 0x0000_ffff_ffff_ffff
+    //   loop:
+    //     blr x19              // keep jit_page hot in Core 1's exec_cache!
+    //     ldar x5, [x21]
+    //     lsr x6, x5, #48      // seq
+    //     cmp x6, x20
+    //     b.ls loop
+    //     and x7, x5, x24      // slot_addr
+    //     blr x7               // NO ISB! Must see newly written movz x0, #seq; ret!
+    //     cmp x0, x6
+    //     b.eq ok
+    //     str x0, [x23]        // record mismatch
+    //   ok:
+    //     mov x20, x6
+    //     stlr x20, [x22]
+    //     b loop
+    var c1: [64]u32 = undefined;
+    var n1: usize = 0;
+    emitTestLoadImm64(&c1, &n1, 19, jit_page);
+    c1[n1] = emitTestMovz64(20, 0, 0);
+    n1 += 1;
+    emitTestLoadImm64(&c1, &n1, 21, mbox_pub);
+    emitTestLoadImm64(&c1, &n1, 22, mbox_ack);
+    emitTestLoadImm64(&c1, &n1, 23, mbox_err);
+    emitTestLoadImm64(&c1, &n1, 24, 0x0000_ffff_ffff_ffff);
+
+    const c1_loop = n1;
+    c1[n1] = 0xd63f_0260; // blr x19 (warm helper at jit_page + 0)
+    n1 += 1;
+    c1[n1] = 0xc8df_fea5; // ldar x5, [x21]
+    n1 += 1;
+    c1[n1] = 0xd370_fca6; // lsr x6, x5, #48
+    n1 += 1;
+    c1[n1] = 0xeb14_00df; // cmp x6, x20
+    n1 += 1;
+    c1[n1] = emitTestBcond(9, @as(i32, @intCast(c1_loop)) - @as(i32, @intCast(n1))); // b.ls c1_loop
+    n1 += 1;
+    c1[n1] = 0x8a18_00a7; // and x7, x5, x24
+    n1 += 1;
+    c1[n1] = 0xd63f_00e0; // blr x7 (NO ISB!)
+    n1 += 1;
+    c1[n1] = 0xeb06_001f; // cmp x0, x6
+    n1 += 1;
+    c1[n1] = emitTestBcond(0, 2); // b.eq +2 (skip str)
+    n1 += 1;
+    c1[n1] = 0xf900_02e0; // str x0, [x23]
+    n1 += 1;
+    c1[n1] = 0xaa06_03f4; // mov x20, x6
+    n1 += 1;
+    c1[n1] = 0xc89f_fed4; // stlr x20, [x22]
+    n1 += 1;
+    c1[n1] = emitTestB(@as(i32, @intCast(c1_loop)) - @as(i32, @intCast(n1)));
+    n1 += 1;
+
+    for (c1[0..n1], 0..) |word, i| {
+        try mem.writeInt(u32, core1_pc + i * 4, word);
+    }
+
+    var boot_cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, core0_pc, ram_base + 0x8000);
+    defer boot_cpu.deinit();
+    boot_cpu.fast_enabled = fast_enabled;
+
+    const shared = try Shared.create(allocator, io, 2, &boot_cpu, &mem, &bus);
+    defer shared.destroy();
+    try shared.start();
+
+    try boot_cpu.runForWithHooks(&mem, 50_000_000, null);
+    shared.stopAll();
+
+    try std.testing.expect(shared.takeFailure() == null);
+    try std.testing.expectEqual(@as(u64, rounds), try mem.readInt(u64, mbox_ack, .read));
+    try std.testing.expectEqual(@as(u64, 0), try mem.readInt(u64, mbox_err, .read));
+}
+
+fn runSmpMutualIcDsbTest(fast_enabled: bool) !void {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ram_base: u64 = @import("boot.zig").ram_base_addr;
+    const ram_size: usize = 256 * 1024;
+    const core0_pc: u64 = ram_base + 0x0000;
+    const core1_pc: u64 = ram_base + 0x1000;
+    const jit_page: u64 = ram_base + 0x2000;
+    const slot0: u64 = jit_page + 0x100;
+    const slot1: u64 = jit_page + 0x200;
+    const done1_addr: u64 = ram_base + 0x4000;
+    const rounds: u16 = 40;
+
+    const ram = try allocator.alloc(u8, ram_size);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{
+        .low_ram = &.{},
+        .ram = ram,
+        .devices = &bus,
+    };
+
+    // Initial valid functions in both slots so both cores can execute jit_page immediately.
+    try mem.writeInt(u32, slot0, 0xd280_0000); // movz x0, #0
+    try mem.writeInt(u32, slot0 + 4, 0xd65f_03c0); // ret
+    try mem.writeInt(u32, slot1, 0xd280_0000); // movz x0, #0
+    try mem.writeInt(u32, slot1 + 4, 0xd65f_03c0); // ret
+
+    // Both cores simultaneously rewrite their own slot on the same page,
+    // issue IC IVAU + DSB ISH, and execute their slot across `rounds` iterations.
+    var c0: [64]u32 = undefined;
+    var n0: usize = 0;
+    emitTestLoadImm64(&c0, &n0, 0, 0xc400_0003);
+    c0[n0] = emitTestMovz64(1, 1, 0);
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 2, core1_pc);
+    c0[n0] = emitTestMovz64(3, 0, 0);
+    n0 += 1;
+    c0[n0] = 0xd400_0002; // hvc #0
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 19, slot0);
+    emitTestLoadImm64(&c0, &n0, 21, done1_addr);
+    emitTestLoadImm64(&c0, &n0, 23, 0xd280_0000);
+    emitTestLoadImm64(&c0, &n0, 24, 0xd65f_03c0);
+    c0[n0] = emitTestMovz64(25, rounds, 0);
+    n0 += 1;
+    c0[n0] = emitTestMovz64(20, 1, 0);
+    n0 += 1;
+    const c0_loop = n0;
+    c0[n0] = 0xaa14_16e2; // orr x2, x23, x20, lsl #5
+    n0 += 1;
+    c0[n0] = 0xb900_0262; // str w2, [x19]
+    n0 += 1;
+    c0[n0] = 0xb900_0678; // str w24, [x19, #4]
+    n0 += 1;
+    c0[n0] = 0xd50b_7b33; // dc cvau, x19
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = 0xd50b_7533; // ic ivau, x19
+    n0 += 1;
+    c0[n0] = 0xd503_3b9f; // dsb ish
+    n0 += 1;
+    c0[n0] = 0xd503_3fdf; // isb
+    n0 += 1;
+    c0[n0] = 0xd63f_0260; // blr x19
+    n0 += 1;
+    c0[n0] = 0x9100_0694; // add x20, x20, #1
+    n0 += 1;
+    c0[n0] = 0xeb19_029f; // cmp x20, x25
+    n0 += 1;
+    c0[n0] = emitTestBcond(13, @as(i32, @intCast(c0_loop)) - @as(i32, @intCast(n0)));
+    n0 += 1;
+    // Wait for Core 1 to finish all rounds too
+    const c0_wait = n0;
+    c0[n0] = 0xc8df_fea6; // ldar x6, [x21]
+    n0 += 1;
+    c0[n0] = 0xeb19_00df; // cmp x6, x25
+    n0 += 1;
+    c0[n0] = emitTestBcond(1, @as(i32, @intCast(c0_wait)) - @as(i32, @intCast(n0)));
+    n0 += 1;
+    emitTestLoadImm64(&c0, &n0, 0, 0x8400_0008);
+    c0[n0] = 0xd400_0002; // hvc #0 (SYSTEM_OFF)
+    n0 += 1;
+
+    var c1: [64]u32 = undefined;
+    var n1: usize = 0;
+    emitTestLoadImm64(&c1, &n1, 19, slot1);
+    emitTestLoadImm64(&c1, &n1, 21, done1_addr);
+    emitTestLoadImm64(&c1, &n1, 23, 0xd280_0000);
+    emitTestLoadImm64(&c1, &n1, 24, 0xd65f_03c0);
+    c1[n1] = emitTestMovz64(25, rounds, 0);
+    n1 += 1;
+    c1[n1] = emitTestMovz64(20, 1, 0);
+    n1 += 1;
+    const c1_loop = n1;
+    c1[n1] = 0xaa14_16e2;
+    n1 += 1;
+    c1[n1] = 0xb900_0262;
+    n1 += 1;
+    c1[n1] = 0xb900_0678;
+    n1 += 1;
+    c1[n1] = 0xd50b_7b33; // dc cvau, x19
+    n1 += 1;
+    c1[n1] = 0xd503_3b9f; // dsb ish
+    n1 += 1;
+    c1[n1] = 0xd50b_7533; // ic ivau, x19
+    n1 += 1;
+    c1[n1] = 0xd503_3b9f; // dsb ish
+    n1 += 1;
+    c1[n1] = 0xd503_3fdf; // isb
+    n1 += 1;
+    c1[n1] = 0xd63f_0260; // blr x19
+    n1 += 1;
+    c1[n1] = 0x9100_0694;
+    n1 += 1;
+    c1[n1] = 0xeb19_029f;
+    n1 += 1;
+    c1[n1] = emitTestBcond(13, @as(i32, @intCast(c1_loop)) - @as(i32, @intCast(n1)));
+    n1 += 1;
+    c1[n1] = 0xc89f_feb9; // stlr x25, [x21] (done1 = rounds)
+    n1 += 1;
+    const c1_park = n1;
+    c1[n1] = emitTestB(@as(i32, @intCast(c1_park)) - @as(i32, @intCast(n1)));
+    n1 += 1;
+
+    for (c0[0..n0], 0..) |word, i| try mem.writeInt(u32, core0_pc + i * 4, word);
+    for (c1[0..n1], 0..) |word, i| try mem.writeInt(u32, core1_pc + i * 4, word);
+
+    var boot_cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, core0_pc, ram_base + 0x8000);
+    defer boot_cpu.deinit();
+    boot_cpu.fast_enabled = fast_enabled;
+
+    const shared = try Shared.create(allocator, io, 2, &boot_cpu, &mem, &bus);
+    defer shared.destroy();
+    try shared.start();
+
+    try boot_cpu.runForWithHooks(&mem, 50_000_000, null);
+    shared.stopAll();
+
+    try std.testing.expect(shared.takeFailure() == null);
+    try std.testing.expectEqual(@as(u64, rounds), try mem.readInt(u64, done1_addr, .read));
+}
+
+test "smp cross-core JIT publication into hot page without reader ISB (IC IVAU)" {
+    try runSmpCrossCoreJitTest(true, false);
+    try runSmpCrossCoreJitTest(false, false);
+}
+
+test "smp cross-core JIT publication into hot page without reader ISB (IC IALLUIS)" {
+    try runSmpCrossCoreJitTest(true, true);
+    try runSmpCrossCoreJitTest(false, true);
+}
+
+test "smp mutual concurrent IC IVAU + DSB ISH never deadlocks" {
+    try runSmpMutualIcDsbTest(true);
+    try runSmpMutualIcDsbTest(false);
 }

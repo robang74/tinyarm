@@ -1800,6 +1800,11 @@ pub const Cpu = struct {
     /// Broadcast TLBIs since the last DSB: generation and target CPUs.
     smp_tlbi_generation: u64 = 0,
     smp_tlbi_targets: u64 = 0,
+    /// Broadcast IC IVAU / IC IALLUIS since the last DSB: generation, last
+    /// invalidated 4 KiB physical page in this batch, and target CPUs.
+    smp_ic_generation: u64 = 0,
+    smp_ic_last_page: u64 = tlb_invalid_tag,
+    smp_ic_targets: u64 = 0,
     /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
     smp_timer_levels: u2 = 0,
     smp_wfe_count: u32 = 0,
@@ -4786,10 +4791,14 @@ pub const Cpu = struct {
         var collision = false;
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
+            const write_epoch = if (self.smpShared() != null)
+                @atomicLoad(u64, &self.code_write_epoch[codeWriteSlot(entry.paddr)], .acquire)
+            else
+                self.code_write_epoch[codeWriteSlot(entry.paddr)];
             if (entry.tag == pc and
                 (entry.validity == self.block_validity or
                     (entry.current_el == self.current_el and
-                        self.code_write_epoch[codeWriteSlot(entry.paddr)] <= entry.decoded_epoch and
+                        write_epoch <= entry.decoded_epoch and
                         self.revalidateDecodedBlock(mem, entry, pc))))
             {
                 if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
@@ -4902,14 +4911,21 @@ pub const Cpu = struct {
             block.tag = tlb_invalid_tag;
         } else if (self.smpShared() != null) {
             // Another CPU may have stored to the code between the fetch and
-            // the tracking bit: read it again now that the bit is set.
+            // the tracking bit: fence and re-verify every word; if any changed,
+            // re-fill so we never execute a torn block.
+            smp.fenceFull();
             const page = self.code_cache_page_ptr;
+            var changed = false;
             for (block.insns[0..block.len], 0..) |decoded, i| {
                 const offset = page_offset + i * 4;
                 if (std.mem.readInt(u32, page[offset..][0..4], .little) != decoded.insn) {
-                    block.tag = tlb_invalid_tag;
+                    changed = true;
                     break;
                 }
+            }
+            if (changed) {
+                block.tag = tlb_invalid_tag;
+                return self.fillDecodedBlock(mem, block, pc);
             }
         }
         block.paddr = self.code_cache_paddr_base | (pc & min_page_mask);
@@ -14164,7 +14180,7 @@ pub const Cpu = struct {
 
     inline fn invalidateDecodedForStore(self: *Cpu, paddr: u64) void {
         if (!cpu_profile_options.decode_cache_enabled) return;
-        if (self.decoded_last_non_code_store_page == paddr & ~min_page_mask) return;
+        if (self.smpShared() == null and self.decoded_last_non_code_store_page == paddr & ~min_page_mask) return;
         self.checkStoreCodePage(paddr);
     }
 
@@ -14176,14 +14192,15 @@ pub const Cpu = struct {
         if (page >= decoded_code_page_limit) return;
         const word = &self.code_page_bits[@intCast(page / 64)];
         const bit = @as(u64, 1) << @intCast(page % 64);
-        if (word.* & bit == 0) {
-            self.decoded_last_non_code_store_page = paddr & ~min_page_mask;
-            return;
-        }
         if (self.smpShared() != null) {
+            if (@atomicLoad(u64, word, .acquire) & bit == 0) return;
             // Only the CPU that clears the bit invalidates.
             if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
         } else {
+            if (word.* & bit == 0) {
+                self.decoded_last_non_code_store_page = paddr & ~min_page_mask;
+                return;
+            }
             word.* &= ~bit;
         }
         self.decoded_code_writes +%= 1;
@@ -14194,16 +14211,29 @@ pub const Cpu = struct {
     /// now are stale (on every CPU, once it syncs its decoded epoch).
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
         const pa_page = paddr & ~min_page_mask;
-        self.bumpDecodedEpoch();
         if (self.smpShared()) |shared| {
-            _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, self.decoded_epoch, .seq_cst);
+            // Allocate epoch FIRST, update code_write_epoch and unlink from
+            // SharedFastPagePool BEFORE publishing shared.decoded_epoch, so no
+            // reader can sync the new epoch and still hit a stale FastPage.
+            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
+            _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, new_epoch, .seq_cst);
             if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
+            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
+            self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            self.block_generation +%= 1;
+            self.refreshBlockValidity();
             if (self.fast_engine) |fe| {
                 fe.bumpExecGen();
                 fe.seen_decoded_epoch = self.decoded_epoch;
                 fe.state.tlb_done = self.decoded_epoch;
             }
+            const per = &shared.per_cpu[self.cpu_index];
+            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
+                per.code_done.store(self.decoded_epoch, .seq_cst);
+            }
         } else {
+            self.bumpDecodedEpoch();
             self.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
             if (self.fast_engine) |fe| {
                 fe.invalidateCodePage(pa_page);
@@ -14216,7 +14246,13 @@ pub const Cpu = struct {
     inline fn bumpDecodedEpoch(self: *Cpu) void {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
         if (self.smpShared()) |shared| {
-            self.decoded_epoch = shared.decoded_epoch.fetchAdd(1, .seq_cst) + 1;
+            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
+            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
+            const per = &shared.per_cpu[self.cpu_index];
+            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
+                per.code_done.store(self.decoded_epoch, .seq_cst);
+            }
         } else {
             self.decoded_epoch +%= 1;
             if (self.decoded_epoch == 0) self.decoded_epoch = 1;
@@ -14308,6 +14344,8 @@ pub const Cpu = struct {
         }
         if (index == 0) {
             shared.decoded_epoch.store(self.decoded_epoch, .seq_cst);
+            shared.decoded_epoch_alloc.store(self.decoded_epoch, .seq_cst);
+            shared.per_cpu[0].code_done.store(self.decoded_epoch, .seq_cst);
             return;
         }
         const boot_cpu = shared.cpus[0];
@@ -14319,6 +14357,7 @@ pub const Cpu = struct {
         // AOT block profiling (-Daot-profile): all cores count into one table.
         self.aot_profile = boot_cpu.aot_profile;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
+        shared.per_cpu[index].code_done.store(self.decoded_epoch, .seq_cst);
         if (self.fast_engine) |fe| fe.resetCaches();
         self.bumpPageCacheEpoch();
     }
@@ -14327,6 +14366,9 @@ pub const Cpu = struct {
         if (self.fast_engine) |fe| fe.detachSharedPool();
         self.smp = null;
         self.cpu_index = 0;
+        self.smp_ic_generation = 0;
+        self.smp_ic_last_page = tlb_invalid_tag;
+        self.smp_ic_targets = 0;
     }
 
     /// PSCI CPU_ON: the core's architectural state from reset, at EL1 with
@@ -14376,6 +14418,7 @@ pub const Cpu = struct {
         self.smp_tlb_done = per.tlb_request.load(.seq_cst);
         self.smp_tlb_seq_done = per.tlb_seq.load(.seq_cst);
         per.tlb_done.store(self.smp_tlb_done, .seq_cst);
+        per.code_done.store(self.decoded_epoch, .seq_cst);
         per.asid.store(0, .seq_cst);
     }
 
@@ -14432,14 +14475,26 @@ pub const Cpu = struct {
     }
 
     /// Takes the newest decoded epoch: blocks decoded from code changed since
-    /// are refetched or revalidated on their next use.
+    /// are refetched or revalidated on their next use, and FastEngine drops
+    /// its stale exec_cache + RAS.
     pub fn smpSyncDecodedEpoch(self: *Cpu) void {
-        const epoch = self.smpShared().?.decoded_epoch.load(.seq_cst);
-        if (epoch == self.decoded_epoch) return;
-        self.decoded_epoch = epoch;
-        self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        self.block_generation +%= 1;
-        self.refreshBlockValidity();
+        const shared = self.smpShared().?;
+        const epoch = shared.decoded_epoch.load(.seq_cst);
+        const per = &shared.per_cpu[self.cpu_index];
+        if (epoch != self.decoded_epoch) {
+            self.decoded_epoch = epoch;
+            self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            self.block_generation +%= 1;
+            self.refreshBlockValidity();
+            if (self.fast_engine) |fe| {
+                fe.bumpExecGen();
+                fe.seen_decoded_epoch = epoch;
+                fe.state.tlb_done = epoch;
+            }
+        }
+        if (per.code_done.load(.monotonic) < epoch) {
+            per.code_done.store(epoch, .seq_cst);
+        }
     }
 
     fn smpTryTakeIrq(self: *Cpu, shared: *smp.Shared) bool {
@@ -14496,10 +14551,18 @@ pub const Cpu = struct {
         switch (op2) {
             4 => {
                 smp.fenceFull();
+                const shared = self.smpShared().?;
                 if (self.smp_tlbi_targets != 0) {
-                    self.smpShared().?.waitTlbFlush(self, self.smp_tlbi_generation, self.smp_tlbi_targets);
+                    shared.waitTlbFlush(self, self.smp_tlbi_generation, self.smp_tlbi_targets);
                     self.smp_tlbi_targets = 0;
                 }
+                if (self.smp_ic_targets != 0) {
+                    const gen = self.smp_ic_generation;
+                    shared.waitCodeFlush(self, gen, self.smp_ic_targets);
+                    self.smp_ic_generation = 0;
+                    self.smp_ic_targets = 0;
+                }
+                self.smp_ic_last_page = tlb_invalid_tag;
             },
             5 => switch (option) {
                 1 => smp.fenceAcquire(),
@@ -14531,20 +14594,67 @@ pub const Cpu = struct {
         self.smp_tlbi_targets |= request.targets;
     }
 
+    fn smpBroadcastCodeFlush(self: *Cpu, shared: *smp.Shared, generation: u64) void {
+        var targets: u64 = 0;
+        for (0..shared.cpu_count) |index| {
+            if (index == self.cpu_index) continue;
+            const per = &shared.per_cpu[index];
+            if (per.running.load(.seq_cst) != 0 and per.code_done.load(.seq_cst) < generation) {
+                targets |= @as(u64, 1) << @intCast(index);
+            }
+        }
+        if (generation > self.smp_ic_generation) self.smp_ic_generation = generation;
+        self.smp_ic_targets |= targets;
+    }
+
     fn smpInvalidateAllDecoded(self: *Cpu) void {
-        self.bumpDecodedEpoch();
-        for (self.code_write_epoch) |*slot| @atomicStore(u64, slot, self.decoded_epoch, .monotonic);
+        if (self.smpShared()) |shared| {
+            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
+            for (self.code_write_epoch) |*slot| _ = @atomicRmw(u64, slot, .Max, new_epoch, .seq_cst);
+            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
+            self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            self.block_generation +%= 1;
+            self.refreshBlockValidity();
+            if (self.fast_engine) |fe| {
+                fe.bumpExecGen();
+                fe.seen_decoded_epoch = self.decoded_epoch;
+                fe.state.tlb_done = self.decoded_epoch;
+            }
+            const per = &shared.per_cpu[self.cpu_index];
+            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
+                per.code_done.store(self.decoded_epoch, .seq_cst);
+            }
+            self.smpBroadcastCodeFlush(shared, new_epoch);
+        } else {
+            self.bumpDecodedEpoch();
+            for (self.code_write_epoch) |*slot| slot.* = self.decoded_epoch;
+        }
     }
 
     pub fn smpInvalidateDecodedAt(self: *Cpu, paddr: u64) void {
+        const shared = self.smpShared() orelse return;
+        const pa_page = paddr & ~min_page_mask;
+        // Deduplicate consecutive IC IVAU cache-line ops to the same 4 KiB page
+        // within a single IC-loop batch (reset on every DSB).
+        if (pa_page == self.smp_ic_last_page) return;
+        // Order any preceding RAM code writes before invalidating code caches.
+        smp.fenceFull();
         const page = paddr >> page_shift;
-        if (page >= decoded_code_page_limit) return;
-        const word = &self.code_page_bits[@intCast(page / 64)];
-        const bit = @as(u64, 1) << @intCast(page % 64);
-        if (@atomicLoad(u64, word, .monotonic) & bit == 0) return;
-        if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
+        if (page < decoded_code_page_limit) {
+            const word = &self.code_page_bits[@intCast(page / 64)];
+            const bit = @as(u64, 1) << @intCast(page % 64);
+            if (@atomicLoad(u64, word, .acquire) & bit != 0) {
+                _ = @atomicRmw(u64, word, .And, ~bit, .seq_cst);
+            }
+        }
+        // Unconditionally allocate a fresh epoch, unlink `pa_page`, publish
+        // `decoded_epoch`, and arm DSB ISH to wait for all running cores —
+        // even if another writer concurrently cleared `code_page_bits`!
         self.decoded_code_writes +%= 1;
         self.invalidateDecodedPage(paddr);
+        self.smp_ic_last_page = pa_page;
+        self.smpBroadcastCodeFlush(shared, self.decoded_epoch);
     }
 
     fn smpPsciCall(self: *Cpu, shared: *smp.Shared, function_id: u32) void {

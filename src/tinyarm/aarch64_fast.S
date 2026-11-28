@@ -171,6 +171,14 @@ Lcross_page:
     tbnz x27, #FLAG_EXACT, Lcross_slow
     tbnz x13, #0, Lcross_slow
     tbnz x13, #1, Lcross_slow
+    /* SMP: sync shared decoded_epoch before hitting exec_cache or Lsame_page */
+    tbz x27, #FLAG_SMP, 1f
+    ldr x9, [x19, #FS_TLB_REQ_PTR]
+    ldr x10, [x19, #FS_TLB_DONE]
+    ldr x9, [x9]
+    eor x9, x9, x10
+    cbnz x9, Lcross_slow
+1:
     eor x9, x13, x26
     lsr x9, x9, #12
     cbz x9, Lsame_page
@@ -710,6 +718,13 @@ Lret:
     READ_X x13, IR_RN
     CHECK_CANONICAL_PC x13
     tbnz x27, #FLAG_EXACT, Lexact_reg_branch
+    tbz x27, #FLAG_SMP, 1f
+    ldr x9, [x19, #FS_TLB_REQ_PTR]
+    ldr x10, [x19, #FS_TLB_DONE]
+    ldr x9, [x9]
+    eor x9, x9, x10
+    cbnz x9, Lcross_slow
+1:
     sub w15, w28, #1
     and w15, w15, #RAS_MASK
     add x14, x19, #FS_RAS

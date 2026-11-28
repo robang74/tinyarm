@@ -1076,8 +1076,10 @@ pub const SharedFastPagePool = struct {
         pa_page: u64,
         page_ptr: [*]const u8,
         cur_write_epoch: u64,
+        cw_slot_ptr: ?*u64,
+        track_cpu: ?*const aarch64_cpu.Cpu,
         hit_out: ?*bool,
-    ) !*FastPage {
+    ) !?*FastPage {
         const bucket = paBucket(pa_page);
 
         self.acquireLock();
@@ -1130,7 +1132,24 @@ pub const SharedFastPagePool = struct {
         // Decode outside the lock so other cores keep hitting the cache in parallel.
         decodePage(pg, page_ptr);
 
+        // On SMP, ensure decode reads complete before validating that no store
+        // or IC IVAU invalidated this page while we were decoding outside the lock.
+        if (cw_slot_ptr != null) smp.fenceFull();
+
         self.acquireLock();
+        if (cw_slot_ptr) |slot| {
+            const post_write_epoch = @atomicLoad(u64, slot, .seq_cst);
+            const still_tracked = if (track_cpu) |c| c.isTrackedCodePage(pa_page) else true;
+            if (post_write_epoch != cur_write_epoch or !still_tracked) {
+                // Concurrent code write/invalidation raced with decodePage:
+                // discard this potentially torn page and tell caller to retry.
+                pg.state = .free;
+                pg.next = self.free_head;
+                self.free_head = slot_idx;
+                self.releaseLock();
+                return null;
+            }
+        }
         // Check if another core decoded and published the same page concurrently.
         var cur = self.buckets[bucket];
         while (cur != no_page) {
@@ -1588,25 +1607,39 @@ pub const FastEngine = struct {
         const pa_page = paddr & ~@as(u64, 0xfff);
         const page_ptr = mem.physicalPagePtr(pa_page) orelse return error.UnmappedAddress;
 
-        // Track code page so stores to it miss TLB_W and invalidate cleanly!
-        _ = cpu.trackDecodedCodePage(pa_page);
         // Drop any cached write TLB entry for this VA in case it was previously written.
         const slot_idx: usize = @intCast((va_page >> 12) & tlb_mask);
         self.tlb[1][slot_idx].tag = 0;
         self.tlb[3][slot_idx].tag = 0;
 
+        const is_smp = cpu.smpShared() != null;
         const cw_slot: usize = @intCast((pa_page >> 12) & (cpu.code_write_epoch.len - 1));
-        const cur_write_epoch = if (cpu.smp != null)
-            @atomicLoad(u64, &cpu.code_write_epoch[cw_slot], .acquire)
-        else
-            cpu.code_write_epoch[cw_slot];
+        const cw_ptr: *u64 = &cpu.code_write_epoch[cw_slot];
 
-        var was_hit = false;
-        const pg = try self.pool.getOrDecode(pa_page, page_ptr, cur_write_epoch, if (comptime enable_cold_stats) &was_hit else null);
-        if (comptime enable_cold_stats) {
-            if (was_hit) self.stat_page_hits += 1 else self.stat_page_decodes += 1;
+        while (true) {
+            // Track code page BEFORE reading code_write_epoch and decoding so
+            // any concurrent store / IC IVAU either happens before decode or
+            // clears the tracking bit and bumps code_write_epoch.
+            const tracked = cpu.trackDecodedCodePage(pa_page);
+            const cur_write_epoch = if (is_smp)
+                @atomicLoad(u64, cw_ptr, .seq_cst)
+            else
+                cw_ptr.*;
+
+            var was_hit = false;
+            const pg = try self.pool.getOrDecode(
+                pa_page,
+                page_ptr,
+                cur_write_epoch,
+                if (is_smp) cw_ptr else null,
+                if (is_smp and tracked) cpu else null,
+                if (comptime enable_cold_stats) &was_hit else null,
+            ) orelse continue;
+            if (comptime enable_cold_stats) {
+                if (was_hit) self.stat_page_hits += 1 else self.stat_page_decodes += 1;
+            }
+            return pg;
         }
-        return pg;
     }
 
     fn fillTlbForAccess(self: *FastEngine, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, va: u64, is_write: bool) void {
@@ -1744,6 +1777,12 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
 
     const va_page = pc & ~@as(u64, 0xfff);
     while (true) {
+        if (cpu.smpShared()) |shared| {
+            if (shared.decoded_epoch.load(.seq_cst) != cpu.decoded_epoch) {
+                cpu.smpSyncDecodedEpoch();
+            }
+        }
+        const pe_before = engine.pool.pool_epoch.load(.acquire);
         const pg = engine.findOrDecodePage(cpu, mem, pc) catch |err| {
             engine.syncToCpu(cpu);
             if (cpu.tryTakeSyncException(mem, pc, err)) {
@@ -1756,10 +1795,15 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
             return null;
         } orelse return null;
 
-        const pe_before = engine.pool.pool_epoch.load(.acquire);
         if (engine.enterAssembly(cpu) or engine.pool.pool_epoch.load(.acquire) != pe_before) {
             engine.leaveAssembly(cpu);
             continue;
+        }
+        if (cpu.smpShared()) |shared| {
+            if (shared.decoded_epoch.load(.seq_cst) != cpu.decoded_epoch) {
+                engine.leaveAssembly(cpu);
+                continue;
+            }
         }
 
         // Populate exec_cache for this EL (tagged with exec_gen, decoupled from tlb_gen)
@@ -1784,11 +1828,23 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     const cpu = state.cpu_ptr.?;
     const mem = state.mem_ptr.?;
     const exact = (state.flags & flag_exact) != 0;
+
+    // On SMP, never execute a potentially stale decoded IR word if another core
+    // invalidated code since we last synced decoded_epoch: re-resolve the page
+    // first so we execute the fresh instruction from RAM!
+    if (cpu.smpShared()) |shared| {
+        if (shared.decoded_epoch.load(.acquire) != cpu.decoded_epoch) {
+            return fastResolve(state);
+        }
+    }
+
     const insn = ir.word;
 
     // ZERO-COPY FAST PATHS (stay pinned in assembly: zero atomic stores unless reclaim_requested!):
     if (!exact and ir.offset != opOffset(.cold)) {
-        // 1. SMP IC IVAU: verify read translation & invalidate code page ONLY if tracked!
+        // 1. SMP IC IVAU: unconditionally invalidate the first IC IVAU to each
+        //    4 KiB page since the last DSB; deduplicate subsequent cache lines
+        //    in the same 4 KiB page (`pa_page == cpu.smp_ic_last_page`).
         //    Must unpin (`leaveAssembly`) before calling `smpInvalidateDecodedAt`, which
         //    acquires `pool.lock` (avoids AB-BA deadlock with `reclaimLocked`).
         if ((insn & 0xffff_ffe0) == 0xd50b_7520) {
@@ -1797,7 +1853,8 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
                 const va = state.x[rt];
                 if (cpu.translateAddress(mem, va, .read)) |paddr| {
                     const prev_dec = cpu.decoded_epoch;
-                    if (cpu.isTrackedCodePage(paddr)) {
+                    const pa_page = paddr & ~@as(u64, 0xfff);
+                    if (pa_page != cpu.smp_ic_last_page) {
                         engine.leaveAssembly(cpu);
                         cpu.smpInvalidateDecodedAt(paddr);
                         state.retired += 1;
@@ -1862,12 +1919,26 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     const pc_before = cpu.pc;
     const prev_el = cpu.current_el;
     const prev_decoded = cpu.decoded_epoch;
+    const prev_cache_epoch = cpu.cache_epoch;
+    const prev_tlbi_pages = cpu.tlbi_pages;
+    const prev_exec_gen = state.exec_gen;
 
     const mem_hint = classifyMemMissFast(insn, state);
     engine.recordColdStat(insn, ir.offset != opOffset(.cold));
 
     cpu.pc = pc_before +% 4;
     cpu.execute(mem, insn, pc_before) catch |err| {
+        if (err == error.UnsupportedInstruction) {
+            if (cpu.smpShared()) |shared| {
+                // Belt-and-suspenders: if another core invalidated code while
+                // we were entering fastCold, re-resolve rather than raising SIGILL.
+                if (shared.decoded_epoch.load(.seq_cst) != cpu.decoded_epoch) {
+                    cpu.pc = pc_before;
+                    state.pc = pc_before;
+                    return fastResolve(state);
+                }
+            }
+        }
         cpu.debug_insn = insn;
         if (cpu.tryTakeSyncException(mem, pc_before, err)) {
             state.retired += 1;
@@ -1890,8 +1961,13 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     if (cpu.power_down or cpu.wfi_wait or cpu.irq_window) return null;
     if (exact and state.retired >= state.exact_rem) return null;
 
-    // Fast resume on the same page if PC advanced sequentially and EL/code didn't change!
-    if (!exact and cpu.pc == pc_before +% 4 and cpu.current_el == prev_el and cpu.decoded_epoch == prev_decoded) {
+    // Fast resume on the same page ONLY if PC advanced sequentially and
+    // EL, translations (TLB/TTBR/TLBI), and decoded code epochs are all unchanged!
+    const smp_dec_ok = if (cpu.smpShared()) |shared| shared.decoded_epoch.load(.acquire) == cpu.decoded_epoch else true;
+    if (!exact and smp_dec_ok and cpu.pc == pc_before +% 4 and cpu.current_el == prev_el and
+        cpu.decoded_epoch == prev_decoded and cpu.cache_epoch == prev_cache_epoch and
+        cpu.tlbi_pages == prev_tlbi_pages and state.exec_gen == prev_exec_gen)
+    {
         const cur_va = state.cur_va;
         if ((cpu.pc & ~@as(u64, 0xfff)) == cur_va) {
             if (!engine.enterAssembly(cpu)) {
