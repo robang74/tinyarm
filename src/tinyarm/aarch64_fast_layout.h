@@ -1,20 +1,18 @@
 #ifndef TINYARM_AARCH64_FAST_LAYOUT_H
 #define TINYARM_AARCH64_FAST_LAYOUT_H
 
-/* FastInsn layout (32 bytes) */
-#define IR_SIZE     32
+/* FastInsn layout (16 bytes) */
+#define IR_SIZE     16
 #define IR_IMM      0
 #define IR_IMM_HI   4
-#define IR_WORD     8
-#define IR_OFFSET   12
-#define IR_AUX      16
-#define IR_FLAGS    18
-#define IR_PAD      19
-#define IR_RD       20
-#define IR_RN       21
-#define IR_RM       22
-#define IR_RA       23
-#define IR_IMM2     24
+#define IR_OFFSET   8
+#define IR_AUX      10
+#define IR_FLAGS    11
+#define IR_RD       12
+#define IR_RN       13
+#define IR_RM       14
+#define IR_RA       15
+#define IR_IMM2     16   /* aliased to ir[1].imm for 2-insn fused handlers */
 
 #define IR_FLAG_INPAGE   0
 #define IR_FLAG_WIDE     1
@@ -36,7 +34,8 @@
 #define FS_PC           784
 #define FS_NZCV         792
 #define FS_EL           796
-#define FS_PAD_STATE    797
+#define FS_DIT          797
+#define FS_PAD_STATE    798
 
 #define FS_BUDGET       800
 #define FS_STOP_REASON  804
@@ -93,7 +92,7 @@
 #define FLAG_EXACT      5
 
 /* TLB and Exec Cache sizing */
-#define TLB_BITS        13
+#define TLB_BITS        16
 #define EXEC_BITS       14
 #define TLB_EL_STRIDE_LSL12 (1 << (TLB_BITS - 7))
 

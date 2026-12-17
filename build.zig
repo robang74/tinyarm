@@ -24,6 +24,7 @@ pub fn build(b: *std.Build) void {
     const runtime_profile_enabled = b.option(bool, "runtime-profile", "Compile optional runtime memory/device profiling counters") orelse false;
     const runtime_debug_trace_enabled = b.option(bool, "runtime-debug-trace", "Compile optional TinyARM runtime trace/debug hooks") orelse false;
     const arm64_fast_enabled = b.option(bool, "arm64-fast", "Compile native AArch64-on-AArch64 assembly fast engine") orelse (target.result.cpu.arch == .aarch64);
+    const fast_stats_enabled = b.option(bool, "fast-stats", "Collect FastEngine resolve/cold/TLB profiling stats without disabling FastEngine") orelse false;
     const use_arm64_fast = target.result.cpu.arch == .aarch64 and arm64_fast_enabled;
     const cpu_profile_options = b.addOptions();
     cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
@@ -38,6 +39,7 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
     cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
     cpu_profile_options.addOption(bool, "arm64_fast_enabled", arm64_fast_enabled);
+    cpu_profile_options.addOption(bool, "fast_stats_enabled", fast_stats_enabled);
     const embedded_pack_module = createEmbeddedPackModule(b);
     const aot_blocks_path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)");
     const aot_blocks_module = if (aot_blocks_path) |path|

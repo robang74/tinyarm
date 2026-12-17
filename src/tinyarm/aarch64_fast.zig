@@ -709,6 +709,253 @@ pub const FastOp = enum(u16) {
     vst4_4s_off, vst4_4s_post, vst4_4s_postr,
     vst4_2d_off, vst4_2d_post, vst4_2d_postr,
 
+    // V2g: Geekbench 6 hot NEON/FP/DSP/Shift-Insert/System bypasses
+    msr_dit,
+    vfrecpe_2s, vfrecpe_4s, vfrecpe_2d,
+    vfrsqrte_2s, vfrsqrte_4s, vfrsqrte_2d,
+    vfrecps_2s, vfrecps_4s, vfrecps_2d,
+    vfrsqrts_2s, vfrsqrts_4s, vfrsqrts_2d,
+    sfrecpe_s, sfrecpe_d,
+    sfrsqrte_s, sfrsqrte_d,
+    sfrecps_s, sfrecps_d,
+    sfrsqrts_s, sfrsqrts_d,
+    sfrecpx_s, sfrecpx_d,
+    sfmla_e_s, sfmla_e_d,
+    sfmls_e_s, sfmls_e_d,
+    sfmul_e_s, sfmul_e_d,
+    vsri_8b, vsri_16b, vsri_4h, vsri_8h, vsri_2s, vsri_4s, vsri_2d,
+    vsli_8b, vsli_16b, vsli_4h, vsli_8h, vsli_2s, vsli_4s, vsli_2d,
+    vsrshl_8b, vsrshl_16b, vsrshl_4h, vsrshl_8h, vsrshl_2s, vsrshl_4s, vsrshl_2d,
+    vurshl_8b, vurshl_16b, vurshl_4h, vurshl_8h, vurshl_2s, vurshl_4s, vurshl_2d,
+    vsqshl_8b, vsqshl_16b, vsqshl_4h, vsqshl_8h, vsqshl_2s, vsqshl_4s, vsqshl_2d,
+    vuqshl_8b, vuqshl_16b, vuqshl_4h, vuqshl_8h, vuqshl_2s, vuqshl_4s, vuqshl_2d,
+    vsqrshl_8b, vsqrshl_16b, vsqrshl_4h, vsqrshl_8h, vsqrshl_2s, vsqrshl_4s, vsqrshl_2d,
+    vuqrshl_8b, vuqrshl_16b, vuqrshl_4h, vuqrshl_8h, vuqrshl_2s, vuqrshl_4s, vuqrshl_2d,
+    vsrshl_imm_8b, vsrshl_imm_16b, vsrshl_imm_4h, vsrshl_imm_8h, vsrshl_imm_2s, vsrshl_imm_4s, vsrshl_imm_2d,
+    vurshl_imm_8b, vurshl_imm_16b, vurshl_imm_4h, vurshl_imm_8h, vurshl_imm_2s, vurshl_imm_4s, vurshl_imm_2d,
+    vsrsra_8b, vsrsra_16b, vsrsra_4h, vsrsra_8h, vsrsra_2s, vsrsra_4s, vsrsra_2d,
+    vursra_8b, vursra_16b, vursra_4h, vursra_8h, vursra_2s, vursra_4s, vursra_2d,
+    vrshrn_8b, vrshrn_16b, vrshrn_4h, vrshrn_8h, vrshrn_2s, vrshrn_4s,
+    vsqshrn_8b, vsqshrn_16b, vsqshrn_4h, vsqshrn_8h, vsqshrn_2s, vsqshrn_4s,
+    vuqshrn_8b, vuqshrn_16b, vuqshrn_4h, vuqshrn_8h, vuqshrn_2s, vuqshrn_4s,
+    vsqrshrn_8b, vsqrshrn_16b, vsqrshrn_4h, vsqrshrn_8h, vsqrshrn_2s, vsqrshrn_4s,
+    vuqrshrn_8b, vuqrshrn_16b, vuqrshrn_4h, vuqrshrn_8h, vuqrshrn_2s, vuqrshrn_4s,
+    vsqshrun_8b, vsqshrun_16b, vsqshrun_4h, vsqshrun_8h, vsqshrun_2s, vsqshrun_4s,
+    vsqrshrun_8b, vsqrshrun_16b, vsqrshrun_4h, vsqrshrun_8h, vsqrshrun_2s, vsqrshrun_4s,
+    vshadd_8b, vshadd_16b, vshadd_4h, vshadd_8h, vshadd_2s, vshadd_4s,
+    vuhadd_8b, vuhadd_16b, vuhadd_4h, vuhadd_8h, vuhadd_2s, vuhadd_4s,
+    vsrhadd_8b, vsrhadd_16b, vsrhadd_4h, vsrhadd_8h, vsrhadd_2s, vsrhadd_4s,
+    vurhadd_8b, vurhadd_16b, vurhadd_4h, vurhadd_8h, vurhadd_2s, vurhadd_4s,
+    vshsub_8b, vshsub_16b, vshsub_4h, vshsub_8h, vshsub_2s, vshsub_4s,
+    vuhsub_8b, vuhsub_16b, vuhsub_4h, vuhsub_8h, vuhsub_2s, vuhsub_4s,
+    vsabd_8b, vsabd_16b, vsabd_4h, vsabd_8h, vsabd_2s, vsabd_4s,
+    vuabd_8b, vuabd_16b, vuabd_4h, vuabd_8h, vuabd_2s, vuabd_4s,
+    vsaba_8b, vsaba_16b, vsaba_4h, vsaba_8h, vsaba_2s, vsaba_4s,
+    vuaba_8b, vuaba_16b, vuaba_4h, vuaba_8h, vuaba_2s, vuaba_4s,
+    vsabdl_8b, vsabdl_16b, vsabdl_4h, vsabdl_8h, vsabdl_2s, vsabdl_4s,
+    vuabdl_8b, vuabdl_16b, vuabdl_4h, vuabdl_8h, vuabdl_2s, vuabdl_4s,
+    vsabal_8b, vsabal_16b, vsabal_4h, vsabal_8h, vsabal_2s, vsabal_4s,
+    vuabal_8b, vuabal_16b, vuabal_4h, vuabal_8h, vuabal_2s, vuabal_4s,
+    vaddhn_8b, vaddhn_16b, vaddhn_4h, vaddhn_8h, vaddhn_2s, vaddhn_4s,
+    vraddhn_8b, vraddhn_16b, vraddhn_4h, vraddhn_8h, vraddhn_2s, vraddhn_4s,
+    vsubhn_8b, vsubhn_16b, vsubhn_4h, vsubhn_8h, vsubhn_2s, vsubhn_4s,
+    vrsubhn_8b, vrsubhn_16b, vrsubhn_4h, vrsubhn_8h, vrsubhn_2s, vrsubhn_4s,
+    vsqdmulh_4h, vsqdmulh_8h, vsqdmulh_2s, vsqdmulh_4s,
+    vsqrdmulh_4h, vsqrdmulh_8h, vsqrdmulh_2s, vsqrdmulh_4s,
+    vmul_e_4h, vmul_e_8h, vmul_e_2s, vmul_e_4s,
+    vmla_e_4h, vmla_e_8h, vmla_e_2s, vmla_e_4s,
+    vmls_e_4h, vmls_e_8h, vmls_e_2s, vmls_e_4s,
+    vsqdmulh_e_4h, vsqdmulh_e_8h, vsqdmulh_e_2s, vsqdmulh_e_4s,
+    vsqrdmulh_e_4h, vsqrdmulh_e_8h, vsqrdmulh_e_2s, vsqrdmulh_e_4s,
+    vsmull_e_4h, vsmull_e_8h, vsmull_e_2s, vsmull_e_4s,
+    vumull_e_4h, vumull_e_8h, vumull_e_2s, vumull_e_4s,
+    vsmlal_e_4h, vsmlal_e_8h, vsmlal_e_2s, vsmlal_e_4s,
+    vumlal_e_4h, vumlal_e_8h, vumlal_e_2s, vumlal_e_4s,
+    vsmlsl_e_4h, vsmlsl_e_8h, vsmlsl_e_2s, vsmlsl_e_4s,
+    vumlsl_e_4h, vumlsl_e_8h, vumlsl_e_2s, vumlsl_e_4s,
+
+    // V2h: 4x cloned non-SP/hot handlers & Geekbench 6 superinstructions
+    ldr64_nosp_c0, ldr64_nosp_c1, ldr64_nosp_c2, ldr64_nosp_c3,
+    ldr32_nosp_c0, ldr32_nosp_c1, ldr32_nosp_c2, ldr32_nosp_c3,
+    ldr8_nosp_c0, ldr8_nosp_c1, ldr8_nosp_c2, ldr8_nosp_c3,
+    str64_nosp_c0, str64_nosp_c1, str64_nosp_c2, str64_nosp_c3,
+    str32_nosp_c0, str32_nosp_c1, str32_nosp_c2, str32_nosp_c3,
+    str8_nosp_c0, str8_nosp_c1, str8_nosp_c2, str8_nosp_c3,
+    ldp64_nosp_c0, ldp64_nosp_c1, ldp64_nosp_c2, ldp64_nosp_c3,
+    stp64_nosp_c0, stp64_nosp_c1, stp64_nosp_c2, stp64_nosp_c3,
+    vldr128_nosp_c0, vldr128_nosp_c1, vldr128_nosp_c2, vldr128_nosp_c3,
+    vstr128_nosp_c0, vstr128_nosp_c1, vstr128_nosp_c2, vstr128_nosp_c3,
+    add_i64_c0, add_i64_c1, add_i64_c2, add_i64_c3,
+    add_r64_c0, add_r64_c1, add_r64_c2, add_r64_c3,
+    sub_i64_c0, sub_i64_c1, sub_i64_c2, sub_i64_c3,
+    add_i32_c0, add_i32_c1, add_i32_c2, add_i32_c3,
+    mov_reg64_c0, mov_reg64_c1, mov_reg64_c2, mov_reg64_c3,
+    mov_reg32_c0, mov_reg32_c1, mov_reg32_c2, mov_reg32_c3,
+    mov_imm_c0, mov_imm_c1, mov_imm_c2, mov_imm_c3,
+    vfmla_4s_c0, vfmla_4s_c1, vfmla_4s_c2, vfmla_4s_c3,
+    vfmul_4s_c0, vfmul_4s_c1, vfmul_4s_c2, vfmul_4s_c3,
+    mov_imm_2,
+    mov64_mov64,
+    mov32_mov32,
+    mov64_bl,
+    mov_imm_bl,
+    mov64_b,
+    ldr64_ldr64_same,
+    str64_str64_same,
+    ldr32_ldr32_same,
+    str32_str32_same,
+    ldp64_ldp64_same,
+    stp64_stp64_same,
+    vldr128_vldr128_same,
+    vstr128_vstr128_same,
+    ldr64_cbz64,
+    ldr64_cbnz64,
+    ldr32_cbz32,
+    ldr32_cbnz32,
+    ldr64_add_i64,
+    ldr64_add_r64,
+    ldr64_mov64,
+    add_i64_ldr64,
+    add_i64_str64,
+    add_i64_add_i64,
+    add_r64_add_r64,
+    add_i64_mov64,
+    mov64_add_i64,
+    lsr_i64_and_i64,
+    ldp64_post_ret,
+    aese_aesmc,
+    aesd_aesimc,
+    vfmla4s_vfmla4s,
+    vfmul4s_vfmul4s,
+    vfmul4s_vfadd4s,
+
+    // V2i: Batch 3 — xreg/uxtw/sp clones, ALU clones, branch/CMP clones, 2-op & 3-op fusions
+    ldr64_xreg_nosp_c0, ldr64_xreg_nosp_c1, ldr64_xreg_nosp_c2, ldr64_xreg_nosp_c3,
+    str64_xreg_nosp_c0, str64_xreg_nosp_c1, str64_xreg_nosp_c2, str64_xreg_nosp_c3,
+    ldr32_xreg_nosp_c0, ldr32_xreg_nosp_c1, ldr32_xreg_nosp_c2, ldr32_xreg_nosp_c3,
+    str32_xreg_nosp_c0, str32_xreg_nosp_c1, str32_xreg_nosp_c2, str32_xreg_nosp_c3,
+    ldr16_xreg_nosp_c0, ldr16_xreg_nosp_c1, ldr16_xreg_nosp_c2, ldr16_xreg_nosp_c3,
+    str16_xreg_nosp_c0, str16_xreg_nosp_c1, str16_xreg_nosp_c2, str16_xreg_nosp_c3,
+    ldr8_xreg_nosp_c0, ldr8_xreg_nosp_c1, ldr8_xreg_nosp_c2, ldr8_xreg_nosp_c3,
+    str8_xreg_nosp_c0, str8_xreg_nosp_c1, str8_xreg_nosp_c2, str8_xreg_nosp_c3,
+    ldr64_uxtw_nosp_c0, ldr64_uxtw_nosp_c1, ldr64_uxtw_nosp_c2, ldr64_uxtw_nosp_c3,
+    ldr32_uxtw_nosp_c0, ldr32_uxtw_nosp_c1, ldr32_uxtw_nosp_c2, ldr32_uxtw_nosp_c3,
+    str32_uxtw_nosp_c0, str32_uxtw_nosp_c1, str32_uxtw_nosp_c2, str32_uxtw_nosp_c3,
+    ldr8_uxtw_nosp_c0, ldr8_uxtw_nosp_c1, ldr8_uxtw_nosp_c2, ldr8_uxtw_nosp_c3,
+    ldr64_sp_c0, ldr64_sp_c1, ldr64_sp_c2, ldr64_sp_c3,
+    str64_sp_c0, str64_sp_c1, str64_sp_c2, str64_sp_c3,
+    ldp64_sp_c0, ldp64_sp_c1, ldp64_sp_c2, ldp64_sp_c3,
+    stp64_sp_c0, stp64_sp_c1, stp64_sp_c2, stp64_sp_c3,
+
+    sub_i32_c0, sub_i32_c1, sub_i32_c2, sub_i32_c3,
+    add_r32_c0, add_r32_c1, add_r32_c2, add_r32_c3,
+    sub_r32_c0, sub_r32_c1, sub_r32_c2, sub_r32_c3,
+    sub_r64_c0, sub_r64_c1, sub_r64_c2, sub_r64_c3,
+    and_i32_c0, and_i32_c1, and_i32_c2, and_i32_c3,
+    and_i64_c0, and_i64_c1, and_i64_c2, and_i64_c3,
+    and_r32_c0, and_r32_c1, and_r32_c2, and_r32_c3,
+    and_r64_c0, and_r64_c1, and_r64_c2, and_r64_c3,
+    orr_r32_c0, orr_r32_c1, orr_r32_c2, orr_r32_c3,
+    orr_r64_c0, orr_r64_c1, orr_r64_c2, orr_r64_c3,
+    eor_r32_c0, eor_r32_c1, eor_r32_c2, eor_r32_c3,
+    eor_r64_c0, eor_r64_c1, eor_r64_c2, eor_r64_c3,
+    add_lsl64_c0, add_lsl64_c1, add_lsl64_c2, add_lsl64_c3,
+    add_lsl32_c0, add_lsl32_c1, add_lsl32_c2, add_lsl32_c3,
+    lsl_i64_c0, lsl_i64_c1, lsl_i64_c2, lsl_i64_c3,
+    lsr_i64_c0, lsr_i64_c1, lsr_i64_c2, lsr_i64_c3,
+    lsl_i32_c0, lsl_i32_c1, lsl_i32_c2, lsl_i32_c3,
+    lsr_i32_c0, lsr_i32_c1, lsr_i32_c2, lsr_i32_c3,
+
+    cbz64_c0, cbz64_c1, cbz64_c2, cbz64_c3,
+    cbnz64_c0, cbnz64_c1, cbnz64_c2, cbnz64_c3,
+    cbz32_c0, cbz32_c1, cbz32_c2, cbz32_c3,
+    cbnz32_c0, cbnz32_c1, cbnz32_c2, cbnz32_c3,
+    b_clone_c0, b_clone_c1, b_clone_c2, b_clone_c3,
+
+    f_cmpi64_eq_c0, f_cmpi64_eq_c1, f_cmpi64_eq_c2, f_cmpi64_eq_c3,
+    f_cmpi64_ne_c0, f_cmpi64_ne_c1, f_cmpi64_ne_c2, f_cmpi64_ne_c3,
+    f_cmpi64_hs_c0, f_cmpi64_hs_c1, f_cmpi64_hs_c2, f_cmpi64_hs_c3,
+    f_cmpi64_lo_c0, f_cmpi64_lo_c1, f_cmpi64_lo_c2, f_cmpi64_lo_c3,
+    f_cmpi64_hi_c0, f_cmpi64_hi_c1, f_cmpi64_hi_c2, f_cmpi64_hi_c3,
+    f_cmpi64_ls_c0, f_cmpi64_ls_c1, f_cmpi64_ls_c2, f_cmpi64_ls_c3,
+    f_cmpi64_ge_c0, f_cmpi64_ge_c1, f_cmpi64_ge_c2, f_cmpi64_ge_c3,
+    f_cmpi64_lt_c0, f_cmpi64_lt_c1, f_cmpi64_lt_c2, f_cmpi64_lt_c3,
+
+    f_cmpi32_eq_c0, f_cmpi32_eq_c1, f_cmpi32_eq_c2, f_cmpi32_eq_c3,
+    f_cmpi32_ne_c0, f_cmpi32_ne_c1, f_cmpi32_ne_c2, f_cmpi32_ne_c3,
+    f_cmpi32_hs_c0, f_cmpi32_hs_c1, f_cmpi32_hs_c2, f_cmpi32_hs_c3,
+    f_cmpi32_lo_c0, f_cmpi32_lo_c1, f_cmpi32_lo_c2, f_cmpi32_lo_c3,
+    f_cmpi32_hi_c0, f_cmpi32_hi_c1, f_cmpi32_hi_c2, f_cmpi32_hi_c3,
+    f_cmpi32_ls_c0, f_cmpi32_ls_c1, f_cmpi32_ls_c2, f_cmpi32_ls_c3,
+    f_cmpi32_ge_c0, f_cmpi32_ge_c1, f_cmpi32_ge_c2, f_cmpi32_ge_c3,
+    f_cmpi32_lt_c0, f_cmpi32_lt_c1, f_cmpi32_lt_c2, f_cmpi32_lt_c3,
+
+    f_cmpr64_eq_c0, f_cmpr64_eq_c1, f_cmpr64_eq_c2, f_cmpr64_eq_c3,
+    f_cmpr64_ne_c0, f_cmpr64_ne_c1, f_cmpr64_ne_c2, f_cmpr64_ne_c3,
+    f_cmpr64_hs_c0, f_cmpr64_hs_c1, f_cmpr64_hs_c2, f_cmpr64_hs_c3,
+    f_cmpr64_lo_c0, f_cmpr64_lo_c1, f_cmpr64_lo_c2, f_cmpr64_lo_c3,
+    f_cmpr64_hi_c0, f_cmpr64_hi_c1, f_cmpr64_hi_c2, f_cmpr64_hi_c3,
+    f_cmpr64_ls_c0, f_cmpr64_ls_c1, f_cmpr64_ls_c2, f_cmpr64_ls_c3,
+    f_cmpr64_ge_c0, f_cmpr64_ge_c1, f_cmpr64_ge_c2, f_cmpr64_ge_c3,
+    f_cmpr64_lt_c0, f_cmpr64_lt_c1, f_cmpr64_lt_c2, f_cmpr64_lt_c3,
+
+    f_cmpr32_eq_c0, f_cmpr32_eq_c1, f_cmpr32_eq_c2, f_cmpr32_eq_c3,
+    f_cmpr32_ne_c0, f_cmpr32_ne_c1, f_cmpr32_ne_c2, f_cmpr32_ne_c3,
+    f_cmpr32_hs_c0, f_cmpr32_hs_c1, f_cmpr32_hs_c2, f_cmpr32_hs_c3,
+    f_cmpr32_lo_c0, f_cmpr32_lo_c1, f_cmpr32_lo_c2, f_cmpr32_lo_c3,
+    f_cmpr32_hi_c0, f_cmpr32_hi_c1, f_cmpr32_hi_c2, f_cmpr32_hi_c3,
+    f_cmpr32_ls_c0, f_cmpr32_ls_c1, f_cmpr32_ls_c2, f_cmpr32_ls_c3,
+    f_cmpr32_ge_c0, f_cmpr32_ge_c1, f_cmpr32_ge_c2, f_cmpr32_ge_c3,
+    f_cmpr32_lt_c0, f_cmpr32_lt_c1, f_cmpr32_lt_c2, f_cmpr32_lt_c3,
+
+    b_eq_clone_c0, b_eq_clone_c1, b_eq_clone_c2, b_eq_clone_c3,
+    b_ne_clone_c0, b_ne_clone_c1, b_ne_clone_c2, b_ne_clone_c3,
+    b_hs_clone_c0, b_hs_clone_c1, b_hs_clone_c2, b_hs_clone_c3,
+    b_lo_clone_c0, b_lo_clone_c1, b_lo_clone_c2, b_lo_clone_c3,
+    b_hi_clone_c0, b_hi_clone_c1, b_hi_clone_c2, b_hi_clone_c3,
+    b_ls_clone_c0, b_ls_clone_c1, b_ls_clone_c2, b_ls_clone_c3,
+    b_ge_clone_c0, b_ge_clone_c1, b_ge_clone_c2, b_ge_clone_c3,
+    b_lt_clone_c0, b_lt_clone_c1, b_lt_clone_c2, b_lt_clone_c3,
+
+    add_i64_cmpr64_bne,
+    add_i64_cmpr64_blo,
+    add_i32_cmpr32_bne,
+    add_i32_cmpr32_blo,
+    add_i64_cmpi64_bne,
+    add_i64_cmpi64_blo,
+    add_i32_cmpi32_bne,
+    add_i32_cmpi32_blo,
+    ldr64_cmpi64_beq,
+    ldr64_cmpi64_bne,
+    ldr32_cmpi32_beq,
+    ldr32_cmpi32_bne,
+    ldr8_cmpi32_beq,
+    ldr8_cmpi32_bne,
+    adrp_add_ldr64,
+    adrp_add_ldr32,
+
+    f_cmpi64_csel_eq, f_cmpi64_csel_ne, f_cmpi64_csel_lo, f_cmpi64_csel_hs, f_cmpi64_csel_lt, f_cmpi64_csel_ge,
+    f_cmpi32_csel_eq, f_cmpi32_csel_ne, f_cmpi32_csel_lo, f_cmpi32_csel_hs, f_cmpi32_csel_lt, f_cmpi32_csel_ge,
+    f_cmpr64_csel_eq, f_cmpr64_csel_ne, f_cmpr64_csel_lo, f_cmpr64_csel_hs, f_cmpr64_csel_lt, f_cmpr64_csel_ge,
+    f_cmpr32_csel_eq, f_cmpr32_csel_ne, f_cmpr32_csel_lo, f_cmpr32_csel_hs, f_cmpr32_csel_lt, f_cmpr32_csel_ge,
+    f_addsi64_eq, f_addsi64_ne, f_addsi32_eq, f_addsi32_ne,
+    f_andsr64_eq, f_andsr64_ne, f_andsr32_eq, f_andsr32_ne,
+    f_fcmp_s_eq, f_fcmp_s_ne, f_fcmp_s_mi, f_fcmp_s_pl, f_fcmp_s_gt, f_fcmp_s_ge, f_fcmp_s_lt, f_fcmp_s_le,
+    f_fcmp_d_eq, f_fcmp_d_ne, f_fcmp_d_mi, f_fcmp_d_pl, f_fcmp_d_gt, f_fcmp_d_ge, f_fcmp_d_lt, f_fcmp_d_le,
+    ldr64_str64,
+    ldr32_str32,
+    ldr8_str8,
+    ldr32_add_i32,
+    sub_i64_cbz64,
+    sub_i64_cbnz64,
+    sub_i32_cbz32,
+    sub_i32_cbnz32,
+    vldr128_vfmla4s,
+    vldr128_vfmul4s,
+    vsdot4s_vsdot4s,
+    stp64_stp64_sp,
+    ldp64_ldp64_sp,
+
     count,
 };
 
@@ -730,7 +977,7 @@ pub const flag_fp_special: u64 = 1 << 3;
 pub const flag_smp: u64 = 1 << 4;
 pub const flag_exact: u64 = 1 << 5;
 
-pub const tlb_entries: usize = 1 << 13; // 8192 (32 MB data span)
+pub const tlb_entries: usize = 1 << 16; // 65536 (256 MB data span)
 pub const tlb_mask: usize = tlb_entries - 1;
 pub const exec_entries: usize = 1 << 14; // 16384 (64 MB code span)
 pub const exec_mask: usize = exec_entries - 1;
@@ -740,16 +987,13 @@ pub const page_buckets: usize = 16384;
 
 pub const FastInsn = extern struct {
     imm: u64 = 0,
-    word: u32 = 0,
-    offset: u32 = 0,
-    aux: u16 = 0,
+    offset: u16 = 0,
+    aux: u8 = 0,
     flags: u8 = 0,
-    _pad: u8 = 0,
     rd: u8 = 0,
     rn: u8 = 0,
     rm: u8 = 0,
     ra: u8 = 0,
-    imm2: u64 = 0,
 };
 
 pub const FastTlbEntry = extern struct {
@@ -776,7 +1020,8 @@ pub const FastState = extern struct {
     pc: u64 = 0,
     nzcv: u32 = 0,
     el: u8 = 0,
-    _pad_state: [3]u8 = @splat(0),
+    dit: u8 = 0,
+    _pad_state: [2]u8 = @splat(0),
 
     budget: i32 = 0,
     stop_reason: u32 = 0,
@@ -827,17 +1072,15 @@ pub const FastState = extern struct {
 
 comptime {
     if (enabled) {
-        std.debug.assert(@sizeOf(FastInsn) == 32);
+        std.debug.assert(@sizeOf(FastInsn) == 16);
         std.debug.assert(@offsetOf(FastInsn, "imm") == 0);
-        std.debug.assert(@offsetOf(FastInsn, "word") == 8);
-        std.debug.assert(@offsetOf(FastInsn, "offset") == 12);
-        std.debug.assert(@offsetOf(FastInsn, "aux") == 16);
-        std.debug.assert(@offsetOf(FastInsn, "flags") == 18);
-        std.debug.assert(@offsetOf(FastInsn, "rd") == 20);
-        std.debug.assert(@offsetOf(FastInsn, "rn") == 21);
-        std.debug.assert(@offsetOf(FastInsn, "rm") == 22);
-        std.debug.assert(@offsetOf(FastInsn, "ra") == 23);
-        std.debug.assert(@offsetOf(FastInsn, "imm2") == 24);
+        std.debug.assert(@offsetOf(FastInsn, "offset") == 8);
+        std.debug.assert(@offsetOf(FastInsn, "aux") == 10);
+        std.debug.assert(@offsetOf(FastInsn, "flags") == 11);
+        std.debug.assert(@offsetOf(FastInsn, "rd") == 12);
+        std.debug.assert(@offsetOf(FastInsn, "rn") == 13);
+        std.debug.assert(@offsetOf(FastInsn, "rm") == 14);
+        std.debug.assert(@offsetOf(FastInsn, "ra") == 15);
 
         std.debug.assert(@offsetOf(FastState, "x") == 0);
         std.debug.assert(@offsetOf(FastState, "v") == 272);
@@ -881,7 +1124,7 @@ comptime {
         std.debug.assert(@sizeOf(FastTlbEntry) == 16);
         std.debug.assert(@sizeOf(FastExecEntry) == 16);
         std.debug.assert(@sizeOf(FastRasEntry) == 32);
-        std.debug.assert(2 * tlb_entries * @sizeOf(FastTlbEntry) == (1 << (13 - 7)) << 12);
+        std.debug.assert(2 * tlb_entries * @sizeOf(FastTlbEntry) == (1 << (16 - 7)) << 12);
     }
 }
 
@@ -899,6 +1142,7 @@ const FastPage = struct {
     state: FastPageState = .free,
     accessed: bool = false,
     insns: [page_insns + 1]FastInsn = undefined,
+    words: [page_insns]u32 = undefined,
 };
 
 const no_page: u16 = 0xffff;
@@ -1202,43 +1446,50 @@ pub const FastEngine = struct {
     poll_count: u32 = 0,
     max_polls: u32 = 0,
 
-    // Temporary profiling (disabled in release)
+    // Optional profiling (enabled with -Dfast-stats=true; zero cost when false)
     stat_resolves: u64 = 0,
     stat_page_hits: u64 = 0,
     stat_page_decodes: u64 = 0,
+    stat_polls: u64 = 0,
+    stat_poll_exits: u64 = 0,
     stat_cold_total: u64 = 0,
     stat_cold_tlb: u64 = 0,
+    stat_cold_slow_other: u64 = 0,
     stat_cold_words: [4096]struct { word: u32 = 0, count: u64 = 0 } = @splat(.{}),
+    stat_other_words: [4096]struct { word: u32 = 0, count: u64 = 0 } = @splat(.{}),
 
-    const enable_cold_stats = false;
+    const enable_cold_stats = cpu_profile_options.fast_stats_enabled;
 
-    fn recordColdStat(self: *FastEngine, word: u32, is_tlb: bool) void {
-        if (comptime !enable_cold_stats) return;
-        self.stat_cold_total += 1;
-        if (is_tlb) {
-            self.stat_cold_tlb += 1;
-            return;
-        }
+    const ColdKind = enum { tlb_fast, slow_op, slow_other };
+
+    fn recordColdWord(table: anytype, word: u32) void {
         var slot: usize = @intCast((word *% 0x9e37_79b1) >> 20);
         for (0..32) |_| {
-            if (self.stat_cold_words[slot].count == 0 or self.stat_cold_words[slot].word == word) {
-                self.stat_cold_words[slot].word = word;
-                self.stat_cold_words[slot].count += 1;
+            if (table[slot].count == 0 or table[slot].word == word) {
+                table[slot].word = word;
+                table[slot].count += 1;
                 return;
             }
             slot = (slot + 1) & 4095;
         }
     }
 
-    pub fn dumpColdStats(self: *const FastEngine) void {
+    fn recordColdStat(self: *FastEngine, word: u32, kind: ColdKind) void {
         if (comptime !enable_cold_stats) return;
-        if (self.stat_cold_total == 0 and self.stat_resolves == 0) return;
-        std.debug.print("FAST_STATS resolves={d} page_hits={d} decodes={d} cold_total={d} cold_tlb={d} cold_op={d}\n", .{
-            self.stat_resolves, self.stat_page_hits, self.stat_page_decodes,
-            self.stat_cold_total, self.stat_cold_tlb, self.stat_cold_total - self.stat_cold_tlb,
-        });
-        var top: [25]struct { word: u32 = 0, count: u64 = 0 } = @splat(.{});
-        for (self.stat_cold_words) |e| {
+        self.stat_cold_total += 1;
+        switch (kind) {
+            .tlb_fast => self.stat_cold_tlb += 1,
+            .slow_op => recordColdWord(&self.stat_cold_words, word),
+            .slow_other => {
+                self.stat_cold_slow_other += 1;
+                recordColdWord(&self.stat_other_words, word);
+            },
+        }
+    }
+
+    fn dumpTopWords(label: []const u8, table: anytype) void {
+        var top: [30]struct { word: u32 = 0, count: u64 = 0 } = @splat(.{});
+        for (table) |e| {
             if (e.count == 0) continue;
             var pos: usize = top.len;
             while (pos > 0 and e.count > top[pos - 1].count) : (pos -= 1) {}
@@ -1250,8 +1501,21 @@ pub const FastEngine = struct {
         }
         for (top) |e| {
             if (e.count == 0) break;
-            std.debug.print("  COLD 0x{x:0>8} count={d}\n", .{ e.word, e.count });
+            std.debug.print("  {s} 0x{x:0>8} count={d}\n", .{ label, e.word, e.count });
         }
+    }
+
+    pub fn dumpColdStats(self: *const FastEngine) void {
+        if (comptime !enable_cold_stats) return;
+        if (self.stat_cold_total == 0 and self.stat_resolves == 0) return;
+        const slow_op = self.stat_cold_total - self.stat_cold_tlb - self.stat_cold_slow_other;
+        std.debug.print("FAST_STATS resolves={d} page_hits={d} decodes={d} polls={d} poll_exits={d} cold_total={d} cold_tlb_fast={d} cold_slow_op={d} cold_slow_other={d}\n", .{
+            self.stat_resolves, self.stat_page_hits, self.stat_page_decodes,
+            self.stat_polls, self.stat_poll_exits,
+            self.stat_cold_total, self.stat_cold_tlb, slow_op, self.stat_cold_slow_other,
+        });
+        dumpTopWords("COLD_OP", &self.stat_cold_words);
+        dumpTopWords("COLD_OTHER", &self.stat_other_words);
     }
 
     pub fn create(allocator: std.mem.Allocator) !*FastEngine {
@@ -1269,7 +1533,7 @@ pub const FastEngine = struct {
             .seen_pool_epoch = pool.pool_epoch.load(.acquire),
         };
         if (comptime enabled) {
-            std.debug.assert(tinyarm_fast_offsets[@intFromEnum(FastOp.count)] == 0xdeadbeef);
+            std.debug.assert(tinyarm_fast_offsets[@intFromEnum(FastOp.count)] == 0xdead);
         }
         return self;
     }
@@ -1414,8 +1678,8 @@ pub const FastEngine = struct {
         // Exit back to runForWithHooks after a few polls (or immediately on IRQ/WFI/stop).
         // When AOT blocks are active in hybrid mode, yield slightly sooner so execution
         // re-enters AOT regions promptly once leaving unprofiled/JIT/SIMD code.
-        const hybrid_aot = cpu.aot_enabled and @import("aot_blocks").regions.len > 0;
-        self.max_polls = if (hooks != null or hybrid_aot) 2 else 16;
+        const hybrid_aot = (cpu.aot_enabled and @import("aot_blocks").regions.len > 0) or aarch64_cpu.aot_profile_enabled;
+        self.max_polls = if (hybrid_aot) 8 else if (hooks != null) 32 else 64;
 
         tinyarm_fast_run(&self.state);
         self.leaveAssembly(cpu);
@@ -1454,6 +1718,7 @@ pub const FastEngine = struct {
         s.pc = cpu.pc;
         s.nzcv = cpu.nzcv;
         s.el = cpu.current_el;
+        s.dit = @intFromBool(cpu.dit);
         s.cpu_ptr = cpu;
         s.mem_ptr = mem;
 
@@ -1526,6 +1791,7 @@ pub const FastEngine = struct {
         @memcpy(&cpu.vregs, &s.v);
         cpu.pc = s.pc;
         cpu.nzcv = s.nzcv;
+        cpu.dit = s.dit != 0;
         cpu.daif = s.daif;
         cpu.tpidr_el0 = s.tpidr_el0;
         cpu.tpidrro_el0 = s.tpidrro_el0;
@@ -1560,6 +1826,7 @@ pub const FastEngine = struct {
         s.pc = cpu.pc;
         s.nzcv = cpu.nzcv;
         s.el = cpu.current_el;
+        s.dit = @intFromBool(cpu.dit);
         if (prev_el != s.el) self.clearRas();
 
         const el_idx: usize = if (cpu.current_el != 0) 1 else 0;
@@ -1591,7 +1858,9 @@ pub const FastEngine = struct {
         if (cpu.current_el == 0 and ((cpu.cpacr_el1 >> 20) & 3) != 3) f |= flag_fp_trap;
         const sa_bit: u64 = if (cpu.current_el == 0) (1 << 4) else (1 << 3);
         if ((cpu.sctlr_el1 & sa_bit) != 0) f |= flag_sp_align;
-        if ((cpu.fpcr & 0x07c0_0000) != 0) f |= flag_fp_special;
+        // Hardware FPCR mirrors AHP/DN/FZ/RMode (0x07c0_0000) natively on Apple Silicon!
+        // Only bail to slow Zig FP if non-mirrored FPCR trap/control bits are set.
+        if ((cpu.fpcr & 0x0000_9f00) != 0) f |= flag_fp_special;
         if (cpu.smp != null) f |= flag_smp;
         if (exact) f |= flag_exact;
         return f;
@@ -1666,8 +1935,8 @@ pub const FastEngine = struct {
         const s = &self.state;
         if (s.retired >= s.exact_rem) return null;
         const rem = s.exact_rem - s.retired;
-        if (rem == 1) {
-            // Execute single remaining instruction directly via Zig to avoid fused-pair overshoot.
+        if (rem <= 2) {
+            // Execute single remaining instruction directly via Zig to avoid fused-pair/triple overshoot.
             const cpu = s.cpu_ptr.?;
             const mem = s.mem_ptr.?;
             self.leaveAssembly(cpu);
@@ -1689,15 +1958,27 @@ pub const FastEngine = struct {
             break :blk p;
         };
         var stop_idx = start_idx + @min(rem, page_insns - start_idx);
-        // Never stop in the middle of a fused pair: if stop_idx - 1 is fused, stop 1 earlier!
-        if (stop_idx > start_idx and stop_idx <= page_insns and (pg.insns[stop_idx - 1].flags & ir_flag_fused) != 0) {
+        // Never stop in the middle of a fused pair or triple!
+        while (stop_idx > start_idx and stop_idx <= page_insns and (pg.insns[stop_idx - 1].flags & ir_flag_fused) != 0) {
             stop_idx -= 1;
-            if (stop_idx == start_idx) {
-                stop_idx = start_idx + 2;
-            }
+        }
+        if (stop_idx == start_idx) {
+            // Starting at a fused pair/triple with rem >= 3: let it execute at least 1 op (guaranteed <= rem)
+            const cpu = s.cpu_ptr.?;
+            const mem = s.mem_ptr.?;
+            self.leaveAssembly(cpu);
+            self.syncToCpu(cpu);
+            cpu.stepInstructionHot(mem) catch |err| {
+                self.active_err = err;
+                return null;
+            };
+            s.retired += 1;
+            self.refreshAfterSlow(cpu, true);
+            return null;
         }
         // Copy only the active page into private scratch and fix in-page branch pointers.
         scratch.insns = pg.insns;
+        scratch.words = pg.words;
         const src_base = @intFromPtr(&pg.insns[0]);
         const dst_base = @intFromPtr(&scratch.insns[0]);
         for (scratch.insns[0..page_insns]) |*ir| {
@@ -1718,9 +1999,9 @@ pub const FastEngine = struct {
 // ============================================================================
 
 extern fn tinyarm_fast_run(state: *FastState) void;
-extern const tinyarm_fast_offsets: [std.enums.values(FastOp).len + 1]u32;
+extern const tinyarm_fast_offsets: [std.enums.values(FastOp).len + 1]u16;
 
-inline fn opOffset(op: FastOp) u32 {
+inline fn opOffset(op: FastOp) u16 {
     if (comptime !enabled) return 0;
     return tinyarm_fast_offsets[@intFromEnum(op)];
 }
@@ -1731,7 +2012,33 @@ comptime {
         @export(&fastCold, .{ .name = "tinyarm_fast_cold" });
         @export(&fastPoll, .{ .name = "tinyarm_fast_poll" });
         @export(&fastCntvct, .{ .name = "tinyarm_fast_cntvct" });
+        @export(&fastTlbRefill, .{ .name = "tinyarm_fast_tlb_refill" });
     }
+}
+
+fn fastTlbRefill(state: *FastState, va: u64, is_write: u32) callconv(.c) u32 {
+    const engine: *FastEngine = @fieldParentPtr("state", state);
+    const cpu = state.cpu_ptr.?;
+    const mem = state.mem_ptr.?;
+    if ((cpu.sctlr_el1 & (1 << 1)) != 0) return 1;
+    const va_page = va & ~@as(u64, 0xfff);
+    const el_idx: usize = if (state.el != 0) 1 else 0;
+    const bank_idx = el_idx * 2 + @as(usize, @intCast(is_write & 1));
+    const slot: usize = @intCast((va_page >> 12) & tlb_mask);
+    const want_tag = va_page | state.tlb_gen;
+    // If page 0 is already valid in SoftTLB, this miss must be a page-straddle -> Lcold (execCrossPageMemFast)!
+    if (engine.tlb[bank_idx][slot].tag == want_tag) return 1;
+    const paddr = cpu.translateAddress(mem, va, if (is_write != 0) .write else .read) catch return 1;
+    const pa_page = paddr & ~@as(u64, 0xfff);
+    const page_ptr = mem.physicalPagePtr(pa_page) orelse return 1;
+    if (is_write != 0 and cpu.isTrackedCodePage(pa_page)) return 1;
+    engine.tlb[bank_idx][slot] = .{
+        .tag = want_tag,
+        .addend = @intFromPtr(page_ptr) -% @as(usize, @truncate(va_page)),
+    };
+    engine.recordColdStat(0, .tlb_fast);
+    if (engine.pool.reclaim_requested.load(.acquire) != 0) return 1;
+    return 0;
 }
 
 fn fastCntvct(state: *FastState) callconv(.c) u64 {
@@ -1838,7 +2145,10 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
         }
     }
 
-    const insn = ir.word;
+    const base_insns: *const [page_insns + 1]FastInsn = @ptrCast(state.cur_insns.?);
+    const pg: *const FastPage = @fieldParentPtr("insns", base_insns);
+    const idx = (@intFromPtr(ir) - @intFromPtr(state.cur_insns.?)) >> 4;
+    const insn = pg.words[idx];
 
     // ZERO-COPY FAST PATHS (stay pinned in assembly: zero atomic stores unless reclaim_requested!):
     if (!exact and ir.offset != opOffset(.cold)) {
@@ -1896,16 +2206,34 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
                                 const el_idx: usize = if (!hint.is_unpriv and state.el != 0) 1 else 0;
                                 const bank_idx = el_idx * 2 + @as(usize, @intFromBool(hint.is_write));
                                 const slot: usize = @intCast((va_page >> 12) & tlb_mask);
-                                engine.tlb[bank_idx][slot] = .{
-                                    .tag = va_page | state.tlb_gen,
-                                    .addend = @intFromPtr(page_ptr) -% @as(usize, @truncate(va_page)),
-                                };
-                                engine.recordColdStat(insn, true);
-                                if (engine.pool.reclaim_requested.load(.acquire) == 0) return @ptrCast(ir);
-                                return fastResolve(state);
+                                const want_tag = va_page | state.tlb_gen;
+                                // Only retry in asm if this actually filled a missing TLB entry!
+                                // If SoftTLB already had want_tag, we came to Lcold for another reason
+                                // (e.g. FP_TRAP, FP_SPECIAL, SP_ALIGN) and retrying would loop forever!
+                                if (engine.tlb[bank_idx][slot].tag != want_tag) {
+                                    engine.tlb[bank_idx][slot] = .{
+                                        .tag = want_tag,
+                                        .addend = @intFromPtr(page_ptr) -% @as(usize, @truncate(va_page)),
+                                    };
+                                    engine.recordColdStat(insn, .tlb_fast);
+                                    if (engine.pool.reclaim_requested.load(.acquire) == 0) return @ptrCast(ir);
+                                    return fastResolve(state);
+                                }
                             }
                         }
                     } else |_| {}
+                } else if (!page_ok and align_ok and !hint.is_unpriv and !hint.need_align and !hint.need_align16) {
+                    // 3. Zero-copy cross-page RAM Load/Store: stay pinned in assembly with zero register copy!
+                    if (execCrossPageMemFast(engine, cpu, mem, state, insn, hint)) {
+                        engine.recordColdStat(insn, .tlb_fast);
+                        state.retired += 1;
+                        const next_pc = state.pc +% 4;
+                        state.pc = next_pc;
+                        if ((next_pc & ~@as(u64, 0xfff)) == state.cur_va and engine.pool.reclaim_requested.load(.acquire) == 0) {
+                            return state.cur_insns.? + ((next_pc & 0xfff) >> 2);
+                        }
+                        return fastResolve(state);
+                    }
                 }
             }
         }
@@ -1924,7 +2252,7 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     const prev_exec_gen = state.exec_gen;
 
     const mem_hint = classifyMemMissFast(insn, state);
-    engine.recordColdStat(insn, ir.offset != opOffset(.cold));
+    engine.recordColdStat(insn, if (ir.offset == opOffset(.cold)) .slow_op else .slow_other);
 
     cpu.pc = pc_before +% 4;
     cpu.execute(mem, insn, pc_before) catch |err| {
@@ -2025,8 +2353,12 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
         }
     }
 
+    if (comptime FastEngine.enable_cold_stats) engine.stat_polls += 1;
     engine.poll_count += 1;
-    if (engine.poll_count >= engine.max_polls) return 0;
+    if (engine.poll_count >= engine.max_polls) {
+        if (comptime FastEngine.enable_cold_stats) engine.stat_poll_exits += 1;
+        return 0;
+    }
     return 1; // Resume assembly loop immediately!
 }
 
@@ -2038,6 +2370,169 @@ const MemHint = struct {
     need_align: bool = false,
     need_align16: bool = false,
 };
+
+fn execCrossPageMemFast(
+    engine: *FastEngine,
+    cpu: *aarch64_cpu.Cpu,
+    mem: *memory.MachineMemory,
+    state: *FastState,
+    insn: u32,
+    hint: MemHint,
+) bool {
+    const bytes: usize = @intCast(hint.bytes);
+    if (bytes < 2 or bytes > 32) return false;
+    const va = hint.addr;
+    const off0: usize = @intCast(va & 0xfff);
+    const n0: usize = 4096 - off0;
+    if (n0 >= bytes) return false;
+    const n1: usize = bytes - n0;
+
+    const va_page0 = va & ~@as(u64, 0xfff);
+    const va_page1 = va_page0 +% 4096;
+    const pa0 = cpu.translateAddress(mem, va_page0, if (hint.is_write) .write else .read) catch return false;
+    const pa1 = cpu.translateAddress(mem, va_page1, if (hint.is_write) .write else .read) catch return false;
+    const pa_page0 = pa0 & ~@as(u64, 0xfff);
+    const pa_page1 = pa1 & ~@as(u64, 0xfff);
+    const p0 = mem.physicalPagePtr(pa_page0) orelse return false;
+    const p1 = mem.physicalPagePtr(pa_page1) orelse return false;
+    if (hint.is_write and (cpu.isTrackedCodePage(pa_page0) or cpu.isTrackedCodePage(pa_page1))) return false;
+
+    const rd: u5 = @intCast(insn & 31);
+    const rn: u5 = @intCast((insn >> 5) & 31);
+    const rn_slot = mapRnSp(rn);
+
+    // 1. Single-register Load/Store (unsigned imm, unscaled/pre/post, reg offset)
+    const is_uimm = (insn & 0x3b00_0000) == 0x3900_0000;
+    const is_imm9 = (insn & 0x3b20_0000) == 0x3800_0000;
+    const is_regoff = (insn & 0x3b20_0c00) == 0x3820_0800;
+    if (is_uimm or is_imm9 or is_regoff) {
+        const mode: u32 = if (is_imm9) (insn >> 10) & 3 else 0;
+        if (is_imm9 and mode == 2) return false; // unprivileged
+        const v_bit = (insn >> 26) & 1;
+        const size: u3 = @intCast((insn >> 30) & 3);
+        const opc = (insn >> 22) & 3;
+        if (v_bit == 0 and size == 3 and opc == 2) return false; // PRFM
+        if (v_bit == 1 and size != 0 and (opc & 2) != 0) return false;
+        const has_wb = is_imm9 and (mode == 1 or mode == 3);
+        if (!hint.is_write and has_wb and v_bit == 0 and rd == rn and rn != 31) return false;
+        const wb_addr = if (has_wb) state.x[rn_slot] +% sext(u64, (insn >> 12) & 0x1ff, 9) else 0;
+
+        var buf: [32]u8 = @splat(0);
+        if (hint.is_write) {
+            if (v_bit == 1) {
+                std.mem.writeInt(u128, buf[0..16], state.v[rd], .little);
+            } else {
+                std.mem.writeInt(u64, buf[0..8], state.x[rd], .little);
+            }
+            @memcpy(p0[off0..4096], buf[0..n0]);
+            @memcpy(p1[0..n1], buf[n0..bytes]);
+        } else {
+            @memcpy(buf[0..n0], p0[off0..4096]);
+            @memcpy(buf[n0..bytes], p1[0..n1]);
+            if (v_bit == 1) {
+                state.v[rd] = std.mem.readInt(u128, buf[0..16], .little);
+            } else {
+                var val = std.mem.readInt(u64, buf[0..8], .little);
+                if (opc == 2) {
+                    val = switch (bytes) {
+                        1 => @bitCast(@as(i64, @as(i8, @bitCast(@as(u8, @truncate(val)))))),
+                        2 => @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(val)))))),
+                        4 => @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(val)))))),
+                        else => val,
+                    };
+                } else if (opc == 3) {
+                    val = switch (bytes) {
+                        1 => @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(val))))))),
+                        2 => @as(u32, @bitCast(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(val))))))),
+                        else => val,
+                    };
+                }
+                state.x[mapRdZr(rd)] = val;
+            }
+        }
+        if (has_wb) state.x[rn_slot] = wb_addr;
+    } else if ((insn & 0x3a00_0000) == 0x2800_0000) {
+        // 2. Load/Store Pair (offset, non-temporal, pre, post)
+        const v_bit = (insn >> 26) & 1;
+        const opc = (insn >> 30) & 3;
+        const mode = (insn >> 23) & 3;
+        const load = ((insn >> 22) & 1) != 0;
+        if (v_bit == 1 and opc > 2) return false;
+        if (v_bit == 0 and (opc == 3 or (opc == 1 and (!load or mode == 0)))) return false;
+        const rt2: u5 = @intCast((insn >> 10) & 31);
+        const has_wb = (mode == 1 or mode == 3);
+        if (load and rd == rt2) return false;
+        if (load and v_bit == 0 and has_wb and (rd == rn or rt2 == rn) and rn != 31) return false;
+        const scale: u3 = if (v_bit == 1) @intCast(2 + opc) else if (opc == 2) 3 else 2;
+        const elem: usize = @as(usize, 1) << scale;
+        if (elem * 2 != bytes) return false;
+        const imm7 = sext(u64, (insn >> 15) & 0x7f, 7) << scale;
+        const wb_addr = if (has_wb) state.x[rn_slot] +% imm7 else 0;
+
+        var buf: [32]u8 = @splat(0);
+        if (!load) {
+            if (v_bit == 1) {
+                var t0: [16]u8 = undefined;
+                var t1: [16]u8 = undefined;
+                std.mem.writeInt(u128, &t0, state.v[rd], .little);
+                std.mem.writeInt(u128, &t1, state.v[rt2], .little);
+                @memcpy(buf[0..elem], t0[0..elem]);
+                @memcpy(buf[elem..bytes], t1[0..elem]);
+            } else {
+                var t0: [8]u8 = undefined;
+                var t1: [8]u8 = undefined;
+                std.mem.writeInt(u64, &t0, state.x[rd], .little);
+                std.mem.writeInt(u64, &t1, state.x[rt2], .little);
+                @memcpy(buf[0..elem], t0[0..elem]);
+                @memcpy(buf[elem..bytes], t1[0..elem]);
+            }
+            @memcpy(p0[off0..4096], buf[0..n0]);
+            @memcpy(p1[0..n1], buf[n0..bytes]);
+        } else {
+            @memcpy(buf[0..n0], p0[off0..4096]);
+            @memcpy(buf[n0..bytes], p1[0..n1]);
+            if (v_bit == 1) {
+                var t0: [16]u8 = @splat(0);
+                var t1: [16]u8 = @splat(0);
+                @memcpy(t0[0..elem], buf[0..elem]);
+                @memcpy(t1[0..elem], buf[elem..bytes]);
+                state.v[rd] = std.mem.readInt(u128, &t0, .little);
+                state.v[rt2] = std.mem.readInt(u128, &t1, .little);
+            } else {
+                var t0: [8]u8 = @splat(0);
+                var t1: [8]u8 = @splat(0);
+                @memcpy(t0[0..elem], buf[0..elem]);
+                @memcpy(t1[0..elem], buf[elem..bytes]);
+                var v0 = std.mem.readInt(u64, &t0, .little);
+                var v1 = std.mem.readInt(u64, &t1, .little);
+                if (opc == 1) {
+                    v0 = @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(v0))))));
+                    v1 = @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(v1))))));
+                }
+                state.x[mapRdZr(rd)] = v0;
+                state.x[mapRdZr(rt2)] = v1;
+            }
+        }
+        if (has_wb) state.x[rn_slot] = wb_addr;
+    } else {
+        return false;
+    }
+
+    // Populate SoftTLB for both pages so subsequent accesses hit inline!
+    const el_idx: usize = if (state.el != 0) 1 else 0;
+    const bank_idx = el_idx * 2 + @as(usize, @intFromBool(hint.is_write));
+    const slot0: usize = @intCast((va_page0 >> 12) & tlb_mask);
+    const slot1: usize = @intCast((va_page1 >> 12) & tlb_mask);
+    engine.tlb[bank_idx][slot0] = .{
+        .tag = va_page0 | state.tlb_gen,
+        .addend = @intFromPtr(p0) -% @as(usize, @truncate(va_page0)),
+    };
+    engine.tlb[bank_idx][slot1] = .{
+        .tag = va_page1 | state.tlb_gen,
+        .addend = @intFromPtr(p1) -% @as(usize, @truncate(va_page1)),
+    };
+    return true;
+}
 
 fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
     const op0 = (word >> 25) & 0xf;
@@ -2259,6 +2754,46 @@ fn decodeFpImm(imm8: u32, comptime is_double: bool) u64 {
     }
 }
 
+fn hotCond8(cond: usize) ?usize {
+    return switch (cond) {
+        0 => 0, // eq
+        1 => 1, // ne
+        2 => 2, // hs
+        3 => 3, // lo
+        8 => 4, // hi
+        9 => 5, // ls
+        10 => 6, // ge
+        11 => 7, // lt
+        else => null,
+    };
+}
+
+fn cselCond6(cond: usize) ?usize {
+    return switch (cond) {
+        0 => 0, // eq
+        1 => 1, // ne
+        3 => 2, // lo
+        2 => 3, // hs
+        11 => 4, // lt
+        10 => 5, // ge
+        else => null,
+    };
+}
+
+fn fcmpCond8(cond: usize) ?usize {
+    return switch (cond) {
+        0 => 0, // eq
+        1 => 1, // ne
+        4 => 2, // mi
+        5 => 3, // pl
+        12 => 4, // gt
+        10 => 5, // ge
+        11 => 6, // lt
+        13 => 7, // le
+        else => null,
+    };
+}
+
 fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
     var targets: [page_insns / 32]u32 = @splat(0);
     var ops: [page_insns]FastOp = @splat(.cold);
@@ -2266,7 +2801,8 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
 
     for (0..page_insns) |i| {
         const word = std.mem.readInt(u32, page_bytes[i * 4 ..][0..4], .little);
-        pg.insns[i] = .{ .word = word };
+        pg.insns[i] = .{};
+        pg.words[i] = word;
         const op = decodeInsn(word, pg, i, &targets);
         ops[i] = op;
         if (op == .nop) has_nop = true;
@@ -2274,7 +2810,10 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
     }
     pg.insns[page_insns] = .{ .offset = opOffset(.page_end) };
 
-    // Fusion pass (only fuse pair (i, i+1) if i+1 is NOT a branch target!)
+    // Fusion pass (only fuse pair (i, i+1) / triple (i, i+1, i+2) if interior slots are NOT branch targets!)
+    const b_base = @intFromEnum(FastOp.b_eq);
+    const csel32_base = @intFromEnum(FastOp.csel32_eq);
+    const csel64_base = @intFromEnum(FastOp.csel64_eq);
     var i: usize = 0;
     while (i + 1 < page_insns) : (i += 1) {
         if ((targets[(i + 1) >> 5] & (@as(u32, 1) << @intCast((i + 1) & 31))) != 0) continue;
@@ -2283,42 +2822,148 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         const a = &pg.insns[i];
         const b = &pg.insns[i + 1];
 
-        // Fuse SUBS imm / SUBS reg / ANDS imm + B.cond
-        const b_base = @intFromEnum(FastOp.b_eq);
+        // V2i: 3-op superinstructions (check i+2 is also NOT a branch target)
+        if (i + 2 < page_insns and (targets[(i + 2) >> 5] & (@as(u32, 1) << @intCast((i + 2) & 31))) == 0) {
+            const op_c = ops[i + 2];
+            const c = &pg.insns[i + 2];
+            // 3-op loop counter tail: ADD Rd, Rn, #imm; CMP Rd, Rm/#imm; B.NE / B.LO target
+            if (op_a == .add_i64 and a.rd < 31 and (op_c == .b_ne or op_c == .b_lo)) {
+                if (op_b == .subs_r64 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_ne) .add_i64_cmpr64_bne else .add_i64_cmpr64_blo);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                } else if (op_b == .subs_i64 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_ne) .add_i64_cmpi64_bne else .add_i64_cmpi64_blo);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                }
+            } else if (op_a == .add_i32 and a.rd < 31 and (op_c == .b_ne or op_c == .b_lo)) {
+                if (op_b == .subs_r32 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_ne) .add_i32_cmpr32_bne else .add_i32_cmpr32_blo);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                } else if (op_b == .subs_i32 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_ne) .add_i32_cmpi32_bne else .add_i32_cmpi32_blo);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                }
+            }
+            // 3-op load + cmp imm + branch: LDR Rd, [Rn, #off]; CMP Rd, #imm; B.EQ/NE target
+            if (a.rn != reg_sp and a.rd < 31 and (op_c == .b_eq or op_c == .b_ne)) {
+                if (op_a == .ldr64_off and op_b == .subs_i64 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_eq) .ldr64_cmpi64_beq else .ldr64_cmpi64_bne);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                } else if (op_a == .ldr32_off and op_b == .subs_i32 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_eq) .ldr32_cmpi32_beq else .ldr32_cmpi32_bne);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                } else if (op_a == .ldr8_off and op_b == .subs_i32 and b.rd == reg_sink and b.rn == a.rd) {
+                    a.offset = opOffset(if (op_c == .b_eq) .ldr8_cmpi32_beq else .ldr8_cmpi32_bne);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                }
+            }
+            // 3-op global load: ADRP Rd, pg; ADD Rd, Rd, #lo; LDR Rt, [Rd, #off]
+            if (op_a == .adr and (pg.words[i] & 0x8000_0000) != 0 and a.rd < 31 and op_b == .add_i64 and b.rn == a.rd and b.rd == a.rd and c.rn == a.rd) {
+                if (op_c == .ldr64_off) {
+                    a.offset = opOffset(.adrp_add_ldr64);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                } else if (op_c == .ldr32_off) {
+                    a.offset = opOffset(.adrp_add_ldr32);
+                    a.flags |= ir_flag_fused;
+                    b.flags |= ir_flag_fused;
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+
+        // Fuse SUBS imm / SUBS reg / ANDS imm / ADDS imm / ANDS reg / FCMP + B.cond
         const b_idx = @intFromEnum(op_b);
         if (b_idx >= b_base and b_idx < b_base + 16) {
             const cond = b_idx - b_base;
+            const clone_idx: usize = (i ^ (i >> 2)) & 3;
             if (op_a == .subs_i32) {
+                if (a.rd == reg_sink) {
+                    if (hotCond8(cond)) |hc| {
+                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi32_eq_c0) + hc * 4 + clone_idx));
+                        a.flags |= ir_flag_fused;
+                        i += 1;
+                        continue;
+                    }
+                }
                 a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsi32_eq) + cond));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_a == .subs_i64) {
+                if (a.rd == reg_sink) {
+                    if (hotCond8(cond)) |hc| {
+                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi64_eq_c0) + hc * 4 + clone_idx));
+                        a.flags |= ir_flag_fused;
+                        i += 1;
+                        continue;
+                    }
+                }
                 a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsi64_eq) + cond));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_a == .subs_r32 or op_a == .subs_lsl32 or op_a == .subs_lsr32 or op_a == .subs_asr32) {
-                const st: u16 = switch (op_a) {
+                const st: u8 = switch (op_a) {
                     .subs_r32 => 0,
-                    .subs_lsl32 => @as(u16, a.ra),
-                    .subs_lsr32 => (1 << 8) | @as(u16, a.ra),
-                    .subs_asr32 => (2 << 8) | @as(u16, a.ra),
+                    .subs_lsl32 => if (a.ra != 0) 1 else 0,
+                    .subs_lsr32 => 2,
+                    .subs_asr32 => 3,
                     else => unreachable,
                 };
+                if (st == 0 and a.rd == reg_sink) {
+                    if (hotCond8(cond)) |hc| {
+                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr32_eq_c0) + hc * 4 + clone_idx));
+                        a.flags |= ir_flag_fused;
+                        i += 1;
+                        continue;
+                    }
+                }
                 a.aux = st;
                 a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsr32_eq) + cond));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_a == .subs_r64 or op_a == .subs_lsl64 or op_a == .subs_lsr64 or op_a == .subs_asr64) {
-                const st: u16 = switch (op_a) {
+                const st: u8 = switch (op_a) {
                     .subs_r64 => 0,
-                    .subs_lsl64 => @as(u16, a.ra),
-                    .subs_lsr64 => (1 << 8) | @as(u16, a.ra),
-                    .subs_asr64 => (2 << 8) | @as(u16, a.ra),
+                    .subs_lsl64 => if (a.ra != 0) 1 else 0,
+                    .subs_lsr64 => 2,
+                    .subs_asr64 => 3,
                     else => unreachable,
                 };
+                if (st == 0 and a.rd == reg_sink) {
+                    if (hotCond8(cond)) |hc| {
+                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr64_eq_c0) + hc * 4 + clone_idx));
+                        a.flags |= ir_flag_fused;
+                        i += 1;
+                        continue;
+                    }
+                }
                 a.aux = st;
                 a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsr64_eq) + cond));
                 a.flags |= ir_flag_fused;
@@ -2334,34 +2979,448 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
+            } else if (op_a == .adds_i64 and (cond == 0 or cond == 1)) {
+                a.offset = opOffset(if (cond == 0) .f_addsi64_eq else .f_addsi64_ne);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_a == .adds_i32 and (cond == 0 or cond == 1)) {
+                a.offset = opOffset(if (cond == 0) .f_addsi32_eq else .f_addsi32_ne);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_a == .ands_r64 and (cond == 0 or cond == 1)) {
+                a.offset = opOffset(if (cond == 0) .f_andsr64_eq else .f_andsr64_ne);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_a == .ands_r32 and (cond == 0 or cond == 1)) {
+                a.offset = opOffset(if (cond == 0) .f_andsr32_eq else .f_andsr32_ne);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_a == .fcmp_s) {
+                if (fcmpCond8(cond)) |fc| {
+                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_fcmp_s_eq) + fc));
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                }
+            } else if (op_a == .fcmp_d) {
+                if (fcmpCond8(cond)) |fc| {
+                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_fcmp_d_eq) + fc));
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                }
             }
         }
 
-        // Fuse ADRP + ADD imm64 / ADRP + LDR32 / ADRP + LDR64
-        if (op_a == .adr and (a.word & 0x8000_0000) != 0 and a.rd < 31 and a.rd == b.rn) {
+        // V2i: Fuse CMP (SUBS to sink) + CSEL
+        if (b_idx >= csel64_base and b_idx < csel64_base + 16 and a.rd == reg_sink) {
+            if (cselCond6(b_idx - csel64_base)) |cc6| {
+                if (op_a == .subs_i64) {
+                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi64_csel_eq) + cc6));
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .subs_r64) {
+                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr64_csel_eq) + cc6));
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                }
+            }
+        } else if (b_idx >= csel32_base and b_idx < csel32_base + 16 and a.rd == reg_sink) {
+            if (cselCond6(b_idx - csel32_base)) |cc6| {
+                if (op_a == .subs_i32) {
+                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi32_csel_eq) + cc6));
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .subs_r32) {
+                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr32_csel_eq) + cc6));
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // Fuse ADRP + ADD imm64 / ADRP + LDR32 / ADRP + LDR64 (b.imm sits at IR_IMM2 = +16!)
+        if (op_a == .adr and (pg.words[i] & 0x8000_0000) != 0 and a.rd < 31 and a.rd == b.rn) {
             if (op_b == .add_i64) {
                 a.rm = b.rd;
-                a.imm2 = b.imm;
                 a.offset = opOffset(.adrp_add);
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_b == .ldr64_off) {
                 a.rm = b.rd;
-                a.imm2 = b.imm;
                 a.offset = opOffset(.adrp_ldr64);
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_b == .ldr32_off) {
                 a.rm = b.rd;
-                a.imm2 = b.imm;
                 a.offset = opOffset(.adrp_ldr32);
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             }
         }
+
+        // V2h: High-impact Geekbench 6 macro-op superinstructions
+        // 1. Fold MOVZ + MOVK into single immediate write (NEXT 2)
+        if (op_a == .mov_imm and (op_b == .movk64 or op_b == .movk32) and a.rd == b.rd and a.rd < 31) {
+            const shift: u6 = @intCast(b.aux & 63);
+            var folded = (a.imm & ~(@as(u64, 0xffff) << shift)) | b.imm;
+            if (op_b == .movk32) folded &= 0xffff_ffff;
+            a.imm = folded;
+            a.offset = opOffset(.mov_imm_2);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        }
+        // 2. MOV + MOV / BL / B / ADD_I64
+        if (op_a == .mov_reg64) {
+            if (op_b == .mov_reg64) {
+                a.offset = opOffset(.mov64_mov64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .bl) {
+                a.offset = opOffset(.mov64_bl);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .b) {
+                a.offset = opOffset(.mov64_b);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .add_i64) {
+                a.offset = opOffset(.mov64_add_i64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            }
+        } else if (op_a == .mov_reg32 and op_b == .mov_reg32) {
+            a.offset = opOffset(.mov32_mov32);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .mov_imm and op_b == .bl) {
+            a.offset = opOffset(.mov_imm_bl);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        }
+        // 3. Same-base paired memory (1 TLB check for 2 loads/stores, non-SP)
+        if (a.rn != reg_sp and a.rn == b.rn and b.imm >= a.imm) {
+            const delta_u64 = b.imm - a.imm;
+            if (delta_u64 <= 240) {
+                const delta: u8 = @intCast(delta_u64);
+                if (op_a == .ldr64_off and op_b == .ldr64_off and a.rd != a.rn) {
+                    a.ra = delta;
+                    a.aux = delta + 7;
+                    a.offset = opOffset(.ldr64_ldr64_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .str64_off and op_b == .str64_off) {
+                    a.ra = delta;
+                    a.aux = delta + 7;
+                    a.offset = opOffset(.str64_str64_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .ldr32_off and op_b == .ldr32_off and a.rd != a.rn) {
+                    a.ra = delta;
+                    a.aux = delta + 3;
+                    a.offset = opOffset(.ldr32_ldr32_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .str32_off and op_b == .str32_off) {
+                    a.ra = delta;
+                    a.aux = delta + 3;
+                    a.offset = opOffset(.str32_str32_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .ldp64_off and op_b == .ldp64_off and a.rd != a.rn and a.rm != a.rn) {
+                    a.ra = delta;
+                    a.aux = delta + 15;
+                    a.offset = opOffset(.ldp64_ldp64_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .stp64_off and op_b == .stp64_off) {
+                    a.ra = delta;
+                    a.aux = delta + 15;
+                    a.offset = opOffset(.stp64_stp64_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .vldr128_off and op_b == .vldr128_off) {
+                    a.ra = delta;
+                    a.aux = delta + 15;
+                    a.offset = opOffset(.vldr128_vldr128_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                } else if (op_a == .vstr128_off and op_b == .vstr128_off) {
+                    a.ra = delta;
+                    a.aux = delta + 15;
+                    a.offset = opOffset(.vstr128_vstr128_same);
+                    a.flags |= ir_flag_fused;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // 4. Load + CBZ/CBNZ / ADD / MOV (non-SP)
+        if (op_a == .ldr64_off and a.rn != reg_sp) {
+            if (op_b == .cbz64 and a.rd == b.rd and a.rd < 31) {
+                a.offset = opOffset(.ldr64_cbz64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .cbnz64 and a.rd == b.rd and a.rd < 31) {
+                a.offset = opOffset(.ldr64_cbnz64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .add_i64 and a.rd == b.rn and a.rd < 31) {
+                a.offset = opOffset(.ldr64_add_i64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .add_r64) {
+                a.offset = opOffset(.ldr64_add_r64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .mov_reg64) {
+                a.offset = opOffset(.ldr64_mov64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            }
+        } else if (op_a == .ldr32_off and a.rn != reg_sp) {
+            if (op_b == .cbz32 and a.rd == b.rd and a.rd < 31) {
+                a.offset = opOffset(.ldr32_cbz32);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .cbnz32 and a.rd == b.rd and a.rd < 31) {
+                a.offset = opOffset(.ldr32_cbnz32);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            }
+        }
+        // 5. ADD_I64 + LDR/STR/ADD/MOV, ADD_R64 + ADD_R64, LSR + AND
+        if (op_a == .add_i64) {
+            if (op_b == .ldr64_off and a.rd == b.rn and a.rd < 31) {
+                a.offset = opOffset(.add_i64_ldr64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .str64_off and a.rd == b.rn and a.rd < 31) {
+                a.offset = opOffset(.add_i64_str64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .add_i64) {
+                a.offset = opOffset(.add_i64_add_i64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_b == .mov_reg64) {
+                a.offset = opOffset(.add_i64_mov64);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            }
+        } else if (op_a == .add_r64 and op_b == .add_r64) {
+            a.offset = opOffset(.add_r64_add_r64);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .lsr_i64 and op_b == .and_i64 and a.rd == b.rn and a.rd < 31) {
+            a.offset = opOffset(.lsr_i64_and_i64);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        }
+        // 6. Function epilogue: LDP x29, x30, [sp], #imm + RET
+        if (op_a == .ldp64_post and op_b == .ret and a.rm == 30 and b.rn == 30 and a.rd != 30) {
+            a.offset = opOffset(.ldp64_post_ret);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        }
+        // 7. Hardware AES & NEON FP 4S chains
+        if (op_a == .aese and op_b == .aesmc and a.rd == b.rn and a.rd == b.rd) {
+            a.offset = opOffset(.aese_aesmc);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .aesd and op_b == .aesimc and a.rd == b.rn and a.rd == b.rd) {
+            a.offset = opOffset(.aesd_aesimc);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .vfmla_4s and op_b == .vfmla_4s) {
+            a.offset = opOffset(.vfmla4s_vfmla4s);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .vfmul_4s and op_b == .vfmul_4s) {
+            a.offset = opOffset(.vfmul4s_vfmul4s);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .vfmul_4s and op_b == .vfadd_4s) {
+            a.offset = opOffset(.vfmul4s_vfadd4s);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        }
+        // V2i: Additional 2-op superinstructions (LDR+STR copy, LDR32+ADD, SUB+CBZ, NEON, SP LDP/STP)
+        if (op_a == .ldr64_off and op_b == .str64_off and a.rn != reg_sp and b.rn != reg_sp and a.rd == b.rd and a.rd < 31 and a.rd != b.rn) {
+            a.offset = opOffset(.ldr64_str64);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .ldr32_off and op_b == .str32_off and a.rn != reg_sp and b.rn != reg_sp and a.rd == b.rd and a.rd < 31 and a.rd != b.rn) {
+            a.offset = opOffset(.ldr32_str32);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .ldr8_off and op_b == .str8_off and a.rn != reg_sp and b.rn != reg_sp and a.rd == b.rd and a.rd < 31 and a.rd != b.rn) {
+            a.offset = opOffset(.ldr8_str8);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .ldr32_off and op_b == .add_i32 and a.rn != reg_sp and a.rd == b.rn and a.rd < 31) {
+            a.offset = opOffset(.ldr32_add_i32);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .sub_i64 and a.rd < 31 and (op_b == .cbz64 or op_b == .cbnz64) and a.rd == b.rd) {
+            a.offset = opOffset(if (op_b == .cbz64) .sub_i64_cbz64 else .sub_i64_cbnz64);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .sub_i32 and a.rd < 31 and (op_b == .cbz32 or op_b == .cbnz32) and a.rd == b.rd) {
+            a.offset = opOffset(if (op_b == .cbz32) .sub_i32_cbz32 else .sub_i32_cbnz32);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .vldr128_off and a.rn != reg_sp and (op_b == .vfmla_4s or op_b == .vfmul_4s)) {
+            a.offset = opOffset(if (op_b == .vfmla_4s) .vldr128_vfmla4s else .vldr128_vfmul4s);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (op_a == .vsdot_4s and op_b == .vsdot_4s) {
+            a.offset = opOffset(.vsdot4s_vsdot4s);
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if (a.rn == reg_sp and b.rn == reg_sp and b.imm >= a.imm and (b.imm - a.imm) <= 240) {
+            const delta: u8 = @intCast(b.imm - a.imm);
+            if (op_a == .stp64_off and op_b == .stp64_off) {
+                a.ra = delta;
+                a.aux = delta + 15;
+                a.offset = opOffset(.stp64_stp64_sp);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            } else if (op_a == .ldp64_off and op_b == .ldp64_off) {
+                a.ra = delta;
+                a.aux = delta + 15;
+                a.offset = opOffset(.ldp64_ldp64_sp);
+                a.flags |= ir_flag_fused;
+                i += 1;
+                continue;
+            }
+        }
+    }
+
+    // Route unfused hot ops to 4x cloned non-SP / pipelined handlers (4x ITTAGE capacity)
+    for (0..page_insns) |j| {
+        const ir = &pg.insns[j];
+        if ((ir.flags & ir_flag_fused) != 0) continue;
+        const c: usize = (j ^ (j >> 2)) & 3;
+        const cloned: ?FastOp = switch (ops[j]) {
+            .ldr64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.ldr64_nosp_c0) else @intFromEnum(FastOp.ldr64_sp_c0)) + c),
+            .ldr32_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr32_nosp_c0) + c) else null,
+            .ldr8_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr8_nosp_c0) + c) else null,
+            .str64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.str64_nosp_c0) else @intFromEnum(FastOp.str64_sp_c0)) + c),
+            .str32_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str32_nosp_c0) + c) else null,
+            .str8_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str8_nosp_c0) + c) else null,
+            .ldp64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.ldp64_nosp_c0) else @intFromEnum(FastOp.ldp64_sp_c0)) + c),
+            .stp64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.stp64_nosp_c0) else @intFromEnum(FastOp.stp64_sp_c0)) + c),
+            .vldr128_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.vldr128_nosp_c0) + c) else null,
+            .vstr128_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.vstr128_nosp_c0) + c) else null,
+            .ldr64_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr64_xreg_nosp_c0) + c) else null,
+            .str64_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str64_xreg_nosp_c0) + c) else null,
+            .ldr32_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr32_xreg_nosp_c0) + c) else null,
+            .str32_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str32_xreg_nosp_c0) + c) else null,
+            .ldr16_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr16_xreg_nosp_c0) + c) else null,
+            .str16_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str16_xreg_nosp_c0) + c) else null,
+            .ldr8_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr8_xreg_nosp_c0) + c) else null,
+            .str8_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str8_xreg_nosp_c0) + c) else null,
+            .ldr64_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr64_uxtw_nosp_c0) + c) else null,
+            .ldr32_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr32_uxtw_nosp_c0) + c) else null,
+            .str32_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str32_uxtw_nosp_c0) + c) else null,
+            .ldr8_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr8_uxtw_nosp_c0) + c) else null,
+            .add_i64 => @enumFromInt(@intFromEnum(FastOp.add_i64_c0) + c),
+            .add_r64 => @enumFromInt(@intFromEnum(FastOp.add_r64_c0) + c),
+            .sub_i64 => @enumFromInt(@intFromEnum(FastOp.sub_i64_c0) + c),
+            .add_i32 => @enumFromInt(@intFromEnum(FastOp.add_i32_c0) + c),
+            .sub_i32 => @enumFromInt(@intFromEnum(FastOp.sub_i32_c0) + c),
+            .add_r32 => @enumFromInt(@intFromEnum(FastOp.add_r32_c0) + c),
+            .sub_r32 => @enumFromInt(@intFromEnum(FastOp.sub_r32_c0) + c),
+            .sub_r64 => @enumFromInt(@intFromEnum(FastOp.sub_r64_c0) + c),
+            .and_i32 => @enumFromInt(@intFromEnum(FastOp.and_i32_c0) + c),
+            .and_i64 => @enumFromInt(@intFromEnum(FastOp.and_i64_c0) + c),
+            .and_r32 => @enumFromInt(@intFromEnum(FastOp.and_r32_c0) + c),
+            .and_r64 => @enumFromInt(@intFromEnum(FastOp.and_r64_c0) + c),
+            .orr_r32 => @enumFromInt(@intFromEnum(FastOp.orr_r32_c0) + c),
+            .orr_r64 => @enumFromInt(@intFromEnum(FastOp.orr_r64_c0) + c),
+            .eor_r32 => @enumFromInt(@intFromEnum(FastOp.eor_r32_c0) + c),
+            .eor_r64 => @enumFromInt(@intFromEnum(FastOp.eor_r64_c0) + c),
+            .add_lsl64 => @enumFromInt(@intFromEnum(FastOp.add_lsl64_c0) + c),
+            .add_lsl32 => @enumFromInt(@intFromEnum(FastOp.add_lsl32_c0) + c),
+            .lsl_i64 => @enumFromInt(@intFromEnum(FastOp.lsl_i64_c0) + c),
+            .lsr_i64 => @enumFromInt(@intFromEnum(FastOp.lsr_i64_c0) + c),
+            .lsl_i32 => @enumFromInt(@intFromEnum(FastOp.lsl_i32_c0) + c),
+            .lsr_i32 => @enumFromInt(@intFromEnum(FastOp.lsr_i32_c0) + c),
+            .mov_reg64 => @enumFromInt(@intFromEnum(FastOp.mov_reg64_c0) + c),
+            .mov_reg32 => @enumFromInt(@intFromEnum(FastOp.mov_reg32_c0) + c),
+            .mov_imm => @enumFromInt(@intFromEnum(FastOp.mov_imm_c0) + c),
+            .vfmla_4s => @enumFromInt(@intFromEnum(FastOp.vfmla_4s_c0) + c),
+            .vfmul_4s => @enumFromInt(@intFromEnum(FastOp.vfmul_4s_c0) + c),
+            .cbz64 => @enumFromInt(@intFromEnum(FastOp.cbz64_c0) + c),
+            .cbnz64 => @enumFromInt(@intFromEnum(FastOp.cbnz64_c0) + c),
+            .cbz32 => @enumFromInt(@intFromEnum(FastOp.cbz32_c0) + c),
+            .cbnz32 => @enumFromInt(@intFromEnum(FastOp.cbnz32_c0) + c),
+            .b => @enumFromInt(@intFromEnum(FastOp.b_clone_c0) + c),
+            .b_eq => @enumFromInt(@intFromEnum(FastOp.b_eq_clone_c0) + c),
+            .b_ne => @enumFromInt(@intFromEnum(FastOp.b_ne_clone_c0) + c),
+            .b_hs => @enumFromInt(@intFromEnum(FastOp.b_hs_clone_c0) + c),
+            .b_lo => @enumFromInt(@intFromEnum(FastOp.b_lo_clone_c0) + c),
+            .b_hi => @enumFromInt(@intFromEnum(FastOp.b_hi_clone_c0) + c),
+            .b_ls => @enumFromInt(@intFromEnum(FastOp.b_ls_clone_c0) + c),
+            .b_ge => @enumFromInt(@intFromEnum(FastOp.b_ge_clone_c0) + c),
+            .b_lt => @enumFromInt(@intFromEnum(FastOp.b_lt_clone_c0) + c),
+            else => null,
+        };
+        if (cloned) |op| ir.offset = opOffset(op);
     }
 
     // Skip NOPs at in-page branch targets (only scan if page contained any NOP)
@@ -2612,6 +3671,11 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
             if (word == 0xd500_401f) return .cfinv;
             if (word == 0xd500_403f) return .xaflag;
             if (word == 0xd500_405f) return .axflag;
+            // FEAT_DIT: MSR DIT, #imm (0xd503_405f | (crm << 8))
+            if ((word & 0xffff_f0ff) == 0xd503_405f) {
+                ir.ra = @intCast((word >> 8) & 1);
+                return .msr_dit;
+            }
             // MSR DAIFSet / DAIFClr (immediate): 0xd503_40df / 0xd503_40ff
             if ((word & 0xffff_f0df) == 0xd503_40df) {
                 ir.ra = @intCast((word >> 8) & 15);
@@ -2728,7 +3792,7 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.rd = if (setflags) mapRdZr(rd) else mapRdSp(rd);
                 ir.rm = @intCast(rm);
                 ir.ra = @intCast(64 - (@as(u32, 8) << @intCast(bytes_log)));
-                ir.aux = @intCast(((opt & 4) << 8) | imm3);
+                ir.aux = @intCast(((opt & 4) << 5) | imm3);
                 const idx_ext: usize = @as(usize, sf) * 4 + @as(usize, @intFromBool(is_sub)) * 2 + @intFromBool(setflags);
                 return @enumFromInt(@intFromEnum(FastOp.add_ext32) + idx_ext);
             }
@@ -3184,7 +4248,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.rd = v_slot + @as(u8, @intCast(rd));
         ir.rn = mapRnSp(rn);
         ir.rm = @intCast(rm);
-        ir.aux = byte_off;
+        ir.aux = @intCast(byte_off);
         const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
         const base = if (load) @intFromEnum(FastOp.vld1l_b_off) else @intFromEnum(FastOp.vst1l_b_off);
         return @enumFromInt(base + esz * 3 + mode);
@@ -3563,6 +4627,31 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
     }
     // AdvSIMD Scalar FABD (S/D): 0x7ea0_d400 / 0x7ee0_d400
     if ((word & 0xffa0_fc00) == 0x7ea0_d400) return if (((word >> 22) & 1) != 0) .sfabd_d else .sfabd_s;
+    // AdvSIMD Scalar FRECPE / FRSQRTE / FRECPX / FRECPS / FRSQRTS
+    if ((word & 0xffbf_fc00) == 0x5ea1_d800) return if (((word >> 22) & 1) != 0) .sfrecpe_d else .sfrecpe_s;
+    if ((word & 0xffbf_fc00) == 0x7ea1_d800) return if (((word >> 22) & 1) != 0) .sfrsqrte_d else .sfrsqrte_s;
+    if ((word & 0xffbf_fc00) == 0x5ea1_f800) return if (((word >> 22) & 1) != 0) .sfrecpx_d else .sfrecpx_s;
+    if ((word & 0xffa0_fc00) == 0x5e20_fc00) return if (((word >> 22) & 1) != 0) .sfrecps_d else .sfrecps_s;
+    if ((word & 0xffa0_fc00) == 0x5ea0_fc00) return if (((word >> 22) & 1) != 0) .sfrsqrts_d else .sfrsqrts_s;
+    // AdvSIMD Scalar FP multiply / FMA by element (FMLA, FMLS, FMUL): (word & 0xff80_3400) == 0x5f80_1000
+    if ((word & 0xff80_3400) == 0x5f80_1000) {
+        const opc4 = (word >> 12) & 15;
+        if (opc4 == 1 or opc4 == 5 or opc4 == 9) {
+            const is_double = ((word >> 22) & 1) != 0;
+            const l_bit = (word >> 21) & 1;
+            if (is_double and l_bit != 0) return .cold;
+            const h_bit = (word >> 11) & 1;
+            const lane: u8 = if (is_double) @intCast(h_bit) else @intCast((h_bit << 1) | l_bit);
+            ir.aux = if (is_double) lane * 8 else lane * 4;
+            const base: FastOp = switch (opc4) {
+                1 => .sfmla_e_s,
+                5 => .sfmls_e_s,
+                9 => .sfmul_e_s,
+                else => unreachable,
+            };
+            return @enumFromInt(@intFromEnum(base) + @as(usize, @intFromBool(is_double)));
+        }
+    }
     // AdvSIMD Vector FMAXV/FMINV/FMAXNMV/FMINNMV (4S only: Q=1, sz=0)
     if ((word & 0xff7f_cc00) == 0x6e30_c800) {
         const is_min = ((word >> 23) & 1) != 0;
@@ -3587,7 +4676,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             const l_bit = (word >> 21) & 1;
             if (is_double and (q == 0 or l_bit != 0)) return .cold;
             const h_bit = (word >> 11) & 1;
-            const lane: u16 = if (is_double) @intCast(h_bit) else @intCast((h_bit << 1) | l_bit);
+            const lane: u8 = if (is_double) @intCast(h_bit) else @intCast((h_bit << 1) | l_bit);
             ir.aux = if (is_double) lane * 8 else lane * 4;
             const fa: usize = if (is_double) 2 else q;
             const base: FastOp = switch (opc4) {
@@ -3597,6 +4686,40 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 else => unreachable,
             };
             return @enumFromInt(@intFromEnum(base) + fa);
+        }
+    }
+
+    // AdvSIMD Integer multiply / MAC / SQDMULH / widening by element
+    if ((word & 0x9f00_0400) == 0x0f00_0000 and (size == 1 or size == 2)) {
+        const opc4 = (word >> 12) & 15;
+        const idx4 = ((size - 1) << 1) | q;
+        const base: ?FastOp = if (u == 0) switch (opc4) {
+            2 => .vsmlal_e_4h,
+            6 => .vsmlsl_e_4h,
+            8 => .vmul_e_4h,
+            10 => .vsmull_e_4h,
+            12 => .vsqdmulh_e_4h,
+            13 => .vsqrdmulh_e_4h,
+            else => null,
+        } else switch (opc4) {
+            0 => .vmla_e_4h,
+            2 => .vumlal_e_4h,
+            4 => .vmls_e_4h,
+            6 => .vumlsl_e_4h,
+            10 => .vumull_e_4h,
+            else => null,
+        };
+        if (base) |b| {
+            const h_bit = (word >> 11) & 1;
+            const l_bit = (word >> 21) & 1;
+            const m_bit = (word >> 20) & 1;
+            if (size == 1) {
+                ir.rm = v_slot + @as(u8, @intCast((word >> 16) & 0xf));
+                ir.aux = @intCast(((h_bit << 2) | (l_bit << 1) | m_bit) * 2);
+            } else {
+                ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
+            }
+            return @enumFromInt(@intFromEnum(b) + idx4);
         }
     }
 
@@ -3617,6 +4740,10 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 1 => .vsaddw_8b,
                 2 => .vssubl_8b,
                 3 => .vssubw_8b,
+                4 => .vaddhn_8b,
+                5 => .vsabal_8b,
+                6 => .vsubhn_8b,
+                7 => .vsabdl_8b,
                 8 => .vsmlal_8b,
                 10 => .vsmlsl_8b,
                 12 => .vsmull_8b,
@@ -3626,6 +4753,10 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 1 => .vuaddw_8b,
                 2 => .vusubl_8b,
                 3 => .vusubw_8b,
+                4 => .vraddhn_8b,
+                5 => .vuabal_8b,
+                6 => .vrsubhn_8b,
+                7 => .vuabdl_8b,
                 8 => .vumlal_8b,
                 10 => .vumlsl_8b,
                 12 => .vumull_8b,
@@ -3678,9 +4809,15 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             if (u == 0 and sz_bit == 0 and opc == 0x1e) return @enumFromInt(@intFromEnum(FastOp.vfmax_2s) + fa);
             if (u == 0 and sz_bit == 1 and opc == 0x1e) return @enumFromInt(@intFromEnum(FastOp.vfmin_2s) + fa);
             if (u == 1 and sz_bit == 0 and opc == 0x1f) return @enumFromInt(@intFromEnum(FastOp.vfdiv_2s) + fa);
+            if (u == 0 and sz_bit == 0 and opc == 0x1f) return @enumFromInt(@intFromEnum(FastOp.vfrecps_2s) + fa);
+            if (u == 0 and sz_bit == 1 and opc == 0x1f) return @enumFromInt(@intFromEnum(FastOp.vfrsqrts_2s) + fa);
         }
         // Integer three-same
         if (u == 1 and opc == 19 and size == 0) return @enumFromInt(@intFromEnum(FastOp.vpmul_8b) + q);
+        if (opc == 22 and (size == 1 or size == 2)) {
+            const idx4 = ((size - 1) << 1) | q;
+            return @enumFromInt(@intFromEnum(if (u == 0) FastOp.vsqdmulh_4h else FastOp.vsqrdmulh_4h) + idx4);
+        }
         if (arr7(size, q)) |a7| {
             if (u == 0) {
                 const v7: ?FastOp = switch (opc) {
@@ -3689,6 +4826,9 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     6 => .vcmgt_8b,
                     7 => .vcmge_8b,
                     8 => .vsshl_8b,
+                    9 => .vsrshl_8b,
+                    10 => .vsqshl_8b,
+                    11 => .vsqrshl_8b,
                     16 => .vadd_8b,
                     17 => .vcmtst_8b,
                     23 => .vaddp_8b,
@@ -3697,8 +4837,13 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 if (v7) |base| return @enumFromInt(@intFromEnum(base) + a7);
                 if (a7 < 6) {
                     const v6: ?FastOp = switch (opc) {
+                        0 => .vshadd_8b,
+                        2 => .vsrhadd_8b,
+                        4 => .vshsub_8b,
                         12 => .vsmax_8b,
                         13 => .vsmin_8b,
+                        14 => .vsabd_8b,
+                        15 => .vsaba_8b,
                         18 => .vmla_8b,
                         19 => .vmul_8b,
                         20 => .vsmaxp_8b,
@@ -3714,6 +4859,9 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     6 => .vcmhi_8b,
                     7 => .vcmhs_8b,
                     8 => .vushl_8b,
+                    9 => .vurshl_8b,
+                    10 => .vuqshl_8b,
+                    11 => .vuqrshl_8b,
                     16 => .vsub_8b,
                     17 => .vcmeq_8b,
                     else => null,
@@ -3721,8 +4869,13 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 if (v7) |base| return @enumFromInt(@intFromEnum(base) + a7);
                 if (a7 < 6) {
                     const v6: ?FastOp = switch (opc) {
+                        0 => .vuhadd_8b,
+                        2 => .vurhadd_8b,
+                        4 => .vuhsub_8b,
                         12 => .vumax_8b,
                         13 => .vumin_8b,
+                        14 => .vuabd_8b,
+                        15 => .vuaba_8b,
                         18 => .vmls_8b,
                         20 => .vumaxp_8b,
                         21 => .vuminp_8b,
@@ -3760,6 +4913,8 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 if (u == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtpu_2s) + fa);
                 if (u == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtzs_2s) + fa);
                 if (u == 1 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtzu_2s) + fa);
+                if (u == 0 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vfrecpe_2s) + fa);
+                if (u == 1 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vfrsqrte_2s) + fa);
             } else {
                 if (u == 0 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrintn_2s) + fa);
                 if (u == 1 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrinta_2s) + fa);
@@ -4013,13 +5168,72 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 ir.ra = right;
                 break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsrau_8b) + a7) else .cold;
             },
+            0x04 => blk: { // SRSHR
+                ir.ra = right;
+                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsrshl_imm_8b) + a7) else .cold;
+            },
+            0x24 => blk: { // URSHR
+                ir.ra = right;
+                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vurshl_imm_8b) + a7) else .cold;
+            },
+            0x06 => blk: { // SRSRA
+                ir.ra = right;
+                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsrsra_8b) + a7) else .cold;
+            },
+            0x26 => blk: { // URSRA
+                ir.ra = right;
+                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vursra_8b) + a7) else .cold;
+            },
+            0x28 => blk: { // SRI
+                const shift: u32 = 2 * esize - imm7;
+                const low_bits: u32 = esize - shift;
+                const ins_mask: u64 = if (low_bits == 0) 0 else (@as(u64, 1) << @intCast(low_bits)) - 1;
+                ir.ra = right;
+                ir.imm = replicateLaneMask(esize, ~ins_mask);
+                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsri_8b) + a7) else .cold;
+            },
             0x0a => blk: { // SHL
                 ir.ra = left;
                 break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vshlu_8b) + a7) else .cold;
             },
+            0x2a => blk: { // SLI
+                const shift: u32 = imm7 - esize;
+                const keep_mask: u64 = if (shift == 0) 0 else (@as(u64, 1) << @intCast(shift)) - 1;
+                ir.ra = left;
+                ir.imm = replicateLaneMask(esize, keep_mask);
+                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsli_8b) + a7) else .cold;
+            },
             0x10 => blk: { // SHRN/SHRN2
                 ir.ra = right;
                 break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vshrn_8b) + arr_raw) else .cold;
+            },
+            0x11 => blk: { // RSHRN/RSHRN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vrshrn_8b) + arr_raw) else .cold;
+            },
+            0x12 => blk: { // SQSHRN/SQSHRN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqshrn_8b) + arr_raw) else .cold;
+            },
+            0x13 => blk: { // SQRSHRN/SQRSHRN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqrshrn_8b) + arr_raw) else .cold;
+            },
+            0x30 => blk: { // SQSHRUN/SQSHRUN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqshrun_8b) + arr_raw) else .cold;
+            },
+            0x31 => blk: { // SQRSHRUN/SQRSHRUN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqrshrun_8b) + arr_raw) else .cold;
+            },
+            0x32 => blk: { // UQSHRN/UQSHRN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vuqshrn_8b) + arr_raw) else .cold;
+            },
+            0x33 => blk: { // UQRSHRN/UQRSHRN2
+                ir.ra = right;
+                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vuqrshrn_8b) + arr_raw) else .cold;
             },
             0x14 => blk: { // SSHLL/SSHLL2
                 ir.ra = left;
@@ -4034,4 +5248,14 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
     }
 
     return .cold;
+}
+
+fn replicateLaneMask(esize: u32, lane_mask: u64) u64 {
+    return switch (esize) {
+        8 => (lane_mask & 0xff) *% 0x0101_0101_0101_0101,
+        16 => (lane_mask & 0xffff) *% 0x0001_0001_0001_0001,
+        32 => (lane_mask & 0xffff_ffff) *% 0x0000_0001_0000_0001,
+        64 => lane_mask,
+        else => unreachable,
+    };
 }

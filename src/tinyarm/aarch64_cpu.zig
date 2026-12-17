@@ -496,6 +496,8 @@ const DecodedBlock = struct {
     dispatch: DecodedBlockDispatch = .empty,
     /// True when handlers[0] points to an AOT-compiled block/region.
     is_aot: bool = false,
+    /// True when an EL0 block contains FP/SIMD instructions preferred for hardware FastEngine.
+    is_hw_simd: bool = false,
     /// Successor hints (see BlockLinks).
     links: BlockLinks = .{},
     /// AotProfile slot when profiling (-Daot-profile).
@@ -1495,6 +1497,7 @@ pub const AotProfile = struct {
 
 inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
     if (!aot_profile_enabled) return;
+    if (block.profile_slot == 0) return;
     if (cpu.aot_profile) |counts| {
         const count = &counts.entries[block.profile_slot].count;
         if (cpu.smpShared() != null) _ = @atomicRmw(u64, count, .Add, 1, .monotonic) else count.* += 1;
@@ -1518,6 +1521,7 @@ inline fn threadedNextBlock(cpu: *Cpu, mem: *memory.MachineMemory, links: *const
     const next = links.block[slot];
     if ((next.dispatch != .user_scalar and next.dispatch != .general) or
         (comptime fast_engine.enabled and aot_blocks.len > 0) and cpu.fast_enabled and cpu.aot_enabled and !next.is_aot or
+        (comptime fast_engine.enabled and aot_profile_enabled) and cpu.fast_enabled and next.profile_slot == 0 or
         @as(u32, next.len) + completed > left or
         (!from_user and (cpu.power_down or cpu.wfi_wait or cpu.irq_window)) or
         !cpu.decodedBlockValid(next, pc))
@@ -2077,10 +2081,9 @@ pub const Cpu = struct {
                 !cpu_profile_options.enabled and
                 !cpu_profile_options.runtime_debug_trace_enabled and
                 !cpu_profile_options.runtime_profile_enabled and
-                !aot_profile_enabled and
                 mem.profile == null and
                 (hooks == null or hooks.?.interval > 1);
-            if (fast_eligible and (!self.aot_enabled or aot_blocks.len == 0)) {
+            if (fast_eligible and !aot_profile_enabled and (!self.aot_enabled or aot_blocks.len == 0)) {
                 const fe = self.fast_engine orelse blk: {
                     const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
                     const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse std.heap.page_allocator, shared_pool);
@@ -2110,7 +2113,7 @@ pub const Cpu = struct {
             }
             chunk_limit = @min(chunk_limit, hot_chunk_limit);
 
-            const hybrid_fast = fast_eligible and aot_blocks.len > 0 and self.aot_enabled and (max_steps - steps) >= 1_000_000;
+            const hybrid_fast = fast_eligible and ((aot_blocks.len > 0 and self.aot_enabled) or aot_profile_enabled) and (max_steps - steps) >= 1_000_000;
             var prefer_fast = false;
             var chunk_steps: u64 = 0;
             while (chunk_steps < chunk_limit and !self.power_down) {
@@ -2206,12 +2209,21 @@ pub const Cpu = struct {
         var total_steps: u32 = 0;
         var prev: ?*BlockLinks = null;
         var non_aot_streak: u8 = 0;
+        var hw_simd_hits: u8 = 0;
         while (total_steps < max_steps and !self.power_down and !self.wfi_wait and !self.irq_window) {
             var block_is_aot = false;
-            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot);
+            var block_is_hw_simd = false;
+            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot, &block_is_hw_simd);
             if (block_steps == 0) break;
             total_steps += @intCast(block_steps);
             if (prefer_fast) |pf| {
+                if (block_is_hw_simd) {
+                    hw_simd_hits += 1;
+                    if (hw_simd_hits >= 2) {
+                        pf.* = true;
+                        break;
+                    }
+                }
                 if (block_is_aot) {
                     non_aot_streak = 0;
                 } else {
@@ -2226,7 +2238,7 @@ pub const Cpu = struct {
         return total_steps;
     }
 
-    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks, out_is_aot: *bool) !u64 {
+    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks, out_is_aot: *bool, out_is_hw_simd: *bool) !u64 {
         @setEvalBranchQuota(10000);
         const start_pc = self.pc;
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
@@ -2238,7 +2250,8 @@ pub const Cpu = struct {
             break :blk found;
         };
         prev.* = &block.links;
-        out_is_aot.* = block.is_aot;
+        out_is_aot.* = if (aot_profile_enabled) block.profile_slot != 0 else block.is_aot;
+        out_is_hw_simd.* = block.is_hw_simd;
         countAotProfile(self, block);
         const kernel_fast_ok = !cpu_profile_options.runtime_profile_enabled or mem.profile == null;
         switch (block.dispatch) {
@@ -4861,6 +4874,7 @@ pub const Cpu = struct {
         block.exec_kind = classifyDecodedExec(self.current_el, block);
         block.dispatch = classifyDecodedDispatch(pc, block);
         block.is_aot = false;
+        block.is_hw_simd = false;
         block.links = .{};
         if (threaded_dispatch and (block.dispatch == .user_scalar or block.dispatch == .general)) {
             const table = if (block.dispatch == .user_scalar) &threaded_handler_table else &threaded_general_handler_table;
@@ -4884,20 +4898,24 @@ pub const Cpu = struct {
                     }
                 }
             }
-            if (aot_profile_enabled) if (self.aot_profile) |counts| {
-                block.profile_slot = counts.slotFor(block, self.smpShared() != null);
-            };
             // The region check reads the block's code page, so the code cache
             // must still point at it. On ARM64-on-ARM64 fast mode, let EL0
-            // FP/SIMD/Crypto blocks execute on hardware via FastEngine instead
-            // of software-emulated Zig AOT handlers.
+            // FP/SIMD/Crypto blocks (whether user_scalar or general) execute on
+            // hardware via FastEngine instead of software-emulated Zig AOT handlers.
             const prefer_hw_simd = (comptime fast_engine.enabled) and self.fast_enabled and
-                block.current_el == 0 and block.dispatch == .general and blk: {
+                block.current_el == 0 and blk: {
                 for (block.insns[0..block.len]) |decoded| {
                     if (decoded.kind() == .fp_simd) break :blk true;
                 }
                 break :blk false;
             };
+            block.is_hw_simd = prefer_hw_simd;
+            if (aot_profile_enabled) {
+                block.profile_slot = 0;
+                if (!prefer_hw_simd) if (self.aot_profile) |counts| {
+                    block.profile_slot = counts.slotFor(block, self.smpShared() != null);
+                };
+            }
             if (aot_blocks.len > 0 and self.aot_enabled and !prefer_hw_simd and self.code_cache_vtag == vtag) {
                 if (findAotHandler(block, self.code_cache_page_ptr)) |handler| {
                     block.handlers[0] = handler;
