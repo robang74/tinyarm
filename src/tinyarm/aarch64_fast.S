@@ -1415,6 +1415,1992 @@ Lvcold:
 .macro FP_ARITH_CHECK
 .endmacro
 
+/* ============================================================================
+ * V2h: 4x Cloned Non-SP/Hot Handlers & Macro-Op Superinstructions
+ * ============================================================================ */
+
+Lvcold6:
+    b Lcold
+
+.purgem VFP_CHECK
+.macro VFP_CHECK
+.endmacro
+
+.purgem FP_ARITH_CHECK
+.macro FP_ARITH_CHECK
+.endmacro
+
+/* Software-pipelined NEXT helpers: preload next handler offset before final write */
+.macro PRELOAD_NEXT n=1
+    ldrh w16, [x20, #(IR_SIZE * \n + IR_OFFSET)]
+.endmacro
+
+.macro FINISH_NEXT n=1
+    add x20, x20, #(IR_SIZE * \n)
+    add x16, x24, w16, uxtw #2
+    br x16
+.endmacro
+
+/* Non-SP offset load/store clones (no SP-align check, pipelined NEXT) */
+.macro MEM_NOSP_CLONE name, insn, width, bytes, dir
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+.ifc \dir, load
+    TLB x21, \bytes, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    \insn \width\()15, [x12]
+    WRITE_X x15
+.else
+    TLB x22, \bytes, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    READ_X x15, IR_RD
+    \insn \width\()15, [x12]
+.endif
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+MEM_NOSP_CLONE ldr64_nosp, ldr, x, 8, load
+MEM_NOSP_CLONE ldr32_nosp, ldr, w, 4, load
+MEM_NOSP_CLONE ldr8_nosp,  ldrb, w, 1, load
+MEM_NOSP_CLONE str64_nosp, str, x, 8, store
+MEM_NOSP_CLONE str32_nosp, str, w, 4, store
+MEM_NOSP_CLONE str8_nosp,  strb, w, 1, store
+
+/* Non-SP LDP/STP 64 clones */
+.irp c, c0, c1, c2, c3
+Lldp64_nosp_\c:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 16, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    ldp x10, x11, [x12]
+    WRITE_X x10
+    WRITE_X x11, IR_RM
+    FINISH_NEXT 1
+
+Lstp64_nosp_\c:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x22, 16, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RD
+    READ_X x11, IR_RM
+    stp x10, x11, [x12]
+    FINISH_NEXT 1
+
+Lvldr128_nosp_\c:
+    VFP_CHECK
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 16, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    ldrb w9, [x20, #IR_RD]
+    ldr q0, [x12]
+    str q0, [x19, x9, lsl #4]
+    FINISH_NEXT 1
+
+Lvstr128_nosp_\c:
+    VFP_CHECK
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x22, 16, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    ldrb w9, [x20, #IR_RD]
+    ldr q0, [x19, x9, lsl #4]
+    str q0, [x12]
+    FINISH_NEXT 1
+
+Ladd_i64_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add x14, x10, x12
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Ladd_r64_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    READ_X x12, IR_RM, w11
+    add x14, x10, x12
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Lsub_i64_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    sub x14, x10, x12
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Ladd_i32_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add w14, w10, w12
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Lmov_reg64_\c:
+    PRELOAD_NEXT 1
+    READ_X x14, IR_RM
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Lmov_reg32_\c:
+    PRELOAD_NEXT 1
+    READ_X x14, IR_RM
+    mov w14, w14
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Lmov_imm_\c:
+    PRELOAD_NEXT 1
+    ldr x14, [x20, #IR_IMM]
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Lvfmla_4s_\c:
+    FP_ARITH_CHECK
+    PRELOAD_NEXT 1
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    fmla v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 1
+
+Lvfmul_4s_\c:
+    FP_ARITH_CHECK
+    PRELOAD_NEXT 1
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fmul v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 1
+.endr
+
+/* ---- Macro-Op Superinstructions (ir[0] at [x20], ir[1] at [x20, #IR_SIZE]) ---- */
+
+/* Folded MOVZ + MOVK (imm pre-folded into ir[0].imm) */
+Lmov_imm_2:
+    PRELOAD_NEXT 2
+    ldr x14, [x20, #IR_IMM]
+    WRITE_X x14
+    FINISH_NEXT 2
+
+/* MOV64 + MOV64 (#1 static pair in Geekbench!) */
+Lmov64_mov64:
+    PRELOAD_NEXT 2
+    READ_X x14, IR_RM, w9
+    WRITE_X x14, IR_RD, w10
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x15, [x19, x9, lsl #3]
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Lmov32_mov32:
+    PRELOAD_NEXT 2
+    READ_X x14, IR_RM, w9
+    mov w14, w14
+    WRITE_X x14, IR_RD, w10
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x15, [x19, x9, lsl #3]
+    mov w15, w15
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+/* Local branch trampolines (within ±32 KiB for tbnz/tbz in Batch 2.2 handlers) */
+Lbr2_exact: b Lexact_branch
+Lbr2_far:   b Lbranch_far
+Lbr2_poll:  b Lpoll
+
+/* MOV64/MOV_IMM + BL (#2 static pair in Geekbench!) */
+Lmov64_bl:
+    READ_X x14, IR_RM, w9
+    WRITE_X x14, IR_RD, w10
+    add x20, x20, #IR_SIZE
+    PUSH_RETURN
+    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
+
+Lmov_imm_bl:
+    ldr x14, [x20, #IR_IMM]
+    WRITE_X x14, IR_RD, w10
+    add x20, x20, #IR_SIZE
+    PUSH_RETURN
+    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
+
+Lmov64_b:
+    READ_X x14, IR_RM, w9
+    WRITE_X x14, IR_RD, w10
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
+
+/* Same-base paired memory (1 TLB check for [va0 .. va1 + bytes - 1], unfused fallback on miss/straddle!) */
+/* ir[0].aux = (off1 - off0) + bytes - 1 (<= 255), ir[0].ra = off1 - off0 (<= 240) */
+.macro SAME_BASE_TLB bank, fallback
+    ldrb w13, [x20, #IR_AUX]
+    add x9, x12, x13
+    and x10, x9, #0xfffffffffffff000
+    orr x10, x10, x23
+    ubfx x9, x12, #12, #TLB_BITS
+    add x9, \bank, x9, lsl #4
+    ldp x9, x11, [x9]
+    eor x9, x9, x10
+    cbnz x9, \fallback
+    add x12, x12, x11
+.endmacro
+
+Lldr64_ldr64_same:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x21, Lldr64_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    ldr x14, [x12]
+    ldr x15, [x12, x13]
+    WRITE_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Lstr64_str64_same:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x22, Lstr64_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    READ_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    ldr x15, [x19, x10, lsl #3]
+    str x14, [x12]
+    str x15, [x12, x13]
+    FINISH_NEXT 2
+
+Lldr32_ldr32_same:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x21, Lldr32_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    ldr w14, [x12]
+    ldr w15, [x12, x13]
+    WRITE_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Lstr32_str32_same:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x22, Lstr32_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    READ_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    ldr x15, [x19, x10, lsl #3]
+    str w14, [x12]
+    str w15, [x12, x13]
+    FINISH_NEXT 2
+
+Lldp64_ldp64_same:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x21, Lldp64_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    add x14, x12, x13
+    ldp x10, x11, [x12]
+    ldp x12, x13, [x14]
+    WRITE_X x10, IR_RD, w9
+    WRITE_X x11, IR_RM, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x12, [x19, x9, lsl #3]
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    str x13, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+
+Lstp64_stp64_same:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x22, Lstp64_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    add x14, x12, x13
+    READ_X x10, IR_RD, w9
+    READ_X x11, IR_RM, w9
+    stp x10, x11, [x12]
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    ldr x10, [x19, x9, lsl #3]
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x11, [x19, x9, lsl #3]
+    stp x10, x11, [x14]
+    FINISH_NEXT 2
+
+Lvldr128_vldr128_same:
+    VFP_CHECK
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x21, Lvldr128_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    ldr q0, [x12]
+    ldr q1, [x12, x13]
+    ldrb w9, [x20, #IR_RD]
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str q0, [x19, x9, lsl #4]
+    str q1, [x19, x10, lsl #4]
+    FINISH_NEXT 2
+
+Lvstr128_vstr128_same:
+    VFP_CHECK
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x22, Lvstr128_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    ldrb w9, [x20, #IR_RD]
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    ldr q0, [x19, x9, lsl #4]
+    ldr q1, [x19, x10, lsl #4]
+    str q0, [x12]
+    str q1, [x12, x13]
+    FINISH_NEXT 2
+
+/* Load + CBZ/CBNZ (zero STLF stall!) */
+.macro LDR_ZBR name, ld, width, bytes, zcond, fallback
+L\name:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, \bytes, \fallback
+    \ld \width\()15, [x12]
+    WRITE_X x15, IR_RD, w9
+    \zcond \width\()15, 1f
+    NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
+.endmacro
+
+LDR_ZBR ldr64_cbz64,  ldr, x, 8, cbz,  Lldr64_off
+LDR_ZBR ldr64_cbnz64, ldr, x, 8, cbnz, Lldr64_off
+LDR_ZBR ldr32_cbz32,  ldr, w, 4, cbz,  Lldr32_off
+LDR_ZBR ldr32_cbnz32, ldr, w, 4, cbnz, Lldr32_off
+
+/* Load-use chains (zero STLF stall when rd0 == rn1/rm1!) */
+Lldr64_add_i64:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 8, Lldr64_off
+    PRELOAD_NEXT 2
+    ldr x15, [x12]
+    WRITE_X x15, IR_RD, w9
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add x14, x15, x13
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Lldr64_add_r64:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 8, Lldr64_off
+    PRELOAD_NEXT 2
+    ldr x15, [x12]
+    WRITE_X x15, IR_RD, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x9, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
+    ldr x12, [x19, x11, lsl #3]
+    add x14, x10, x12
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+
+Lldr64_mov64:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 8, Lldr64_off
+    PRELOAD_NEXT 2
+    ldr x15, [x12]
+    WRITE_X x15, IR_RD, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x14, [x19, x9, lsl #3]
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+/* Address compute + load/store (only when add writes non-SP base or independent reg) */
+Ladd_i64_ldr64:
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add x14, x10, x12
+    /* Load uses [x19, ir[1].rn]; for safety compute addr from x14 when ir[0].rd == ir[1].rn, else fallback */
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add x12, x14, x13
+    TLB x21, 8, Ladd_i64
+    PRELOAD_NEXT 2
+    ldr x15, [x12]
+    WRITE_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Ladd_i64_str64:
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add x14, x10, x12
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add x12, x14, x13
+    TLB x22, 8, Ladd_i64
+    PRELOAD_NEXT 2
+    WRITE_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    ldr x15, [x19, x10, lsl #3]
+    str x15, [x12]
+    FINISH_NEXT 2
+
+/* ALU + ALU chains */
+Ladd_i64_add_i64:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add x14, x10, x12
+    WRITE_X x14, IR_RD, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x9, lsl #3]
+    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
+    add x14, x10, x12
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+
+Ladd_r64_add_r64:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    READ_X x12, IR_RM, w11
+    add x14, x10, x12
+    WRITE_X x14, IR_RD, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x9, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
+    ldr x12, [x19, x11, lsl #3]
+    add x14, x10, x12
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+
+Ladd_i64_mov64:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add x14, x10, x12
+    WRITE_X x14, IR_RD, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x15, [x19, x9, lsl #3]
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Lmov64_add_i64:
+    PRELOAD_NEXT 2
+    READ_X x14, IR_RM, w9
+    WRITE_X x14, IR_RD, w10
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x9, lsl #3]
+    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
+    add x15, x10, x12
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+Llsr_i64_and_i64:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    ldrb w11, [x20, #IR_AUX]
+    lsr x14, x10, x11
+    WRITE_X x14, IR_RD, w9
+    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
+    and x15, x14, x12
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+/* Epilogue fusion: LDP x29, x30, [sp], #imm + RET (zero STLF stall on x30!) */
+Lldp64_post_ret:
+    BASE Lldp64_post
+    ldr x13, [x20, #IR_IMM]
+    mov x12, x10
+    add x15, x10, x13
+    TLB x21, 16, Lldp64_post
+    ldp x10, x11, [x12]
+    str x15, [x19, w14, uxtw #3]
+    WRITE_X x10, IR_RD, w9
+    WRITE_X x11, IR_RM, w9
+    add x20, x20, #IR_SIZE
+    mov x13, x11
+    b Lret_have_x13
+
+/* Hardware-fused AES (triggers Apple Silicon native aese+aesmc fusion!) */
+Laese_aesmc:
+    VFP_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    aese v0.16b, v1.16b
+    aesmc v0.16b, v0.16b
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+Laesd_aesimc:
+    VFP_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    aesd v0.16b, v1.16b
+    aesimc v0.16b, v0.16b
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+/* Paired NEON FP 4S chains (Ray Tracer / HDR / Photo Filter / Blur / SfM) */
+Lvfmla4s_vfmla4s:
+    FP_ARITH_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    fmla v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    fmla v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+Lvfmul4s_vfmul4s:
+    FP_ARITH_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fmul v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fmul v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+Lvfmul4s_vfadd4s:
+    FP_ARITH_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fmul v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fadd v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+/* ============================================================================
+ * V2i: Batch 3 — xreg/uxtw/sp clones, ALU clones, branch/CMP clones, 2-op & 3-op fusions
+ * ============================================================================ */
+
+Lvcold7:
+    b Lcold
+
+.purgem VFP_CHECK
+.macro VFP_CHECK
+.endmacro
+
+.purgem FP_ARITH_CHECK
+.macro FP_ARITH_CHECK
+.endmacro
+
+/* Cloned non-SP xreg memory handlers (array indexing — huge in File Compression!) */
+.macro MEM_XREG_NOSP_CLONE name, insn, width, bytes, dir
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    READ_X x10, IR_RN, w14
+    READ_X x13, IR_RM, w11
+.if \bytes > 1
+    ldrb w11, [x20, #IR_RA]
+    lsl x13, x13, x11
+.endif
+    add x12, x10, x13
+.ifc \dir, load
+    TLB x21, \bytes, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    \insn \width\()14, [x12]
+    WRITE_X x14
+.else
+    TLB x22, \bytes, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    READ_X x14, IR_RD
+    \insn \width\()14, [x12]
+.endif
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+MEM_XREG_NOSP_CLONE ldr64_xreg_nosp, ldr,  x, 8, load
+MEM_XREG_NOSP_CLONE str64_xreg_nosp, str,  x, 8, store
+MEM_XREG_NOSP_CLONE ldr32_xreg_nosp, ldr,  w, 4, load
+MEM_XREG_NOSP_CLONE str32_xreg_nosp, str,  w, 4, store
+MEM_XREG_NOSP_CLONE ldr16_xreg_nosp, ldrh, w, 2, load
+MEM_XREG_NOSP_CLONE str16_xreg_nosp, strh, w, 2, store
+MEM_XREG_NOSP_CLONE ldr8_xreg_nosp,  ldrb, w, 1, load
+MEM_XREG_NOSP_CLONE str8_xreg_nosp,  strb, w, 1, store
+
+/* Cloned non-SP uxtw memory handlers */
+.macro MEM_UXTW_NOSP_CLONE name, insn, width, bytes, dir
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    READ_X x10, IR_RN, w14
+    READ_X x13, IR_RM, w11
+    mov w13, w13
+.if \bytes > 1
+    ldrb w11, [x20, #IR_RA]
+    lsl x13, x13, x11
+.endif
+    add x12, x10, x13
+.ifc \dir, load
+    TLB x21, \bytes, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    \insn \width\()14, [x12]
+    WRITE_X x14
+.else
+    TLB x22, \bytes, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    READ_X x14, IR_RD
+    \insn \width\()14, [x12]
+.endif
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+MEM_UXTW_NOSP_CLONE ldr64_uxtw_nosp, ldr,  x, 8, load
+MEM_UXTW_NOSP_CLONE ldr32_uxtw_nosp, ldr,  w, 4, load
+MEM_UXTW_NOSP_CLONE str32_uxtw_nosp, str,  w, 4, store
+MEM_UXTW_NOSP_CLONE ldr8_uxtw_nosp,  ldrb, w, 1, load
+
+/* Cloned SP-relative stack loads/stores (direct FS_FAST_SP load!) */
+.irp c, c0, c1, c2, c3
+Lldr64_sp_\c:
+    ldr x10, [x19, #FS_FAST_SP]
+    tbz x27, #FLAG_SP_ALIGN, 1f
+    and x9, x10, #15
+    cbnz x9, Lvcold7
+1:
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 8, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    ldr x14, [x12]
+    WRITE_X x14
+    FINISH_NEXT 1
+
+Lstr64_sp_\c:
+    ldr x10, [x19, #FS_FAST_SP]
+    tbz x27, #FLAG_SP_ALIGN, 1f
+    and x9, x10, #15
+    cbnz x9, Lvcold7
+1:
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x22, 8, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    READ_X x14, IR_RD
+    str x14, [x12]
+    FINISH_NEXT 1
+
+Lldp64_sp_\c:
+    ldr x10, [x19, #FS_FAST_SP]
+    tbz x27, #FLAG_SP_ALIGN, 1f
+    and x9, x10, #15
+    cbnz x9, Lvcold7
+1:
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 16, Ltlb_miss_r
+    PRELOAD_NEXT 1
+    ldp x14, x15, [x12]
+    WRITE_X x14, IR_RD, w9
+    WRITE_X x15, IR_RM, w10
+    FINISH_NEXT 1
+
+Lstp64_sp_\c:
+    ldr x10, [x19, #FS_FAST_SP]
+    tbz x27, #FLAG_SP_ALIGN, 1f
+    and x9, x10, #15
+    cbnz x9, Lvcold7
+1:
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x22, 16, Ltlb_miss_w
+    PRELOAD_NEXT 1
+    READ_X x14, IR_RD, w9
+    READ_X x15, IR_RM, w10
+    stp x14, x15, [x12]
+    FINISH_NEXT 1
+.endr
+
+/* 4x cloned pipelined ALU handlers (top 18 uncloned ops from File Compression sample!) */
+.macro ALU_IMM_CLONE name, op, width
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    \op \width\()14, \width\()10, \width\()12
+    WRITE_X x14, IR_RD, w10
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+.macro ALU_REG_CLONE name, op, width
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    READ_X x12, IR_RM, w11
+    \op \width\()14, \width\()10, \width\()12
+    WRITE_X x14, IR_RD, w10
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+.macro ALU_LSL_CLONE name, op, width
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    READ_X x12, IR_RM, w11
+    ldrb w13, [x20, #IR_RA]
+    lsl \width\()12, \width\()12, \width\()13
+    \op \width\()14, \width\()10, \width\()12
+    WRITE_X x14, IR_RD, w10
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+.macro SHIFT_IMM_CLONE name, op, width
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RN, w9
+    ldrb w11, [x20, #IR_AUX]
+    \op \width\()14, \width\()10, \width\()11
+    WRITE_X x14, IR_RD, w10
+    FINISH_NEXT 1
+.endr
+.endmacro
+
+ALU_IMM_CLONE   sub_i32,   sub, w
+ALU_REG_CLONE   add_r32,   add, w
+ALU_REG_CLONE   sub_r32,   sub, w
+ALU_REG_CLONE   sub_r64,   sub, x
+ALU_IMM_CLONE   and_i32,   and, w
+ALU_IMM_CLONE   and_i64,   and, x
+ALU_REG_CLONE   and_r32,   and, w
+ALU_REG_CLONE   and_r64,   and, x
+ALU_REG_CLONE   orr_r32,   orr, w
+ALU_REG_CLONE   orr_r64,   orr, x
+ALU_REG_CLONE   eor_r32,   eor, w
+ALU_REG_CLONE   eor_r64,   eor, x
+ALU_LSL_CLONE   add_lsl64, add, x
+ALU_LSL_CLONE   add_lsl32, add, w
+SHIFT_IMM_CLONE lsl_i64,   lsl, x
+SHIFT_IMM_CLONE lsr_i64,   lsr, x
+SHIFT_IMM_CLONE lsl_i32,   lsl, w
+SHIFT_IMM_CLONE lsr_i32,   lsr, w
+
+/* Local branch trampolines for V2i handlers (within ±32 KiB for tbnz/tbz) */
+Lbr3_exact: b Lexact_branch
+Lbr3_far:   b Lbranch_far
+Lbr3_poll:  b Lpoll
+
+/* 4x cloned CBZ/CBNZ/B with fallthrough preload */
+.macro ZBR_CLONE name, width, cond
+.irp c, c0, c1, c2, c3
+L\name\()_\c:
+    PRELOAD_NEXT 1
+    READ_X x10, IR_RD
+    \cond \width\()10, 1f
+    FINISH_NEXT 1
+1:
+    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
+.endr
+.endmacro
+
+ZBR_CLONE cbz64,  x, cbz
+ZBR_CLONE cbnz64, x, cbnz
+ZBR_CLONE cbz32,  w, cbz
+ZBR_CLONE cbnz32, w, cbnz
+
+.irp c, c0, c1, c2, c3
+Lb_clone_\c:
+    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
+.endr
+
+/* 4x cloned CMP + B.cond (NO WRITE_X to REG_SINK! Preloaded fallthrough!) */
+.macro CMPI_BR_ONE width, suffix, cc
+.irp c, c0, c1, c2, c3
+Lf_cmpi\suffix\()_\cc\()_\c:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN
+    ldr x12, [x20, #IR_IMM]
+    cmp \width\()10, \width\()12
+    b.\cc 1f
+    FINISH_NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
+.endr
+.endmacro
+
+.macro CMPR_BR_ONE width, suffix, cc
+.irp c, c0, c1, c2, c3
+Lf_cmpr\suffix\()_\cc\()_\c:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN
+    READ_X x12, IR_RM, w11
+    cmp \width\()10, \width\()12
+    b.\cc 1f
+    FINISH_NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
+.endr
+.endmacro
+
+.macro B_CLONE_ONE cc
+.irp c, c0, c1, c2, c3
+Lb_\cc\()_clone_\c:
+    PRELOAD_NEXT 1
+    b.\cc 1f
+    FINISH_NEXT 1
+1:
+    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
+.endr
+.endmacro
+
+.irp cc, eq, ne, hs, lo, hi, ls, ge, lt
+    CMPI_BR_ONE x, 64, \cc
+    CMPI_BR_ONE w, 32, \cc
+    CMPR_BR_ONE x, 64, \cc
+    CMPR_BR_ONE w, 32, \cc
+    B_CLONE_ONE \cc
+.endr
+
+/* ============================================================================
+ * 3-Op Superinstructions (3 guest insns -> 1 br x16!)
+ * ============================================================================ */
+
+Lbr3b_exact: b Lexact_branch
+Lbr3b_far:   b Lbranch_far
+Lbr3b_poll:  b Lpoll
+
+/* Loop counter tail: ADD Rd, Rn, #imm; CMP Rd, Rm; B.NE / B.LO target */
+.macro ADD_CMPR_BR name, width, cc
+L\name:
+    PRELOAD_NEXT 3
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add \width\()14, \width\()10, \width\()12
+    WRITE_X x14, IR_RD, w9
+    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
+    ldr x12, [x19, x11, lsl #3]
+    cmp \width\()14, \width\()12
+    b.\cc 1f
+    FINISH_NEXT 3
+1:
+    add x20, x20, #(IR_SIZE * 2)
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endmacro
+
+ADD_CMPR_BR add_i64_cmpr64_bne, x, ne
+ADD_CMPR_BR add_i64_cmpr64_blo, x, lo
+ADD_CMPR_BR add_i32_cmpr32_bne, w, ne
+ADD_CMPR_BR add_i32_cmpr32_blo, w, lo
+
+.macro ADD_CMPI_BR name, width, cc
+L\name:
+    PRELOAD_NEXT 3
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    add \width\()14, \width\()10, \width\()12
+    WRITE_X x14, IR_RD, w9
+    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
+    cmp \width\()14, \width\()12
+    b.\cc 1f
+    FINISH_NEXT 3
+1:
+    add x20, x20, #(IR_SIZE * 2)
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endmacro
+
+ADD_CMPI_BR add_i64_cmpi64_bne, x, ne
+ADD_CMPI_BR add_i64_cmpi64_blo, x, lo
+ADD_CMPI_BR add_i32_cmpi32_bne, w, ne
+ADD_CMPI_BR add_i32_cmpi32_blo, w, lo
+
+/* Load + Compare imm + Branch: LDR Rd, [Rn, #off]; CMP Rd, #imm; B.EQ/NE target */
+.macro LDR_CMPI_BR name, ld, width, bytes, cc
+L\name:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, \bytes, Ltlb_miss_r
+    PRELOAD_NEXT 3
+    \ld \width\()15, [x12]
+    WRITE_X x15, IR_RD, w9
+    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
+    cmp \width\()15, \width\()12
+    b.\cc 1f
+    FINISH_NEXT 3
+1:
+    add x20, x20, #(IR_SIZE * 2)
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endmacro
+
+LDR_CMPI_BR ldr64_cmpi64_beq, ldr,  x, 8, eq
+LDR_CMPI_BR ldr64_cmpi64_bne, ldr,  x, 8, ne
+LDR_CMPI_BR ldr32_cmpi32_beq, ldr,  w, 4, eq
+LDR_CMPI_BR ldr32_cmpi32_bne, ldr,  w, 4, ne
+LDR_CMPI_BR ldr8_cmpi32_beq,  ldrb, w, 1, eq
+LDR_CMPI_BR ldr8_cmpi32_bne,  ldrb, w, 1, ne
+
+/* Global load: ADRP Rd, pg; ADD Rd, Rd, #lo; LDR Rt, [Rd, #off] (when rd0 == rd1 == rn2) */
+Ladrp_add_ldr64:
+    ldr x14, [x20, #IR_IMM]
+    ldr x15, [x20, #(IR_SIZE + IR_IMM)]
+    add x14, x14, x26
+    add x14, x14, x15
+    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
+    add x12, x14, x13
+    TLB x21, 8, Ltlb_miss_r
+    PRELOAD_NEXT 3
+    ldr x15, [x12]
+    WRITE_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE * 2 + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 3
+
+Ladrp_add_ldr32:
+    ldr x14, [x20, #IR_IMM]
+    ldr x15, [x20, #(IR_SIZE + IR_IMM)]
+    add x14, x14, x26
+    add x14, x14, x15
+    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
+    add x12, x14, x13
+    TLB x21, 4, Ltlb_miss_r
+    PRELOAD_NEXT 3
+    ldr w15, [x12]
+    WRITE_X x14, IR_RD, w9
+    ldrb w10, [x20, #(IR_SIZE * 2 + IR_RD)]
+    str x15, [x19, x10, lsl #3]
+    FINISH_NEXT 3
+
+/* ============================================================================
+ * 2-Op Superinstructions: CMP+CSEL, ADDS/ANDSR/FCMP+B.cc, LDR+STR, SUB+CBZ, NEON
+ * ============================================================================ */
+
+.macro CMPI_CSEL width, suffix
+.irp cc, eq, ne, lo, hs, lt, ge
+Lf_cmpi\suffix\()_csel_\cc:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    cmp \width\()10, \width\()12
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x9, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
+    ldr x12, [x19, x11, lsl #3]
+    csel \width\()14, \width\()10, \width\()12, \cc
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+.endr
+.endmacro
+
+.macro CMPR_CSEL width, suffix
+.irp cc, eq, ne, lo, hs, lt, ge
+Lf_cmpr\suffix\()_csel_\cc:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    READ_X x12, IR_RM, w11
+    cmp \width\()10, \width\()12
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x9, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
+    ldr x12, [x19, x11, lsl #3]
+    csel \width\()14, \width\()10, \width\()12, \cc
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+.endr
+.endmacro
+
+CMPI_CSEL x, 64
+CMPI_CSEL w, 32
+CMPR_CSEL x, 64
+CMPR_CSEL w, 32
+
+.macro ADDS_I_BR name, width, cc
+L\name:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN
+    ldr x12, [x20, #IR_IMM]
+    adds \width\()14, \width\()10, \width\()12
+    WRITE_X x14
+    b.\cc 1f
+    FINISH_NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endmacro
+
+ADDS_I_BR f_addsi64_eq, x, eq
+ADDS_I_BR f_addsi64_ne, x, ne
+ADDS_I_BR f_addsi32_eq, w, eq
+ADDS_I_BR f_addsi32_ne, w, ne
+
+.macro ANDS_R_BR name, width, cc
+L\name:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN
+    READ_X x12, IR_RM, w11
+    ands \width\()14, \width\()10, \width\()12
+    WRITE_X x14
+    b.\cc 1f
+    FINISH_NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endmacro
+
+ANDS_R_BR f_andsr64_eq, x, eq
+ANDS_R_BR f_andsr64_ne, x, ne
+ANDS_R_BR f_andsr32_eq, w, eq
+ANDS_R_BR f_andsr32_ne, w, ne
+
+.macro FCMP_BR r, suffix
+.irp cc, eq, ne, mi, pl, gt, ge, lt, le
+Lf_fcmp_\suffix\()_\cc:
+    FP_ARITH_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fcmp \r\()1, \r\()2
+    b.\cc 1f
+    FINISH_NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endr
+.endmacro
+
+FCMP_BR s, s
+FCMP_BR d, d
+
+/* Memory copy pair: LDR Rt, [Rn, #off0]; STR Rt, [Rm, #off1] (non-SP, zero STLF stall!) */
+.macro LDR_STR_COPY name, ld, st, width, bytes, fallback
+L\name:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, \bytes, \fallback
+    mov x15, x12
+    ldrb w14, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add x12, x10, x13
+    TLB x22, \bytes, \fallback
+    PRELOAD_NEXT 2
+    \ld \width\()14, [x15]
+    WRITE_X x14, IR_RD, w9
+    \st \width\()14, [x12]
+    FINISH_NEXT 2
+.endmacro
+
+LDR_STR_COPY ldr64_str64, ldr,  str,  x, 8, Lldr64_off
+LDR_STR_COPY ldr32_str32, ldr,  str,  w, 4, Lldr32_off
+LDR_STR_COPY ldr8_str8,   ldrb, strb, w, 1, Lldr8_off
+
+Lldr32_add_i32:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 4, Ltlb_miss_r
+    PRELOAD_NEXT 2
+    ldr w15, [x12]
+    WRITE_X x15, IR_RD, w9
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add w14, w15, w13
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    str x14, [x19, x10, lsl #3]
+    FINISH_NEXT 2
+
+.macro SUB_I_ZBR name, width, zcond
+L\name:
+    PRELOAD_NEXT 2
+    READ_X x10, IR_RN, w9
+    ldr x12, [x20, #IR_IMM]
+    sub \width\()14, \width\()10, \width\()12
+    WRITE_X x14, IR_RD, w9
+    \zcond \width\()14, 1f
+    FINISH_NEXT 2
+1:
+    add x20, x20, #IR_SIZE
+    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
+.endmacro
+
+SUB_I_ZBR sub_i64_cbz64,  x, cbz
+SUB_I_ZBR sub_i64_cbnz64, x, cbnz
+SUB_I_ZBR sub_i32_cbz32,  w, cbz
+SUB_I_ZBR sub_i32_cbnz32, w, cbnz
+
+/* NEON VLDR128 + VFMLA/VFMUL + VSDOT+VSDOT */
+Lvldr128_vfmla4s:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 16, Ltlb_miss_r
+    PRELOAD_NEXT 2
+    ldr q1, [x12]
+    ldrb w9, [x20, #IR_RD]
+    str q1, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    fmla v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+Lvldr128_vfmul4s:
+    READ_X x10, IR_RN, w14
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 16, Ltlb_miss_r
+    PRELOAD_NEXT 2
+    ldr q1, [x12]
+    ldrb w9, [x20, #IR_RD]
+    str q1, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    fmul v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+Lvsdot4s_vsdot4s:
+    VFP_CHECK
+    PRELOAD_NEXT 2
+    ldrb w9, [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    sdot v0.4s, v1.16b, v2.16b
+    str q0, [x19, x11, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    sdot v0.4s, v1.16b, v2.16b
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+
+/* Paired SP-relative STP64+STP64 and LDP64+LDP64 (prologues & epilogues!) */
+Lstp64_stp64_sp:
+    ldr x10, [x19, #FS_FAST_SP]
+    tbz x27, #FLAG_SP_ALIGN, 1f
+    and x9, x10, #15
+    cbnz x9, Lvcold7
+1:
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x22, Lstp64_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    add x14, x12, x13
+    READ_X x10, IR_RD, w9
+    READ_X x11, IR_RM, w9
+    stp x10, x11, [x12]
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    ldr x10, [x19, x9, lsl #3]
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x11, [x19, x9, lsl #3]
+    stp x10, x11, [x14]
+    FINISH_NEXT 2
+
+Lldp64_ldp64_sp:
+    ldr x10, [x19, #FS_FAST_SP]
+    tbz x27, #FLAG_SP_ALIGN, 1f
+    and x9, x10, #15
+    cbnz x9, Lvcold7
+1:
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    SAME_BASE_TLB x21, Lldp64_off
+    PRELOAD_NEXT 2
+    ldrb w13, [x20, #IR_RA]
+    add x14, x12, x13
+    ldp x10, x11, [x12]
+    ldp x12, x13, [x14]
+    WRITE_X x10, IR_RD, w9
+    WRITE_X x11, IR_RM, w9
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str x12, [x19, x9, lsl #3]
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    str x13, [x19, x9, lsl #3]
+    FINISH_NEXT 2
+
+/* ============================================================================
+ * V2j: LD/ST 2..4 single-lane, fixed-point FCVTZS/FCVTZU, native memcpy/memset
+ *      loops, & zero-branch unrolled NEON/Mem superinstructions
+ * ============================================================================ */
+Lvcold_v2j:
+    b Lcold
+Lloop_poll:
+    b Lpoll
+Lloop_fb_vldr128:
+    b Lvldr128_post
+Lloop_fb_subs64:
+    b Lsubs_i64
+Lloop_fb_vstp128:
+    b Lvstp128_off
+Lloop_fb_add64:
+    b Ladd_i64
+Lloop_fb_vldp128_pre:
+    b Lvldp128_pre
+Lloop_fb_vldr128_off:
+    b Lvldr128_off
+
+/* AdvSIMD LD2/3/4 & ST2/3/4 single-element lane (flags: 0=off, 2=post-imm, 6=post-reg) */
+.macro VLDSTN_LANE dir, n, sz, ldinsn, stinsn, reg, bytes
+Lv\dir\()\n\()l_\sz:
+    BASE Lvcold_v2j
+    mov x12, x10
+    mov x15, x10
+.ifc \dir, ld
+    TLB x21, (\n * \bytes), Ltlb_miss_r
+.else
+    TLB x22, (\n * \bytes), Ltlb_miss_w
+.endif
+    ldrb w9, [x20, #IR_RD]
+    ldrb w11, [x20, #IR_AUX]
+    add x9, x19, x9, lsl #4
+    add x9, x9, x11
+.ifc \dir, ld
+    \ldinsn \reg\()10, [x12]
+    \ldinsn \reg\()11, [x12, #\bytes]
+    \stinsn \reg\()10, [x9]
+    \stinsn \reg\()11, [x9, #16]
+  .if \n >= 3
+    \ldinsn \reg\()10, [x12, #(\bytes * 2)]
+    \stinsn \reg\()10, [x9, #32]
+  .endif
+  .if \n >= 4
+    \ldinsn \reg\()11, [x12, #(\bytes * 3)]
+    \stinsn \reg\()11, [x9, #48]
+  .endif
+.else
+    \ldinsn \reg\()10, [x9]
+    \ldinsn \reg\()11, [x9, #16]
+    \stinsn \reg\()10, [x12]
+    \stinsn \reg\()11, [x12, #\bytes]
+  .if \n >= 3
+    \ldinsn \reg\()10, [x9, #32]
+    \stinsn \reg\()10, [x12, #(\bytes * 2)]
+  .endif
+  .if \n >= 4
+    \ldinsn \reg\()11, [x9, #48]
+    \stinsn \reg\()11, [x12, #(\bytes * 3)]
+  .endif
+.endif
+    ldrb w11, [x20, #IR_FLAGS]
+    tbz w11, #1, 2f
+    tbnz w11, #2, 1f
+    add x13, x15, #(\n * \bytes)
+    str x13, [x19, w14, uxtw #3]
+    NEXT
+1:
+    READ_X x13, IR_RM, w11
+    add x13, x15, x13
+    str x13, [x19, w14, uxtw #3]
+2:
+    NEXT
+.endmacro
+
+.irp n, 2, 3, 4
+  .irp dir, ld, st
+    VLDSTN_LANE \dir, \n, b, ldrb, strb, w, 1
+    VLDSTN_LANE \dir, \n, h, ldrh, strh, w, 2
+    VLDSTN_LANE \dir, \n, s, ldr,  str,  w, 4
+    VLDSTN_LANE \dir, \n, d, ldr,  str,  x, 8
+  .endr
+.endr
+
+/* Scalar Fixed-Point FCVTZS / FCVTZU: ir.imm holds exact 2^fbits float/double */
+.macro FP_TO_FIX name, insn, gr, fr
+L\name:
+    PRELOAD_NEXT 1
+    ldrb w9, [x20, #IR_RN]
+    ldr q1, [x19, x9, lsl #4]
+    ldr \fr\()2, [x20, #IR_IMM]
+    fmul \fr\()0, \fr\()1, \fr\()2
+    \insn \gr\()14, \fr\()0
+    WRITE_X x14
+    FINISH_NEXT 1
+.endmacro
+
+FP_TO_FIX fcvtzs_fix_ws, fcvtzs, w, s
+FP_TO_FIX fcvtzs_fix_xs, fcvtzs, x, s
+FP_TO_FIX fcvtzs_fix_wd, fcvtzs, w, d
+FP_TO_FIX fcvtzs_fix_xd, fcvtzs, x, d
+FP_TO_FIX fcvtzu_fix_ws, fcvtzu, w, s
+FP_TO_FIX fcvtzu_fix_xs, fcvtzu, x, s
+FP_TO_FIX fcvtzu_fix_wd, fcvtzu, w, d
+FP_TO_FIX fcvtzu_fix_xd, fcvtzu, x, d
+
+/* Page-bounded native memcpy (16B post-inc) & memset (16B stp post-inc) loops */
+Lloop_memcpy_q16:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_vldr128
+    ldrb w5, [x20, #(IR_SIZE + IR_RD)]
+    ldr x6, [x19, x5, lsl #3]
+    sub x9, x6, #2
+    lsr x9, x9, #28
+    cbnz x9, Lloop_fb_vldr128
+    ldrb w7, [x20, #IR_RN]
+    ldr x12, [x19, x7, lsl #3]
+    mov x4, x12
+    TLB x21, 16, Lvldr128_post
+    mov x14, x12
+    ldrb w8, [x20, #(IR_SIZE * 2 + IR_RN)]
+    ldr x12, [x19, x8, lsl #3]
+    mov x3, x12
+    TLB x22, 16, Lvldr128_post
+    and x9, x4, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x9, x9, #4
+    and x11, x3, #0xfff
+    sub x11, x10, x11
+    lsr x11, x11, #4
+    cmp x9, x11
+    csel x15, x9, x11, lo
+    cmp x6, x15
+    csel x15, x6, x15, lo
+    mov x10, x15
+1:
+    ldr q0, [x14], #16
+    str q0, [x12], #16
+    subs x15, x15, #1
+    b.ne 1b
+    ldrb w9, [x20, #IR_RD]
+    str q0, [x19, x9, lsl #4]
+    add x4, x4, x10, lsl #4
+    str x4, [x19, x7, lsl #3]
+    add x3, x3, x10, lsl #4
+    str x3, [x19, x8, lsl #3]
+    sub x6, x6, x10
+    str x6, [x19, x5, lsl #3]
+    add x9, x6, #1
+    subs x9, x9, #1
+    b.eq 2f
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_memcpy_q16
+2:
+    NEXT 4
+
+Lloop_memset_stp16:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_subs64
+    ldrb w5, [x20, #IR_RD]
+    ldr x6, [x19, x5, lsl #3]
+    sub x9, x6, #2
+    lsr x9, x9, #28
+    cbnz x9, Lloop_fb_subs64
+    ldrb w8, [x20, #(IR_SIZE + IR_RN)]
+    ldr x12, [x19, x8, lsl #3]
+    mov x3, x12
+    TLB x22, 16, Lsubs_i64
+    and x9, x3, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x15, x9, #4
+    cmp x6, x15
+    csel x15, x6, x15, lo
+    mov x10, x15
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    ldr x13, [x19, x9, lsl #3]
+    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
+    ldr x14, [x19, x9, lsl #3]
+1:
+    stp x13, x14, [x12], #16
+    subs x15, x15, #1
+    b.ne 1b
+    add x3, x3, x10, lsl #4
+    str x3, [x19, x8, lsl #3]
+    sub x6, x6, x10
+    str x6, [x19, x5, lsl #3]
+    add x9, x6, #1
+    subs x9, x9, #1
+    b.eq 2f
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_memset_stp16
+2:
+    NEXT 3
+
+/* Glibc memcpy/memmove forward 64B pipelined loop (8 insns) */
+Lloop_glibc_memcpy64:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_vstp128
+    ldrb w5, [x20, #(IR_SIZE * 6 + IR_RD)]   // Rc idx
+    ldr x6, [x19, x5, lsl #3]                // Rc
+    sub x9, x6, #65
+    lsr x9, x9, #28
+    cbnz x9, Lloop_fb_vstp128                // require 65 <= Rc <= 2^28+64
+    ldrb w8, [x20, #IR_RN]                   // Rd idx
+    ldr x3, [x19, x8, lsl #3]                // Rd
+    add x12, x3, #16                         // dst_va = Rd + 0x10
+    TLB x22, 64, Lvstp128_off
+    mov x0, x12                              // x0 = dst_hva
+    ldrb w7, [x20, #(IR_SIZE + IR_RN)]       // Rs idx
+    ldr x4, [x19, x7, lsl #3]                // Rs
+    add x12, x4, #80                         // src_va = Rs + 0x50
+    TLB x21, 64, Lvstp128_off                // x12 = src_hva
+    // Page-safe 64B chunk count: min(((Rc-1)>>6)+1, (4096-((Rd+16)&4095))>>6, (4096-((Rs+80)&4095))>>6)
+    add x9, x3, #16
+    and x9, x9, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x9, x9, #6                           // dst_rem (1..64)
+    add x11, x4, #80
+    and x11, x11, #0xfff
+    sub x11, x10, x11
+    lsr x11, x11, #6                         // src_rem (1..64)
+    cmp x9, x11
+    csel x15, x9, x11, lo
+    sub x9, x6, #1
+    lsr x9, x9, #6
+    add x9, x9, #1                           // total_iters
+    cmp x9, x15
+    csel x15, x9, x15, lo                    // n (1..64)
+    mov x10, x15                             // save n
+    // Load initial qA, qB, qC, qD
+    ldrb w1, [x20, #IR_RD]
+    ldrb w2, [x20, #IR_RM]
+    ldrb w13, [x20, #(IR_SIZE * 2 + IR_RD)]
+    ldrb w14, [x20, #(IR_SIZE * 2 + IR_RM)]
+    ldr q0, [x19, x1, lsl #4]
+    ldr q1, [x19, x2, lsl #4]
+    ldr q2, [x19, x13, lsl #4]
+    ldr q3, [x19, x14, lsl #4]
+1:
+    stp q0, q1, [x0]
+    ldp q0, q1, [x12]
+    stp q2, q3, [x0, #32]
+    ldp q2, q3, [x12, #32]
+    add x0, x0, #64
+    add x12, x12, #64
+    subs x15, x15, #1
+    b.ne 1b
+    // Commit qA..qD, Rs, Rd, Rc, exact final NZCV
+    str q0, [x19, x1, lsl #4]
+    str q1, [x19, x2, lsl #4]
+    str q2, [x19, x13, lsl #4]
+    str q3, [x19, x14, lsl #4]
+    add x4, x4, x10, lsl #6
+    str x4, [x19, x7, lsl #3]
+    add x3, x3, x10, lsl #6
+    str x3, [x19, x8, lsl #3]
+    sub x6, x6, x10, lsl #6
+    str x6, [x19, x5, lsl #3]
+    add x9, x6, #64
+    subs x9, x9, #64
+    b.ls 2f
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_glibc_memcpy64
+2:
+    NEXT 8
+
+/* Glibc memset dc zva 64B zero-fill loop (4 insns) */
+Lloop_glibc_memset_zva64:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_add64
+    ldrb w5, [x20, #(IR_SIZE * 2 + IR_RD)]   // Rc idx
+    ldr x6, [x19, x5, lsl #3]                // Rc
+    sub x9, x6, #65
+    lsr x9, x9, #28
+    cbnz x9, Lloop_fb_add64
+    ldrb w8, [x20, #IR_RD]                   // Rd idx
+    ldr x3, [x19, x8, lsl #3]                // Rd
+    and x9, x3, #63
+    cbnz x9, Lloop_fb_add64                  // require 64B-aligned Rd
+    add x12, x3, #64                         // dst_va = Rd + 64
+    TLB x22, 64, Ladd_i64
+    add x9, x3, #64
+    and x9, x9, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x15, x9, #6                          // dst_rem (1..64)
+    sub x9, x6, #1
+    lsr x9, x9, #6
+    add x9, x9, #1
+    cmp x9, x15
+    csel x15, x9, x15, lo
+    mov x10, x15
+    movi v0.16b, #0
+1:
+    stp q0, q0, [x12]
+    stp q0, q0, [x12, #32]
+    add x12, x12, #64
+    subs x15, x15, #1
+    b.ne 1b
+    add x3, x3, x10, lsl #6
+    str x3, [x19, x8, lsl #3]
+    sub x6, x6, x10, lsl #6
+    str x6, [x19, x5, lsl #3]
+    add x9, x6, #64
+    subs x9, x9, #64
+    b.ls 2f
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_glibc_memset_zva64
+2:
+    NEXT 4
+
+/* Glibc memset stp q0,q0 64B fill loop (5 insns) */
+Lloop_glibc_memset_q64:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_vstp128
+    ldrb w5, [x20, #(IR_SIZE * 3 + IR_RD)]   // Rc idx
+    ldr x6, [x19, x5, lsl #3]                // Rc
+    sub x9, x6, #65
+    lsr x9, x9, #28
+    cbnz x9, Lloop_fb_vstp128
+    ldrb w8, [x20, #IR_RN]                   // Rd idx
+    ldr x3, [x19, x8, lsl #3]                // Rd
+    add x12, x3, #32                         // dst_va = Rd + 0x20
+    TLB x22, 64, Lvstp128_off
+    add x9, x3, #32
+    and x9, x9, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x15, x9, #6                          // dst_rem (1..64)
+    sub x9, x6, #1
+    lsr x9, x9, #6
+    add x9, x9, #1
+    cmp x9, x15
+    csel x15, x9, x15, lo
+    mov x10, x15
+    ldrb w9, [x20, #IR_RD]
+    ldr q0, [x19, x9, lsl #4]
+1:
+    stp q0, q0, [x12]
+    stp q0, q0, [x12, #32]
+    add x12, x12, #64
+    subs x15, x15, #1
+    b.ne 1b
+    add x3, x3, x10, lsl #6
+    str x3, [x19, x8, lsl #3]
+    sub x6, x6, x10, lsl #6
+    str x6, [x19, x5, lsl #3]
+    add x9, x6, #64
+    subs x9, x9, #64
+    b.ls 2f
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_glibc_memset_q64
+2:
+    NEXT 5
+
+/* Glibc strlen 32B NEON scan loop (6 insns, preserves NZCV!) */
+Lloop_glibc_strlen32:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_vldp128_pre
+    ldrb w7, [x20, #IR_RN]                   // Rs idx
+    ldr x3, [x19, x7, lsl #3]                // Rs
+    add x12, x3, #32                         // src_va = Rs + 32
+    and x9, x12, #31
+    cbnz x9, Lloop_fb_vldp128_pre            // require 32B-aligned
+    TLB x21, 32, Lvldp128_pre
+    add x9, x3, #32
+    and x9, x9, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x15, x9, #5                          // rem (1..128)
+    mov x10, x15
+1:
+    ldp q1, q2, [x12], #32
+    uminp v0.16b, v1.16b, v2.16b
+    uminp v0.16b, v0.16b, v0.16b
+    cmeq v0.8b, v0.8b, #0
+    fmov x14, d0
+    cbnz x14, 2f
+    sub x15, x15, #1
+    cbnz x15, 1b
+    // Reached page end without NUL: iters_done = x10
+    add x3, x3, x10, lsl #5
+    str x3, [x19, x7, lsl #3]
+    ldrb w9, [x20, #IR_RD]
+    ldrb w11, [x20, #IR_RM]
+    str q1, [x19, x9, lsl #4]
+    str q2, [x19, x11, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str q0, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE * 4 + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_glibc_strlen32
+2:
+    sub x10, x10, x15
+    add x10, x10, #1
+    add x3, x3, x10, lsl #5
+    str x3, [x19, x7, lsl #3]
+    ldrb w9, [x20, #IR_RD]
+    ldrb w11, [x20, #IR_RM]
+    str q1, [x19, x9, lsl #4]
+    str q2, [x19, x11, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str q0, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE * 4 + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    NEXT 6
+
+/* Glibc memcmp 64B NEON compare loop (20 insns) */
+Lloop_glibc_memcmp64:
+    tbnz x27, #FLAG_EXACT, Lloop_fb_vldr128_off
+    ldrb w5, [x20, #(IR_SIZE * 2 + IR_RD)]   // Rc idx
+    ldr x6, [x19, x5, lsl #3]                // Rc
+    sub x9, x6, #65
+    lsr x9, x9, #28
+    cbnz x9, Lloop_fb_vldr128_off
+    ldrb w7, [x20, #IR_RN]                   // p0 idx
+    ldr x3, [x19, x7, lsl #3]                // p0
+    add x12, x3, #16
+    TLB x21, 64, Lvldr128_off
+    mov x0, x12                              // x0 = p0_hva
+    ldrb w8, [x20, #(IR_SIZE + IR_RN)]       // p1 idx
+    ldr x4, [x19, x8, lsl #3]                // p1
+    add x12, x4, #16
+    TLB x21, 64, Lvldr128_off                // x12 = p1_hva
+    add x9, x3, #16
+    and x9, x9, #0xfff
+    mov x10, #4096
+    sub x9, x10, x9
+    lsr x9, x9, #6
+    add x11, x4, #16
+    and x11, x11, #0xfff
+    sub x11, x10, x11
+    lsr x11, x11, #6
+    cmp x9, x11
+    csel x15, x9, x11, lo
+    sub x9, x6, #1
+    lsr x9, x9, #6
+    add x9, x9, #1
+    cmp x9, x15
+    csel x15, x9, x15, lo
+    mov x10, x15
+1:
+    ldp q0, q2, [x0]
+    ldp q1, q3, [x12]
+    eor v0.16b, v0.16b, v1.16b
+    eor v1.16b, v2.16b, v3.16b
+    umaxp v0.16b, v0.16b, v1.16b
+    ldp q2, q4, [x0, #32]
+    ldp q3, q5, [x12, #32]
+    eor v1.16b, v2.16b, v3.16b
+    eor v2.16b, v4.16b, v5.16b
+    umaxp v1.16b, v1.16b, v2.16b
+    umaxp v0.16b, v0.16b, v1.16b
+    umaxp v0.16b, v0.16b, v0.16b
+    fmov x14, d0
+    cbnz x14, 2f
+    add x0, x0, #64
+    add x12, x12, #64
+    sub x15, x15, #1
+    cbnz x15, 1b
+    b 3f
+2:
+    sub x10, x10, x15
+    add x10, x10, #1
+3:
+    // Commit v0..v5, p0, p1, Rc, Rt, exact final NZCV
+    ldrb w9, [x20, #IR_RD]
+    str q0, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
+    str q1, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE * 3 + IR_RD)]
+    str q2, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE * 4 + IR_RD)]
+    str q3, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE * 10 + IR_RD)]
+    str q4, [x19, x9, lsl #4]
+    ldrb w9, [x20, #(IR_SIZE * 11 + IR_RD)]
+    str q5, [x19, x9, lsl #4]
+    add x3, x3, x10, lsl #6
+    str x3, [x19, x7, lsl #3]
+    add x4, x4, x10, lsl #6
+    str x4, [x19, x8, lsl #3]
+    sub x6, x6, x10, lsl #6
+    str x6, [x19, x5, lsl #3]
+    ldrb w9, [x20, #(IR_SIZE * 17 + IR_RD)]
+    str x14, [x19, x9, lsl #3]
+    add x9, x6, #64
+    subs x9, x9, #64
+    ccmp x14, #0, #0, hi
+    b.ne 4f
+    sub x28, x28, x10, lsl #12
+    tbnz x28, #63, Lloop_poll
+    b Lloop_glibc_memcmp64
+4:
+    NEXT 20
+
+/* Zero-branch unrolled 4-op & 2-op straight-line NEON/Mem superinstructions */
+Lvsdot4s_x4:
+    PRELOAD_NEXT 4
+.irp k, 0, 1, 2, 3
+    ldrb w9,  [x20, #(IR_SIZE * \k + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE * \k + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE * \k + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    sdot v0.4s, v1.16b, v2.16b
+    str q0, [x19, x11, lsl #4]
+.endr
+    FINISH_NEXT 4
+
+Lvfmla4s_x4:
+    PRELOAD_NEXT 4
+.irp k, 0, 1, 2, 3
+    ldrb w9,  [x20, #(IR_SIZE * \k + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE * \k + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE * \k + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+    ldr q0, [x19, x11, lsl #4]
+    fmla v0.4s, v1.4s, v2.4s
+    str q0, [x19, x11, lsl #4]
+.endr
+    FINISH_NEXT 4
+
+Lvfmul_e_4s_x4:
+    PRELOAD_NEXT 4
+.irp k, 0, 1, 2, 3
+    ldrb w9,  [x20, #(IR_SIZE * \k + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE * \k + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE * \k + IR_RD)]
+    ldrb w12, [x20, #(IR_SIZE * \k + IR_AUX)]
+    ldr q1, [x19, x9, lsl #4]
+    add x10, x19, x10, lsl #4
+    ldr s2, [x10, x12]
+    fmul v0.4s, v1.4s, v2.s[0]
+    str q0, [x19, x11, lsl #4]
+.endr
+    FINISH_NEXT 4
+
+Lvldr128_nosp_x4:
+    ldrb w14, [x20, #IR_RN]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 16, Lvldr128_off
+    mov x4, x12
+    ldrb w14, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add x12, x10, x13
+    TLB x21, 16, Lvldr128_off
+    mov x5, x12
+    ldrb w14, [x20, #(IR_SIZE * 2 + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
+    add x12, x10, x13
+    TLB x21, 16, Lvldr128_off
+    mov x6, x12
+    ldrb w14, [x20, #(IR_SIZE * 3 + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE * 3 + IR_IMM)]
+    add x12, x10, x13
+    TLB x21, 16, Lvldr128_off
+    PRELOAD_NEXT 4
+    ldr q0, [x4]
+    ldr q1, [x5]
+    ldr q2, [x6]
+    ldr q3, [x12]
+    ldrb w9,  [x20, #IR_RD]
+    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
+    ldrb w11, [x20, #(IR_SIZE * 2 + IR_RD)]
+    ldrb w14, [x20, #(IR_SIZE * 3 + IR_RD)]
+    str q0, [x19, x9, lsl #4]
+    str q1, [x19, x10, lsl #4]
+    str q2, [x19, x11, lsl #4]
+    str q3, [x19, x14, lsl #4]
+    FINISH_NEXT 4
+
+.macro VUSHLL0_PAIR name, i0, t0, i1, t1
+L\name:
+    PRELOAD_NEXT 2
+    ldrb w9,  [x20, #IR_RN]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    \i0 v0.8h, v1.\t0, #0
+    str q0, [x19, x11, lsl #4]
+    ldrb w9,  [x20, #(IR_SIZE + IR_RN)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q2, [x19, x9, lsl #4]
+    \i1 v3.8h, v2.\t1, #0
+    str q3, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+.endmacro
+
+VUSHLL0_PAIR vushll0_ll, ushll,  8b,  ushll,  8b
+VUSHLL0_PAIR vushll0_lh, ushll,  8b,  ushll2, 16b
+VUSHLL0_PAIR vushll0_hl, ushll2, 16b, ushll,  8b
+VUSHLL0_PAIR vushll0_hh, ushll2, 16b, ushll2, 16b
+
+.macro VUMULL4S_PAIR name, i0, t0, i1, t1, acc
+L\name:
+    PRELOAD_NEXT 2
+    ldrb w9,  [x20, #IR_RN]
+    ldrb w10, [x20, #IR_RM]
+    ldrb w11, [x20, #IR_RD]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+.if \acc
+    ldr q0, [x19, x11, lsl #4]
+.endif
+    \i0 v0.4s, v1.\t0, v2.\t0
+    str q0, [x19, x11, lsl #4]
+    ldrb w9,  [x20, #(IR_SIZE + IR_RN)]
+    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    ldr q1, [x19, x9, lsl #4]
+    ldr q2, [x19, x10, lsl #4]
+.if \acc
+    ldr q0, [x19, x11, lsl #4]
+.endif
+    \i1 v0.4s, v1.\t1, v2.\t1
+    str q0, [x19, x11, lsl #4]
+    FINISH_NEXT 2
+.endmacro
+
+VUMULL4S_PAIR vumull4s_ll, umull,  4h, umull,  4h, 0
+VUMULL4S_PAIR vumull4s_lh, umull,  4h, umull2, 8h, 0
+VUMULL4S_PAIR vumull4s_hl, umull2, 8h, umull,  4h, 0
+VUMULL4S_PAIR vumull4s_hh, umull2, 8h, umull2, 8h, 0
+VUMULL4S_PAIR vumlal4s_ll, umlal,  4h, umlal,  4h, 1
+VUMULL4S_PAIR vumlal4s_lh, umlal,  4h, umlal2, 8h, 1
+VUMULL4S_PAIR vumlal4s_hl, umlal2, 8h, umlal,  4h, 1
+VUMULL4S_PAIR vumlal4s_hh, umlal2, 8h, umlal2, 8h, 1
+
+Lldr8_nosp_x4:
+    ldrb w14, [x20, #IR_RN]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #IR_IMM]
+    add x12, x10, x13
+    TLB x21, 1, Lldr8_off
+    mov x4, x12
+    ldrb w14, [x20, #(IR_SIZE + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
+    add x12, x10, x13
+    TLB x21, 1, Lldr8_off
+    mov x5, x12
+    ldrb w14, [x20, #(IR_SIZE * 2 + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
+    add x12, x10, x13
+    TLB x21, 1, Lldr8_off
+    mov x6, x12
+    ldrb w14, [x20, #(IR_SIZE * 3 + IR_RN)]
+    ldr x10, [x19, x14, lsl #3]
+    ldr x13, [x20, #(IR_SIZE * 3 + IR_IMM)]
+    add x12, x10, x13
+    TLB x21, 1, Lldr8_off
+    PRELOAD_NEXT 4
+    ldrb w14, [x4]
+    ldrb w15, [x5]
+    ldrb w9,  [x6]
+    ldrb w10, [x12]
+    ldrb w11, [x20, #IR_RD]
+    str x14, [x19, x11, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
+    str x15, [x19, x11, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE * 2 + IR_RD)]
+    str x9,  [x19, x11, lsl #3]
+    ldrb w11, [x20, #(IR_SIZE * 3 + IR_RD)]
+    str x10, [x19, x11, lsl #3]
+    FINISH_NEXT 4
+
+
 .macro VMEM name, reg, bytes, dir, mode, extension
 Lv\name:
     VFP_CHECK
@@ -4332,1678 +6318,6 @@ VIL_ELEM4 vumlal_e, umlal, 1
 VIL_ELEM4 vsmlsl_e, smlsl, 1
 VIL_ELEM4 vumlsl_e, umlsl, 1
 
-/* ============================================================================
- * V2h: 4x Cloned Non-SP/Hot Handlers & Macro-Op Superinstructions
- * ============================================================================ */
-
-Lvcold6:
-    b Lcold
-
-.purgem VFP_CHECK
-.macro VFP_CHECK
-.endmacro
-
-.purgem FP_ARITH_CHECK
-.macro FP_ARITH_CHECK
-.endmacro
-
-/* Software-pipelined NEXT helpers: preload next handler offset before final write */
-.macro PRELOAD_NEXT n=1
-    ldrh w16, [x20, #(IR_SIZE * \n + IR_OFFSET)]
-.endmacro
-
-.macro FINISH_NEXT n=1
-    add x20, x20, #(IR_SIZE * \n)
-    add x16, x24, w16, uxtw #2
-    br x16
-.endmacro
-
-/* Non-SP offset load/store clones (no SP-align check, pipelined NEXT) */
-.macro MEM_NOSP_CLONE name, insn, width, bytes, dir
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-.ifc \dir, load
-    TLB x21, \bytes, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    \insn \width\()15, [x12]
-    WRITE_X x15
-.else
-    TLB x22, \bytes, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    READ_X x15, IR_RD
-    \insn \width\()15, [x12]
-.endif
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-MEM_NOSP_CLONE ldr64_nosp, ldr, x, 8, load
-MEM_NOSP_CLONE ldr32_nosp, ldr, w, 4, load
-MEM_NOSP_CLONE ldr8_nosp,  ldrb, w, 1, load
-MEM_NOSP_CLONE str64_nosp, str, x, 8, store
-MEM_NOSP_CLONE str32_nosp, str, w, 4, store
-MEM_NOSP_CLONE str8_nosp,  strb, w, 1, store
-
-/* Non-SP LDP/STP 64 clones */
-.irp c, c0, c1, c2, c3
-Lldp64_nosp_\c:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 16, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    ldp x10, x11, [x12]
-    WRITE_X x10
-    WRITE_X x11, IR_RM
-    FINISH_NEXT 1
-
-Lstp64_nosp_\c:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x22, 16, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RD
-    READ_X x11, IR_RM
-    stp x10, x11, [x12]
-    FINISH_NEXT 1
-
-Lvldr128_nosp_\c:
-    VFP_CHECK
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 16, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    ldrb w9, [x20, #IR_RD]
-    ldr q0, [x12]
-    str q0, [x19, x9, lsl #4]
-    FINISH_NEXT 1
-
-Lvstr128_nosp_\c:
-    VFP_CHECK
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x22, 16, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    ldrb w9, [x20, #IR_RD]
-    ldr q0, [x19, x9, lsl #4]
-    str q0, [x12]
-    FINISH_NEXT 1
-
-Ladd_i64_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add x14, x10, x12
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Ladd_r64_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    READ_X x12, IR_RM, w11
-    add x14, x10, x12
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Lsub_i64_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    sub x14, x10, x12
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Ladd_i32_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add w14, w10, w12
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Lmov_reg64_\c:
-    PRELOAD_NEXT 1
-    READ_X x14, IR_RM
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Lmov_reg32_\c:
-    PRELOAD_NEXT 1
-    READ_X x14, IR_RM
-    mov w14, w14
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Lmov_imm_\c:
-    PRELOAD_NEXT 1
-    ldr x14, [x20, #IR_IMM]
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Lvfmla_4s_\c:
-    FP_ARITH_CHECK
-    PRELOAD_NEXT 1
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    fmla v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 1
-
-Lvfmul_4s_\c:
-    FP_ARITH_CHECK
-    PRELOAD_NEXT 1
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fmul v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 1
-.endr
-
-/* ---- Macro-Op Superinstructions (ir[0] at [x20], ir[1] at [x20, #IR_SIZE]) ---- */
-
-/* Folded MOVZ + MOVK (imm pre-folded into ir[0].imm) */
-Lmov_imm_2:
-    PRELOAD_NEXT 2
-    ldr x14, [x20, #IR_IMM]
-    WRITE_X x14
-    FINISH_NEXT 2
-
-/* MOV64 + MOV64 (#1 static pair in Geekbench!) */
-Lmov64_mov64:
-    PRELOAD_NEXT 2
-    READ_X x14, IR_RM, w9
-    WRITE_X x14, IR_RD, w10
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x15, [x19, x9, lsl #3]
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Lmov32_mov32:
-    PRELOAD_NEXT 2
-    READ_X x14, IR_RM, w9
-    mov w14, w14
-    WRITE_X x14, IR_RD, w10
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x15, [x19, x9, lsl #3]
-    mov w15, w15
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-/* Local branch trampolines (within ±32 KiB for tbnz/tbz in Batch 2.2 handlers) */
-Lbr2_exact: b Lexact_branch
-Lbr2_far:   b Lbranch_far
-Lbr2_poll:  b Lpoll
-
-/* MOV64/MOV_IMM + BL (#2 static pair in Geekbench!) */
-Lmov64_bl:
-    READ_X x14, IR_RM, w9
-    WRITE_X x14, IR_RD, w10
-    add x20, x20, #IR_SIZE
-    PUSH_RETURN
-    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
-
-Lmov_imm_bl:
-    ldr x14, [x20, #IR_IMM]
-    WRITE_X x14, IR_RD, w10
-    add x20, x20, #IR_SIZE
-    PUSH_RETURN
-    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
-
-Lmov64_b:
-    READ_X x14, IR_RM, w9
-    WRITE_X x14, IR_RD, w10
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
-
-/* Same-base paired memory (1 TLB check for [va0 .. va1 + bytes - 1], unfused fallback on miss/straddle!) */
-/* ir[0].aux = (off1 - off0) + bytes - 1 (<= 255), ir[0].ra = off1 - off0 (<= 240) */
-.macro SAME_BASE_TLB bank, fallback
-    ldrb w13, [x20, #IR_AUX]
-    add x9, x12, x13
-    and x10, x9, #0xfffffffffffff000
-    orr x10, x10, x23
-    ubfx x9, x12, #12, #TLB_BITS
-    add x9, \bank, x9, lsl #4
-    ldp x9, x11, [x9]
-    eor x9, x9, x10
-    cbnz x9, \fallback
-    add x12, x12, x11
-.endmacro
-
-Lldr64_ldr64_same:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x21, Lldr64_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    ldr x14, [x12]
-    ldr x15, [x12, x13]
-    WRITE_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Lstr64_str64_same:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x22, Lstr64_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    READ_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    ldr x15, [x19, x10, lsl #3]
-    str x14, [x12]
-    str x15, [x12, x13]
-    FINISH_NEXT 2
-
-Lldr32_ldr32_same:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x21, Lldr32_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    ldr w14, [x12]
-    ldr w15, [x12, x13]
-    WRITE_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Lstr32_str32_same:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x22, Lstr32_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    READ_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    ldr x15, [x19, x10, lsl #3]
-    str w14, [x12]
-    str w15, [x12, x13]
-    FINISH_NEXT 2
-
-Lldp64_ldp64_same:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x21, Lldp64_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    add x14, x12, x13
-    ldp x10, x11, [x12]
-    ldp x12, x13, [x14]
-    WRITE_X x10, IR_RD, w9
-    WRITE_X x11, IR_RM, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x12, [x19, x9, lsl #3]
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    str x13, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-
-Lstp64_stp64_same:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x22, Lstp64_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    add x14, x12, x13
-    READ_X x10, IR_RD, w9
-    READ_X x11, IR_RM, w9
-    stp x10, x11, [x12]
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    ldr x10, [x19, x9, lsl #3]
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x11, [x19, x9, lsl #3]
-    stp x10, x11, [x14]
-    FINISH_NEXT 2
-
-Lvldr128_vldr128_same:
-    VFP_CHECK
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x21, Lvldr128_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    ldr q0, [x12]
-    ldr q1, [x12, x13]
-    ldrb w9, [x20, #IR_RD]
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str q0, [x19, x9, lsl #4]
-    str q1, [x19, x10, lsl #4]
-    FINISH_NEXT 2
-
-Lvstr128_vstr128_same:
-    VFP_CHECK
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x22, Lvstr128_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    ldrb w9, [x20, #IR_RD]
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    ldr q0, [x19, x9, lsl #4]
-    ldr q1, [x19, x10, lsl #4]
-    str q0, [x12]
-    str q1, [x12, x13]
-    FINISH_NEXT 2
-
-/* Load + CBZ/CBNZ (zero STLF stall!) */
-.macro LDR_ZBR name, ld, width, bytes, zcond, fallback
-L\name:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, \bytes, \fallback
-    \ld \width\()15, [x12]
-    WRITE_X x15, IR_RD, w9
-    \zcond \width\()15, 1f
-    NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr2_exact, Lbr2_far, Lbr2_poll
-.endmacro
-
-LDR_ZBR ldr64_cbz64,  ldr, x, 8, cbz,  Lldr64_off
-LDR_ZBR ldr64_cbnz64, ldr, x, 8, cbnz, Lldr64_off
-LDR_ZBR ldr32_cbz32,  ldr, w, 4, cbz,  Lldr32_off
-LDR_ZBR ldr32_cbnz32, ldr, w, 4, cbnz, Lldr32_off
-
-/* Load-use chains (zero STLF stall when rd0 == rn1/rm1!) */
-Lldr64_add_i64:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 8, Lldr64_off
-    PRELOAD_NEXT 2
-    ldr x15, [x12]
-    WRITE_X x15, IR_RD, w9
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add x14, x15, x13
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Lldr64_add_r64:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 8, Lldr64_off
-    PRELOAD_NEXT 2
-    ldr x15, [x12]
-    WRITE_X x15, IR_RD, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x9, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
-    ldr x12, [x19, x11, lsl #3]
-    add x14, x10, x12
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-
-Lldr64_mov64:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 8, Lldr64_off
-    PRELOAD_NEXT 2
-    ldr x15, [x12]
-    WRITE_X x15, IR_RD, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x14, [x19, x9, lsl #3]
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-/* Address compute + load/store (only when add writes non-SP base or independent reg) */
-Ladd_i64_ldr64:
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add x14, x10, x12
-    /* Load uses [x19, ir[1].rn]; for safety compute addr from x14 when ir[0].rd == ir[1].rn, else fallback */
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add x12, x14, x13
-    TLB x21, 8, Ladd_i64
-    PRELOAD_NEXT 2
-    ldr x15, [x12]
-    WRITE_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Ladd_i64_str64:
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add x14, x10, x12
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add x12, x14, x13
-    TLB x22, 8, Ladd_i64
-    PRELOAD_NEXT 2
-    WRITE_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    ldr x15, [x19, x10, lsl #3]
-    str x15, [x12]
-    FINISH_NEXT 2
-
-/* ALU + ALU chains */
-Ladd_i64_add_i64:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add x14, x10, x12
-    WRITE_X x14, IR_RD, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x9, lsl #3]
-    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
-    add x14, x10, x12
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-
-Ladd_r64_add_r64:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    READ_X x12, IR_RM, w11
-    add x14, x10, x12
-    WRITE_X x14, IR_RD, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x9, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
-    ldr x12, [x19, x11, lsl #3]
-    add x14, x10, x12
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-
-Ladd_i64_mov64:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add x14, x10, x12
-    WRITE_X x14, IR_RD, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x15, [x19, x9, lsl #3]
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Lmov64_add_i64:
-    PRELOAD_NEXT 2
-    READ_X x14, IR_RM, w9
-    WRITE_X x14, IR_RD, w10
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x9, lsl #3]
-    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
-    add x15, x10, x12
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-Llsr_i64_and_i64:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    ldrb w11, [x20, #IR_AUX]
-    lsr x14, x10, x11
-    WRITE_X x14, IR_RD, w9
-    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
-    and x15, x14, x12
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-/* Epilogue fusion: LDP x29, x30, [sp], #imm + RET (zero STLF stall on x30!) */
-Lldp64_post_ret:
-    BASE Lldp64_post
-    ldr x13, [x20, #IR_IMM]
-    mov x12, x10
-    add x15, x10, x13
-    TLB x21, 16, Lldp64_post
-    ldp x10, x11, [x12]
-    str x15, [x19, w14, uxtw #3]
-    WRITE_X x10, IR_RD, w9
-    WRITE_X x11, IR_RM, w9
-    add x20, x20, #IR_SIZE
-    mov x13, x11
-    b Lret_have_x13
-
-/* Hardware-fused AES (triggers Apple Silicon native aese+aesmc fusion!) */
-Laese_aesmc:
-    VFP_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    aese v0.16b, v1.16b
-    aesmc v0.16b, v0.16b
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-Laesd_aesimc:
-    VFP_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    aesd v0.16b, v1.16b
-    aesimc v0.16b, v0.16b
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-/* Paired NEON FP 4S chains (Ray Tracer / HDR / Photo Filter / Blur / SfM) */
-Lvfmla4s_vfmla4s:
-    FP_ARITH_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    fmla v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    fmla v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-Lvfmul4s_vfmul4s:
-    FP_ARITH_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fmul v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fmul v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-Lvfmul4s_vfadd4s:
-    FP_ARITH_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fmul v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fadd v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-/* ============================================================================
- * V2i: Batch 3 — xreg/uxtw/sp clones, ALU clones, branch/CMP clones, 2-op & 3-op fusions
- * ============================================================================ */
-
-Lvcold7:
-    b Lcold
-
-.purgem VFP_CHECK
-.macro VFP_CHECK
-.endmacro
-
-.purgem FP_ARITH_CHECK
-.macro FP_ARITH_CHECK
-.endmacro
-
-/* Cloned non-SP xreg memory handlers (array indexing — huge in File Compression!) */
-.macro MEM_XREG_NOSP_CLONE name, insn, width, bytes, dir
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    READ_X x10, IR_RN, w14
-    READ_X x13, IR_RM, w11
-.if \bytes > 1
-    ldrb w11, [x20, #IR_RA]
-    lsl x13, x13, x11
-.endif
-    add x12, x10, x13
-.ifc \dir, load
-    TLB x21, \bytes, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    \insn \width\()14, [x12]
-    WRITE_X x14
-.else
-    TLB x22, \bytes, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    READ_X x14, IR_RD
-    \insn \width\()14, [x12]
-.endif
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-MEM_XREG_NOSP_CLONE ldr64_xreg_nosp, ldr,  x, 8, load
-MEM_XREG_NOSP_CLONE str64_xreg_nosp, str,  x, 8, store
-MEM_XREG_NOSP_CLONE ldr32_xreg_nosp, ldr,  w, 4, load
-MEM_XREG_NOSP_CLONE str32_xreg_nosp, str,  w, 4, store
-MEM_XREG_NOSP_CLONE ldr16_xreg_nosp, ldrh, w, 2, load
-MEM_XREG_NOSP_CLONE str16_xreg_nosp, strh, w, 2, store
-MEM_XREG_NOSP_CLONE ldr8_xreg_nosp,  ldrb, w, 1, load
-MEM_XREG_NOSP_CLONE str8_xreg_nosp,  strb, w, 1, store
-
-/* Cloned non-SP uxtw memory handlers */
-.macro MEM_UXTW_NOSP_CLONE name, insn, width, bytes, dir
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    READ_X x10, IR_RN, w14
-    READ_X x13, IR_RM, w11
-    mov w13, w13
-.if \bytes > 1
-    ldrb w11, [x20, #IR_RA]
-    lsl x13, x13, x11
-.endif
-    add x12, x10, x13
-.ifc \dir, load
-    TLB x21, \bytes, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    \insn \width\()14, [x12]
-    WRITE_X x14
-.else
-    TLB x22, \bytes, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    READ_X x14, IR_RD
-    \insn \width\()14, [x12]
-.endif
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-MEM_UXTW_NOSP_CLONE ldr64_uxtw_nosp, ldr,  x, 8, load
-MEM_UXTW_NOSP_CLONE ldr32_uxtw_nosp, ldr,  w, 4, load
-MEM_UXTW_NOSP_CLONE str32_uxtw_nosp, str,  w, 4, store
-MEM_UXTW_NOSP_CLONE ldr8_uxtw_nosp,  ldrb, w, 1, load
-
-/* Cloned SP-relative stack loads/stores (direct FS_FAST_SP load!) */
-.irp c, c0, c1, c2, c3
-Lldr64_sp_\c:
-    ldr x10, [x19, #FS_FAST_SP]
-    tbz x27, #FLAG_SP_ALIGN, 1f
-    and x9, x10, #15
-    cbnz x9, Lvcold7
-1:
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 8, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    ldr x14, [x12]
-    WRITE_X x14
-    FINISH_NEXT 1
-
-Lstr64_sp_\c:
-    ldr x10, [x19, #FS_FAST_SP]
-    tbz x27, #FLAG_SP_ALIGN, 1f
-    and x9, x10, #15
-    cbnz x9, Lvcold7
-1:
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x22, 8, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    READ_X x14, IR_RD
-    str x14, [x12]
-    FINISH_NEXT 1
-
-Lldp64_sp_\c:
-    ldr x10, [x19, #FS_FAST_SP]
-    tbz x27, #FLAG_SP_ALIGN, 1f
-    and x9, x10, #15
-    cbnz x9, Lvcold7
-1:
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 16, Ltlb_miss_r
-    PRELOAD_NEXT 1
-    ldp x14, x15, [x12]
-    WRITE_X x14, IR_RD, w9
-    WRITE_X x15, IR_RM, w10
-    FINISH_NEXT 1
-
-Lstp64_sp_\c:
-    ldr x10, [x19, #FS_FAST_SP]
-    tbz x27, #FLAG_SP_ALIGN, 1f
-    and x9, x10, #15
-    cbnz x9, Lvcold7
-1:
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x22, 16, Ltlb_miss_w
-    PRELOAD_NEXT 1
-    READ_X x14, IR_RD, w9
-    READ_X x15, IR_RM, w10
-    stp x14, x15, [x12]
-    FINISH_NEXT 1
-.endr
-
-/* 4x cloned pipelined ALU handlers (top 18 uncloned ops from File Compression sample!) */
-.macro ALU_IMM_CLONE name, op, width
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    \op \width\()14, \width\()10, \width\()12
-    WRITE_X x14, IR_RD, w10
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-.macro ALU_REG_CLONE name, op, width
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    READ_X x12, IR_RM, w11
-    \op \width\()14, \width\()10, \width\()12
-    WRITE_X x14, IR_RD, w10
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-.macro ALU_LSL_CLONE name, op, width
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    READ_X x12, IR_RM, w11
-    ldrb w13, [x20, #IR_RA]
-    lsl \width\()12, \width\()12, \width\()13
-    \op \width\()14, \width\()10, \width\()12
-    WRITE_X x14, IR_RD, w10
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-.macro SHIFT_IMM_CLONE name, op, width
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RN, w9
-    ldrb w11, [x20, #IR_AUX]
-    \op \width\()14, \width\()10, \width\()11
-    WRITE_X x14, IR_RD, w10
-    FINISH_NEXT 1
-.endr
-.endmacro
-
-ALU_IMM_CLONE   sub_i32,   sub, w
-ALU_REG_CLONE   add_r32,   add, w
-ALU_REG_CLONE   sub_r32,   sub, w
-ALU_REG_CLONE   sub_r64,   sub, x
-ALU_IMM_CLONE   and_i32,   and, w
-ALU_IMM_CLONE   and_i64,   and, x
-ALU_REG_CLONE   and_r32,   and, w
-ALU_REG_CLONE   and_r64,   and, x
-ALU_REG_CLONE   orr_r32,   orr, w
-ALU_REG_CLONE   orr_r64,   orr, x
-ALU_REG_CLONE   eor_r32,   eor, w
-ALU_REG_CLONE   eor_r64,   eor, x
-ALU_LSL_CLONE   add_lsl64, add, x
-ALU_LSL_CLONE   add_lsl32, add, w
-SHIFT_IMM_CLONE lsl_i64,   lsl, x
-SHIFT_IMM_CLONE lsr_i64,   lsr, x
-SHIFT_IMM_CLONE lsl_i32,   lsl, w
-SHIFT_IMM_CLONE lsr_i32,   lsr, w
-
-/* Local branch trampolines for V2i handlers (within ±32 KiB for tbnz/tbz) */
-Lbr3_exact: b Lexact_branch
-Lbr3_far:   b Lbranch_far
-Lbr3_poll:  b Lpoll
-
-/* 4x cloned CBZ/CBNZ/B with fallthrough preload */
-.macro ZBR_CLONE name, width, cond
-.irp c, c0, c1, c2, c3
-L\name\()_\c:
-    PRELOAD_NEXT 1
-    READ_X x10, IR_RD
-    \cond \width\()10, 1f
-    FINISH_NEXT 1
-1:
-    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
-.endr
-.endmacro
-
-ZBR_CLONE cbz64,  x, cbz
-ZBR_CLONE cbnz64, x, cbnz
-ZBR_CLONE cbz32,  w, cbz
-ZBR_CLONE cbnz32, w, cbnz
-
-.irp c, c0, c1, c2, c3
-Lb_clone_\c:
-    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
-.endr
-
-/* 4x cloned CMP + B.cond (NO WRITE_X to REG_SINK! Preloaded fallthrough!) */
-.macro CMPI_BR_ONE width, suffix, cc
-.irp c, c0, c1, c2, c3
-Lf_cmpi\suffix\()_\cc\()_\c:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN
-    ldr x12, [x20, #IR_IMM]
-    cmp \width\()10, \width\()12
-    b.\cc 1f
-    FINISH_NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
-.endr
-.endmacro
-
-.macro CMPR_BR_ONE width, suffix, cc
-.irp c, c0, c1, c2, c3
-Lf_cmpr\suffix\()_\cc\()_\c:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN
-    READ_X x12, IR_RM, w11
-    cmp \width\()10, \width\()12
-    b.\cc 1f
-    FINISH_NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
-.endr
-.endmacro
-
-.macro B_CLONE_ONE cc
-.irp c, c0, c1, c2, c3
-Lb_\cc\()_clone_\c:
-    PRELOAD_NEXT 1
-    b.\cc 1f
-    FINISH_NEXT 1
-1:
-    BRANCH_TAKEN_INLINE Lbr3_exact, Lbr3_far, Lbr3_poll
-.endr
-.endmacro
-
-.irp cc, eq, ne, hs, lo, hi, ls, ge, lt
-    CMPI_BR_ONE x, 64, \cc
-    CMPI_BR_ONE w, 32, \cc
-    CMPR_BR_ONE x, 64, \cc
-    CMPR_BR_ONE w, 32, \cc
-    B_CLONE_ONE \cc
-.endr
-
-/* ============================================================================
- * 3-Op Superinstructions (3 guest insns -> 1 br x16!)
- * ============================================================================ */
-
-Lbr3b_exact: b Lexact_branch
-Lbr3b_far:   b Lbranch_far
-Lbr3b_poll:  b Lpoll
-
-/* Loop counter tail: ADD Rd, Rn, #imm; CMP Rd, Rm; B.NE / B.LO target */
-.macro ADD_CMPR_BR name, width, cc
-L\name:
-    PRELOAD_NEXT 3
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add \width\()14, \width\()10, \width\()12
-    WRITE_X x14, IR_RD, w9
-    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
-    ldr x12, [x19, x11, lsl #3]
-    cmp \width\()14, \width\()12
-    b.\cc 1f
-    FINISH_NEXT 3
-1:
-    add x20, x20, #(IR_SIZE * 2)
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endmacro
-
-ADD_CMPR_BR add_i64_cmpr64_bne, x, ne
-ADD_CMPR_BR add_i64_cmpr64_blo, x, lo
-ADD_CMPR_BR add_i32_cmpr32_bne, w, ne
-ADD_CMPR_BR add_i32_cmpr32_blo, w, lo
-
-.macro ADD_CMPI_BR name, width, cc
-L\name:
-    PRELOAD_NEXT 3
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    add \width\()14, \width\()10, \width\()12
-    WRITE_X x14, IR_RD, w9
-    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
-    cmp \width\()14, \width\()12
-    b.\cc 1f
-    FINISH_NEXT 3
-1:
-    add x20, x20, #(IR_SIZE * 2)
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endmacro
-
-ADD_CMPI_BR add_i64_cmpi64_bne, x, ne
-ADD_CMPI_BR add_i64_cmpi64_blo, x, lo
-ADD_CMPI_BR add_i32_cmpi32_bne, w, ne
-ADD_CMPI_BR add_i32_cmpi32_blo, w, lo
-
-/* Load + Compare imm + Branch: LDR Rd, [Rn, #off]; CMP Rd, #imm; B.EQ/NE target */
-.macro LDR_CMPI_BR name, ld, width, bytes, cc
-L\name:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, \bytes, Ltlb_miss_r
-    PRELOAD_NEXT 3
-    \ld \width\()15, [x12]
-    WRITE_X x15, IR_RD, w9
-    ldr x12, [x20, #(IR_SIZE + IR_IMM)]
-    cmp \width\()15, \width\()12
-    b.\cc 1f
-    FINISH_NEXT 3
-1:
-    add x20, x20, #(IR_SIZE * 2)
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endmacro
-
-LDR_CMPI_BR ldr64_cmpi64_beq, ldr,  x, 8, eq
-LDR_CMPI_BR ldr64_cmpi64_bne, ldr,  x, 8, ne
-LDR_CMPI_BR ldr32_cmpi32_beq, ldr,  w, 4, eq
-LDR_CMPI_BR ldr32_cmpi32_bne, ldr,  w, 4, ne
-LDR_CMPI_BR ldr8_cmpi32_beq,  ldrb, w, 1, eq
-LDR_CMPI_BR ldr8_cmpi32_bne,  ldrb, w, 1, ne
-
-/* Global load: ADRP Rd, pg; ADD Rd, Rd, #lo; LDR Rt, [Rd, #off] (when rd0 == rd1 == rn2) */
-Ladrp_add_ldr64:
-    ldr x14, [x20, #IR_IMM]
-    ldr x15, [x20, #(IR_SIZE + IR_IMM)]
-    add x14, x14, x26
-    add x14, x14, x15
-    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
-    add x12, x14, x13
-    TLB x21, 8, Ltlb_miss_r
-    PRELOAD_NEXT 3
-    ldr x15, [x12]
-    WRITE_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE * 2 + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 3
-
-Ladrp_add_ldr32:
-    ldr x14, [x20, #IR_IMM]
-    ldr x15, [x20, #(IR_SIZE + IR_IMM)]
-    add x14, x14, x26
-    add x14, x14, x15
-    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
-    add x12, x14, x13
-    TLB x21, 4, Ltlb_miss_r
-    PRELOAD_NEXT 3
-    ldr w15, [x12]
-    WRITE_X x14, IR_RD, w9
-    ldrb w10, [x20, #(IR_SIZE * 2 + IR_RD)]
-    str x15, [x19, x10, lsl #3]
-    FINISH_NEXT 3
-
-/* ============================================================================
- * 2-Op Superinstructions: CMP+CSEL, ADDS/ANDSR/FCMP+B.cc, LDR+STR, SUB+CBZ, NEON
- * ============================================================================ */
-
-.macro CMPI_CSEL width, suffix
-.irp cc, eq, ne, lo, hs, lt, ge
-Lf_cmpi\suffix\()_csel_\cc:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    cmp \width\()10, \width\()12
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x9, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
-    ldr x12, [x19, x11, lsl #3]
-    csel \width\()14, \width\()10, \width\()12, \cc
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-.endr
-.endmacro
-
-.macro CMPR_CSEL width, suffix
-.irp cc, eq, ne, lo, hs, lt, ge
-Lf_cmpr\suffix\()_csel_\cc:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    READ_X x12, IR_RM, w11
-    cmp \width\()10, \width\()12
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x9, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE + IR_RM)]
-    ldr x12, [x19, x11, lsl #3]
-    csel \width\()14, \width\()10, \width\()12, \cc
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-.endr
-.endmacro
-
-CMPI_CSEL x, 64
-CMPI_CSEL w, 32
-CMPR_CSEL x, 64
-CMPR_CSEL w, 32
-
-.macro ADDS_I_BR name, width, cc
-L\name:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN
-    ldr x12, [x20, #IR_IMM]
-    adds \width\()14, \width\()10, \width\()12
-    WRITE_X x14
-    b.\cc 1f
-    FINISH_NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endmacro
-
-ADDS_I_BR f_addsi64_eq, x, eq
-ADDS_I_BR f_addsi64_ne, x, ne
-ADDS_I_BR f_addsi32_eq, w, eq
-ADDS_I_BR f_addsi32_ne, w, ne
-
-.macro ANDS_R_BR name, width, cc
-L\name:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN
-    READ_X x12, IR_RM, w11
-    ands \width\()14, \width\()10, \width\()12
-    WRITE_X x14
-    b.\cc 1f
-    FINISH_NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endmacro
-
-ANDS_R_BR f_andsr64_eq, x, eq
-ANDS_R_BR f_andsr64_ne, x, ne
-ANDS_R_BR f_andsr32_eq, w, eq
-ANDS_R_BR f_andsr32_ne, w, ne
-
-.macro FCMP_BR r, suffix
-.irp cc, eq, ne, mi, pl, gt, ge, lt, le
-Lf_fcmp_\suffix\()_\cc:
-    FP_ARITH_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fcmp \r\()1, \r\()2
-    b.\cc 1f
-    FINISH_NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endr
-.endmacro
-
-FCMP_BR s, s
-FCMP_BR d, d
-
-/* Memory copy pair: LDR Rt, [Rn, #off0]; STR Rt, [Rm, #off1] (non-SP, zero STLF stall!) */
-.macro LDR_STR_COPY name, ld, st, width, bytes, fallback
-L\name:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, \bytes, \fallback
-    mov x15, x12
-    ldrb w14, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add x12, x10, x13
-    TLB x22, \bytes, \fallback
-    PRELOAD_NEXT 2
-    \ld \width\()14, [x15]
-    WRITE_X x14, IR_RD, w9
-    \st \width\()14, [x12]
-    FINISH_NEXT 2
-.endmacro
-
-LDR_STR_COPY ldr64_str64, ldr,  str,  x, 8, Lldr64_off
-LDR_STR_COPY ldr32_str32, ldr,  str,  w, 4, Lldr32_off
-LDR_STR_COPY ldr8_str8,   ldrb, strb, w, 1, Lldr8_off
-
-Lldr32_add_i32:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 4, Ltlb_miss_r
-    PRELOAD_NEXT 2
-    ldr w15, [x12]
-    WRITE_X x15, IR_RD, w9
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add w14, w15, w13
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    str x14, [x19, x10, lsl #3]
-    FINISH_NEXT 2
-
-.macro SUB_I_ZBR name, width, zcond
-L\name:
-    PRELOAD_NEXT 2
-    READ_X x10, IR_RN, w9
-    ldr x12, [x20, #IR_IMM]
-    sub \width\()14, \width\()10, \width\()12
-    WRITE_X x14, IR_RD, w9
-    \zcond \width\()14, 1f
-    FINISH_NEXT 2
-1:
-    add x20, x20, #IR_SIZE
-    BRANCH_TAKEN_INLINE Lbr3b_exact, Lbr3b_far, Lbr3b_poll
-.endmacro
-
-SUB_I_ZBR sub_i64_cbz64,  x, cbz
-SUB_I_ZBR sub_i64_cbnz64, x, cbnz
-SUB_I_ZBR sub_i32_cbz32,  w, cbz
-SUB_I_ZBR sub_i32_cbnz32, w, cbnz
-
-/* NEON VLDR128 + VFMLA/VFMUL + VSDOT+VSDOT */
-Lvldr128_vfmla4s:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 16, Ltlb_miss_r
-    PRELOAD_NEXT 2
-    ldr q1, [x12]
-    ldrb w9, [x20, #IR_RD]
-    str q1, [x19, x9, lsl #4]
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    fmla v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-Lvldr128_vfmul4s:
-    READ_X x10, IR_RN, w14
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 16, Ltlb_miss_r
-    PRELOAD_NEXT 2
-    ldr q1, [x12]
-    ldrb w9, [x20, #IR_RD]
-    str q1, [x19, x9, lsl #4]
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    fmul v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-Lvsdot4s_vsdot4s:
-    VFP_CHECK
-    PRELOAD_NEXT 2
-    ldrb w9, [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    sdot v0.4s, v1.16b, v2.16b
-    str q0, [x19, x11, lsl #4]
-    ldrb w9, [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    sdot v0.4s, v1.16b, v2.16b
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-
-/* Paired SP-relative STP64+STP64 and LDP64+LDP64 (prologues & epilogues!) */
-Lstp64_stp64_sp:
-    ldr x10, [x19, #FS_FAST_SP]
-    tbz x27, #FLAG_SP_ALIGN, 1f
-    and x9, x10, #15
-    cbnz x9, Lvcold7
-1:
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x22, Lstp64_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    add x14, x12, x13
-    READ_X x10, IR_RD, w9
-    READ_X x11, IR_RM, w9
-    stp x10, x11, [x12]
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    ldr x10, [x19, x9, lsl #3]
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x11, [x19, x9, lsl #3]
-    stp x10, x11, [x14]
-    FINISH_NEXT 2
-
-Lldp64_ldp64_sp:
-    ldr x10, [x19, #FS_FAST_SP]
-    tbz x27, #FLAG_SP_ALIGN, 1f
-    and x9, x10, #15
-    cbnz x9, Lvcold7
-1:
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    SAME_BASE_TLB x21, Lldp64_off
-    PRELOAD_NEXT 2
-    ldrb w13, [x20, #IR_RA]
-    add x14, x12, x13
-    ldp x10, x11, [x12]
-    ldp x12, x13, [x14]
-    WRITE_X x10, IR_RD, w9
-    WRITE_X x11, IR_RM, w9
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    str x12, [x19, x9, lsl #3]
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    str x13, [x19, x9, lsl #3]
-    FINISH_NEXT 2
-
-/* ============================================================================
- * V2j: LD/ST 2..4 single-lane, fixed-point FCVTZS/FCVTZU, native memcpy/memset
- *      loops, & zero-branch unrolled NEON/Mem superinstructions
- * ============================================================================ */
-Lvcold_v2j:
-    b Lcold
-Lloop_poll:
-    b Lpoll
-Lloop_fb_vldr128:
-    b Lvldr128_post
-Lloop_fb_subs64:
-    b Lsubs_i64
-
-/* AdvSIMD LD2/3/4 & ST2/3/4 single-element lane (flags: 0=off, 2=post-imm, 6=post-reg) */
-.macro VLDSTN_LANE dir, n, sz, ldinsn, stinsn, reg, bytes
-Lv\dir\()\n\()l_\sz:
-    BASE Lvcold_v2j
-    mov x12, x10
-    mov x15, x10
-.ifc \dir, ld
-    TLB x21, (\n * \bytes), Ltlb_miss_r
-.else
-    TLB x22, (\n * \bytes), Ltlb_miss_w
-.endif
-    ldrb w9, [x20, #IR_RD]
-    ldrb w11, [x20, #IR_AUX]
-    add x9, x19, x9, lsl #4
-    add x9, x9, x11
-.ifc \dir, ld
-    \ldinsn \reg\()10, [x12]
-    \ldinsn \reg\()11, [x12, #\bytes]
-    \stinsn \reg\()10, [x9]
-    \stinsn \reg\()11, [x9, #16]
-  .if \n >= 3
-    \ldinsn \reg\()10, [x12, #(\bytes * 2)]
-    \stinsn \reg\()10, [x9, #32]
-  .endif
-  .if \n >= 4
-    \ldinsn \reg\()11, [x12, #(\bytes * 3)]
-    \stinsn \reg\()11, [x9, #48]
-  .endif
-.else
-    \ldinsn \reg\()10, [x9]
-    \ldinsn \reg\()11, [x9, #16]
-    \stinsn \reg\()10, [x12]
-    \stinsn \reg\()11, [x12, #\bytes]
-  .if \n >= 3
-    \ldinsn \reg\()10, [x9, #32]
-    \stinsn \reg\()10, [x12, #(\bytes * 2)]
-  .endif
-  .if \n >= 4
-    \ldinsn \reg\()11, [x9, #48]
-    \stinsn \reg\()11, [x12, #(\bytes * 3)]
-  .endif
-.endif
-    ldrb w11, [x20, #IR_FLAGS]
-    tbz w11, #1, 2f
-    tbnz w11, #2, 1f
-    add x13, x15, #(\n * \bytes)
-    str x13, [x19, w14, uxtw #3]
-    NEXT
-1:
-    READ_X x13, IR_RM, w11
-    add x13, x15, x13
-    str x13, [x19, w14, uxtw #3]
-2:
-    NEXT
-.endmacro
-
-.irp n, 2, 3, 4
-  .irp dir, ld, st
-    VLDSTN_LANE \dir, \n, b, ldrb, strb, w, 1
-    VLDSTN_LANE \dir, \n, h, ldrh, strh, w, 2
-    VLDSTN_LANE \dir, \n, s, ldr,  str,  w, 4
-    VLDSTN_LANE \dir, \n, d, ldr,  str,  x, 8
-  .endr
-.endr
-
-/* Scalar Fixed-Point FCVTZS / FCVTZU: ir.imm holds exact 2^fbits float/double */
-.macro FP_TO_FIX name, insn, gr, fr
-L\name:
-    PRELOAD_NEXT 1
-    ldrb w9, [x20, #IR_RN]
-    ldr q1, [x19, x9, lsl #4]
-    ldr \fr\()2, [x20, #IR_IMM]
-    fmul \fr\()0, \fr\()1, \fr\()2
-    \insn \gr\()14, \fr\()0
-    WRITE_X x14
-    FINISH_NEXT 1
-.endmacro
-
-FP_TO_FIX fcvtzs_fix_ws, fcvtzs, w, s
-FP_TO_FIX fcvtzs_fix_xs, fcvtzs, x, s
-FP_TO_FIX fcvtzs_fix_wd, fcvtzs, w, d
-FP_TO_FIX fcvtzs_fix_xd, fcvtzs, x, d
-FP_TO_FIX fcvtzu_fix_ws, fcvtzu, w, s
-FP_TO_FIX fcvtzu_fix_xs, fcvtzu, x, s
-FP_TO_FIX fcvtzu_fix_wd, fcvtzu, w, d
-FP_TO_FIX fcvtzu_fix_xd, fcvtzu, x, d
-
-/* Page-bounded native memcpy (16B post-inc) & memset (16B stp post-inc) loops */
-Lloop_memcpy_q16:
-    tbnz x27, #FLAG_EXACT, Lloop_fb_vldr128
-    ldrb w5, [x20, #(IR_SIZE + IR_RD)]
-    ldr x6, [x19, x5, lsl #3]
-    sub x9, x6, #2
-    lsr x9, x9, #28
-    cbnz x9, Lloop_fb_vldr128
-    ldrb w7, [x20, #IR_RN]
-    ldr x12, [x19, x7, lsl #3]
-    mov x4, x12
-    TLB x21, 16, Lvldr128_post
-    mov x14, x12
-    ldrb w8, [x20, #(IR_SIZE * 2 + IR_RN)]
-    ldr x12, [x19, x8, lsl #3]
-    mov x3, x12
-    TLB x22, 16, Lvldr128_post
-    and x9, x4, #0xfff
-    mov x10, #4096
-    sub x9, x10, x9
-    lsr x9, x9, #4
-    and x11, x3, #0xfff
-    sub x11, x10, x11
-    lsr x11, x11, #4
-    cmp x9, x11
-    csel x15, x9, x11, lo
-    cmp x6, x15
-    csel x15, x6, x15, lo
-    mov x10, x15
-1:
-    ldr q0, [x14], #16
-    str q0, [x12], #16
-    subs x15, x15, #1
-    b.ne 1b
-    ldrb w9, [x20, #IR_RD]
-    str q0, [x19, x9, lsl #4]
-    add x4, x4, x10, lsl #4
-    str x4, [x19, x7, lsl #3]
-    add x3, x3, x10, lsl #4
-    str x3, [x19, x8, lsl #3]
-    sub x6, x6, x10
-    str x6, [x19, x5, lsl #3]
-    add x9, x6, #1
-    subs x9, x9, #1
-    b.eq 2f
-    sub x28, x28, x10, lsl #12
-    tbnz x28, #63, Lloop_poll
-    b Lloop_memcpy_q16
-2:
-    NEXT 4
-
-Lloop_memset_stp16:
-    tbnz x27, #FLAG_EXACT, Lloop_fb_subs64
-    ldrb w5, [x20, #IR_RD]
-    ldr x6, [x19, x5, lsl #3]
-    sub x9, x6, #2
-    lsr x9, x9, #28
-    cbnz x9, Lloop_fb_subs64
-    ldrb w8, [x20, #(IR_SIZE + IR_RN)]
-    ldr x12, [x19, x8, lsl #3]
-    mov x3, x12
-    TLB x22, 16, Lsubs_i64
-    and x9, x3, #0xfff
-    mov x10, #4096
-    sub x9, x10, x9
-    lsr x15, x9, #4
-    cmp x6, x15
-    csel x15, x6, x15, lo
-    mov x10, x15
-    ldrb w9, [x20, #(IR_SIZE + IR_RD)]
-    ldr x13, [x19, x9, lsl #3]
-    ldrb w9, [x20, #(IR_SIZE + IR_RM)]
-    ldr x14, [x19, x9, lsl #3]
-1:
-    stp x13, x14, [x12], #16
-    subs x15, x15, #1
-    b.ne 1b
-    add x3, x3, x10, lsl #4
-    str x3, [x19, x8, lsl #3]
-    sub x6, x6, x10
-    str x6, [x19, x5, lsl #3]
-    add x9, x6, #1
-    subs x9, x9, #1
-    b.eq 2f
-    sub x28, x28, x10, lsl #12
-    tbnz x28, #63, Lloop_poll
-    b Lloop_memset_stp16
-2:
-    NEXT 3
-
-/* Zero-branch unrolled 4-op & 2-op straight-line NEON/Mem superinstructions */
-Lvsdot4s_x4:
-    PRELOAD_NEXT 4
-.irp k, 0, 1, 2, 3
-    ldrb w9,  [x20, #(IR_SIZE * \k + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE * \k + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE * \k + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    sdot v0.4s, v1.16b, v2.16b
-    str q0, [x19, x11, lsl #4]
-.endr
-    FINISH_NEXT 4
-
-Lvfmla4s_x4:
-    PRELOAD_NEXT 4
-.irp k, 0, 1, 2, 3
-    ldrb w9,  [x20, #(IR_SIZE * \k + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE * \k + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE * \k + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-    ldr q0, [x19, x11, lsl #4]
-    fmla v0.4s, v1.4s, v2.4s
-    str q0, [x19, x11, lsl #4]
-.endr
-    FINISH_NEXT 4
-
-Lvfmul_e_4s_x4:
-    PRELOAD_NEXT 4
-.irp k, 0, 1, 2, 3
-    ldrb w9,  [x20, #(IR_SIZE * \k + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE * \k + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE * \k + IR_RD)]
-    ldrb w12, [x20, #(IR_SIZE * \k + IR_AUX)]
-    ldr q1, [x19, x9, lsl #4]
-    add x10, x19, x10, lsl #4
-    ldr s2, [x10, x12]
-    fmul v0.4s, v1.4s, v2.s[0]
-    str q0, [x19, x11, lsl #4]
-.endr
-    FINISH_NEXT 4
-
-Lvldr128_nosp_x4:
-    ldrb w14, [x20, #IR_RN]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 16, Lvldr128_off
-    mov x4, x12
-    ldrb w14, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add x12, x10, x13
-    TLB x21, 16, Lvldr128_off
-    mov x5, x12
-    ldrb w14, [x20, #(IR_SIZE * 2 + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
-    add x12, x10, x13
-    TLB x21, 16, Lvldr128_off
-    mov x6, x12
-    ldrb w14, [x20, #(IR_SIZE * 3 + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE * 3 + IR_IMM)]
-    add x12, x10, x13
-    TLB x21, 16, Lvldr128_off
-    PRELOAD_NEXT 4
-    ldr q0, [x4]
-    ldr q1, [x5]
-    ldr q2, [x6]
-    ldr q3, [x12]
-    ldrb w9,  [x20, #IR_RD]
-    ldrb w10, [x20, #(IR_SIZE + IR_RD)]
-    ldrb w11, [x20, #(IR_SIZE * 2 + IR_RD)]
-    ldrb w14, [x20, #(IR_SIZE * 3 + IR_RD)]
-    str q0, [x19, x9, lsl #4]
-    str q1, [x19, x10, lsl #4]
-    str q2, [x19, x11, lsl #4]
-    str q3, [x19, x14, lsl #4]
-    FINISH_NEXT 4
-
-.macro VUSHLL0_PAIR name, i0, t0, i1, t1
-L\name:
-    PRELOAD_NEXT 2
-    ldrb w9,  [x20, #IR_RN]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    \i0 v0.8h, v1.\t0, #0
-    str q0, [x19, x11, lsl #4]
-    ldrb w9,  [x20, #(IR_SIZE + IR_RN)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q2, [x19, x9, lsl #4]
-    \i1 v3.8h, v2.\t1, #0
-    str q3, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-.endmacro
-
-VUSHLL0_PAIR vushll0_ll, ushll,  8b,  ushll,  8b
-VUSHLL0_PAIR vushll0_lh, ushll,  8b,  ushll2, 16b
-VUSHLL0_PAIR vushll0_hl, ushll2, 16b, ushll,  8b
-VUSHLL0_PAIR vushll0_hh, ushll2, 16b, ushll2, 16b
-
-.macro VUMULL4S_PAIR name, i0, t0, i1, t1, acc
-L\name:
-    PRELOAD_NEXT 2
-    ldrb w9,  [x20, #IR_RN]
-    ldrb w10, [x20, #IR_RM]
-    ldrb w11, [x20, #IR_RD]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-.if \acc
-    ldr q0, [x19, x11, lsl #4]
-.endif
-    \i0 v0.4s, v1.\t0, v2.\t0
-    str q0, [x19, x11, lsl #4]
-    ldrb w9,  [x20, #(IR_SIZE + IR_RN)]
-    ldrb w10, [x20, #(IR_SIZE + IR_RM)]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    ldr q1, [x19, x9, lsl #4]
-    ldr q2, [x19, x10, lsl #4]
-.if \acc
-    ldr q0, [x19, x11, lsl #4]
-.endif
-    \i1 v0.4s, v1.\t1, v2.\t1
-    str q0, [x19, x11, lsl #4]
-    FINISH_NEXT 2
-.endmacro
-
-VUMULL4S_PAIR vumull4s_ll, umull,  4h, umull,  4h, 0
-VUMULL4S_PAIR vumull4s_lh, umull,  4h, umull2, 8h, 0
-VUMULL4S_PAIR vumull4s_hl, umull2, 8h, umull,  4h, 0
-VUMULL4S_PAIR vumull4s_hh, umull2, 8h, umull2, 8h, 0
-VUMULL4S_PAIR vumlal4s_ll, umlal,  4h, umlal,  4h, 1
-VUMULL4S_PAIR vumlal4s_lh, umlal,  4h, umlal2, 8h, 1
-VUMULL4S_PAIR vumlal4s_hl, umlal2, 8h, umlal,  4h, 1
-VUMULL4S_PAIR vumlal4s_hh, umlal2, 8h, umlal2, 8h, 1
-
-Lldr8_nosp_x4:
-    ldrb w14, [x20, #IR_RN]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #IR_IMM]
-    add x12, x10, x13
-    TLB x21, 1, Lldr8_off
-    mov x4, x12
-    ldrb w14, [x20, #(IR_SIZE + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE + IR_IMM)]
-    add x12, x10, x13
-    TLB x21, 1, Lldr8_off
-    mov x5, x12
-    ldrb w14, [x20, #(IR_SIZE * 2 + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE * 2 + IR_IMM)]
-    add x12, x10, x13
-    TLB x21, 1, Lldr8_off
-    mov x6, x12
-    ldrb w14, [x20, #(IR_SIZE * 3 + IR_RN)]
-    ldr x10, [x19, x14, lsl #3]
-    ldr x13, [x20, #(IR_SIZE * 3 + IR_IMM)]
-    add x12, x10, x13
-    TLB x21, 1, Lldr8_off
-    PRELOAD_NEXT 4
-    ldrb w14, [x4]
-    ldrb w15, [x5]
-    ldrb w9,  [x6]
-    ldrb w10, [x12]
-    ldrb w11, [x20, #IR_RD]
-    str x14, [x19, x11, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE + IR_RD)]
-    str x15, [x19, x11, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE * 2 + IR_RD)]
-    str x9,  [x19, x11, lsl #3]
-    ldrb w11, [x20, #(IR_SIZE * 3 + IR_RD)]
-    str x10, [x19, x11, lsl #3]
-    FINISH_NEXT 4
 
 .cfi_endproc
 

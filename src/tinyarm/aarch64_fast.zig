@@ -968,6 +968,11 @@ pub const FastOp = enum(u16) {
     fcvtzu_fix_ws, fcvtzu_fix_xs, fcvtzu_fix_wd, fcvtzu_fix_xd,
     loop_memcpy_q16,
     loop_memset_stp16,
+    loop_glibc_memcpy64,
+    loop_glibc_memset_zva64,
+    loop_glibc_memset_q64,
+    loop_glibc_strlen32,
+    loop_glibc_memcmp64,
     vsdot4s_x4,
     vfmla4s_x4,
     vfmul_e_4s_x4,
@@ -2845,6 +2850,119 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         const a = &pg.insns[i];
         const b = &pg.insns[i + 1];
 
+        // V2j/V2k: Page-bounded native musl/glibc memcpy, memset, strlen, memcmp loops
+        // Glibc memcmp 64B NEON loop (20 insns)
+        if (i + 19 < page_insns and op_a == .vldr128_off and op_b == .vldr128_off and
+            a.rn != reg_sp and b.rn != reg_sp and a.rn != b.rn and a.imm == 16 and b.imm == 16 and
+            noInteriorTargets(&targets, i, 20))
+        {
+            const s = pg.insns[i .. i + 20];
+            const o = ops[i .. i + 20];
+            const p0 = s[0].rn;
+            const p1 = s[1].rn;
+            const rc = s[2].rd;
+            const v0 = s[0].rd;
+            const v1 = s[1].rd;
+            const v2 = s[3].rd;
+            const v3 = s[4].rd;
+            const v4 = s[10].rd;
+            const v5 = s[11].rd;
+            const rt = s[17].rd;
+            if (o[2] == .subs_i64 and s[2].rd == s[2].rn and rc < 31 and rc != p0 and rc != p1 and s[2].imm == 64 and
+                o[3] == .vldr128_off and s[3].rn == p0 and s[3].imm == 32 and
+                o[4] == .vldr128_off and s[4].rn == p1 and s[4].imm == 32 and
+                o[5] == .veor_16b and s[5].rd == v0 and s[5].rn == v0 and s[5].rm == v1 and
+                o[6] == .veor_16b and s[6].rd == v1 and s[6].rn == v2 and s[6].rm == v3 and
+                o[7] == .vldr128_off and s[7].rn == p0 and s[7].rd == v2 and s[7].imm == 48 and
+                o[8] == .vldr128_off and s[8].rn == p1 and s[8].rd == v3 and s[8].imm == 48 and
+                o[9] == .vumaxp_16b and s[9].rd == v0 and s[9].rn == v0 and s[9].rm == v1 and
+                o[10] == .vldr128_pre and s[10].rn == p0 and s[10].imm == 64 and
+                o[11] == .vldr128_pre and s[11].rn == p1 and s[11].imm == 64 and
+                o[12] == .veor_16b and s[12].rd == v1 and s[12].rn == v2 and s[12].rm == v3 and
+                o[13] == .veor_16b and s[13].rd == v2 and s[13].rn == v4 and s[13].rm == v5 and
+                o[14] == .vumaxp_16b and s[14].rd == v1 and s[14].rn == v1 and s[14].rm == v2 and
+                o[15] == .vumaxp_16b and s[15].rd == v0 and s[15].rn == v0 and s[15].rm == v1 and
+                o[16] == .vumaxp_16b and s[16].rd == v0 and s[16].rn == v0 and s[16].rm == v0 and
+                o[17] == .fmov_xd and s[17].rn == v0 and rt < 31 and rt != p0 and rt != p1 and rt != rc and
+                o[18] == .ccmp_hi and s[18].rn == rt and s[18].imm == 0 and s[18].ra == 0 and
+                (s[18].flags & (ir_flag_wide | ir_flag_sub | ir_flag_imm)) == (ir_flag_wide | ir_flag_sub | ir_flag_imm) and
+                o[19] == .b_eq and (s[19].flags & ir_flag_inpage) != 0 and s[19].imm == @intFromPtr(a) and
+                v0 != v1 and v0 != v2 and v0 != v3 and v0 != v4 and v0 != v5 and
+                v1 != v2 and v1 != v3 and v1 != v4 and v1 != v5 and
+                v2 != v3 and v2 != v4 and v2 != v5 and v3 != v4 and v3 != v5 and v4 != v5)
+            {
+                a.offset = opOffset(.loop_glibc_memcmp64);
+                for (0..19) |m| pg.insns[i + m].flags |= ir_flag_fused;
+                i += 19;
+                continue;
+            }
+        }
+        // Glibc memcpy/memmove forward 64B pipelined loop (8 insns)
+        if (i + 7 < page_insns and op_a == .vstp128_off and op_b == .vldp128_off and
+            a.rn != reg_sp and b.rn != reg_sp and a.rn != b.rn and a.imm == 16 and b.imm == 80 and
+            a.rd == b.rd and a.rm == b.rm and a.rd != a.rm and
+            noInteriorTargets(&targets, i, 8))
+        {
+            const s = pg.insns[i .. i + 8];
+            const o = ops[i .. i + 8];
+            const rd_r = s[0].rn;
+            const rs_r = s[1].rn;
+            const rc_r = s[6].rd;
+            if (o[2] == .vstp128_off and s[2].rn == rd_r and s[2].imm == 48 and s[2].rd != s[2].rm and
+                s[2].rd != s[0].rd and s[2].rd != s[0].rm and s[2].rm != s[0].rd and s[2].rm != s[0].rm and
+                o[3] == .vldp128_off and s[3].rn == rs_r and s[3].imm == 112 and s[3].rd == s[2].rd and s[3].rm == s[2].rm and
+                o[4] == .add_i64 and s[4].rd == rs_r and s[4].rn == rs_r and s[4].imm == 64 and
+                o[5] == .add_i64 and s[5].rd == rd_r and s[5].rn == rd_r and s[5].imm == 64 and
+                o[6] == .subs_i64 and s[6].rd == s[6].rn and rc_r < 31 and rc_r != rs_r and rc_r != rd_r and s[6].imm == 64 and
+                o[7] == .b_hi and (s[7].flags & ir_flag_inpage) != 0 and s[7].imm == @intFromPtr(a))
+            {
+                a.offset = opOffset(.loop_glibc_memcpy64);
+                for (0..7) |m| pg.insns[i + m].flags |= ir_flag_fused;
+                i += 7;
+                continue;
+            }
+        }
+        // Glibc strlen 32B NEON scan loop (6 insns)
+        if (i + 5 < page_insns and op_a == .vldp128_pre and op_b == .vuminp_16b and
+            a.rn != reg_sp and a.imm == 32 and a.rd != a.rm and
+            b.rn == a.rd and b.rm == a.rm and b.rd != a.rd and b.rd != a.rm and
+            noInteriorTargets(&targets, i, 6))
+        {
+            const s = pg.insns[i .. i + 6];
+            const o = ops[i .. i + 6];
+            const v0 = s[1].rd;
+            const rt = s[4].rd;
+            if (o[2] == .vuminp_16b and s[2].rd == v0 and s[2].rn == v0 and s[2].rm == v0 and
+                o[3] == .vcmeq0_8b and s[3].rd == v0 and s[3].rn == v0 and
+                o[4] == .fmov_xd and s[4].rn == v0 and rt < 31 and rt != s[0].rn and
+                o[5] == .cbz64 and s[5].rd == rt and (s[5].flags & ir_flag_inpage) != 0 and s[5].imm == @intFromPtr(a))
+            {
+                a.offset = opOffset(.loop_glibc_strlen32);
+                for (0..5) |m| pg.insns[i + m].flags |= ir_flag_fused;
+                i += 5;
+                continue;
+            }
+        }
+        // Glibc memset 64B non-zero fill loop (5 insns)
+        if (i + 4 < page_insns and op_a == .vstp128_off and op_b == .vstp128_off and
+            a.rn != reg_sp and a.imm == 32 and a.rd == a.rm and
+            b.rn == a.rn and b.imm == 64 and b.rd == a.rd and b.rm == a.rd and
+            noInteriorTargets(&targets, i, 5))
+        {
+            const s = pg.insns[i .. i + 5];
+            const o = ops[i .. i + 5];
+            const rd_r = s[0].rn;
+            const rc_r = s[3].rd;
+            if (o[2] == .add_i64 and s[2].rd == rd_r and s[2].rn == rd_r and s[2].imm == 64 and
+                o[3] == .subs_i64 and s[3].rd == s[3].rn and rc_r < 31 and rc_r != rd_r and s[3].imm == 64 and
+                o[4] == .b_hi and (s[4].flags & ir_flag_inpage) != 0 and s[4].imm == @intFromPtr(a))
+            {
+                a.offset = opOffset(.loop_glibc_memset_q64);
+                for (0..4) |m| pg.insns[i + m].flags |= ir_flag_fused;
+                i += 4;
+                continue;
+            }
+        }
         // V2j: Page-bounded native memcpy/memset post-inc loops & 4-op zero-branch superinstructions
         if (i + 3 < page_insns and
             (targets[(i + 2) >> 5] & (@as(u32, 1) << @intCast((i + 2) & 31))) == 0 and
@@ -2854,7 +2972,18 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
             const op_d = ops[i + 3];
             const c = &pg.insns[i + 2];
             const d = &pg.insns[i + 3];
-            if (op_a == .vldr128_post and a.rn != reg_sp and a.imm == 16 and
+            if (op_a == .add_i64 and a.rd == a.rn and a.rd < 31 and a.imm == 64 and
+                op_b == .dc_zva and b.rd == a.rd and
+                op_c == .subs_i64 and c.rd == c.rn and c.rd < 31 and c.rd != a.rd and c.imm == 64 and
+                op_d == .b_hi and (d.flags & ir_flag_inpage) != 0 and d.imm == @intFromPtr(a))
+            {
+                a.offset = opOffset(.loop_glibc_memset_zva64);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            } else if (op_a == .vldr128_post and a.rn != reg_sp and a.imm == 16 and
                 op_b == .subs_i64 and b.rd == b.rn and b.rd < 31 and b.imm == 1 and b.rd != a.rn and
                 op_c == .vstr128_post and c.rn != reg_sp and c.imm == 16 and c.rd == a.rd and c.rn != a.rn and c.rn != b.rd and
                 op_d == .b_ne and (d.flags & ir_flag_inpage) != 0 and d.imm == @intFromPtr(a))
@@ -3559,6 +3688,14 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
             }
         }
     }
+}
+
+inline fn noInteriorTargets(targets: *const [page_insns / 32]u32, start: usize, len: usize) bool {
+    for (1..len) |m| {
+        const k = start + m;
+        if ((targets[k >> 5] & (@as(u32, 1) << @intCast(k & 31))) != 0) return false;
+    }
+    return true;
 }
 
 inline fn setBranchTarget(ir: *FastInsn, pg: *FastPage, idx: usize, rel_bytes: i64, targets: *[page_insns / 32]u32) void {
