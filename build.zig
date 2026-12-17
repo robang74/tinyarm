@@ -1,7 +1,17 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    var target_query = b.standardTargetOptionsQueryOnly(.{});
+    // Default iOS device builds to Apple A15 (iPhone 13 / SE 3+, ARMv8.6-A + LSE)
+    // instead of Zig's baseline apple_a7 unless -Dcpu is explicitly provided.
+    if (target_query.cpu_arch == .aarch64 and
+        target_query.os_tag == .ios and
+        target_query.abi != .simulator and
+        target_query.cpu_model == .determined_by_arch_os)
+    {
+        target_query.cpu_model = .{ .explicit = &std.Target.aarch64.cpu.apple_a15 };
+    }
+    const target = b.resolveTargetQuery(target_query);
     const requested_optimize = b.option(std.lang.Optimize, "optimize", "Optimize installed TinyARM tools");
     const release_optimize = b.standardOptimizeOption(.{
         .preferred_optimize_mode = .fast,
