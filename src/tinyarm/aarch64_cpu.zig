@@ -2078,6 +2078,8 @@ pub const Cpu = struct {
 
             const use_fast = comptime fast_engine.enabled;
             const fast_eligible = use_fast and self.fast_enabled and
+                !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                (self.fpcr & 0x0000_9f00) == 0 and
                 !cpu_profile_options.enabled and
                 !cpu_profile_options.runtime_debug_trace_enabled and
                 !cpu_profile_options.runtime_profile_enabled and

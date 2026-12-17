@@ -956,6 +956,27 @@ pub const FastOp = enum(u16) {
     stp64_stp64_sp,
     ldp64_ldp64_sp,
 
+    // V2j: AdvSIMD LD/ST 2..4 single-element lane, scalar fixed-point FCVTZS/FCVTZU,
+    //      page-bounded native memcpy/memset loops, & zero-branch unrolled NEON/Mem superinstructions
+    vld2l_b, vld2l_h, vld2l_s, vld2l_d,
+    vst2l_b, vst2l_h, vst2l_s, vst2l_d,
+    vld3l_b, vld3l_h, vld3l_s, vld3l_d,
+    vst3l_b, vst3l_h, vst3l_s, vst3l_d,
+    vld4l_b, vld4l_h, vld4l_s, vld4l_d,
+    vst4l_b, vst4l_h, vst4l_s, vst4l_d,
+    fcvtzs_fix_ws, fcvtzs_fix_xs, fcvtzs_fix_wd, fcvtzs_fix_xd,
+    fcvtzu_fix_ws, fcvtzu_fix_xs, fcvtzu_fix_wd, fcvtzu_fix_xd,
+    loop_memcpy_q16,
+    loop_memset_stp16,
+    vsdot4s_x4,
+    vfmla4s_x4,
+    vfmul_e_4s_x4,
+    vldr128_nosp_x4,
+    vushll0_ll, vushll0_lh, vushll0_hl, vushll0_hh,
+    vumull4s_ll, vumull4s_lh, vumull4s_hl, vumull4s_hh,
+    vumlal4s_ll, vumlal4s_lh, vumlal4s_hl, vumlal4s_hh,
+    ldr8_nosp_x4,
+
     count,
 };
 
@@ -1679,7 +1700,7 @@ pub const FastEngine = struct {
         // When AOT blocks are active in hybrid mode, yield slightly sooner so execution
         // re-enters AOT regions promptly once leaving unprofiled/JIT/SIMD code.
         const hybrid_aot = (cpu.aot_enabled and @import("aot_blocks").regions.len > 0) or aarch64_cpu.aot_profile_enabled;
-        self.max_polls = if (hybrid_aot) 8 else if (hooks != null) 32 else 64;
+        self.max_polls = if (hybrid_aot) 8 else if (hooks != null) 32 else 256;
 
         tinyarm_fast_run(&self.state);
         self.leaveAssembly(cpu);
@@ -1754,7 +1775,7 @@ pub const FastEngine = struct {
         syncExclFromCpu(s, cpu, mem);
 
         s.flags = computeFlags(cpu, exact);
-        s.budget = if (exact) 1 else 2048;
+        s.budget = if (exact) 1 else 16384;
         s.retired = 0;
         s.exact_rem = max_steps;
     }
@@ -2058,6 +2079,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
 
     if (exact and state.retired >= state.exact_rem) return null;
     if (cpu.power_down or cpu.wfi_wait or cpu.irq_window) return null;
+    if ((state.flags & (flag_fp_trap | flag_fp_special)) != 0) return null;
     if (comptime FastEngine.enable_cold_stats) engine.stat_resolves += 1;
 
     if (!exact) {
@@ -2287,6 +2309,7 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
     engine.refreshAfterSlow(cpu, exact);
 
     if (cpu.power_down or cpu.wfi_wait or cpu.irq_window) return null;
+    if ((state.flags & (flag_fp_trap | flag_fp_special)) != 0) return null;
     if (exact and state.retired >= state.exact_rem) return null;
 
     // Fast resume on the same page ONLY if PC advanced sequentially and
@@ -2315,9 +2338,9 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
 
     const was_wfe = state.budget <= -512;
     // Approximate retired instruction count for normal mode (~8 insns per backedge/cross-page)
-    state.retired +%= if (was_wfe) 1024 else 16384;
+    state.retired +%= if (was_wfe) 1024 else 131072;
     cpu.insn_counter = engine.run_start_insn +% state.retired;
-    state.budget = 2048;
+    state.budget = 16384;
 
     // Yield immediately if another core requested shared page-pool reclamation.
     if (engine.pool.reclaim_requested.load(.acquire) != 0) return 0;
@@ -2821,6 +2844,104 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         const op_b = ops[i + 1];
         const a = &pg.insns[i];
         const b = &pg.insns[i + 1];
+
+        // V2j: Page-bounded native memcpy/memset post-inc loops & 4-op zero-branch superinstructions
+        if (i + 3 < page_insns and
+            (targets[(i + 2) >> 5] & (@as(u32, 1) << @intCast((i + 2) & 31))) == 0 and
+            (targets[(i + 3) >> 5] & (@as(u32, 1) << @intCast((i + 3) & 31))) == 0)
+        {
+            const op_c = ops[i + 2];
+            const op_d = ops[i + 3];
+            const c = &pg.insns[i + 2];
+            const d = &pg.insns[i + 3];
+            if (op_a == .vldr128_post and a.rn != reg_sp and a.imm == 16 and
+                op_b == .subs_i64 and b.rd == b.rn and b.rd < 31 and b.imm == 1 and b.rd != a.rn and
+                op_c == .vstr128_post and c.rn != reg_sp and c.imm == 16 and c.rd == a.rd and c.rn != a.rn and c.rn != b.rd and
+                op_d == .b_ne and (d.flags & ir_flag_inpage) != 0 and d.imm == @intFromPtr(a))
+            {
+                a.offset = opOffset(.loop_memcpy_q16);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            } else if (op_a == .vsdot_4s and op_b == .vsdot_4s and op_c == .vsdot_4s and op_d == .vsdot_4s) {
+                a.offset = opOffset(.vsdot4s_x4);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            } else if (op_a == .vfmla_4s and op_b == .vfmla_4s and op_c == .vfmla_4s and op_d == .vfmla_4s) {
+                a.offset = opOffset(.vfmla4s_x4);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            } else if (op_a == .vfmul_e_4s and op_b == .vfmul_e_4s and op_c == .vfmul_e_4s and op_d == .vfmul_e_4s) {
+                a.offset = opOffset(.vfmul_e_4s_x4);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            } else if (op_a == .vldr128_off and op_b == .vldr128_off and op_c == .vldr128_off and op_d == .vldr128_off and
+                a.rn != reg_sp and b.rn != reg_sp and c.rn != reg_sp and d.rn != reg_sp)
+            {
+                a.offset = opOffset(.vldr128_nosp_x4);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            } else if (op_a == .ldr8_off and op_b == .ldr8_off and op_c == .ldr8_off and op_d == .ldr8_off and
+                a.rn != reg_sp and b.rn != reg_sp and c.rn != reg_sp and d.rn != reg_sp and
+                a.rd != b.rn and a.rd != c.rn and a.rd != d.rn and b.rd != c.rn and b.rd != d.rn and c.rd != d.rn)
+            {
+                a.offset = opOffset(.ldr8_nosp_x4);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                c.flags |= ir_flag_fused;
+                i += 3;
+                continue;
+            }
+        }
+        if (i + 2 < page_insns and
+            (targets[(i + 2) >> 5] & (@as(u32, 1) << @intCast((i + 2) & 31))) == 0 and
+            op_a == .subs_i64 and a.rd == a.rn and a.rd < 31 and a.imm == 1 and
+            op_b == .stp64_post and b.rn != reg_sp and b.imm == 16 and b.rn != a.rd and b.rd != a.rd and b.rm != a.rd)
+        {
+            const op_c = ops[i + 2];
+            const c = &pg.insns[i + 2];
+            if (op_c == .b_ne and (c.flags & ir_flag_inpage) != 0 and c.imm == @intFromPtr(a)) {
+                a.offset = opOffset(.loop_memset_stp16);
+                a.flags |= ir_flag_fused;
+                b.flags |= ir_flag_fused;
+                i += 2;
+                continue;
+            }
+        }
+        // V2j: Zero-branch paired widening NEON (ushll#0, umull, umlal lo/hi pairs)
+        if ((op_a == .vushll_8b or op_a == .vushll_16b) and a.ra == 0 and (op_b == .vushll_8b or op_b == .vushll_16b) and b.ra == 0) {
+            const idx2: usize = (if (op_a == .vushll_16b) @as(usize, 2) else 0) + (if (op_b == .vushll_16b) @as(usize, 1) else 0);
+            a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.vushll0_ll) + idx2));
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if ((op_a == .vumull_4h or op_a == .vumull_8h) and (op_b == .vumull_4h or op_b == .vumull_8h)) {
+            const idx2: usize = (if (op_a == .vumull_8h) @as(usize, 2) else 0) + (if (op_b == .vumull_8h) @as(usize, 1) else 0);
+            a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.vumull4s_ll) + idx2));
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        } else if ((op_a == .vumlal_4h or op_a == .vumlal_8h) and (op_b == .vumlal_4h or op_b == .vumlal_8h)) {
+            const idx2: usize = (if (op_a == .vumlal_8h) @as(usize, 2) else 0) + (if (op_b == .vumlal_8h) @as(usize, 1) else 0);
+            a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.vumlal4s_ll) + idx2));
+            a.flags |= ir_flag_fused;
+            i += 1;
+            continue;
+        }
 
         // V2i: 3-op superinstructions (check i+2 is also NOT a branch target)
         if (i + 2 < page_insns and (targets[(i + 2) >> 5] & (@as(u32, 1) << @intCast((i + 2) & 31))) == 0) {
@@ -4219,8 +4340,8 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         return @enumFromInt(@intFromEnum(FastOp.vld1r_8b_off) + arr * 3 + mode);
     }
 
-    // 10. AdvSIMD LD1/ST1 single-element lane (B/H/S/D x off/post-imm/post-reg)
-    if ((word & 0xbf20_0000) == 0x0d00_0000) {
+    // 10. AdvSIMD LD1..4 / ST1..4 single-element lane (B/H/S/D x off/post-imm/post-reg)
+    if ((word & 0xbf00_0000) == 0x0d00_0000) {
         const q = (word >> 30) & 1;
         const post = ((word >> 23) & 1) != 0;
         const load = ((word >> 22) & 1) != 0;
@@ -4228,30 +4349,47 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         const opc3 = (word >> 13) & 7;
         const s_bit = (word >> 12) & 1;
         const sz2 = (word >> 10) & 3;
+        const selem: u32 = (((opc3 & 1) << 1) | ((word >> 21) & 1)) + 1;
+        const scale_raw = opc3 >> 1;
         var esz: usize = 0;
         var byte_off: u16 = 0;
-        if (opc3 == 0) {
+        if (scale_raw == 0) {
             esz = 0;
             byte_off = @intCast((q << 3) | (s_bit << 2) | sz2);
-        } else if (opc3 == 2 and (sz2 & 1) == 0) {
+        } else if (scale_raw == 1 and (sz2 & 1) == 0) {
             esz = 1;
             byte_off = @intCast(((q << 2) | (s_bit << 1) | (sz2 >> 1)) * 2);
-        } else if (opc3 == 4 and sz2 == 0) {
-            esz = 2;
-            byte_off = @intCast(((q << 1) | s_bit) * 4);
-        } else if (opc3 == 4 and sz2 == 1 and s_bit == 0) {
-            esz = 3;
-            byte_off = @intCast(q * 8);
+        } else if (scale_raw == 2 and (sz2 & 2) == 0) {
+            if ((sz2 & 1) == 0) {
+                esz = 2;
+                byte_off = @intCast(((q << 1) | s_bit) * 4);
+            } else if (s_bit == 0) {
+                esz = 3;
+                byte_off = @intCast(q * 8);
+            } else {
+                return .cold;
+            }
         } else {
             return .cold;
         }
+        if (rd + selem > 32) return .cold;
         ir.rd = v_slot + @as(u8, @intCast(rd));
         ir.rn = mapRnSp(rn);
         ir.rm = @intCast(rm);
         ir.aux = @intCast(byte_off);
-        const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
-        const base = if (load) @intFromEnum(FastOp.vld1l_b_off) else @intFromEnum(FastOp.vst1l_b_off);
-        return @enumFromInt(base + esz * 3 + mode);
+        if (selem == 1) {
+            const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
+            const base = if (load) @intFromEnum(FastOp.vld1l_b_off) else @intFromEnum(FastOp.vst1l_b_off);
+            return @enumFromInt(base + esz * 3 + mode);
+        }
+        // Use bits 1 & 2 (never bit 0 = ir_flag_inpage!): 0=off, 2=post-imm, 6=post-reg
+        ir.flags = if (!post) 0 else if (rm == 31) 2 else 6;
+        const base = switch (selem) {
+            2 => if (load) @intFromEnum(FastOp.vld2l_b) else @intFromEnum(FastOp.vst2l_b),
+            3 => if (load) @intFromEnum(FastOp.vld3l_b) else @intFromEnum(FastOp.vst3l_b),
+            else => if (load) @intFromEnum(FastOp.vld4l_b) else @intFromEnum(FastOp.vst4l_b),
+        };
+        return @enumFromInt(base + esz);
     }
 
     return .cold;
@@ -4400,6 +4538,21 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             const opcode = (word >> 15) & 0x3f;
             if (opcode == 4) return .fcvt_sh;
             if (opcode == 5) return .fcvt_dh;
+        }
+
+        // Scalar Fixed-Point FCVTZS / FCVTZU (float -> int with #fbits): bit 21 = 0, rmode = 3, opcode = 0|1
+        if (bit21 == 0 and ftype <= 1 and (word & 0x001e_0000) == 0x0018_0000) {
+            const scale: u32 = (word >> 10) & 0x3f;
+            if (sf == 0 and scale < 32) return .cold;
+            const fbits: u32 = 64 - scale;
+            const is_u = ((word >> 16) & 1) != 0;
+            ir.rd = mapRdZr(rd);
+            ir.imm = if (ftype == 0)
+                @as(u64, (127 + fbits) << 23)
+            else
+                (@as(u64, 1023 + fbits) << 52);
+            const base = if (is_u) @intFromEnum(FastOp.fcvtzu_fix_ws) else @intFromEnum(FastOp.fcvtzs_fix_ws);
+            return @enumFromInt(base + ftype * 2 + sf);
         }
 
         // Conversion between FP and Integer + FMOV GPR<->FP + FJCVTZS: bit 21 = 1, bit 15..10 = 0

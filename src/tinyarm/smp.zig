@@ -158,8 +158,8 @@ pub const Shared = struct {
     /// `decoded_epoch_alloc` allocates the next epoch before `code_write_epoch`
     /// and `fast_pages` are invalidated; `decoded_epoch` is published only after
     /// both are updated so no reader can sync an epoch and still hit stale code.
-    decoded_epoch_alloc: std.atomic.Value(u64) = .init(1),
-    decoded_epoch: std.atomic.Value(u64) = .init(1),
+    decoded_epoch_alloc: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(1),
+    decoded_epoch: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(1),
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
