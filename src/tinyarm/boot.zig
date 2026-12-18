@@ -105,7 +105,7 @@ pub const Layout = struct {
 /// zero-filled lazily, page by page, so a VM only pays for the memory its
 /// guest actually uses. WebAssembly's page allocator can reuse freed pages,
 /// so wasm builds still clear it.
-const guest_ram_allocator = std.heap.page_allocator;
+const guest_ram_allocator = if (@import("smp.zig").is_wasm_smp) @import("wasm_allocator.zig").allocator else std.heap.page_allocator;
 const guest_ram_starts_zeroed = !@import("builtin").target.cpu.arch.isWasm();
 
 pub const LoadedImage = struct {

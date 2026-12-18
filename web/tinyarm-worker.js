@@ -1,11 +1,13 @@
-/* global WASI, ConsoleStdout, Directory, File, Fd, PreopenDirectory, wasi */
+/* global WASI, ConsoleStdout, Directory, File, Fd, PreopenDirectory, wasi, TinyArmJitHost */
 
 importScripts('./browser_wasi_shim/index.js');
+importScripts('./tinyarm-jit.js');
 
 const textEncoder = new TextEncoder();
 
 let started = false;
 let stdinFd = null;
+let cpuWorkers = [];
 
 class StdinFd extends Fd {
   constructor(sharedBuffer, initialText) {
@@ -105,9 +107,81 @@ self.onmessage = event => {
   }
   started = true;
   boot(message).catch(error => {
+    cleanupCpuWorkers();
     postStatus('error', error && error.stack ? error.stack : String(error));
   });
 };
+
+function parseSmpCount(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if ((arg === '-smp' || arg === '--smp') && i + 1 < args.length) {
+      const n = parseInt(args[i + 1], 10);
+      if (Number.isFinite(n) && n >= 1) return Math.min(n, 64);
+    } else if (arg.startsWith('-smp=') || arg.startsWith('--smp=')) {
+      const n = parseInt(arg.slice(arg.indexOf('=') + 1), 10);
+      if (Number.isFinite(n) && n >= 1) return Math.min(n, 64);
+    }
+  }
+  return 1;
+}
+
+function cleanupCpuWorkers(mailbox) {
+  if (mailbox) {
+    for (let cpu = 1; cpu < 64; cpu += 1) {
+      const slot = cpu * 4;
+      if (Atomics.compareExchange(mailbox, slot, 0, 2) === 0) {
+        Atomics.notify(mailbox, slot, 1);
+      }
+    }
+  }
+  for (const w of cpuWorkers) {
+    try {
+      w.terminate();
+    } catch (_) {}
+  }
+  cpuWorkers = [];
+}
+
+async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled) {
+  const mailboxSab = new SharedArrayBuffer(64 * 16);
+  const mailbox = new Int32Array(mailboxSab);
+  if (smpCount <= 1) {
+    return {mailboxSab, mailbox};
+  }
+  const readyPromises = [];
+  for (let cpuIndex = 1; cpuIndex < smpCount; cpuIndex += 1) {
+    const worker = new Worker('tinyarm-cpu-worker.js');
+    cpuWorkers.push(worker);
+    readyPromises.push(
+      new Promise((resolve, reject) => {
+        worker.onmessage = ev => {
+          const m = ev.data || {};
+          if (m.type === 'ready') {
+            resolve();
+          } else if (m.type === 'stdout' || m.type === 'stderr') {
+            postMessage({type: m.type, buffer: m.buffer}, [m.buffer]);
+          } else if (m.type === 'cpu-error') {
+            postBytes('stderr', textEncoder.encode(`[cpu${m.cpuIndex}] ${m.detail}\n`));
+          }
+        };
+        worker.onerror = err => {
+          reject(new Error(`cpu${cpuIndex} worker failed: ${err.message || err}`));
+        };
+        worker.postMessage({
+          type: 'init',
+          module: wasmModule,
+          memory,
+          cpuIndex,
+          mailboxSab,
+          jitEnabled,
+        });
+      }),
+    );
+  }
+  await Promise.all(readyPromises);
+  return {mailboxSab, mailbox};
+}
 
 async function boot(message) {
   postStatus('loading', 'loading wasm');
@@ -116,6 +190,9 @@ async function boot(message) {
     throw new Error(`failed to fetch wasm: ${wasmResponse.status}`);
   }
   const wasm = await wasmResponse.arrayBuffer();
+  const wasmModule = await WebAssembly.compile(wasm);
+  const moduleImports = WebAssembly.Module.imports(wasmModule);
+  const importsMemory = moduleImports.some(i => i.module === 'env' && i.name === 'memory' && i.kind === 'memory');
 
   postStatus('mounting', 'mounting pack');
   const root = buildRoot(message.packFiles || []);
@@ -131,16 +208,69 @@ async function boot(message) {
 
   const args = [message.programName || 'tinyarm', ...(message.args || [])];
   const env = message.env || [];
+  const smpCount = parseSmpCount(args);
+  const jitEnabled = message.jitEnabled !== false && !args.includes('-no-jit') && !args.includes('--no-jit');
+
   const instance = new WASI(args, env, fds, {debug: false});
   installPollOneoff(instance);
 
-  postStatus('instantiating', 'instantiating wasm');
-  const result = await WebAssembly.instantiate(wasm, {
+  let memory = null;
+  let mailbox = null;
+  let jitHost = null;
+  const importObj = {
     wasi_snapshot_preview1: instance.wasiImport,
-  });
+  };
+
+  if (importsMemory) {
+    if (typeof SharedArrayBuffer === 'undefined') {
+      throw new Error('SharedArrayBuffer unavailable: serve TinyARM with COOP/COEP headers for Web SMP/JIT');
+    }
+    memory = new WebAssembly.Memory({initial: 512, maximum: 32768, shared: true});
+    importObj.env = {memory};
+
+    if (smpCount > 1) {
+      postStatus('spawning', `starting ${smpCount} Web Worker CPU cores`);
+    }
+    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled);
+    mailbox = spawned.mailbox;
+
+    if (typeof TinyArmJitHost === 'function') {
+      jitHost = new TinyArmJitHost({memory, cpuIndex: 0, enabled: jitEnabled});
+    }
+
+    importObj.tinyarm_host = {
+      tinyarm_wasm_spawn_cpu(cpuIndex, arg, stackTop) {
+        if (!mailbox || cpuIndex < 1 || cpuIndex >= smpCount) return -1;
+        const slot = cpuIndex * 4;
+        Atomics.store(mailbox, slot + 1, arg | 0);
+        Atomics.store(mailbox, slot + 2, stackTop | 0);
+        Atomics.store(mailbox, slot, 1);
+        Atomics.notify(mailbox, slot, 1);
+        return cpuIndex | 0;
+      },
+      ...(jitHost ? jitHost.imports() : {}),
+    };
+  }
+
+  postStatus('instantiating', 'instantiating wasm');
+  const wasmInstance = await WebAssembly.instantiate(wasmModule, importObj);
+  if (jitHost) {
+    jitHost.bind(wasmInstance);
+  }
+
+  // browser_wasi_shim reads `this.inst.exports.memory.buffer`. When memory is
+  // imported (shared-memory SMP build), expose it on the wrapper object too.
+  const startInstance = memory && !wasmInstance.exports.memory
+    ? {exports: {...wasmInstance.exports, memory}}
+    : wasmInstance;
 
   postStatus('running', `running ${args.join(' ')}`);
-  const code = instance.start(result.instance);
+  let code = 0;
+  try {
+    code = instance.start(startInstance);
+  } finally {
+    cleanupCpuWorkers(mailbox);
+  }
   postStatus('exit', `exited with status ${code}`, code);
 }
 
@@ -254,7 +384,7 @@ function buildRoot(packFiles) {
 function normalizePackPath(path) {
   let clean = path.replaceAll('\\', '/').replace(/^\/+/, '');
   if (!clean || clean.endsWith('/')) return '';
-  if (!clean.startsWith('pack/')) clean = `pack/${clean}`;
+  if (!clean.startsWith('pack/') && !clean.startsWith('workspace/')) clean = `pack/${clean}`;
   return clean;
 }
 

@@ -13,6 +13,7 @@ const boot = @import("boot.zig");
 const memory = @import("memory.zig");
 const aarch64 = @import("aarch64_cpu.zig");
 const fast_engine = @import("aarch64_fast.zig");
+const arm64_jit = @import("arm64_jit/runtime.zig");
 const progen = @import("aarch64_progen");
 const aot_blocks = @import("aot_blocks");
 const Cpu = aarch64.Cpu;
@@ -22,7 +23,7 @@ const code_base = boot.ram_base_addr;
 const data_base = boot.ram_base_addr + 0x2000;
 const data_size = progen.data_size;
 
-pub const Engine = enum { reference, interpreter, threaded, aot, fast_arm64 };
+pub const Engine = enum { reference, interpreter, threaded, aot, fast_arm64, jit_arm64 };
 
 pub const State = struct {
     regs: [31]u64,
@@ -89,12 +90,25 @@ pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State 
     cpu.threaded_enabled = engine != .interpreter;
     cpu.aot_enabled = engine == .aot;
     cpu.fast_enabled = engine == .fast_arm64;
+    cpu.jit_enabled = engine == .jit_arm64;
+    if (comptime arm64_jit.enabled) {
+        if (engine == .jit_arm64) {
+            const aj = try arm64_jit.Arm64Jit.create(std.heap.page_allocator);
+            aj.hot_threshold = 1;
+            cpu.arm64_jit = aj;
+        }
+    }
     if (engine == .reference) {
         for (0..budget) |_| try cpu.step(&mem);
     } else {
         try cpu.runFor(&mem, budget);
     }
     if (engine == .aot and cpu.aot_blocks_installed == 0) return error.AotNotUsed;
+    if (comptime arm64_jit.enabled) {
+        if (engine == .jit_arm64 and budget > 128) {
+            if (cpu.arm64_jit.?.stats.jit_insns == 0) return error.JitNotUsed;
+        }
+    }
 
     var state: State = .{
         .regs = cpu.regs,
@@ -132,10 +146,25 @@ test "engines agree on random user programs" {
             };
             // The test build compiles the first programs as AOT blocks.
             const aot_count: u64 = if (el == 0) aot_blocks.program_count else aot_blocks.el1_program_count;
-            const engines: []const Engine = if (fast_engine.enabled)
-                (if (seed < aot_count) &.{ .interpreter, .threaded, .aot, .fast_arm64 } else &.{ .interpreter, .threaded, .fast_arm64 })
-            else
-                (if (seed < aot_count) &.{ .interpreter, .threaded, .aot } else &.{ .interpreter, .threaded });
+            var engines_buf: [5]Engine = undefined;
+            var n_eng: usize = 0;
+            engines_buf[n_eng] = .interpreter;
+            n_eng += 1;
+            engines_buf[n_eng] = .threaded;
+            n_eng += 1;
+            if (seed < aot_count) {
+                engines_buf[n_eng] = .aot;
+                n_eng += 1;
+            }
+            if (fast_engine.enabled) {
+                engines_buf[n_eng] = .fast_arm64;
+                n_eng += 1;
+            }
+            if (arm64_jit.enabled) {
+                engines_buf[n_eng] = .jit_arm64;
+                n_eng += 1;
+            }
+            const engines = engines_buf[0..n_eng];
             for (engines) |engine| {
                 const actual = run(&program, engine, budget, el) catch |err| {
                     std.debug.print("difftest seed {d}, budget {d}, EL{d}: {t} failed with {t}\n", .{ seed, budget, el, engine, err });

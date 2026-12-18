@@ -21,6 +21,7 @@ const boot = @import("boot.zig");
 const memory = @import("memory.zig");
 const aarch64 = @import("aarch64_cpu.zig");
 const fast_engine = @import("aarch64_fast.zig");
+const arm64_jit = @import("arm64_jit/runtime.zig");
 const Cpu = aarch64.Cpu;
 
 const code_va: u64 = 0x0000_0010_0000_0000;
@@ -131,11 +132,13 @@ comptime {
     std.debug.assert(@sizeOf(Result) == 848);
 }
 
-const Engine = enum { reference, interpreter, threaded, aot, fast, aot_fast };
+const Engine = enum { reference, interpreter, threaded, aot, fast, aot_fast, jit };
 
 /// AOT blocks installed over the run (`--engine aot`), to show the regions
 /// really ran.
 var aot_installed: std.atomic.Value(u64) = .init(0);
+var jit_compiled_total: std.atomic.Value(u64) = .init(0);
+var jit_insns_total: std.atomic.Value(u64) = .init(0);
 
 fn dataByte(i: u64) u8 {
     return @truncate((i *% 37 +% 11) ^ (i >> 8));
@@ -158,6 +161,7 @@ const Worker = struct {
     mem: memory.MachineMemory,
     decoded_cache: *aarch64.DecodedCacheStorage,
     fast_eng: ?*fast_engine.FastEngine = null,
+    jit_eng: if (arm64_jit.enabled) ?*arm64_jit.Arm64Jit else void = if (arm64_jit.enabled) null else {},
     template: [data_size]u8,
     serial: u64 = 1,
     engine: Engine,
@@ -171,12 +175,21 @@ const Worker = struct {
             try fast_engine.FastEngine.create(a)
         else
             null;
+        const aj = if (comptime arm64_jit.enabled) blk: {
+            if (engine == .jit) {
+                const created = try arm64_jit.Arm64Jit.create(a);
+                created.hot_threshold = 1;
+                break :blk created;
+            }
+            break :blk @as(?*arm64_jit.Arm64Jit, null);
+        } else {};
         self.* = .{
             .low = try a.alloc(u8, @intCast(boot.low_ram_size)),
             .ram = try a.alloc(u8, ram_size),
             .mem = undefined,
             .decoded_cache = try a.create(aarch64.DecodedCacheStorage),
             .fast_eng = fe,
+            .jit_eng = aj,
             .template = undefined,
             .engine = engine,
         };
@@ -186,10 +199,10 @@ const Worker = struct {
         self.mem = .{ .low_ram = self.low, .ram = self.ram };
         for (&self.template, 0..) |*b, i| b.* = dataByte(i);
         self.buildPageTables();
-        // UDF #0 around the tested word; `wfi` (for fast/aot_fast non-exact exit)
+        // UDF #0 around the tested word; `wfi` (for fast/aot_fast/jit non-exact exit)
         // or `b .` throughout the vector page.
         @memset(self.ram[code_off..][0..0x1000], 0);
-        const vec_word: u32 = if (engine == .fast or engine == .aot_fast) 0xd503_207f else 0x1400_0000;
+        const vec_word: u32 = if (engine == .fast or engine == .aot_fast or engine == .jit) 0xd503_207f else 0x1400_0000;
         var off: usize = 0;
         while (off < 0x1000) : (off += 4) std.mem.writeInt(u32, self.ram[vec_off + off ..][0..4], vec_word, .little);
         return self;
@@ -257,6 +270,14 @@ const Worker = struct {
         cpu.threaded_enabled = self.engine == .threaded or self.engine == .aot or self.engine == .aot_fast;
         cpu.fast_enabled = self.engine == .fast or self.engine == .aot_fast;
         cpu.fast_engine = self.fast_eng;
+        cpu.jit_enabled = self.engine == .jit;
+        if (comptime arm64_jit.enabled) {
+            if (self.jit_eng) |aj| {
+                aj.invalidateCode();
+                aj.flushTlb();
+                cpu.arm64_jit = aj;
+            }
+        }
         cpu.current_el = 0;
         cpu.daif = 0;
         cpu.regs = state.x;
@@ -302,11 +323,11 @@ const Worker = struct {
                     if (cpu.insn_counter == before) break;
                 }
             },
-            .fast, .aot_fast => {
-                // Run in production non-exact fast mode (>= 1_000_000 budget)
-                // so fastTlbFill, exec_cache, RAS, and macro-op fusion are all
+            .fast, .aot_fast, .jit => {
+                // Run in production non-exact fast/jit mode (>= 1_000_000 budget)
+                // so SoftTLB, exec_cache/Xfer, and native JIT codegen are all
                 // exercised. Exceptions land on WFI in the vector page and exit
-                // immediately; infinite loops (e.g. `b .`) hit fastPoll and stop.
+                // immediately; infinite loops (e.g. `b .`) hit chunk budget and stop.
                 var iters: usize = 0;
                 while (iters < 16 and cpu.insn_counter < 200_000 and cpu.current_el == 0) : (iters += 1) {
                     const before = cpu.insn_counter;
@@ -445,10 +466,16 @@ fn workerMain(engine: Engine, states: []const State, cases: Cases, results: []Re
             w.run(case, &states[case.state], &results[i]);
         }
     }
+    if (comptime arm64_jit.enabled) {
+        if (w.jit_eng) |aj| {
+            _ = jit_compiled_total.fetchAdd(aj.stats.compiles_ok, .monotonic);
+            _ = jit_insns_total.fetchAdd(aj.stats.jit_insns, .monotonic);
+        }
+    }
 }
 
 fn usage() error{Usage} {
-    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot|fast|aot_fast] [--threads N]\n", .{});
+    std.debug.print("usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot|fast|aot_fast|jit] [--threads N]\n", .{});
     return error.Usage;
 }
 
@@ -508,4 +535,5 @@ pub fn main(init: std.process.Init) !void {
     try out.writeStreamingAll(io, std.mem.sliceAsBytes(results));
     std.debug.print("isa-diff-runner: {d} cases, engine {t}, {d} threads\n", .{ ncases, engine, threads });
     if (engine == .aot or engine == .aot_fast) std.debug.print("isa-diff-runner: {d} AOT blocks installed\n", .{aot_installed.load(.monotonic)});
+    if (engine == .jit) std.debug.print("isa-diff-runner: {d} JIT regions compiled, {d} JIT insns executed\n", .{ jit_compiled_total.load(.monotonic), jit_insns_total.load(.monotonic) });
 }

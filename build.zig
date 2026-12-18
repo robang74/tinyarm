@@ -35,6 +35,11 @@ pub fn build(b: *std.Build) void {
     const runtime_debug_trace_enabled = b.option(bool, "runtime-debug-trace", "Compile optional TinyARM runtime trace/debug hooks") orelse false;
     const arm64_fast_enabled = b.option(bool, "arm64-fast", "Compile native AArch64-on-AArch64 assembly fast engine") orelse (target.result.cpu.arch == .aarch64);
     const fast_stats_enabled = b.option(bool, "fast-stats", "Collect FastEngine resolve/cold/TLB profiling stats without disabling FastEngine") orelse false;
+    // Optional native ARM64 JIT: enabled by default on macOS/Linux aarch64,
+    // DISABLED by default on iOS (App Store builds link zero MAP_JIT symbols).
+    const native_jit_default = target.result.cpu.arch == .aarch64 and target.result.os.tag != .ios;
+    const native_jit_enabled = b.option(bool, "jit", "Compile native ARM64 JIT engine (default: true on macOS/Linux aarch64, false on iOS)") orelse native_jit_default;
+    const wasm_jit_opt = b.option(bool, "wasm-jit", "Compile browser WebAssembly JIT engine into web/tinyarm.wasm") orelse true;
     const use_arm64_fast = target.result.cpu.arch == .aarch64 and arm64_fast_enabled;
     const cpu_profile_options = b.addOptions();
     cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
@@ -50,6 +55,25 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
     cpu_profile_options.addOption(bool, "arm64_fast_enabled", arm64_fast_enabled);
     cpu_profile_options.addOption(bool, "fast_stats_enabled", fast_stats_enabled);
+    cpu_profile_options.addOption(bool, "native_jit_enabled", native_jit_enabled);
+    cpu_profile_options.addOption(bool, "wasm_jit_enabled", false);
+
+    const web_cpu_profile_options = b.addOptions();
+    web_cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
+    web_cpu_profile_options.addOption(bool, "decode_cache_enabled", decode_cache_enabled);
+    web_cpu_profile_options.addOption(bool, "trace_fusion_enabled", trace_fusion_enabled);
+    web_cpu_profile_options.addOption(bool, "threaded_dispatch_enabled", threaded_dispatch_enabled);
+    web_cpu_profile_options.addOption(bool, "aot_profile_enabled", aot_profile_enabled);
+    web_cpu_profile_options.addOption(bool, "helper_trace_fusion_enabled", helper_trace_fusion_enabled);
+    web_cpu_profile_options.addOption(bool, "kernel_trace_fusion_enabled", kernel_trace_fusion_enabled);
+    web_cpu_profile_options.addOption(bool, "kernel_helper_fastpath_enabled", kernel_helper_fastpath_enabled);
+    web_cpu_profile_options.addOption(bool, "page_fast_slots_enabled", page_fast_slots_enabled);
+    web_cpu_profile_options.addOption(bool, "runtime_profile_enabled", runtime_profile_enabled);
+    web_cpu_profile_options.addOption(bool, "runtime_debug_trace_enabled", runtime_debug_trace_enabled);
+    web_cpu_profile_options.addOption(bool, "arm64_fast_enabled", false);
+    web_cpu_profile_options.addOption(bool, "fast_stats_enabled", false);
+    web_cpu_profile_options.addOption(bool, "native_jit_enabled", false);
+    web_cpu_profile_options.addOption(bool, "wasm_jit_enabled", wasm_jit_opt);
     const embedded_pack_module = createEmbeddedPackModule(b);
     const aot_blocks_path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)");
     const aot_blocks_module = if (aot_blocks_path) |path|
@@ -153,6 +177,20 @@ pub fn build(b: *std.Build) void {
         .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
         .os_tag = .wasi,
     });
+    const web_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .cpu_model = .baseline,
+        .cpu_features_add = std.Target.wasm.featureSet(&.{
+            .atomics,
+            .bulk_memory,
+            .simd128,
+            .tail_call,
+            .nontrapping_fptoint,
+            .sign_ext,
+            .mutable_globals,
+        }),
+        .os_tag = .wasi,
+    });
     const wasi_optimize = b.option(std.lang.Optimize, "wasm-optimize", "Optimize tinyarm WASI build") orelse .fast;
     const wasi_tinyarm_module = b.createModule(.{
         .root_source_file = b.path("src/tinyarm/main.zig"),
@@ -171,7 +209,33 @@ pub fn build(b: *std.Build) void {
         .root_module = wasi_tinyarm_module,
     });
     wasi_tinyarm.rdynamic = true;
-    const install_wasi_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
+
+    const web_tinyarm_module = b.createModule(.{
+        .root_source_file = b.path("src/tinyarm/main.zig"),
+        .target = web_target,
+        .optimize = wasi_optimize,
+        .single_threaded = false,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = web_cpu_profile_options.createModule() },
+        },
+    });
+    web_tinyarm_module.addImport("embedded_pack", embedded_pack_module);
+    web_tinyarm_module.addImport("aot_blocks", aot_blocks_module);
+    web_tinyarm_module.addImport("aot_options", aotOptionsModule(b, 0, -1));
+    const web_tinyarm = b.addExecutable(.{
+        .name = "tinyarm",
+        .root_module = web_tinyarm_module,
+    });
+    web_tinyarm.import_memory = true;
+    web_tinyarm.shared_memory = true;
+    web_tinyarm.initial_memory = 32 * 1024 * 1024;
+    web_tinyarm.max_memory = 2048 * 1024 * 1024;
+    web_tinyarm.export_table = true;
+    web_tinyarm.growable_table = true;
+    web_tinyarm.rdynamic = true;
+
+    const install_web_tinyarm = b.addInstallArtifact(web_tinyarm, .{
         .dest_dir = .{ .override = .{ .custom = "web" } },
     });
     const install_wasmtime_tinyarm = b.addInstallArtifact(wasi_tinyarm, .{
@@ -182,11 +246,14 @@ pub fn build(b: *std.Build) void {
         .install_dir = .prefix,
         .install_subdir = "web",
     });
-    const wasm_step = b.step("wasm", "Build tinyarm for wasm32-wasi and install the web wrapper");
-    wasm_step.dependOn(&install_wasi_tinyarm.step);
+    const wasm_step = b.step("wasm", "Build tinyarm for wasm32-wasi (standalone + shared-memory web SMP) and install the web wrapper");
+    wasm_step.dependOn(&install_web_tinyarm.step);
     wasm_step.dependOn(&install_wasmtime_tinyarm.step);
     wasm_step.dependOn(&install_web_assets.step);
-    const wasmtime_wasi_step = b.step("wasmtime-wasi", "Build tinyarm wasm32-wasi for Wasmtime");
+    const web_step = b.step("web", "Build shared-memory web SMP/JIT tinyarm.wasm and install web assets");
+    web_step.dependOn(&install_web_tinyarm.step);
+    web_step.dependOn(&install_web_assets.step);
+    const wasmtime_wasi_step = b.step("wasmtime-wasi", "Build tinyarm wasm32-wasi for Wasmtime / clever-wasm");
     wasmtime_wasi_step.dependOn(&install_wasmtime_tinyarm.step);
 
     const guest_target = b.resolveTargetQuery(.{
