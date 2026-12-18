@@ -42,15 +42,18 @@ pub const TypeIdx = struct {
     pub const mem128_slow: u32 = 4;
     /// (cpu: i32, mem: i32, jit: i32, addr: i64) -> i32  (dc zva slow)
     pub const dc_zva: u32 = 5;
+    /// (cpu: i32, mem: i32, jit: i32, addr: i64, is_write: i32) -> i32  (fill SoftTLB)
+    pub const fill_tlb: u32 = 6;
 };
 
 pub const Buf = struct {
     data: []u8,
     len: usize = 0,
     overflow: bool = false,
+    nest: u32 = 0,
 
     pub fn init(storage: []u8) Buf {
-        return .{ .data = storage, .len = 0, .overflow = false };
+        return .{ .data = storage, .len = 0, .overflow = false, .nest = 0 };
     }
 
     pub fn slice(self: *const Buf) []const u8 {
@@ -156,11 +159,14 @@ pub const Buf = struct {
 
     pub inline fn unreachable_(self: *Buf) void { self.byte(0x00); }
     pub inline fn nop(self: *Buf) void { self.byte(0x01); }
-    pub inline fn block(self: *Buf, bt: BlockType) void { self.byte(0x02); self.byte(@intFromEnum(bt)); }
-    pub inline fn loop(self: *Buf, bt: BlockType) void { self.byte(0x03); self.byte(@intFromEnum(bt)); }
-    pub inline fn if_(self: *Buf, bt: BlockType) void { self.byte(0x04); self.byte(@intFromEnum(bt)); }
+    pub inline fn block(self: *Buf, bt: BlockType) void { self.byte(0x02); self.byte(@intFromEnum(bt)); self.nest += 1; }
+    pub inline fn loop(self: *Buf, bt: BlockType) void { self.byte(0x03); self.byte(@intFromEnum(bt)); self.nest += 1; }
+    pub inline fn if_(self: *Buf, bt: BlockType) void { self.byte(0x04); self.byte(@intFromEnum(bt)); self.nest += 1; }
     pub inline fn else_(self: *Buf) void { self.byte(0x05); }
-    pub inline fn end(self: *Buf) void { self.byte(0x0b); }
+    pub inline fn end(self: *Buf) void {
+        self.byte(0x0b);
+        if (self.nest > 0) self.nest -= 1;
+    }
     pub inline fn br(self: *Buf, depth: u32) void { self.byte(0x0c); self.u32Leb(depth); }
     pub inline fn brIf(self: *Buf, depth: u32) void { self.byte(0x0d); self.u32Leb(depth); }
     pub fn brTable(self: *Buf, targets: []const u32, default_target: u32) void {
@@ -170,10 +176,18 @@ pub const Buf = struct {
         self.u32Leb(default_target);
     }
     pub inline fn return_(self: *Buf) void { self.byte(0x0f); }
+    pub inline fn call(self: *Buf, func_idx: u32) void {
+        self.byte(0x10);
+        self.u32Leb(func_idx);
+    }
     pub inline fn callIndirect(self: *Buf, type_idx: u32) void {
         self.byte(0x11);
         self.u32Leb(type_idx);
         self.byte(0x00); // table 0
+    }
+    pub inline fn returnCall(self: *Buf, func_idx: u32) void {
+        self.byte(0x12);
+        self.u32Leb(func_idx);
     }
     pub inline fn returnCallIndirect(self: *Buf, type_idx: u32) void {
         self.byte(0x13);
@@ -417,9 +431,36 @@ pub const Buf = struct {
         self.memArg(align_log2, offset);
     }
 
+    pub inline fn v128LoadSplat(self: *Buf, size_log2: u2, align_log2: u32, offset: u32) void {
+        self.simdOp(0x07 + @as(u32, size_log2));
+        self.memArg(align_log2, offset);
+    }
+
+    pub inline fn v128Load32Zero(self: *Buf, align_log2: u32, offset: u32) void {
+        self.simdOp(0x5c);
+        self.memArg(align_log2, offset);
+    }
+
+    pub inline fn v128Load64Zero(self: *Buf, align_log2: u32, offset: u32) void {
+        self.simdOp(0x5d);
+        self.memArg(align_log2, offset);
+    }
+
     pub inline fn v128Store(self: *Buf, align_log2: u32, offset: u32) void {
         self.simdOp(11);
         self.memArg(align_log2, offset);
+    }
+
+    pub inline fn v128LoadLane(self: *Buf, size_log2: u2, align_log2: u32, offset: u32, lane: u8) void {
+        self.simdOp(0x54 + @as(u32, size_log2));
+        self.memArg(align_log2, offset);
+        self.byte(lane);
+    }
+
+    pub inline fn v128StoreLane(self: *Buf, size_log2: u2, align_log2: u32, offset: u32, lane: u8) void {
+        self.simdOp(0x58 + @as(u32, size_log2));
+        self.memArg(align_log2, offset);
+        self.byte(lane);
     }
 
     pub inline fn v128Const(self: *Buf, lo: u64, hi: u64) void {
@@ -435,6 +476,12 @@ pub const Buf = struct {
         self.bytes(&lanes);
     }
 
+    pub inline fn i8x16ExtractLaneS(self: *Buf, lane: u8) void { self.simdOp(0x15); self.byte(lane); }
+    pub inline fn i8x16ExtractLaneU(self: *Buf, lane: u8) void { self.simdOp(0x16); self.byte(lane); }
+    pub inline fn i8x16ReplaceLane(self: *Buf, lane: u8) void { self.simdOp(0x17); self.byte(lane); }
+    pub inline fn i16x8ExtractLaneS(self: *Buf, lane: u8) void { self.simdOp(0x18); self.byte(lane); }
+    pub inline fn i16x8ExtractLaneU(self: *Buf, lane: u8) void { self.simdOp(0x19); self.byte(lane); }
+    pub inline fn i16x8ReplaceLane(self: *Buf, lane: u8) void { self.simdOp(0x1a); self.byte(lane); }
     pub inline fn i64x2ExtractLane(self: *Buf, lane: u8) void { self.simdOp(0x1d); self.byte(lane); }
     pub inline fn i64x2ReplaceLane(self: *Buf, lane: u8) void { self.simdOp(0x1e); self.byte(lane); }
     pub inline fn i32x4ExtractLane(self: *Buf, lane: u8) void { self.simdOp(0x1b); self.byte(lane); }
@@ -445,30 +492,22 @@ pub const Buf = struct {
     pub inline fn f64x2ReplaceLane(self: *Buf, lane: u8) void { self.simdOp(0x22); self.byte(lane); }
 
     /// Emits the complete Wasm module header (magic/version, Type, Import,
-    /// Function, Export sections) and opens the Code section + single function
-    /// body with the declared extra locals. Returns patch positions for
-    /// `finishModule`.
-    pub const ModuleFrame = struct {
-        code_sec_pos: usize,
-        body_len_pos: usize,
-    };
-
-    pub fn beginModule(
+    /// Function, Export sections) for `n_funcs >= 1` functions (all of type
+    /// `TypeIdx.region`, function 0 exported as `"f"`) and opens the Code section.
+    pub fn beginMultiModule(
         self: *Buf,
         shared_mem: bool,
         min_mem_pages: u32,
         max_mem_pages: u32,
         min_table_elems: u32,
-        n_i32_locals: u32,
-        n_i64_locals: u32,
-        n_v128_locals: u32,
-    ) ModuleFrame {
+        n_funcs: u32,
+    ) usize {
         // Magic + version 1
         self.bytes(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
 
-        // Section 1: Type (6 function types matching TypeIdx)
+        // Section 1: Type (7 function types matching TypeIdx)
         const type_pos = self.beginSection(1);
-        self.u32Leb(6);
+        self.u32Leb(7);
         // type 0: (i32, i32, i32, i32) -> (i32)
         self.bytes(&.{ 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f });
         // type 1: (i32, i32, i64, i32) -> (i32)
@@ -481,6 +520,8 @@ pub const Buf = struct {
         self.bytes(&.{ 0x60, 6, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 0x7f, 1, 0x7f });
         // type 5: (i32, i32, i32, i64) -> (i32)
         self.bytes(&.{ 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7e, 1, 0x7f });
+        // type 6: (i32, i32, i32, i64, i32) -> (i32)  (fill_tlb)
+        self.bytes(&.{ 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f });
         self.endSection(type_pos);
 
         // Section 2: Import (`e.m` memory 0, `e.t` table 0)
@@ -507,10 +548,10 @@ pub const Buf = struct {
         self.u32Leb(min_table_elems);
         self.endSection(imp_pos);
 
-        // Section 3: Function (1 function of type 0)
+        // Section 3: Function (`n_funcs` functions of type `TypeIdx.region`)
         const fn_pos = self.beginSection(3);
-        self.u32Leb(1);
-        self.u32Leb(TypeIdx.region);
+        self.u32Leb(n_funcs);
+        for (0..n_funcs) |_| self.u32Leb(TypeIdx.region);
         self.endSection(fn_pos);
 
         // Section 7: Export ("f" -> func 0)
@@ -521,16 +562,31 @@ pub const Buf = struct {
         self.u32Leb(0);
         self.endSection(exp_pos);
 
-        // Section 10: Code (1 body)
+        // Section 10: Code (`n_funcs` bodies)
         const code_sec_pos = self.beginSection(10);
-        self.u32Leb(1);
+        self.u32Leb(n_funcs);
+        return code_sec_pos;
+    }
+
+    /// Open a function body inside the Code section, declaring local groups in
+    /// order: i32, i64, f32, f64, v128. Resets `self.nest = 0`.
+    pub fn beginFuncBody(
+        self: *Buf,
+        n_i32_locals: u32,
+        n_i64_locals: u32,
+        n_f32_locals: u32,
+        n_f64_locals: u32,
+        n_v128_locals: u32,
+    ) usize {
+        self.nest = 0;
         const body_len_pos = self.len;
         self.bytes(&.{ 0x80, 0x80, 0x80, 0x80, 0x00 });
 
-        // Local declarations (grouped: i32, i64, v128)
         var groups: u32 = 0;
         if (n_i32_locals > 0) groups += 1;
         if (n_i64_locals > 0) groups += 1;
+        if (n_f32_locals > 0) groups += 1;
+        if (n_f64_locals > 0) groups += 1;
         if (n_v128_locals > 0) groups += 1;
         self.u32Leb(groups);
         if (n_i32_locals > 0) {
@@ -541,11 +597,51 @@ pub const Buf = struct {
             self.u32Leb(n_i64_locals);
             self.byte(@intFromEnum(ValType.i64));
         }
+        if (n_f32_locals > 0) {
+            self.u32Leb(n_f32_locals);
+            self.byte(@intFromEnum(ValType.f32));
+        }
+        if (n_f64_locals > 0) {
+            self.u32Leb(n_f64_locals);
+            self.byte(@intFromEnum(ValType.f64));
+        }
         if (n_v128_locals > 0) {
             self.u32Leb(n_v128_locals);
             self.byte(@intFromEnum(ValType.v128));
         }
+        return body_len_pos;
+    }
 
+    pub fn endFuncBody(self: *Buf, body_len_pos: usize) void {
+        self.byte(0x0b); // end of function body
+        if (self.overflow) return;
+        const body_size: u32 = @intCast(self.len - (body_len_pos + 5));
+        self.patchU32Leb5(body_len_pos, body_size);
+    }
+
+    pub fn finishMultiModule(self: *Buf, code_sec_pos: usize) void {
+        self.endSection(code_sec_pos);
+    }
+
+    pub const ModuleFrame = struct {
+        code_sec_pos: usize,
+        body_len_pos: usize,
+    };
+
+    pub fn beginModule(
+        self: *Buf,
+        shared_mem: bool,
+        min_mem_pages: u32,
+        max_mem_pages: u32,
+        min_table_elems: u32,
+        n_i32_locals: u32,
+        n_i64_locals: u32,
+        n_f32_locals: u32,
+        n_f64_locals: u32,
+        n_v128_locals: u32,
+    ) ModuleFrame {
+        const code_sec_pos = self.beginMultiModule(shared_mem, min_mem_pages, max_mem_pages, min_table_elems, 1);
+        const body_len_pos = self.beginFuncBody(n_i32_locals, n_i64_locals, n_f32_locals, n_f64_locals, n_v128_locals);
         return .{
             .code_sec_pos = code_sec_pos,
             .body_len_pos = body_len_pos,
@@ -553,10 +649,7 @@ pub const Buf = struct {
     }
 
     pub fn finishModule(self: *Buf, frame: ModuleFrame) void {
-        self.end(); // end of function body
-        if (self.overflow) return;
-        const body_size: u32 = @intCast(self.len - (frame.body_len_pos + 5));
-        self.patchU32Leb5(frame.body_len_pos, body_size);
-        self.endSection(frame.code_sec_pos);
+        self.endFuncBody(frame.body_len_pos);
+        self.finishMultiModule(frame.code_sec_pos);
     }
 };

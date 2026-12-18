@@ -115,6 +115,7 @@ fn finishAddSub(ctx: *EmitCtx, is64: bool, is_sub: bool, set_flags: bool, rd: u5
         b.localSet(EmitCtx.l_fl_a);
         b.localGet(EmitCtx.l_t64_1);
         b.localSet(EmitCtx.l_fl_b);
+        ctx.flag_imm = null;
     }
     if (is64) {
         b.localGet(EmitCtx.l_t64_0);
@@ -131,6 +132,7 @@ fn finishAddSub(ctx: *EmitCtx, is64: bool, is_sub: bool, set_flags: bool, rd: u5
     if (set_flags) {
         b.localTee(EmitCtx.l_fl_r);
         ctx.flag_state = if (is_sub) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32);
+        ctx.deferred_loop_state = .materialized;
         ctx.flags_dirty = true;
     }
     if (rd_is_sp) {
@@ -178,7 +180,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
 
-        // Fast-path: ADD Xd, Xn, #0 / SUB Xd, Xn, #0 without flags -> direct move!
+        // Fast-path: ADD/ADDS/SUB/SUBS immediate directly on Wasm stack (zero l_fl_a/l_fl_b writes!).
         if (!set_flags and imm == 0) {
             if (is64) {
                 ctx.getXOrSp(rn);
@@ -190,14 +192,30 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             }
             return true;
         }
-        if (is64) ctx.getXOrSp(rn) else {
+        if (is64) {
+            ctx.getXOrSp(rn);
+            if (imm != 0) {
+                b.u64Const(imm);
+                if (is_sub) b.i64Sub() else b.i64Add();
+            }
+        } else {
             ctx.getWOrSp(rn);
+            if (imm != 0) {
+                b.u32Const(@truncate(imm));
+                if (is_sub) b.i32Sub() else b.i32Add();
+            }
             b.i64ExtendI32U();
         }
-        b.localSet(EmitCtx.l_t64_0);
-        b.u64Const(imm);
-        b.localSet(EmitCtx.l_t64_1);
-        finishAddSub(ctx, is64, is_sub, set_flags, rd, !set_flags);
+        if (set_flags) {
+            b.localTee(EmitCtx.l_fl_r);
+            ctx.flag_state = if (is_sub) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32);
+            ctx.flag_imm = imm;
+            ctx.deferred_loop_state = .materialized;
+            ctx.flags_dirty = true;
+            ctx.setX(rd);
+        } else {
+            ctx.setXOrSp(rd);
+        }
         return true;
     }
 
@@ -226,6 +244,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (set_flags) {
             b.localTee(EmitCtx.l_fl_r);
             ctx.flag_state = if (is64) .logic64 else .logic32;
+            ctx.flag_imm = null;
+            ctx.deferred_loop_state = .materialized;
             ctx.flags_dirty = true;
             ctx.setX(rd);
         } else {
@@ -563,6 +583,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (set_flags) {
             b.localTee(EmitCtx.l_fl_r);
             ctx.flag_state = if (is64) .logic64 else .logic32;
+            ctx.flag_imm = null;
+            ctx.deferred_loop_state = .materialized;
             ctx.flags_dirty = true;
         }
         ctx.setX(rd);
@@ -763,6 +785,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             }
             b.localSet(EmitCtx.l_nzcv);
             ctx.flag_state = .materialized;
+            ctx.flag_imm = null;
+            ctx.deferred_loop_state = .materialized;
             ctx.flags_dirty = true;
         }
         return true;
@@ -808,12 +832,14 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i64ExtendI32U();
         }
         b.localSet(EmitCtx.l_fl_r);
-        ctx.emitMaterializeExplicit(if (is_ccmp) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32));
+        ctx.emitMaterializeExplicit(if (is_ccmp) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32), null);
         b.else_();
         b.u32Const(@as(u32, nzcv_imm) << 28);
         b.localSet(EmitCtx.l_nzcv);
         b.end();
         ctx.flag_state = .materialized;
+        ctx.flag_imm = null;
+        ctx.deferred_loop_state = .materialized;
         ctx.flags_dirty = true;
         return true;
     }

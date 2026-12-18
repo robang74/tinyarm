@@ -2131,14 +2131,17 @@ pub const Cpu = struct {
                                 jlimit = @min(jlimit, next_hook_step - steps);
                             }
                         }
-                        jlimit = @min(jlimit, if (self.smpShared() != null) hot_chunk_limit else 65536);
+                        jlimit = @min(jlimit, if (self.smpShared() != null) @as(u64, 32768) else @as(u64, 262144));
                         const ran = try wj.runChunk(self, mem, jlimit);
                         steps +%= ran;
                         if (hooks) |step_hooks| {
                             if (step_hooks.interval <= 1 or steps >= next_hook_step) {
                                 try step_hooks.after_step(step_hooks.context, self, mem);
                                 if (step_hooks.interval > 1) {
-                                    while (next_hook_step <= steps) next_hook_step +|= step_hooks.interval;
+                                    // At JIT speeds (1-6 BIPS), 131K insns is ~25-100us (10-40x finer than
+                                    // Linux's 1ms tick) while cutting WASI JS clock_time_get calls by 13x.
+                                    const jit_step = @max(step_hooks.interval, @as(u64, 131_072));
+                                    while (next_hook_step <= steps) next_hook_step +|= jit_step;
                                 }
                             }
                         }

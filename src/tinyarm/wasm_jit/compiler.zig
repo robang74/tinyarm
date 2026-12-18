@@ -33,6 +33,7 @@ const off_cpu_pc: u32 = @offsetOf(aarch64_cpu.Cpu, "pc");
 const off_cpu_regs: u32 = @offsetOf(aarch64_cpu.Cpu, "regs");
 const off_cpu_sp: u32 = @offsetOf(aarch64_cpu.Cpu, "sp");
 const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
+const off_cpu_daif: u32 = @offsetOf(aarch64_cpu.Cpu, "daif");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
 const off_cpu_tpidr_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el0");
 const off_cpu_tpidrro_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidrro_el0");
@@ -131,7 +132,7 @@ pub const EmitCtx = struct {
     pub const p_jit: u32 = 2;
     pub const p_budget: u32 = 3;
 
-    // Fixed i32 locals (4..15, count = 12)
+    // Fixed i32 locals (4..16, count = 13)
     pub const l_nzcv: u32 = 4;
     pub const l_bb: u32 = 5;
     pub const l_hptr: u32 = 6;
@@ -141,27 +142,31 @@ pub const EmitCtx = struct {
     pub const l_t32_2: u32 = 10;
     pub const l_t32_3: u32 = 11;
     pub const l_hoist_ptr0: u32 = 12;
-    pub const n_fixed_i32: u32 = 12;
+    pub const l_fl_pending: u32 = 16;
+    pub const n_fixed_i32: u32 = 13;
 
-    // Fixed i64 locals (16..27, count = 12)
-    pub const l_npc: u32 = 16;
-    pub const l_fl_a: u32 = 17;
-    pub const l_fl_b: u32 = 18;
-    pub const l_fl_r: u32 = 19;
-    pub const l_t64_0: u32 = 20;
-    pub const l_t64_1: u32 = 21;
-    pub const l_t64_2: u32 = 22;
-    pub const l_t64_3: u32 = 23;
-    pub const l_va: u32 = 24;
-    pub const l_vpage: u32 = 25;
-    pub const l_hoist_tag0: u32 = 26;
-    pub const l_hoist_tag1: u32 = 27;
-    pub const first_dyn_i64: u32 = 28;
+    // Fixed i64 locals (17..28, count = 12)
+    pub const l_npc: u32 = 17;
+    pub const l_fl_a: u32 = 18;
+    pub const l_fl_b: u32 = 19;
+    pub const l_fl_r: u32 = 20;
+    pub const l_t64_0: u32 = 21;
+    pub const l_t64_1: u32 = 22;
+    pub const l_t64_2: u32 = 23;
+    pub const l_t64_3: u32 = 24;
+    pub const l_va: u32 = 25;
+    pub const l_vpage: u32 = 26;
+    pub const l_hoist_tag0: u32 = 27;
+    pub const l_hoist_tag1: u32 = 28;
+    pub const first_dyn_i64: u32 = 29;
     pub const n_fixed_i64: u32 = 12;
 
     buf: W.Buf,
     el: u2,
     sa_enabled: bool,
+    uci_enabled: bool = true,
+    uct_enabled: bool = true,
+    fpcr_zero: bool = true,
     has_simd: bool,
     has_tail_call: bool,
     has_relaxed_fma: bool,
@@ -176,16 +181,24 @@ pub const EmitCtx = struct {
     tpidr_loc: u32 = 0xffff_ffff,
     uses_nzcv_in: bool = false,
     writes_nzcv: bool = false,
+    f32_loc0: u32 = 0xffff_ffff,
+    f32_loc1: u32 = 0xffff_ffff,
+    f64_loc0: u32 = 0xffff_ffff,
+    f64_loc1: u32 = 0xffff_ffff,
+    v_tmp0: u32 = 0xffff_ffff,
+    v_tmp1: u32 = 0xffff_ffff,
     v_loc: [32]u32 = @splat(0xffff_ffff),
     v_mask: u32 = 0,
 
     // Compile-time lazy flag state
     flag_state: FlagState = .materialized,
+    flag_imm: ?u64 = null,
+    deferred_loop_state: FlagState = .materialized,
+    deferred_loop_imm: ?u64 = null,
     flags_dirty: bool = false,
 
-    // Nesting tracking for clean exit branches from anywhere
-    exit_label_depth: u32 = 0,
-    nest: u32 = 0,
+    // Nesting depth of the outermost `$exit` block (always 1 inside a function)
+    exit_base: u32 = 1,
 
     // Active loop-invariant hoists (only set while emitting fast hoisted self-loop)
     hoists: [max_hoists]HoistInfo = undefined,
@@ -304,7 +317,44 @@ pub const EmitCtx = struct {
 
     // ---- Lazy NZCV materialization & condition testing ----------------------
 
-    pub fn emitMaterializeExplicit(self: *EmitCtx, state: FlagState) void {
+    inline fn pushFlagA64(b: *W.Buf, is_sub: bool, imm: ?u64) void {
+        if (imm) |k| {
+            b.localGet(l_fl_r);
+            if (k != 0) {
+                b.u64Const(k);
+                if (is_sub) b.i64Add() else b.i64Sub();
+            }
+        } else {
+            b.localGet(l_fl_a);
+        }
+    }
+
+    inline fn pushFlagB64(b: *W.Buf, imm: ?u64) void {
+        if (imm) |k| b.u64Const(k) else b.localGet(l_fl_b);
+    }
+
+    inline fn pushFlagA32(b: *W.Buf, is_sub: bool, imm: ?u64) void {
+        if (imm) |k| {
+            b.localGet(l_fl_r);
+            b.i32WrapI64();
+            if ((k & 0xffff_ffff) != 0) {
+                b.u32Const(@truncate(k));
+                if (is_sub) b.i32Add() else b.i32Sub();
+            }
+        } else {
+            b.localGet(l_fl_a);
+            b.i32WrapI64();
+        }
+    }
+
+    inline fn pushFlagB32(b: *W.Buf, imm: ?u64) void {
+        if (imm) |k| b.u32Const(@truncate(k)) else {
+            b.localGet(l_fl_b);
+            b.i32WrapI64();
+        }
+    }
+
+    pub fn emitMaterializeExplicit(self: *EmitCtx, state: FlagState, imm: ?u64) void {
         const b = &self.buf;
         switch (state) {
             .materialized => return,
@@ -350,17 +400,17 @@ pub const EmitCtx = struct {
                 b.i32Shl();
                 b.i32Or();
                 // C = (a >=u b)
-                b.localGet(l_fl_a);
-                b.localGet(l_fl_b);
+                pushFlagA64(b, true, imm);
+                pushFlagB64(b, imm);
                 b.i64GeU();
                 b.i32Const(29);
                 b.i32Shl();
                 b.i32Or();
                 // V = (((a ^ b) & (a ^ r)) >> 63) << 28
-                b.localGet(l_fl_a);
-                b.localGet(l_fl_b);
+                pushFlagA64(b, true, imm);
+                pushFlagB64(b, imm);
                 b.i64Xor();
-                b.localGet(l_fl_a);
+                pushFlagA64(b, true, imm);
                 b.localGet(l_fl_r);
                 b.i64Xor();
                 b.i64And();
@@ -382,21 +432,16 @@ pub const EmitCtx = struct {
                 b.i32Const(30);
                 b.i32Shl();
                 b.i32Or();
-                b.localGet(l_fl_a);
-                b.i32WrapI64();
-                b.localGet(l_fl_b);
-                b.i32WrapI64();
+                pushFlagA32(b, true, imm);
+                pushFlagB32(b, imm);
                 b.i32GeU();
                 b.i32Const(29);
                 b.i32Shl();
                 b.i32Or();
-                b.localGet(l_fl_a);
-                b.i32WrapI64();
-                b.localGet(l_fl_b);
-                b.i32WrapI64();
+                pushFlagA32(b, true, imm);
+                pushFlagB32(b, imm);
                 b.i32Xor();
-                b.localGet(l_fl_a);
-                b.i32WrapI64();
+                pushFlagA32(b, true, imm);
                 b.localGet(l_fl_r);
                 b.i32WrapI64();
                 b.i32Xor();
@@ -422,18 +467,18 @@ pub const EmitCtx = struct {
                 b.i32Or();
                 // C = (r <u a)
                 b.localGet(l_fl_r);
-                b.localGet(l_fl_a);
+                pushFlagA64(b, false, imm);
                 b.i64LtU();
                 b.i32Const(29);
                 b.i32Shl();
                 b.i32Or();
                 // V = ((~(a ^ b) & (a ^ r)) >> 63) << 28
-                b.localGet(l_fl_a);
-                b.localGet(l_fl_b);
+                pushFlagA64(b, false, imm);
+                pushFlagB64(b, imm);
                 b.i64Xor();
                 b.i64Const(-1);
                 b.i64Xor();
-                b.localGet(l_fl_a);
+                pushFlagA64(b, false, imm);
                 b.localGet(l_fl_r);
                 b.i64Xor();
                 b.i64And();
@@ -457,21 +502,17 @@ pub const EmitCtx = struct {
                 b.i32Or();
                 b.localGet(l_fl_r);
                 b.i32WrapI64();
-                b.localGet(l_fl_a);
-                b.i32WrapI64();
+                pushFlagA32(b, false, imm);
                 b.i32LtU();
                 b.i32Const(29);
                 b.i32Shl();
                 b.i32Or();
-                b.localGet(l_fl_a);
-                b.i32WrapI64();
-                b.localGet(l_fl_b);
-                b.i32WrapI64();
+                pushFlagA32(b, false, imm);
+                pushFlagB32(b, imm);
                 b.i32Xor();
                 b.i32Const(-1);
                 b.i32Xor();
-                b.localGet(l_fl_a);
-                b.i32WrapI64();
+                pushFlagA32(b, false, imm);
                 b.localGet(l_fl_r);
                 b.i32WrapI64();
                 b.i32Xor();
@@ -487,9 +528,37 @@ pub const EmitCtx = struct {
     }
 
     pub fn materializeFlags(self: *EmitCtx) void {
-        if (self.flag_state == .materialized) return;
-        self.emitMaterializeExplicit(self.flag_state);
-        self.flag_state = .materialized;
+        if (self.flag_state != .materialized) {
+            self.emitMaterializeExplicit(self.flag_state, self.flag_imm);
+            self.flag_state = .materialized;
+            self.flag_imm = null;
+            self.deferred_loop_state = .materialized;
+            self.deferred_loop_imm = null;
+        } else if (self.deferred_loop_state != .materialized) {
+            const b = &self.buf;
+            b.localGet(l_fl_pending);
+            b.if_(.void);
+            self.emitMaterializeExplicit(self.deferred_loop_state, self.deferred_loop_imm);
+            b.i32Const(0);
+            b.localSet(l_fl_pending);
+            b.end();
+            self.deferred_loop_state = .materialized;
+            self.deferred_loop_imm = null;
+        }
+    }
+
+    /// Materialize lazy or deferred-loop flags on a cold/branch exit path
+    /// WITHOUT mutating compile-time `flag_state` for the enclosing straight-line code!
+    pub fn emitEnsureFlagsMaterializedCold(self: *EmitCtx) void {
+        if (self.flag_state != .materialized) {
+            self.emitMaterializeExplicit(self.flag_state, self.flag_imm);
+        } else if (self.deferred_loop_state != .materialized) {
+            const b = &self.buf;
+            b.localGet(l_fl_pending);
+            b.if_(.void);
+            self.emitMaterializeExplicit(self.deferred_loop_state, self.deferred_loop_imm);
+            b.end();
+        }
     }
 
     /// Push i32 (0 or 1) onto Wasm stack for ARM64 condition `cond` (0..15).
@@ -502,35 +571,37 @@ pub const EmitCtx = struct {
         }
         // Fast lazy-flag folding for CMP / SUBS!
         if (self.flag_state == .sub64) {
+            const imm = self.flag_imm;
             switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); return; }, // EQ (lets V8 DCE l_fl_a/l_fl_b!)
+                0 => { b.localGet(l_fl_r); b.i64Eqz(); return; }, // EQ
                 1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); return; }, // NE
-                2 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64GeU(); return; }, // HS/CS
-                3 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64LtU(); return; }, // LO/CC
+                2 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GeU(); return; }, // HS/CS
+                3 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LtU(); return; }, // LO/CC
                 4 => { b.localGet(l_fl_r); b.i64Const(0); b.i64LtS(); return; }, // MI
                 5 => { b.localGet(l_fl_r); b.i64Const(0); b.i64GeS(); return; }, // PL
-                8 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64GtU(); return; }, // HI
-                9 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64LeU(); return; }, // LS
-                10 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64GeS(); return; }, // GE
-                11 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64LtS(); return; }, // LT
-                12 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64GtS(); return; }, // GT
-                13 => { b.localGet(l_fl_a); b.localGet(l_fl_b); b.i64LeS(); return; }, // LE
+                8 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GtU(); return; }, // HI
+                9 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LeU(); return; }, // LS
+                10 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GeS(); return; }, // GE
+                11 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LtS(); return; }, // LT
+                12 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GtS(); return; }, // GT
+                13 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LeS(); return; }, // LE
                 else => {},
             }
         } else if (self.flag_state == .sub32) {
+            const imm = self.flag_imm;
             switch (cond) {
                 0 => { b.localGet(l_fl_r); b.i64Eqz(); return; },
                 1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); return; },
-                2 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32GeU(); return; },
-                3 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32LtU(); return; },
+                2 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GeU(); return; },
+                3 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LtU(); return; },
                 4 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32LtS(); return; },
                 5 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32GeS(); return; },
-                8 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32GtU(); return; },
-                9 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32LeU(); return; },
-                10 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32GeS(); return; },
-                11 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32LtS(); return; },
-                12 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32GtS(); return; },
-                13 => { b.localGet(l_fl_a); b.i32WrapI64(); b.localGet(l_fl_b); b.i32WrapI64(); b.i32LeS(); return; },
+                8 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GtU(); return; },
+                9 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LeU(); return; },
+                10 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GeS(); return; },
+                11 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LtS(); return; },
+                12 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GtS(); return; },
+                13 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LeS(); return; },
                 else => {},
             }
         } else if (self.flag_state == .logic64) {
@@ -682,9 +753,8 @@ pub const EmitCtx = struct {
 
     // ---- Register spill / reload & exact exits ------------------------------
 
-    pub fn emitSpillAll(self: *EmitCtx) void {
+    pub fn emitSpillRegsOnly(self: *EmitCtx) void {
         const b = &self.buf;
-        self.materializeFlags();
         for (0..31) |r| {
             if (self.x_loc[r] != 0xffff_ffff and ((self.x_write_mask >> @intCast(r)) & 1) != 0) {
                 b.localGet(p_cpu);
@@ -711,6 +781,11 @@ pub const EmitCtx = struct {
                 }
             }
         }
+    }
+
+    pub fn emitSpillAll(self: *EmitCtx) void {
+        self.materializeFlags();
+        self.emitSpillRegsOnly();
     }
 
     pub fn emitReloadAll(self: *EmitCtx) void {
@@ -747,59 +822,73 @@ pub const EmitCtx = struct {
             }
         }
         self.flag_state = .materialized;
+        self.flag_imm = null;
+        self.deferred_loop_state = .materialized;
+        self.deferred_loop_imm = null;
     }
 
-    /// Spill ALL live architectural state and return immediately with `ExitReason.fault`
-    /// at `pc` so `WasmJit.runChunk` re-executes `pc` via exact reference `stepInstructionHot`!
+    /// Branch cleanly to the function's ONE shared `$exit` epilogue with
+    /// `ExitReason.fault` at `pc` (shrinks Wasm code size by 5-8x!).
     pub fn emitFaultExit(self: *EmitCtx, pc: u64) void {
         const b = &self.buf;
-        // Save lazy flag state cleanly for the caller (this runs inside a conditional `if`)
-        const saved_state = self.flag_state;
-        self.emitSpillAll();
-        self.flag_state = saved_state;
-        b.localGet(p_cpu);
+        self.emitEnsureFlagsMaterializedCold();
         b.u64Const(pc);
-        b.i64Store(3, off_cpu_pc);
-        b.localGet(p_jit);
-        b.u64Const(pc);
-        b.i64Store(3, off_jit_exit_pc);
+        b.localSet(l_npc);
         b.localGet(p_jit);
         b.u32Const(rt.ExitReason.fault);
         b.i32Store(2, off_jit_exit_reason);
         b.localGet(p_jit);
         b.i32Const(1);
         b.i32Store(2, off_jit_faulted);
-        b.localGet(p_budget);
-        b.return_();
+        b.br(b.nest - self.exit_base);
     }
 
-    /// Spill ALL live architectural state and exit cleanly with `ExitReason.smp_event`
-    /// at `next_pc` so `runForWithHooks` services pending SMP code/TLB invalidations.
+    /// Branch cleanly to the function's ONE shared `$exit` epilogue with
+    /// `ExitReason.smp_event` at `next_pc` so `runForWithHooks` services SMP sync.
     pub fn emitSmpSyncExit(self: *EmitCtx, next_pc: u64) void {
         const b = &self.buf;
-        const saved_state = self.flag_state;
-        self.emitSpillAll();
-        self.flag_state = saved_state;
-        b.localGet(p_cpu);
+        self.emitEnsureFlagsMaterializedCold();
         b.u64Const(next_pc);
-        b.i64Store(3, off_cpu_pc);
-        b.localGet(p_jit);
-        b.u64Const(next_pc);
-        b.i64Store(3, off_jit_exit_pc);
+        b.localSet(l_npc);
         b.localGet(p_jit);
         b.u32Const(rt.ExitReason.smp_event);
         b.i32Store(2, off_jit_exit_reason);
         b.localGet(p_budget);
         b.i32Const(1);
         b.i32Sub();
-        b.return_();
+        b.localSet(p_budget);
+        b.br(b.nest - self.exit_base);
+    }
+
+    pub const FlagSnapshot = struct {
+        state: FlagState,
+        imm: ?u64,
+        def_state: FlagState,
+        def_imm: ?u64,
+    };
+
+    pub inline fn saveFlags(self: *const EmitCtx) FlagSnapshot {
+        return .{
+            .state = self.flag_state,
+            .imm = self.flag_imm,
+            .def_state = self.deferred_loop_state,
+            .def_imm = self.deferred_loop_imm,
+        };
+    }
+
+    pub inline fn restoreFlags(self: *EmitCtx, snap: FlagSnapshot) void {
+        self.flag_state = snap.state;
+        self.flag_imm = snap.imm;
+        self.deferred_loop_state = snap.def_state;
+        self.deferred_loop_imm = snap.def_imm;
     }
 
     /// Inline fallback to `helperStepOne(cpu, mem, pc, insn)` for any instruction
     /// not emitted natively. Keeps running inside the compiled region if helper returns 0!
     pub fn emitFallbackStep(self: *EmitCtx, pc: u64, insn: u32) void {
         const b = &self.buf;
-        self.emitSpillAll();
+        self.emitEnsureFlagsMaterializedCold();
+        self.emitSpillRegsOnly();
         b.localGet(p_cpu);
         b.localGet(p_mem);
         b.u64Const(pc);
@@ -819,7 +908,7 @@ pub const EmitCtx = struct {
 
 // ---- Instruction classification & CFG discovery -----------------------------
 
-fn decodeTerm(pc: u64, insn: u32) struct { is_term: bool, kind: TermKind, cond: u4, reg: u5, bit_pos: u6, is64: bool, taken_pc: u64 } {
+fn decodeTerm(pc: u64, insn: u32, el: u2, uci_enabled: bool, smp_active: bool) struct { is_term: bool, kind: TermKind, cond: u4, reg: u5, bit_pos: u6, is64: bool, taken_pc: u64 } {
     // B / BL: 000101 imm26 (B) / 100101 imm26 (BL)
     if ((insn & 0x7c00_0000) == 0x1400_0000) {
         const is_link = (insn & 0x8000_0000) != 0;
@@ -903,21 +992,32 @@ fn decodeTerm(pc: u64, insn: u32) struct { is_term: bool, kind: TermKind, cond: 
             .taken_pc = 0,
         };
     }
-    // Exception / Privilege / Barrier-that-may-wait / MSR (except NZCV) -> terminate block after step_one!
+    // Exception / Privilege / Barrier-that-may-wait / MSR (except inline ones) -> terminate block after step_one!
     // Note: DSB and ISB are pure architectural barriers (never fault) and execute inline!
     if ((insn & 0xff00_0000) == 0xd400_0000 or // SVC/HVC/SMC/BRK/HLT
         insn == 0xd69f_03e0 or // ERET
         insn == 0xd503_207f or // WFI
         insn == 0xd503_205f or // WFE
-        ((insn & 0xfff8_0000) == 0xd508_0000) or // SYS (IC/TLBI/AT/DC except DC CVAU & DC ZVA)
-        ((insn & 0xfff0_0000) == 0xd510_0000)) // MSR (except NZCV handled inline!)
+        ((insn & 0xfff8_0000) == 0xd508_0000) or // SYS (IC/TLBI/AT/DC)
+        ((insn & 0xfff0_0000) == 0xd510_0000)) // MSR
     {
-        // Exceptions to exit_step: DC CVAU, DC ZVA, MSR NZCV are handled inline!
-        if ((insn & 0xffff_ffe0) == 0xd50b_7b20 or
-            (insn & 0xffff_ffe0) == 0xd50b_7420 or
-            (insn & 0xffff_ffe0) == 0xd51b_4200)
+        // Inline cache/sys ops (never change PC or control flow on fast path):
+        if ((insn & 0xffff_ffe0) == 0xd50b_7420 or // DC ZVA
+            (insn & 0xffff_ffe0) == 0xd51b_4200 or // MSR NZCV, Xt
+            (el >= 1 and (insn & 0xffff_f0ff) == 0xd503_40df)) // MSR DAIFSet, #imm (at EL1)
         {
             return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
+        }
+        if (uci_enabled) {
+            if ((insn & 0xffff_ffe0) == 0xd50b_7b20 or // DC CVAU (NOP)
+                (insn & 0xffff_ffe0) == 0xd50b_7a20 or // DC CVAC
+                (insn & 0xffff_ffe0) == 0xd50b_7c20 or // DC CVAP
+                (insn & 0xffff_ffe0) == 0xd50b_7d20 or // DC CVADP
+                (insn & 0xffff_ffe0) == 0xd50b_7e20 or // DC CIVAC
+                (!smp_active and (insn & 0xffff_ffe0) == 0xd50b_7520)) // IC IVAU (single-core!)
+            {
+                return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
+            }
         }
         return .{
             .is_term = true,
@@ -953,8 +1053,37 @@ fn absDiff(a: u64, b: u64) u64 {
     return if (a >= b) a - b else b - a;
 }
 
-/// Conservative register usage scan across all instructions in the region.
-fn scanUsage(ctx: *EmitCtx, entries: []const InsnEntry, blocks: []const Block) void {
+const LocalCounts = struct {
+    n_dyn_i64: u32 = 0,
+    n_f32: u32 = 0,
+    n_f64: u32 = 0,
+    n_v128: u32 = 0,
+};
+
+/// Reset dynamic locals & scan register usage ONLY for the blocks in `blk_indices`.
+fn scanUsageCluster(
+    ctx: *EmitCtx,
+    entries: []const InsnEntry,
+    blocks: []const Block,
+    blk_indices: []const usize,
+) LocalCounts {
+    ctx.x_loc = @splat(0xffff_ffff);
+    ctx.v_loc = @splat(0xffff_ffff);
+    ctx.tpidr_loc = 0xffff_ffff;
+    ctx.f32_loc0 = 0xffff_ffff;
+    ctx.f32_loc1 = 0xffff_ffff;
+    ctx.f64_loc0 = 0xffff_ffff;
+    ctx.f64_loc1 = 0xffff_ffff;
+    ctx.v_tmp0 = 0xffff_ffff;
+    ctx.v_tmp1 = 0xffff_ffff;
+    ctx.flag_state = .materialized;
+    ctx.flag_imm = null;
+    ctx.deferred_loop_state = .materialized;
+    ctx.deferred_loop_imm = null;
+    ctx.flags_dirty = false;
+    ctx.hoists_active = false;
+    ctx.hoist_count = 0;
+
     var x_mask: u32 = 0;
     var x_write: u32 = 0;
     var v_mask: u32 = 0;
@@ -962,145 +1091,159 @@ fn scanUsage(ctx: *EmitCtx, entries: []const InsnEntry, blocks: []const Block) v
     var writes_nzcv = false;
     var uses_tpidr = false;
 
-    for (entries) |entry| {
-        if (entry.kind == .set_lr) {
-            x_mask |= @as(u32, 1) << 30;
-            x_write |= @as(u32, 1) << 30;
-            continue;
-        }
-        const insn = entry.word;
-        const r0: u5 = @truncate(insn & 0x1f);
-        const r5: u5 = @truncate((insn >> 5) & 0x1f);
-        const r10: u5 = @truncate((insn >> 10) & 0x1f);
-        const r16: u5 = @truncate((insn >> 16) & 0x1f);
-        const op0 = (insn >> 25) & 0xf;
-
-        // Check FP/SIMD op0 classes: 0b0111, 0b1111, or vector load/store (bit 26=1 on load/store)
-        const is_ls = (op0 & 0x5) == 0x4;
-        const is_vec_ls = is_ls and ((insn >> 26) & 1) != 0;
-        const is_fp_simd = (op0 & 0x7) == 0x7;
-
-        if (is_fp_simd) {
-            if (ctx.has_simd) {
-                v_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
+    for (blk_indices) |bi| {
+        const blk = &blocks[bi];
+        for (entries[blk.insn_start .. blk.insn_start + blk.insn_len]) |entry| {
+            if (entry.kind == .set_lr) {
+                x_mask |= @as(u32, 1) << 30;
+                x_write |= @as(u32, 1) << 30;
+                continue;
             }
-            // FMOV / SCVTF / FCVTZS / UMOV / INS / DUP also touch GPRs!
-            if (r0 != 31) {
-                x_mask |= @as(u32, 1) << r0;
-                x_write |= @as(u32, 1) << r0;
-            }
-            if (r5 != 31) x_mask |= @as(u32, 1) << r5;
-            // FCMP / FCSEL touch NZCV
-            uses_nzcv = true;
-            writes_nzcv = true;
-            continue;
-        }
-        if (is_vec_ls) {
-            if (ctx.has_simd) {
-                v_mask |= (@as(u32, 1) << r0);
-                // LDP/STP also touches rt2 in r10
-                if ((insn & 0x3a00_0000) == 0x2800_0000) {
-                    v_mask |= (@as(u32, 1) << r10);
+            const insn = entry.word;
+            const r0: u5 = @truncate(insn & 0x1f);
+            const r5: u5 = @truncate((insn >> 5) & 0x1f);
+            const r10: u5 = @truncate((insn >> 10) & 0x1f);
+            const r16: u5 = @truncate((insn >> 16) & 0x1f);
+            const op0 = (insn >> 25) & 0xf;
+
+            // Check FP/SIMD op0 classes: 0b0111, 0b1111, or vector load/store (bit 26=1 on load/store)
+            const is_ls = (op0 & 0x5) == 0x4;
+            const is_vec_ls = is_ls and ((insn >> 26) & 1) != 0;
+            const is_fp_simd = (op0 & 0x7) == 0x7;
+
+            if (is_fp_simd) {
+                if (ctx.has_simd) {
+                    v_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
                 }
+                // Only mark GPRs / NZCV for FP/SIMD encodings that actually read/write GPRs or NZCV!
+                const may_touch_gpr =
+                    ((insn & 0x5f20_fc00) == 0x1e20_0000) or // FMOV/SCVTF/FCVTZ GPR<->FP
+                    ((insn & 0x9f20_8400) == 0x0e00_0400); // AdvSIMD copy (DUP gen, UMOV, SMOV, INS gen)
+                if (may_touch_gpr) {
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    if (r5 != 31) x_mask |= @as(u32, 1) << r5;
+                }
+                // FCMP/FCMPE (0x1e20_2000), FCCMP (0x1e20_0400), FCSEL (0x1e20_0c00)
+                if ((insn & 0x5f20_0400) == 0x1e20_0400 or (insn & 0x5f20_fc00) == 0x1e20_2000) {
+                    uses_nzcv = true;
+                    writes_nzcv = true;
+                }
+                continue;
             }
-            // Base register rn (may be SP = 31!) and optional index rm
-            x_mask |= @as(u32, 1) << r5;
-            x_write |= @as(u32, 1) << r5; // conservative for pre/post index
-            if (r16 != 31) x_mask |= @as(u32, 1) << r16;
-            continue;
-        }
+            if (is_vec_ls) {
+                if (ctx.has_simd) {
+                    v_mask |= (@as(u32, 1) << r0);
+                    // LDP/STP also touches rt2 in r10
+                    if ((insn & 0x3a00_0000) == 0x2800_0000) {
+                        v_mask |= (@as(u32, 1) << r10);
+                    }
+                    // AdvSIMD structure LD1/ST1/LD2/ST2/LD3/LD4 touches up to 4 consecutive V regs!
+                    if ((insn & 0xbf00_0000) == 0x0c00_0000) {
+                        v_mask |= (@as(u32, 1) << @as(u5, @truncate(r0 +% 1))) |
+                            (@as(u32, 1) << @as(u5, @truncate(r0 +% 2))) |
+                            (@as(u32, 1) << @as(u5, @truncate(r0 +% 3)));
+                    }
+                }
+                // Base register rn (may be SP = 31!) and optional index rm
+                x_mask |= @as(u32, 1) << r5;
+                x_write |= @as(u32, 1) << r5; // conservative for pre/post index
+                if (r16 != 31) x_mask |= @as(u32, 1) << r16;
+                continue;
+            }
 
-        // System instructions
-        if ((insn & 0xffc0_0000) == 0xd500_0000) {
-            if ((insn & 0xffff_ffe0) == 0xd53b_d040) {
-                uses_tpidr = true;
-                if (r0 != 31) {
+            // System instructions
+            if ((insn & 0xffc0_0000) == 0xd500_0000) {
+                if ((insn & 0xffff_ffe0) == 0xd53b_d040) {
+                    uses_tpidr = true;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                } else if ((insn & 0xffff_ffe0) == 0xd53b_4200) {
+                    uses_nzcv = true;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                } else if ((insn & 0xffff_ffe0) == 0xd51b_4200) {
+                    writes_nzcv = true;
+                    if (r0 != 31) x_mask |= @as(u32, 1) << r0;
+                } else if (r0 != 31) {
                     x_mask |= @as(u32, 1) << r0;
                     x_write |= @as(u32, 1) << r0;
                 }
-            } else if ((insn & 0xffff_ffe0) == 0xd53b_4200) {
+                continue;
+            }
+
+            // Branches
+            if ((insn & 0x7c00_0000) == 0x1400_0000) {
+                if ((insn & 0x8000_0000) != 0) { // BL writes X30
+                    x_mask |= @as(u32, 1) << 30;
+                    x_write |= @as(u32, 1) << 30;
+                }
+                continue;
+            }
+            if ((insn & 0xff00_0010) == 0x5400_0000) {
                 uses_nzcv = true;
-                if (r0 != 31) {
-                    x_mask |= @as(u32, 1) << r0;
-                    x_write |= @as(u32, 1) << r0;
-                }
-            } else if ((insn & 0xffff_ffe0) == 0xd51b_4200) {
-                writes_nzcv = true;
+                continue;
+            }
+            if ((insn & 0x7c00_0000) == 0x3400_0000) { // CBZ/CBNZ/TBZ/TBNZ
                 if (r0 != 31) x_mask |= @as(u32, 1) << r0;
-            } else if (r0 != 31) {
+                continue;
+            }
+            if ((insn & 0xffff_fc1f) == 0xd61f_0000 or (insn & 0xffff_fc1f) == 0xd63f_0000 or (insn & 0xffff_fc1f) == 0xd65f_0000) {
+                if (r5 != 31) x_mask |= @as(u32, 1) << r5;
+                if (((insn >> 21) & 3) == 1) { // BLR writes X30
+                    x_mask |= @as(u32, 1) << 30;
+                    x_write |= @as(u32, 1) << 30;
+                }
+                continue;
+            }
+
+            // General integer ALU & GPR load/store: conservative register bits
+            const touches_sp_rn = is_ls or
+                (insn & 0x1f80_0000) == 0x1100_0000 or // ADD/SUB imm
+                (insn & 0x1f20_0000) == 0x0b20_0000; // ADD/SUB ext
+            const touches_sp_rd = ((insn & 0x3f80_0000) == 0x1100_0000) or // ADD/SUB imm (S=0)
+                ((insn & 0x3f20_0000) == 0x0b20_0000) or // ADD/SUB ext (S=0)
+                ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3); // logical imm (not ANDS)
+
+            if (r0 != 31 or touches_sp_rd) {
                 x_mask |= @as(u32, 1) << r0;
                 x_write |= @as(u32, 1) << r0;
             }
-            continue;
-        }
-
-        // Branches
-        if ((insn & 0x7c00_0000) == 0x1400_0000) {
-            if ((insn & 0x8000_0000) != 0) { // BL writes X30
-                x_mask |= @as(u32, 1) << 30;
-                x_write |= @as(u32, 1) << 30;
+            if (r5 != 31 or touches_sp_rn) {
+                x_mask |= @as(u32, 1) << r5;
+                if (is_ls) x_write |= @as(u32, 1) << r5; // pre/post index writeback
             }
-            continue;
-        }
-        if ((insn & 0xff00_0010) == 0x5400_0000) {
-            uses_nzcv = true;
-            continue;
-        }
-        if ((insn & 0x7c00_0000) == 0x3400_0000) { // CBZ/CBNZ/TBZ/TBNZ
-            if (r0 != 31) x_mask |= @as(u32, 1) << r0;
-            continue;
-        }
-        if ((insn & 0xffff_fc1f) == 0xd61f_0000 or (insn & 0xffff_fc1f) == 0xd63f_0000 or (insn & 0xffff_fc1f) == 0xd65f_0000) {
-            if (r5 != 31) x_mask |= @as(u32, 1) << r5;
-            if (((insn >> 21) & 3) == 1) { // BLR writes X30
-                x_mask |= @as(u32, 1) << 30;
-                x_write |= @as(u32, 1) << 30;
+            if (r16 != 31) {
+                x_mask |= @as(u32, 1) << r16;
+                if (is_ls) x_write |= @as(u32, 1) << r16; // CAS/STXR writes Rs
             }
-            continue;
-        }
+            if (r10 != 31 and (is_ls or (insn & 0x1f00_0000) == 0x1b00_0000)) {
+                x_mask |= @as(u32, 1) << r10;
+                if (is_ls) x_write |= @as(u32, 1) << r10; // LDP writes Rt2
+            }
 
-        // General integer ALU & GPR load/store: conservative register bits
-        // Check if SP (bit 31) can be touched by this op
-        const touches_sp_rn = is_ls or
-            (insn & 0x1f80_0000) == 0x1100_0000 or // ADD/SUB imm
-            (insn & 0x1f20_0000) == 0x0b20_0000; // ADD/SUB ext
-        const touches_sp_rd = ((insn & 0x3f80_0000) == 0x1100_0000) or // ADD/SUB imm (S=0)
-            ((insn & 0x3f20_0000) == 0x0b20_0000) or // ADD/SUB ext (S=0)
-            ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3); // logical imm (not ANDS)
-
-        if (r0 != 31 or touches_sp_rd) {
-            x_mask |= @as(u32, 1) << r0;
-            x_write |= @as(u32, 1) << r0;
+            // Flag readers/writers
+            if ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) writes_nzcv = true; // ADDS/SUBS imm
+            if ((insn & 0x1f00_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0) writes_nzcv = true; // ADDS/SUBS reg
+            if ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) writes_nzcv = true; // ANDS imm
+            if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) writes_nzcv = true; // ANDS/BICS reg
+            if ((insn & 0x1fe0_fc00) == 0x1a00_0000) { // ADC/SBC
+                uses_nzcv = true;
+                if ((insn & 0x2000_0000) != 0) writes_nzcv = true;
+            }
+            if ((insn & 0x1fe0_0410) == 0x1a40_0000) { // CCMP/CCMN
+                uses_nzcv = true;
+                writes_nzcv = true;
+            }
+            if ((insn & 0x1fe0_0800) == 0x1a80_0000) uses_nzcv = true; // CSEL/CSINC/CSINV/CSNEG
         }
-        if (r5 != 31 or touches_sp_rn) {
-            x_mask |= @as(u32, 1) << r5;
-            if (is_ls) x_write |= @as(u32, 1) << r5; // pre/post index writeback
-        }
-        if (r16 != 31) {
-            x_mask |= @as(u32, 1) << r16;
-            if (is_ls) x_write |= @as(u32, 1) << r16; // CAS writes Rs
-        }
-        if (r10 != 31 and (is_ls or (insn & 0x1f00_0000) == 0x1b00_0000)) {
-            x_mask |= @as(u32, 1) << r10;
-            if (is_ls) x_write |= @as(u32, 1) << r10; // LDP writes Rt2
-        }
-
-        // Flag readers/writers
-        if ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) writes_nzcv = true; // ADDS/SUBS imm
-        if ((insn & 0x1f00_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0) writes_nzcv = true; // ADDS/SUBS reg
-        if ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) writes_nzcv = true; // ANDS imm
-        if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) writes_nzcv = true; // ANDS/BICS reg
-        if ((insn & 0x1fe0_fc00) == 0x1a00_0000) { // ADC/SBC
-            uses_nzcv = true;
-            if ((insn & 0x2000_0000) != 0) writes_nzcv = true;
-        }
-        if ((insn & 0x1fe0_0410) == 0x1a40_0000) { // CCMP/CCMN
-            uses_nzcv = true;
-            writes_nzcv = true;
-        }
-        if ((insn & 0x1fe0_0800) == 0x1a80_0000) uses_nzcv = true; // CSEL/CSINC/CSINV/CSNEG
     }
-    _ = blocks;
 
     ctx.x_read_mask = x_mask;
     ctx.x_write_mask = x_write;
@@ -1108,26 +1251,45 @@ fn scanUsage(ctx: *EmitCtx, entries: []const InsnEntry, blocks: []const Block) v
     ctx.writes_nzcv = writes_nzcv;
     ctx.v_mask = v_mask;
 
-    var next_i64: u32 = EmitCtx.first_dyn_i64;
+    var next_loc: u32 = EmitCtx.first_dyn_i64;
+    var counts: LocalCounts = .{};
     for (0..32) |r| {
         if (((x_mask >> @intCast(r)) & 1) != 0) {
-            ctx.x_loc[r] = next_i64;
-            next_i64 += 1;
+            ctx.x_loc[r] = next_loc;
+            next_loc += 1;
+            counts.n_dyn_i64 += 1;
         }
     }
     if (uses_tpidr) {
-        ctx.tpidr_loc = next_i64;
-        next_i64 += 1;
+        ctx.tpidr_loc = next_loc;
+        next_loc += 1;
+        counts.n_dyn_i64 += 1;
     }
-    var next_v128: u32 = next_i64;
     if (ctx.has_simd and v_mask != 0) {
+        ctx.f32_loc0 = next_loc;
+        ctx.f32_loc1 = next_loc + 1;
+        next_loc += 2;
+        counts.n_f32 = 2;
+
+        ctx.f64_loc0 = next_loc;
+        ctx.f64_loc1 = next_loc + 1;
+        next_loc += 2;
+        counts.n_f64 = 2;
+
+        ctx.v_tmp0 = next_loc;
+        ctx.v_tmp1 = next_loc + 1;
+        next_loc += 2;
+        counts.n_v128 = 2;
+
         for (0..32) |v| {
             if (((v_mask >> @intCast(v)) & 1) != 0) {
-                ctx.v_loc[v] = next_v128;
-                next_v128 += 1;
+                ctx.v_loc[v] = next_loc;
+                next_loc += 1;
+                counts.n_v128 += 1;
             }
         }
     }
+    return counts;
 }
 
 /// Identify loop-invariant base registers for a single-block self-loop!
@@ -1239,8 +1401,8 @@ fn findLoopHoists(entries: []const InsnEntry, x_write_mask: u32, has_simd: bool,
 fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     const b = &ctx.buf;
 
-    // Hot hints: NOP, YIELD, SEV, SEVL, BTI, CSDB, etc.
-    if (insn == 0xd503_201f or insn == 0xd503_203f or insn == 0xd503_209f or insn == 0xd503_20bf or (insn & 0xffff_ff3f) == 0xd503_241f) {
+    // All architectural HINT NOPs (NOP, YIELD, SEV, SEVL, BTI, CSDB, XPACLRI, PACIASP, etc.; except WFE/WFI)
+    if ((insn & 0xffff_f01f) == 0xd503_201f and insn != 0xd503_205f and insn != 0xd503_207f) {
         return;
     }
     // DMB barrier: pure memory fence in SMP, NOP on single-core!
@@ -1351,7 +1513,37 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
         b.i32And();
         b.localSet(EmitCtx.l_nzcv);
         ctx.flag_state = .materialized;
+        ctx.flag_imm = null;
+        ctx.deferred_loop_state = .materialized;
         ctx.flags_dirty = true;
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_f0ff) == 0xd503_40df) { // MSR DAIFSet, #crm
+        const crm: u64 = (insn >> 8) & 0xf;
+        const mask: u64 = (crm << 6) & 0x3c0;
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_daif);
+        b.u64Const(mask);
+        b.i64Or();
+        b.i64Store(3, off_cpu_daif);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd53b_4220) { // MRS Xt, DAIF
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            b.localGet(EmitCtx.p_cpu);
+            b.i64Load(3, off_cpu_daif);
+            ctx.setX(rd);
+        }
+        return;
+    }
+    if (ctx.uct_enabled and (insn & 0xffff_ffe0) == 0xd53b_0020) { // MRS Xt, CTR_EL0
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            b.u64Const(0x9444_c004);
+            ctx.setX(rd);
+        }
         return;
     }
     if ((insn & 0xffff_ffe0) == 0xd53b_4400) { // MRS Xt, FPCR
@@ -1461,11 +1653,15 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         b.i32And();
         b.if_(.void);
 
-        // l_t32_0 = jit + off_xfer + (((l_npc >> 2) & 1023) << 5)   (32 bytes per 2-way set)
+        // l_t32_0 = jit + off_xfer + ((((l_npc >> 2) ^ (l_npc >> 14)) & xfer_mask) << 5)
         b.localGet(EmitCtx.p_jit);
         b.localGet(EmitCtx.l_npc);
         b.i64Const(2);
         b.i64ShrU();
+        b.localGet(EmitCtx.l_npc);
+        b.i64Const(14);
+        b.i64ShrU();
+        b.i64Xor();
         b.i32WrapI64();
         b.u32Const(@intCast(rt.xfer_mask));
         b.i32And();
@@ -1605,22 +1801,57 @@ fn inPcQueue(queue: []const u64, pc: u64) bool {
     return false;
 }
 
+const ClusterInfo = struct {
+    multi: bool = false,
+    nc: usize = 1,
+    cl_of: [max_blocks]u8 = @splat(0),
+    pos_of: [max_blocks]u8 = @splat(0),
+    cl_size: [max_blocks]u8 = @splat(0),
+};
+
 /// Emit a block's exit to `target_pc` (with `exit_reason = branch_miss`) and branch to `$exit`.
-fn emitExternalExit(ctx: *EmitCtx, target_pc: u64, exit_depth: u32) void {
+fn emitExternalExit(ctx: *EmitCtx, target_pc: u64) void {
     const b = &ctx.buf;
-    // Materialize lazy flags BEFORE jumping to shared `$exit` so `emitEpilogue`
-    // always spills the exact architectural NZCV computed on THIS exit path!
-    if (ctx.flag_state != .materialized) {
-        const saved = ctx.flag_state;
-        ctx.materializeFlags();
-        ctx.flag_state = saved;
-    }
+    ctx.emitEnsureFlagsMaterializedCold();
     b.u64Const(target_pc);
     b.localSet(EmitCtx.l_npc);
     b.localGet(EmitCtx.p_jit);
     b.u32Const(rt.ExitReason.branch_miss);
     b.i32Store(2, off_jit_exit_reason);
-    b.br(exit_depth);
+    b.br(b.nest - ctx.exit_base);
+}
+
+/// Emit an intra-module direct `return_call` (`0x12`) from the current cluster
+/// function to cluster `cl_info.cl_of[target_global_bb]`, or exit on budget <= 0!
+fn emitClusterTransfer(ctx: *EmitCtx, target_global_bb: usize, target_pc: u64, cl_info: *const ClusterInfo) void {
+    const b = &ctx.buf;
+    const c2: u32 = cl_info.cl_of[target_global_bb];
+    const pos2: u32 = cl_info.pos_of[target_global_bb];
+
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(0);
+    b.i32GtS();
+    b.if_(.void);
+    ctx.emitEnsureFlagsMaterializedCold();
+    ctx.emitSpillRegsOnly();
+    b.localGet(EmitCtx.p_cpu);
+    b.localGet(EmitCtx.p_mem);
+    b.localGet(EmitCtx.p_jit);
+    b.localGet(EmitCtx.p_budget);
+    if (cl_info.cl_size[c2] >= 2 and pos2 != 0) {
+        b.u32Const(pos2 << 24);
+        b.i32Or();
+    }
+    b.returnCall(c2);
+    b.else_();
+    ctx.emitEnsureFlagsMaterializedCold();
+    b.u64Const(target_pc);
+    b.localSet(EmitCtx.l_npc);
+    b.localGet(EmitCtx.p_jit);
+    b.u32Const(rt.ExitReason.budget);
+    b.i32Store(2, off_jit_exit_reason);
+    b.br(b.nest - ctx.exit_base);
+    b.end();
 }
 
 /// Emit a single basic block's body instructions (excluding terminator if terminator is a branch).
@@ -1644,9 +1875,9 @@ fn emitBlockBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry) v
                 i += 1;
             },
             .skip_if => {
-                const t = decodeTerm(e.pc, e.word);
+                const t = decodeTerm(e.pc, e.word, ctx.el, ctx.uci_enabled, ctx.smp_active);
                 const skip_n: usize = e.extra;
-                const saved_fl = ctx.flag_state;
+                const saved_fl = ctx.saveFlags();
                 emitCondFor(ctx, t.kind, t.cond, t.reg, t.bit_pos, t.is64);
                 b.i32Eqz(); // Execute skipped body when branch is NOT taken!
                 b.if_(.void);
@@ -1660,7 +1891,7 @@ fn emitBlockBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry) v
                 b.i32Sub();
                 b.localSet(EmitCtx.p_budget);
                 b.end();
-                ctx.flag_state = saved_fl;
+                ctx.restoreFlags(saved_fl);
                 i += 1 + skip_n;
             },
         }
@@ -1668,6 +1899,8 @@ fn emitBlockBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry) v
 }
 
 /// Compile a multi-block region starting at `entry_pc` into `jit.emit_buf`.
+/// Uses Shape B for standalone self-loops and multi-function SCC clusters with
+/// direct intra-module `return_call` (`0x12`) for multi-block regions!
 pub fn compileRegion(
     jit: *rt.WasmJit,
     cpu: *aarch64_cpu.Cpu,
@@ -1675,8 +1908,12 @@ pub fn compileRegion(
     entry_pc: u64,
     el: u2,
     sa_enabled: bool,
+    uci_enabled: bool,
+    uct_enabled: bool,
+    fpcr_zero: bool,
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
+    const smp_active = jit.smp_active != 0;
 
     // 1. Discover CFG blocks via BFS starting at `entry_pc`.
     var blocks: [max_blocks]Block = undefined;
@@ -1715,7 +1952,7 @@ pub fn compileRegion(
             if (!recordCodePage(&paddrs, &paddr_count, fetched.paddr_base)) break;
             const word = fetched.insn;
 
-            const t = decodeTerm(cur_pc, word);
+            const t = decodeTerm(cur_pc, word, el, uci_enabled, smp_active);
             if (t.is_term) {
                 // Optimization A: Inline pure leaf `BL` callees (<= 12 insns ending in `RET X30`)!
                 if (t.kind == .branch_link and b_len + 14 <= max_block_insns and num_insns + 14 <= max_region_insns) {
@@ -1728,7 +1965,6 @@ pub fn compileRegion(
                     var lpc = t.taken_pc;
                     while (leaf_len < 12) {
                         const lf = cpu.fetchCodeWordNoFault(mem, lpc) orelse break;
-                        // Track callee physical page
                         var seen_pa = false;
                         for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
                             if (pa == lf.paddr_base) {
@@ -1745,7 +1981,7 @@ pub fn compileRegion(
                             leaf_ok = true;
                             break;
                         }
-                        const lt = decodeTerm(lpc, lf.insn);
+                        const lt = decodeTerm(lpc, lf.insn, el, uci_enabled, smp_active);
                         if (lt.is_term or insnMayWriteX30(lf.insn)) break;
                         leaf_words[leaf_len] = lf.insn;
                         leaf_pcs[leaf_len] = lpc;
@@ -1753,7 +1989,6 @@ pub fn compileRegion(
                         lpc +%= 4;
                     }
                     if (leaf_ok) {
-                        // Ensure all callee code pages fit in region's `paddrs`
                         var pages_fit = true;
                         for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
                             if (!recordCodePage(&paddrs, &paddr_count, pa)) {
@@ -1762,7 +1997,6 @@ pub fn compileRegion(
                             }
                         }
                         if (pages_fit) {
-                            // Emit X30 = cur_pc + 4 + callee body inline!
                             entries[num_insns] = .{ .pc = cur_pc +% 4, .word = word, .kind = .set_lr };
                             num_insns += 1;
                             b_len += 1;
@@ -1779,7 +2013,6 @@ pub fn compileRegion(
                 }
 
                 // Optimization B: Fold short forward `if`-skips (1..6 non-flag-setting pure ALU/mem insns)
-                // directly into a structured Wasm `if` inside the same block!
                 if ((t.kind == .branch_cond or t.kind == .cbz or t.kind == .cbnz or t.kind == .tbz or t.kind == .tbnz) and
                     t.taken_pc > cur_pc +% 4 and t.taken_pc - (cur_pc +% 4) <= 24)
                 {
@@ -1800,7 +2033,7 @@ pub fn compileRegion(
                                 sk_ok = false;
                                 break;
                             };
-                            const st = decodeTerm(spc, sf.insn);
+                            const st = decodeTerm(spc, sf.insn, el, uci_enabled, smp_active);
                             if (st.is_term or insnWritesFlags(sf.insn)) {
                                 sk_ok = false;
                                 break;
@@ -1841,7 +2074,7 @@ pub fn compileRegion(
                                     num_insns += 1;
                                     b_len += 1;
                                 }
-                                b_exec_len += 1; // Only the branch is always executed; skipped insns decrement inside `if`!
+                                b_exec_len += 1;
                                 cur_pc = t.taken_pc;
                                 continue;
                             }
@@ -1891,6 +2124,17 @@ pub fn compileRegion(
             .fall_pc = cur_pc,
         };
 
+        // KEY OPTIMIZATION: If Block 0 (`entry_pc`) is a self-loop, STOP BFS immediately!
+        // Compiling a hot self-loop as its own dedicated Shape B function allocates
+        // ONLY the loop's own registers, enables pre-loop SoftTLB base hoisting,
+        // and eliminates br_table / cross-block register pressure in V8 TurboFan!
+        if (idx == 0 and
+            (term_kind == .branch_cond or term_kind == .cbz or term_kind == .cbnz or term_kind == .tbz or term_kind == .tbnz or term_kind == .branch_uncond) and
+            taken_pc == entry_pc)
+        {
+            break;
+        }
+
         // Enqueue nearby intra-function branch targets (not BL/RET/BR/exit_step).
         switch (term_kind) {
             .branch_uncond => {
@@ -1934,183 +2178,157 @@ pub fn compileRegion(
         }
     }
 
-    // 2. Scan register usage & allocate minimal dynamic Wasm locals.
+    // 2. Decompose CFG into loop-isolating SCC clusters for WASM JIT v2:
+    //    - Pure acyclic DAGs (0 cyclic SCCs) stay in ONE function (zero spills
+    //      between blocks, direct forward `br`, 1 shared epilogue!).
+    //    - When a multi-block region contains a cyclic loop SCC + surrounding
+    //      blocks (or 2+ loops), isolate each cyclic SCC in its own Wasm function
+    //      (minimal locals + Shape B base hoisting!) and keep acyclic blocks
+    //      grouped together, transferring via direct `return_call` (`0x12`)!
+    var cl_info: ClusterInfo = .{};
+    const has_tail_call = (jit.caps & rt.cap_tail_call) != 0;
+    if (num_blocks >= 2 and has_tail_call) {
+        var reach: [max_blocks]u16 = @splat(0);
+        for (0..num_blocks) |i| {
+            const blk = &blocks[i];
+            if (blk.taken_bb >= 0) reach[i] |= @as(u16, 1) << @intCast(blk.taken_bb);
+            if (blk.fall_bb >= 0) reach[i] |= @as(u16, 1) << @intCast(blk.fall_bb);
+        }
+        for (0..num_blocks) |k| {
+            const kbit = @as(u16, 1) << @intCast(k);
+            for (0..num_blocks) |i| {
+                if ((reach[i] & kbit) != 0) reach[i] |= reach[k];
+            }
+        }
+        var raw_cl: [max_blocks]u8 = @splat(0);
+        var raw_size: [max_blocks]u8 = @splat(0);
+        var raw_nc: usize = 0;
+        for (0..num_blocks) |m| {
+            const mbit = @as(u16, 1) << @intCast(m);
+            var found: ?u8 = null;
+            for (0..m) |j| {
+                const jbit = @as(u16, 1) << @intCast(j);
+                if ((reach[m] & jbit) != 0 and (reach[j] & mbit) != 0) {
+                    found = raw_cl[j];
+                    break;
+                }
+            }
+            if (found) |c| {
+                raw_cl[m] = c;
+                raw_size[c] += 1;
+            } else {
+                const c: u8 = @intCast(raw_nc);
+                raw_cl[m] = c;
+                raw_size[c] = 1;
+                raw_nc += 1;
+            }
+        }
+        var raw_cyclic: [max_blocks]bool = @splat(false);
+        var n_cyclic: usize = 0;
+        for (0..raw_nc) |s| {
+            if (raw_size[s] >= 2) {
+                raw_cyclic[s] = true;
+                n_cyclic += 1;
+            } else {
+                // Single-block SCC is cyclic iff it is a self-loop!
+                for (0..num_blocks) |m| {
+                    if (raw_cl[m] == s) {
+                        const m_i16: i16 = @intCast(m);
+                        if (blocks[m].taken_bb == m_i16 or blocks[m].fall_bb == m_i16) {
+                            raw_cyclic[s] = true;
+                            n_cyclic += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if (n_cyclic >= 1 and raw_nc >= 2) {
+            // Map each cyclic SCC to its own cluster, and merge all acyclic blocks
+            // into one shared cluster. Block 0's cluster ALWAYS gets index 0!
+            var scc_to_cl: [max_blocks]u8 = @splat(0xff);
+            var acyclic_cl: u8 = 0xff;
+            var next_cl: u8 = 0;
+
+            // Block 0's group gets cluster 0 first.
+            if (raw_cyclic[raw_cl[0]]) {
+                scc_to_cl[raw_cl[0]] = 0;
+                next_cl = 1;
+            } else {
+                acyclic_cl = 0;
+                next_cl = 1;
+            }
+            for (0..num_blocks) |m| {
+                const s = raw_cl[m];
+                const assigned: u8 = if (raw_cyclic[s]) blk: {
+                    if (scc_to_cl[s] == 0xff) {
+                        scc_to_cl[s] = next_cl;
+                        next_cl += 1;
+                    }
+                    break :blk scc_to_cl[s];
+                } else blk: {
+                    if (acyclic_cl == 0xff) {
+                        acyclic_cl = next_cl;
+                        next_cl += 1;
+                    }
+                    break :blk acyclic_cl;
+                };
+                cl_info.cl_of[m] = assigned;
+                cl_info.pos_of[m] = cl_info.cl_size[assigned];
+                cl_info.cl_size[assigned] += 1;
+            }
+            cl_info.nc = next_cl;
+            cl_info.multi = next_cl >= 2;
+        } else {
+            cl_info.nc = 1;
+            cl_info.cl_size[0] = @intCast(num_blocks);
+            for (0..num_blocks) |m| {
+                cl_info.cl_of[m] = 0;
+                cl_info.pos_of[m] = @intCast(m);
+            }
+        }
+    } else {
+        cl_info.nc = 1;
+        cl_info.cl_size[0] = @intCast(num_blocks);
+        for (0..num_blocks) |m| {
+            cl_info.cl_of[m] = 0;
+            cl_info.pos_of[m] = @intCast(m);
+        }
+    }
+
+    // 3. Emit Wasm module (1 function if single cluster, `cl_info.nc` functions with
+    //    direct `return_call` (`0x12`) between SCC clusters otherwise)!
     var ctx = EmitCtx{
         .buf = W.Buf.init(&jit.emit_buf),
         .el = el,
         .sa_enabled = sa_enabled,
+        .uci_enabled = uci_enabled,
+        .uct_enabled = uct_enabled,
+        .fpcr_zero = fpcr_zero,
         .has_simd = (jit.caps & rt.cap_simd128) != 0,
-        .has_tail_call = (jit.caps & rt.cap_tail_call) != 0,
+        .has_tail_call = has_tail_call,
         .has_relaxed_fma = (jit.caps & rt.cap_relaxed_fma) != 0,
         .has_wide_mul = (jit.caps & rt.cap_wide_mul) != 0,
-        .smp_active = jit.smp_active != 0,
+        .smp_active = smp_active,
         .helpers = jit.helpers,
     };
-    scanUsage(&ctx, entries[0..num_insns], blocks[0..num_blocks]);
 
-    var n_dyn_i64: u32 = 0;
-    for (0..32) |r| {
-        if (ctx.x_loc[r] != 0xffff_ffff) n_dyn_i64 += 1;
-    }
-    if (ctx.tpidr_loc != 0xffff_ffff) n_dyn_i64 += 1;
-    var n_dyn_v128: u32 = 0;
-    if (ctx.has_simd) {
-        for (0..32) |v| {
-            if (ctx.v_loc[v] != 0xffff_ffff) n_dyn_v128 += 1;
-        }
-    }
-
-    // 3. Emit Wasm module header!
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
-    const frame = ctx.buf.beginModule(
-        shared_mem,
-        512,
-        32768,
-        1,
-        EmitCtx.n_fixed_i32,
-        EmitCtx.n_fixed_i64 + n_dyn_i64,
-        n_dyn_v128,
-    );
-    const b = &ctx.buf;
+    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 512, 32768, 1, @intCast(cl_info.nc));
 
-    // Prologue: instant return on budget <= 0 (used by JS host warmup f(0,0,0,0)!)
-    b.localGet(EmitCtx.p_budget);
-    b.i32Const(0);
-    b.i32LeS();
-    b.if_(.void);
-    b.i32Const(0);
-    b.return_();
-    b.end();
-
-    // Load touched guest state into locals
-    ctx.emitReloadAll();
-
-    // Detect Shape B: single-block self-loop (`num_blocks == 1` and taken_bb == 0)!
-    const b0 = &blocks[0];
-    const is_self_loop = (num_blocks == 1) and
-        (b0.term == .branch_cond or b0.term == .cbz or b0.term == .cbnz or b0.term == .tbz or b0.term == .tbnz or b0.term == .branch_uncond) and
-        (b0.taken_bb == 0);
-
-    if (is_self_loop) {
-        // ---- SHAPE B: Ultra-fast Single-Block Self-Loop with Base Hoisting! ---
-        const n_hoists = findLoopHoists(entries[0..num_insns], ctx.x_write_mask, ctx.has_simd, &ctx.hoists);
-        ctx.hoist_count = n_hoists;
-
-        b.block(.void); // $exit (depth 0)
-        if (n_hoists > 0) {
-            // Check all hoisted bases ONCE before entering the loop!
-            b.i32Const(1);
-            b.localSet(EmitCtx.l_t32_2); // all_ok = 1
-            for (ctx.hoists[0..n_hoists]) |h| {
-                // If SP alignment is active and rn == 31, require (sp & 15) == 0
-                if (ctx.sa_enabled and h.rn == 31) {
-                    ctx.getXOrSp(31);
-                    b.i32WrapI64();
-                    b.i32Const(15);
-                    b.i32And();
-                    b.i32Eqz();
-                    b.localGet(EmitCtx.l_t32_2);
-                    b.i32And();
-                    b.localSet(EmitCtx.l_t32_2);
-                }
-                // Compute va_min = rn + min_off
-                ctx.getXOrSp(h.rn);
-                if (h.min_off != 0) {
-                    b.u64Const(h.min_off);
-                    b.i64Add();
-                }
-                b.localSet(EmitCtx.l_va);
-                const span: u32 = @intCast(h.max_end - h.min_off);
-                emit_mem.emitTlbProbe(&ctx, h.is_write, span);
-                b.localGet(EmitCtx.l_t32_2);
-                b.i32And();
-                b.localTee(EmitCtx.l_t32_2);
-                b.if_(.void);
-                // Store host pointer for (rn + min_off) into l_hoist_ptr0 + slot!
-                const tlb_off: u32 = if (h.is_write) @offsetOf(rt.WasmJit, "tlb_w") else @offsetOf(rt.WasmJit, "tlb_r");
-                b.localGet(EmitCtx.l_va);
-                b.localGet(EmitCtx.l_tlbe);
-                b.i64Load(3, tlb_off + 8);
-                b.i64Add();
-                b.i32WrapI64();
-                b.localSet(EmitCtx.l_hoist_ptr0 + h.slot);
-                b.end();
-            }
-            b.localGet(EmitCtx.l_t32_2);
-            b.if_(.void);
-            // FAST HOISTED SELF-LOOP! (depth: loop=0, if=1, exit=2)
-            ctx.hoists_active = true;
-            emitSelfLoopBody(&ctx, b0, entries[0..num_insns], 2);
-            ctx.hoists_active = false;
-            b.else_();
-            // STANDARD SELF-LOOP fallback (fills SoftTLB on iteration 1!)
-            emitSelfLoopBody(&ctx, b0, entries[0..num_insns], 2);
-            b.end();
-        } else {
-            // STANDARD SELF-LOOP (no hoists needed, e.g. pure ALU / branch loop!)
-            emitSelfLoopBody(&ctx, b0, entries[0..num_insns], 1);
-        }
-        b.end(); // $exit
-    } else if (num_blocks == 1) {
-        // ---- SHAPE A: Straight-line single basic block! ----------------------
-        b.block(.void); // $exit (depth 0)
-        emitBlockBody(&ctx, b0, entries[0..num_insns]);
-        // Decrement budget
-        b.localGet(EmitCtx.p_budget);
-        b.i32Const(@intCast(b0.exec_len));
-        b.i32Sub();
-        b.localSet(EmitCtx.p_budget);
-        emitBlockTerminatorSingle(&ctx, b0, entries[0..num_insns], 0);
-        b.end(); // $exit
-    } else {
-        // ---- SHAPE C: Multi-block region (`loop $dispatch` + `br_table`) -----
-        // Materialize flags at block boundaries so all blocks see canonical l_nzcv.
-        b.i32Const(0);
-        b.localSet(EmitCtx.l_bb);
-
-        b.block(.void); // $exit
-        b.loop(.void); // $dispatch
-
-        // Open N nested blocks `$b_{N-1}` .. `$b_0`
-        for (0..num_blocks) |_| b.block(.void);
-
-        // Dispatch via br_table: target `i` jumps out of `$b_i` right into block `i`'s code!
-        var targets: [max_blocks]u32 = undefined;
-        for (0..num_blocks) |i| targets[i] = @intCast(i);
-        b.localGet(EmitCtx.l_bb);
-        b.brTable(targets[0..num_blocks], 0);
-
+    var cl_blocks: [max_blocks]usize = undefined;
+    for (0..cl_info.nc) |c| {
+        var k: usize = 0;
         for (0..num_blocks) |bi| {
-            b.end(); // close $b_bi -> land here for block `bi`!
-            const blk = &blocks[bi];
-            // Enclosing labels right here:
-            // 0 .. (num_blocks - 2 - bi) = remaining $b_* blocks
-            // (num_blocks - 1 - bi) = $dispatch (loop!)
-            // (num_blocks - bi) = $exit (block!)
-            const dispatch_depth: u32 = @intCast(num_blocks - 1 - bi);
-            const exit_depth: u32 = @intCast(num_blocks - bi);
-
-            ctx.flag_state = .materialized;
-            emitBlockBody(&ctx, blk, entries[0..num_insns]);
-
-            // Account for executed instructions
-            b.localGet(EmitCtx.p_budget);
-            b.i32Const(@intCast(blk.exec_len));
-            b.i32Sub();
-            b.localSet(EmitCtx.p_budget);
-
-            emitBlockTerminatorMulti(&ctx, blk, bi, entries[0..num_insns], dispatch_depth, exit_depth);
+            if (cl_info.cl_of[bi] == c) {
+                cl_blocks[k] = bi;
+                k += 1;
+            }
         }
-
-        b.end(); // $dispatch
-        b.end(); // $exit
+        emitClusterFunc(&ctx, c, cl_blocks[0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info);
     }
 
-    // 4. Shared epilogue + inter-module tail-call chaining!
-    // Every exit path materialized lazy flags before branching to `$exit`.
-    ctx.flag_state = .materialized;
-    emitEpilogue(&ctx);
-    ctx.buf.finishModule(frame);
+    ctx.buf.finishMultiModule(code_sec_pos);
 
     if (ctx.buf.overflow) return null;
     return .{
@@ -2123,11 +2341,216 @@ pub fn compileRegion(
     };
 }
 
+fn emitClusterFunc(
+    ctx: *EmitCtx,
+    cur_cluster: usize,
+    cl_blocks: []const usize,
+    all_blocks: []const Block,
+    entries: []const InsnEntry,
+    cl_info: *const ClusterInfo,
+) void {
+    const k = cl_blocks.len;
+    const counts = scanUsageCluster(ctx, entries, all_blocks, cl_blocks);
+
+    const body_pos = ctx.buf.beginFuncBody(
+        EmitCtx.n_fixed_i32,
+        EmitCtx.n_fixed_i64 + counts.n_dyn_i64,
+        counts.n_f32,
+        counts.n_f64,
+        counts.n_v128,
+    );
+    const b = &ctx.buf;
+
+    // Prologue: instant return on budget <= 0 (used by JS host warmup f(0,0,0,0)!).
+    // For multi-function cluster modules, func 0 warms up funcs 1..nc-1 inside the
+    // SMP compile window when p_cpu == 0 so V8 initializes every cluster eagerly!
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(0);
+    b.i32LeS();
+    b.if_(.void);
+    if (cur_cluster == 0 and cl_info.nc > 1) {
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Eqz();
+        b.if_(.void);
+        for (1..cl_info.nc) |ci| {
+            b.i32Const(0);
+            b.i32Const(0);
+            b.i32Const(0);
+            b.i32Const(0);
+            b.call(@intCast(ci));
+            b.drop();
+        }
+        b.end();
+    }
+    b.i32Const(0);
+    b.return_();
+    b.end();
+
+    // Multi-block clusters unpack entry block pos from bits 30..24 of p_budget!
+    if (k >= 2) {
+        b.localGet(EmitCtx.p_budget);
+        b.i32Const(24);
+        b.i32ShrU();
+        b.localSet(EmitCtx.l_bb);
+        b.localGet(EmitCtx.p_budget);
+        b.u32Const(0x00ff_ffff);
+        b.i32And();
+        b.localSet(EmitCtx.p_budget);
+    }
+
+    // Load touched guest state for THIS cluster into minimal Wasm locals.
+    ctx.emitReloadAll();
+
+    // Outermost shared `$exit` block: every fault, SMP sync, and external exit
+    // branches here via `b.br(b.nest - ctx.exit_base)` -> ONE spill epilogue!
+    b.block(.void);
+    ctx.exit_base = b.nest;
+
+    const b0_idx = cl_blocks[0];
+    const b0 = &all_blocks[b0_idx];
+    const is_self_loop = (k == 1) and
+        (b0.term == .branch_cond or b0.term == .cbz or b0.term == .cbnz or b0.term == .tbz or b0.term == .tbnz or b0.term == .branch_uncond) and
+        (b0.taken_bb == @as(i16, @intCast(b0_idx)));
+
+    if (is_self_loop) {
+        // ---- SHAPE B: Ultra-fast Single-Block Self-Loop with Base Hoisting! ---
+        const blk_entries = entries[b0.insn_start .. b0.insn_start + b0.insn_len];
+        const n_hoists = findLoopHoists(blk_entries, ctx.x_write_mask, ctx.has_simd, &ctx.hoists);
+        ctx.hoist_count = n_hoists;
+
+        if (n_hoists > 0) {
+            b.i32Const(1);
+            b.localSet(EmitCtx.l_t32_2); // all_ok = 1
+            for (ctx.hoists[0..n_hoists]) |h| {
+                if (ctx.sa_enabled and h.rn == 31) {
+                    ctx.getXOrSp(31);
+                    b.i32WrapI64();
+                    b.i32Const(15);
+                    b.i32And();
+                    b.i32Eqz();
+                    b.localGet(EmitCtx.l_t32_2);
+                    b.i32And();
+                    b.localSet(EmitCtx.l_t32_2);
+                }
+                ctx.getXOrSp(h.rn);
+                if (h.min_off != 0) {
+                    b.u64Const(h.min_off);
+                    b.i64Add();
+                }
+                b.localSet(EmitCtx.l_va);
+                const span: u32 = @intCast(h.max_end - h.min_off);
+                emit_mem.emitTlbProbe(ctx, h.is_write, span);
+                b.localGet(EmitCtx.l_t32_2);
+                b.i32And();
+                b.localTee(EmitCtx.l_t32_2);
+                b.if_(.void);
+                const tlb_off: u32 = if (h.is_write) @offsetOf(rt.WasmJit, "tlb_w") else @offsetOf(rt.WasmJit, "tlb_r");
+                b.localGet(EmitCtx.l_va);
+                b.i32WrapI64();
+                b.localGet(EmitCtx.l_tlbe);
+                b.i32Load(2, tlb_off + 8);
+                b.i32Add();
+                b.localSet(EmitCtx.l_hoist_ptr0 + h.slot);
+                b.end();
+            }
+            b.localGet(EmitCtx.l_t32_2);
+            b.if_(.void);
+            ctx.hoists_active = true;
+            emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
+            ctx.hoists_active = false;
+            b.else_();
+            emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
+            b.end();
+        } else {
+            emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
+        }
+    } else if (k == 1) {
+        // ---- SHAPE A: Straight-line single basic block! ----------------------
+        emitBlockBody(ctx, b0, entries);
+        b.localGet(EmitCtx.p_budget);
+        b.i32Const(@intCast(b0.exec_len));
+        b.i32Sub();
+        b.localSet(EmitCtx.p_budget);
+        emitBlockTerminatorSingle(ctx, b0, entries, cl_info, cur_cluster);
+    } else {
+        // ---- SHAPE C: Compact SCC loop (`loop $dispatch` + direct forward `br`)
+        b.loop(.void);
+        const dispatch_nest = b.nest;
+
+        var bb_nest: [max_blocks]u32 = @splat(0);
+        for (0..k) |i| {
+            b.block(.void);
+            bb_nest[k - 1 - i] = b.nest;
+        }
+
+        var targets: [max_blocks]u32 = undefined;
+        for (0..k) |i| targets[i] = @intCast(i);
+        b.localGet(EmitCtx.l_bb);
+        b.brTable(targets[0..k], 0);
+
+        for (0..k) |pos| {
+            b.end(); // close $b_pos -> land here for local block `pos`!
+            const gbi = cl_blocks[pos];
+            const blk = &all_blocks[gbi];
+
+            ctx.flag_state = .materialized;
+            ctx.flag_imm = null;
+            ctx.deferred_loop_state = .materialized;
+            ctx.deferred_loop_imm = null;
+            emitBlockBody(ctx, blk, entries);
+
+            b.localGet(EmitCtx.p_budget);
+            b.i32Const(@intCast(blk.exec_len));
+            b.i32Sub();
+            b.localSet(EmitCtx.p_budget);
+
+            emitBlockTerminatorMulti(ctx, blk, pos, entries, cl_info, cur_cluster, dispatch_nest, &bb_nest);
+        }
+
+        b.end(); // $dispatch
+    }
+
+    b.end(); // $exit
+
+    // Shared epilogue + inter-module `return_call_indirect` Xfer chain!
+    ctx.flag_state = .materialized;
+    ctx.flag_imm = null;
+    ctx.deferred_loop_state = .materialized;
+    ctx.deferred_loop_imm = null;
+    emitEpilogue(ctx);
+    ctx.buf.endFuncBody(body_pos);
+}
+
 fn insnUnconditionallyWritesFlags(insn: u32) bool {
     if ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) return true; // ADDS/SUBS imm
     if ((insn & 0x1f00_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0) return true; // ADDS/SUBS reg
     if ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) return true; // ANDS imm
     if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) return true; // ANDS/BICS reg
+    return false;
+}
+
+fn insnReadsFlags(insn: u32) bool {
+    return (insn & 0x1fe0_fc00) == 0x1a00_0000 or // ADC/SBC
+        (insn & 0x1fe0_0410) == 0x1a40_0000 or // CCMP/CCMN
+        (insn & 0x1fe0_0800) == 0x1a80_0000 or // CSEL/CSINC/CSINV/CSNEG
+        (insn & 0xffff_ffe0) == 0xd53b_4200 or // MRS NZCV
+        (insn & 0xff20_0c00) == 0x1e20_0c00; // FCSEL
+}
+
+fn bodyReadsFlagsBeforeWrite(body: []const InsnEntry) bool {
+    var skip_rem: usize = 0;
+    for (body) |e| {
+        if (e.kind == .set_lr) continue;
+        if (e.kind == .skip_if) {
+            skip_rem = e.extra;
+            if ((e.word & 0xff00_0010) == 0x5400_0000) return true;
+            continue;
+        }
+        const inside_skip = skip_rem > 0;
+        if (inside_skip) skip_rem -= 1;
+        if (insnReadsFlags(e.word)) return true;
+        if (!inside_skip and insnUnconditionallyWritesFlags(e.word)) return false;
+    }
     return false;
 }
 
@@ -2137,42 +2560,116 @@ fn bodyMayNeedFlagsOrExit(body: []const InsnEntry, hoists_active: bool) bool {
         if (e.kind == .set_lr) continue;
         if (e.kind == .skip_if) {
             skip_rem = e.extra;
-            if ((e.word & 0xff00_0010) == 0x5400_0000) return true; // B.cond reads previous iter's flags!
+            if ((e.word & 0xff00_0010) == 0x5400_0000) return true;
             continue;
         }
         const inside_skip = skip_rem > 0;
         if (inside_skip) skip_rem -= 1;
         const insn = e.word;
         const op0 = (insn >> 25) & 0xf;
-        // Any instruction reading flags before flags are overwritten
-        if ((insn & 0x1fe0_fc00) == 0x1a00_0000 or // ADC/SBC
-            (insn & 0x1fe0_0410) == 0x1a40_0000 or // CCMP/CCMN
-            (insn & 0x1fe0_0800) == 0x1a80_0000 or // CSEL/CSINC/CSINV/CSNEG
-            (insn & 0xffff_ffe0) == 0xd53b_4200 or // MRS NZCV
-            (insn & 0xff20_0c00) == 0x1e20_0c00) // FCSEL
-        {
-            return true;
-        }
-        // System instructions can fall back / trap
+        if (insnReadsFlags(insn)) return true;
         if ((insn & 0xffc0_0000) == 0xd500_0000) return true;
-        // Non-hoisted memory accesses can fault on iteration 2 before flags are rewritten
         if ((op0 & 0x5) == 0x4) {
             if (inside_skip or !hoists_active or (insn & 0x3b00_0000) != 0x3900_0000) return true;
         }
-        // FP/SIMD ops may call emitFallbackStep on non-default FPCR / NaN
         if ((op0 & 0x7) == 0x7) return true;
-        // Once an unconditional ALU flag-setter runs, no subsequent op can see previous iter's flags!
         if (!inside_skip and insnUnconditionallyWritesFlags(insn)) return false;
     }
     return false;
 }
 
-fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry, exit_depth: u32) void {
+const DeferredLoopPlan = struct {
+    use_deferred: bool = false,
+    state: FlagState = .materialized,
+    imm: ?u64 = null,
+};
+
+/// Predict the exact lazy FlagState at the end of a self-loop body when the loop
+/// writes flags unconditionally and only executes non-flag-touching inline ALU/mem
+/// ops afterwards (e.g. `strb [x12]; subs x16, x16, #2; strb [x12, x11]; add x12, x12, x10; b.ne`).
+/// Allows eliding `materializeFlags()` on the hot back-edge while staying 100% exact on fault!
+fn predictDeferredLoopFlags(body: []const InsnEntry, hoists_active: bool) DeferredLoopPlan {
+    if (bodyReadsFlagsBeforeWrite(body)) return .{};
+    if (!bodyMayNeedFlagsOrExit(body, hoists_active)) return .{};
+    // Require no `skip_if` in body and identify the exact last flag writer.
+    var last_state: FlagState = .materialized;
+    var last_imm: ?u64 = null;
+    for (body) |e| {
+        if (e.kind == .skip_if) return .{};
+        if (e.kind == .set_lr) continue;
+        const insn = e.word;
+        const op0 = (insn >> 25) & 0xf;
+        if ((insn & 0xffc0_0000) == 0xd500_0000) return .{};
+        if ((op0 & 0x7) == 0x7) return .{}; // FP/SIMD may call fallback
+        if (insnReadsFlags(insn)) {
+            if (last_state != .materialized) return .{};
+        }
+        // Check ADDS/SUBS imm
+        if ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) {
+            const sh = (insn >> 22) & 3;
+            if (sh > 1) return .{};
+            const is64 = (insn & 0x8000_0000) != 0;
+            const is_sub = (insn & 0x4000_0000) != 0;
+            const imm12: u64 = (insn >> 10) & 0xfff;
+            last_state = if (is_sub) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32);
+            last_imm = if (sh == 1) imm12 << 12 else imm12;
+            continue;
+        }
+        // Check ADDS/SUBS reg
+        if ((insn & 0x1f00_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0) {
+            const is64 = (insn & 0x8000_0000) != 0;
+            const is_sub = (insn & 0x4000_0000) != 0;
+            last_state = if (is_sub) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32);
+            last_imm = null;
+            continue;
+        }
+        // Check ANDS imm / ANDS/BICS reg
+        if (((insn & 0x1f80_0000) == 0x1200_0000 or (insn & 0x1f00_0000) == 0x0a00_0000) and ((insn >> 29) & 3) == 3) {
+            const is64 = (insn & 0x8000_0000) != 0;
+            last_state = if (is64) .logic64 else .logic32;
+            last_imm = null;
+            continue;
+        }
+        // If any other op after the last flag writer could fall back to step_one, bail!
+        if (last_state != .materialized) {
+            const is_safe_post =
+                (insn & 0x1f80_0000) == 0x1100_0000 or // ADD/SUB imm
+                (insn & 0x1f00_0000) == 0x0b00_0000 or // ADD/SUB reg
+                (insn & 0x1f00_0000) == 0x0a00_0000 or // logical reg
+                (insn & 0x1f80_0000) == 0x1200_0000 or // logical imm
+                (insn & 0x3b00_0000) == 0x3900_0000 or // LDR/STR uimm
+                (insn & 0x3b20_0c00) == 0x3820_0800 or // LDR/STR reg-offset (sieve strb [x12, x11]!)
+                (insn & 0x3b20_0400) == 0x3800_0400; // LDR/STR pre/post
+            if (!is_safe_post) return .{};
+        }
+    }
+    if (last_state == .materialized) return .{};
+    return .{ .use_deferred = true, .state = last_state, .imm = last_imm };
+}
+
+fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry, cl_info: *const ClusterInfo, cur_cluster: usize) void {
     const b = &ctx.buf;
-    // Materialize flags BEFORE entering loop if condition depends on pre-loop flags
+    const body = entries[blk.insn_start .. blk.insn_start + blk.insn_len - 1];
+    const defer_plan = predictDeferredLoopFlags(body, ctx.hoists_active);
+
     ctx.materializeFlags();
-    b.loop(.void); // $L (depth 0; outer $exit is at `exit_depth`)
+    if (defer_plan.use_deferred) {
+        b.i32Const(0);
+        b.localSet(EmitCtx.l_fl_pending);
+    }
+
+    b.loop(.void); // $L
+    const loop_nest = b.nest;
     ctx.flag_state = .materialized;
+    ctx.flag_imm = null;
+    if (defer_plan.use_deferred) {
+        ctx.deferred_loop_state = defer_plan.state;
+        ctx.deferred_loop_imm = defer_plan.imm;
+    } else {
+        ctx.deferred_loop_state = .materialized;
+        ctx.deferred_loop_imm = null;
+    }
+
     emitBlockBody(ctx, blk, entries);
 
     // Budget decrement
@@ -2181,12 +2678,16 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
     b.i32Sub();
     b.localSet(EmitCtx.p_budget);
 
+    const use_defer_backedge = defer_plan.use_deferred and
+        ctx.flag_state == defer_plan.state and
+        ctx.flag_imm == defer_plan.imm;
+
     if (blk.term == .branch_uncond) {
-        // Infinite/counted unconditional loop to self
-        if (ctx.flag_state != .materialized and bodyMayNeedFlagsOrExit(entries[blk.insn_start .. blk.insn_start + blk.insn_len - 1], ctx.hoists_active)) {
-            const saved = ctx.flag_state;
-            ctx.materializeFlags();
-            ctx.flag_state = saved;
+        if (use_defer_backedge) {
+            b.i32Const(1);
+            b.localSet(EmitCtx.l_fl_pending);
+        } else if (ctx.flag_state != .materialized and bodyMayNeedFlagsOrExit(body, ctx.hoists_active)) {
+            ctx.emitEnsureFlagsMaterializedCold();
         }
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
@@ -2196,111 +2697,136 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
             b.i32Eqz();
             b.i32And();
         }
-        b.brIf(0); // continue $L!
-        if (ctx.flag_state != .materialized) {
-            const saved = ctx.flag_state;
-            ctx.materializeFlags();
-            ctx.flag_state = saved;
-        }
+        b.brIf(b.nest - loop_nest);
+        ctx.emitEnsureFlagsMaterializedCold();
         b.u64Const(blk.taken_pc);
         b.localSet(EmitCtx.l_npc);
         b.localGet(EmitCtx.p_jit);
         b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
         b.i32Store(2, off_jit_exit_reason);
-        b.br(exit_depth);
+        b.br(b.nest - ctx.exit_base);
     } else {
-        // Conditional self-loop (`CMP; B.ne loop`, `SUBS; B.ne loop`, `CBNZ`, `TBZ`, etc.)!
-        // Evaluate condition using LAZY FLAGS (zero NZCV materialization!)
-        emitTermCond(ctx, blk);
-        b.if_(.void);
-        // Taken -> loop back if budget > 0 (and no SMP event)!
-        // Materialize lazy flags on back-edge if body could read NZCV or exit/fault before rewriting flags.
-        if (ctx.flag_state != .materialized and bodyMayNeedFlagsOrExit(entries[blk.insn_start .. blk.insn_start + blk.insn_len - 1], ctx.hoists_active)) {
-            const saved = ctx.flag_state;
-            ctx.materializeFlags();
-            ctx.flag_state = saved;
+        // Canonical single-latch conditional self-loop: combine `taken && budget > 0`
+        // into ONE `br_if $L` at the bottom of the loop and push the cold exit outside `$L`!
+        if (use_defer_backedge) {
+            b.i32Const(1);
+            b.localSet(EmitCtx.l_fl_pending);
+        } else if (ctx.flag_state != .materialized and bodyMayNeedFlagsOrExit(body, ctx.hoists_active)) {
+            ctx.emitEnsureFlagsMaterializedCold();
         }
+        emitTermCond(ctx, blk);
+        b.localTee(EmitCtx.l_t32_0);
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
+        b.i32And();
         if (ctx.smp_active) {
             emitSmpBackedgeCheck(ctx);
             b.i32Eqz();
             b.i32And();
         }
-        b.brIf(1); // continue $L (inside `if`, so loop is depth 1)!
-        // Budget or SMP event hit while staying at loop header
-        if (ctx.flag_state != .materialized) {
-            const saved = ctx.flag_state;
-            ctx.materializeFlags();
-            ctx.flag_state = saved;
-        }
-        b.u64Const(blk.taken_pc);
-        b.localSet(EmitCtx.l_npc);
-        b.localGet(EmitCtx.p_jit);
-        b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
-        b.i32Store(2, off_jit_exit_reason);
-        b.br(exit_depth + 1);
-        b.else_();
-        // Not taken -> exit loop cleanly to fall_pc (and chain via Xfer!)
-        emitExternalExit(ctx, blk.fall_pc, exit_depth + 1);
-        b.end();
+        b.brIf(b.nest - loop_nest);
     }
     b.end(); // $L
+
+    if (blk.term != .branch_uncond) {
+        // Cold loop exit (outside `$L` -> V8 TurboFan keeps `$L` a clean single-latch loop!)
+        b.localGet(EmitCtx.l_t32_0);
+        b.if_(.void);
+        // Budget or SMP event hit while staying at loop header
+        ctx.emitEnsureFlagsMaterializedCold();
+        b.u64Const(blk.taken_pc);
+        b.localSet(EmitCtx.l_npc);
+        b.localGet(EmitCtx.p_jit);
+        b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
+        b.i32Store(2, off_jit_exit_reason);
+        b.br(b.nest - ctx.exit_base);
+        b.else_();
+        // Not taken -> transfer to fall_bb cluster via direct `return_call` or exit via Xfer!
+        if (blk.fall_bb >= 0 and cl_info.multi and cl_info.cl_of[@intCast(blk.fall_bb)] != cur_cluster) {
+            emitClusterTransfer(ctx, @intCast(blk.fall_bb), blk.fall_pc, cl_info);
+        } else {
+            emitExternalExit(ctx, blk.fall_pc);
+        }
+        b.end();
+    }
+    ctx.deferred_loop_state = .materialized;
+    ctx.deferred_loop_imm = null;
 }
 
-fn emitBlockTerminatorSingle(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry, exit_depth: u32) void {
+fn emitSingleTargetEdge(ctx: *EmitCtx, target_bb: i16, target_pc: u64, cl_info: *const ClusterInfo, cur_cluster: usize) void {
+    if (target_bb >= 0 and cl_info.multi and cl_info.cl_of[@intCast(target_bb)] != cur_cluster) {
+        emitClusterTransfer(ctx, @intCast(target_bb), target_pc, cl_info);
+    } else {
+        emitExternalExit(ctx, target_pc);
+    }
+}
+
+fn emitBlockTerminatorSingle(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry, cl_info: *const ClusterInfo, cur_cluster: usize) void {
     const b = &ctx.buf;
     switch (blk.term) {
-        .fallthrough => emitExternalExit(ctx, blk.fall_pc, exit_depth),
-        .branch_uncond => emitExternalExit(ctx, blk.taken_pc, exit_depth),
+        .fallthrough => emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster),
+        .branch_uncond => emitSingleTargetEdge(ctx, blk.taken_bb, blk.taken_pc, cl_info, cur_cluster),
         .branch_link => {
-            // BL: X30 = fall_pc, jump to taken_pc
             b.u64Const(blk.fall_pc);
             ctx.setX(30);
-            emitExternalExit(ctx, blk.taken_pc, exit_depth);
+            emitExternalExit(ctx, blk.taken_pc);
         },
         .branch_cond, .cbz, .cbnz, .tbz, .tbnz => {
             emitTermCond(ctx, blk);
             b.if_(.void);
-            emitExternalExit(ctx, blk.taken_pc, exit_depth + 1);
+            emitSingleTargetEdge(ctx, blk.taken_bb, blk.taken_pc, cl_info, cur_cluster);
             b.else_();
-            emitExternalExit(ctx, blk.fall_pc, exit_depth + 1);
+            emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
             b.end();
         },
         .branch_reg => {
-            // BR (0), BLR (1), RET (2)
             ctx.getX(blk.reg);
             b.localSet(EmitCtx.l_npc);
-            if (blk.cond == 1) { // BLR writes X30 AFTER reading Xn (handles BLR X30!)
+            if (blk.cond == 1) { // BLR writes X30 AFTER reading Xn
                 b.u64Const(blk.fall_pc);
                 ctx.setX(30);
             }
-            ctx.materializeFlags();
+            ctx.emitEnsureFlagsMaterializedCold();
             b.localGet(EmitCtx.p_jit);
             b.u32Const(rt.ExitReason.branch_miss);
             b.i32Store(2, off_jit_exit_reason);
-            b.br(exit_depth);
+            b.br(b.nest - ctx.exit_base);
         },
         .exit_step => {
             const term_e = entries[blk.insn_start + blk.insn_len - 1];
             ctx.emitFallbackStep(term_e.pc, term_e.word);
-            // If helper returned 0 (continued sequentially), exit cleanly at fall_pc
-            emitExternalExit(ctx, blk.fall_pc, exit_depth);
+            emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
         },
     }
 }
 
-fn emitInternalEdge(ctx: *EmitCtx, target_bb: i16, target_pc: u64, is_backedge: bool, dispatch_depth: u32, exit_depth: u32) void {
+fn emitInternalEdge(
+    ctx: *EmitCtx,
+    target_bb: i16,
+    target_pc: u64,
+    cur_pos: usize,
+    cl_info: *const ClusterInfo,
+    cur_cluster: usize,
+    dispatch_nest: u32,
+    bb_nest: *const [max_blocks]u32,
+) void {
     const b = &ctx.buf;
     if (target_bb < 0) {
-        emitExternalExit(ctx, target_pc, exit_depth);
+        emitExternalExit(ctx, target_pc);
         return;
     }
+    const gbi: usize = @intCast(target_bb);
+    if (cl_info.multi and cl_info.cl_of[gbi] != cur_cluster) {
+        emitClusterTransfer(ctx, gbi, target_pc, cl_info);
+        return;
+    }
+
+    const target_pos: usize = cl_info.pos_of[gbi];
+    const is_backedge = target_pos <= cur_pos;
+
     // Materialize lazy flags across block boundary so target block sees exact l_nzcv!
-    const saved = ctx.flag_state;
-    ctx.materializeFlags();
-    ctx.flag_state = saved;
+    ctx.emitEnsureFlagsMaterializedCold();
 
     if (is_backedge) {
         b.localGet(EmitCtx.p_budget);
@@ -2312,58 +2838,51 @@ fn emitInternalEdge(ctx: *EmitCtx, target_bb: i16, target_pc: u64, is_backedge: 
             b.i32And();
         }
         b.if_(.void);
-        b.i32Const(target_bb);
+        b.i32Const(@intCast(target_pos));
         b.localSet(EmitCtx.l_bb);
-        b.br(dispatch_depth + 1);
+        b.br(b.nest - dispatch_nest);
         b.else_();
         b.u64Const(target_pc);
         b.localSet(EmitCtx.l_npc);
         b.localGet(EmitCtx.p_jit);
         b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
         b.i32Store(2, off_jit_exit_reason);
-        b.br(exit_depth + 1);
+        b.br(b.nest - ctx.exit_base);
         b.end();
     } else {
-        b.i32Const(target_bb);
-        b.localSet(EmitCtx.l_bb);
-        b.br(dispatch_depth);
+        // Direct structured forward branch straight to `$b_{target_pos}` (bypasses br_table!)
+        b.br(b.nest - bb_nest[target_pos]);
     }
 }
 
 fn emitBlockTerminatorMulti(
     ctx: *EmitCtx,
     blk: *const Block,
-    bi: usize,
+    cur_pos: usize,
     entries: []const InsnEntry,
-    dispatch_depth: u32,
-    exit_depth: u32,
+    cl_info: *const ClusterInfo,
+    cur_cluster: usize,
+    dispatch_nest: u32,
+    bb_nest: *const [max_blocks]u32,
 ) void {
     const b = &ctx.buf;
     switch (blk.term) {
-        .fallthrough => {
-            const is_back = blk.fall_bb >= 0 and @as(usize, @intCast(blk.fall_bb)) <= bi;
-            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, is_back, dispatch_depth, exit_depth);
-        },
-        .branch_uncond => {
-            const is_back = blk.taken_bb >= 0 and @as(usize, @intCast(blk.taken_bb)) <= bi;
-            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, is_back, dispatch_depth, exit_depth);
-        },
+        .fallthrough => emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest),
+        .branch_uncond => emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest),
         .branch_link => {
             b.u64Const(blk.fall_pc);
             ctx.setX(30);
-            ctx.materializeFlags();
-            emitExternalExit(ctx, blk.taken_pc, exit_depth);
+            emitExternalExit(ctx, blk.taken_pc);
         },
         .branch_cond, .cbz, .cbnz, .tbz, .tbnz => {
             emitTermCond(ctx, blk);
             b.if_(.void);
-            const taken_back = blk.taken_bb >= 0 and @as(usize, @intCast(blk.taken_bb)) <= bi;
-            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, taken_back, dispatch_depth + 1, exit_depth + 1);
+            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest);
             b.else_();
-            const fall_back = blk.fall_bb >= 0 and @as(usize, @intCast(blk.fall_bb)) <= bi;
-            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, fall_back, dispatch_depth + 1, exit_depth + 1);
+            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest);
             b.end();
             ctx.flag_state = .materialized;
+            ctx.flag_imm = null;
         },
         .branch_reg => {
             ctx.getX(blk.reg);
@@ -2372,16 +2891,16 @@ fn emitBlockTerminatorMulti(
                 b.u64Const(blk.fall_pc);
                 ctx.setX(30);
             }
-            ctx.materializeFlags();
+            ctx.emitEnsureFlagsMaterializedCold();
             b.localGet(EmitCtx.p_jit);
             b.u32Const(rt.ExitReason.branch_miss);
             b.i32Store(2, off_jit_exit_reason);
-            b.br(exit_depth);
+            b.br(b.nest - ctx.exit_base);
         },
         .exit_step => {
             const term_e = entries[blk.insn_start + blk.insn_len - 1];
             ctx.emitFallbackStep(term_e.pc, term_e.word);
-            emitExternalExit(ctx, blk.fall_pc, exit_depth);
+            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest);
         },
     }
 }
