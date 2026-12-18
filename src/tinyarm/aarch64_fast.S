@@ -4695,6 +4695,14 @@ Ldc_cvac:
     TLB x21, 1, Lvcold3
     NEXT
 
+/* DC CVAU: CTR_EL0.IDC=1, pure NOP after EL0 UCI check (no translation) */
+Ldc_cvau:
+    tbnz x27, #FLAG_EL1, 1f
+    ldr x9, [x19, #FS_SCTLR_EL1]
+    tbz x9, #26, Lvcold3
+1:
+    NEXT
+
 /* IC IVAU: verify read translation on single-core, zero-copy fast path on SMP */
 Lic_ivau:
     tbnz x27, #FLAG_SMP, Lvcold3
@@ -5060,7 +5068,7 @@ Lmrs_ctr_el0:
     tbz x9, #15, Lvcold3
 1:
     mov w14, #0xc004
-    movk w14, #0x8444, lsl #16
+    movk w14, #0x9444, lsl #16
     WRITE_X x14
     NEXT
 

@@ -981,6 +981,7 @@ pub const FastOp = enum(u16) {
     vumull4s_ll, vumull4s_lh, vumull4s_hl, vumull4s_hh,
     vumlal4s_ll, vumlal4s_lh, vumlal4s_hl, vumlal4s_hh,
     ldr8_nosp_x4,
+    dc_cvau,
 
     count,
 };
@@ -2571,10 +2572,10 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
             const rt: u5 = @intCast(word & 31);
             return .{ .addr = state.x[rt] & ~@as(u64, 63), .bytes = 64, .is_write = true };
         }
-        // DC CVAC/CVAU/CVAP/CVADP/CIVAC (crm = 10, 11, 12, 13, 14) / IC IVAU (crm = 5, UP only)
+        // DC CVAC/CVAP/CVADP/CIVAC (crm = 10, 12, 13, 14) / IC IVAU (crm = 5, UP only)
         if ((word & 0xffff_f0e0) == 0xd50b_7020) {
             const crm = (word >> 8) & 15;
-            if (crm == 10 or crm == 11 or crm == 12 or crm == 13 or crm == 14 or (crm == 5 and (state.flags & flag_smp) == 0)) {
+            if (crm == 10 or crm == 12 or crm == 13 or crm == 14 or (crm == 5 and (state.flags & flag_smp) == 0)) {
                 if (state.el == 0 and (state.sctlr_el1 & (1 << 26)) == 0) return null;
                 const rt: u5 = @intCast(word & 31);
                 return .{ .addr = state.x[rt], .bytes = 1, .is_write = false };
@@ -3944,12 +3945,15 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.rd = @intCast(rd);
                 return .dc_zva;
             }
-            // DC CVAC/CVAU/CVAP/CVADP/CIVAC (crm = 10, 11, 12, 13, 14) & IC IVAU (crm = 5)
+            // DC CVAC/CVAP/CVADP/CIVAC (crm = 10, 12, 13, 14), DC CVAU (crm = 11, IDC=1 NOP), & IC IVAU (crm = 5)
             if ((word & 0xffff_f0e0) == 0xd50b_7020) {
                 const crm = (word >> 8) & 15;
-                if (crm == 10 or crm == 11 or crm == 12 or crm == 13 or crm == 14) {
+                if (crm == 10 or crm == 12 or crm == 13 or crm == 14) {
                     ir.rd = @intCast(rd);
                     return .dc_cvac;
+                }
+                if (crm == 11) {
+                    return .dc_cvau;
                 }
                 if (crm == 5) {
                     ir.rd = @intCast(rd);
@@ -5116,8 +5120,8 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     6 => .vcmgt_8b,
                     7 => .vcmge_8b,
                     8 => .vsshl_8b,
-                    9 => .vsrshl_8b,
-                    10 => .vsqshl_8b,
+                    9 => .vsqshl_8b,
+                    10 => .vsrshl_8b,
                     11 => .vsqrshl_8b,
                     16 => .vadd_8b,
                     17 => .vcmtst_8b,
@@ -5149,8 +5153,8 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     6 => .vcmhi_8b,
                     7 => .vcmhs_8b,
                     8 => .vushl_8b,
-                    9 => .vurshl_8b,
-                    10 => .vuqshl_8b,
+                    9 => .vuqshl_8b,
+                    10 => .vurshl_8b,
                     11 => .vuqrshl_8b,
                     16 => .vsub_8b,
                     17 => .vcmeq_8b,

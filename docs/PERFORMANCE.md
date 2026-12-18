@@ -124,7 +124,7 @@ one.
 - Regions used to check after every store and exit right away. They now rely
   on the epoch checks at block transitions and exits.
 - **Why this is safe:**
-  - CTR_EL0 advertises DIC=0 and IDC=0, so a guest must run IC IVAU and an
+  - CTR_EL0 advertises DIC=0 (and IDC=1), so a guest must run IC IVAU and an
     ISB before it may rely on new code.
   - An ISB always ends a tinyarm block.
   - The interpreter keeps its per-store check.

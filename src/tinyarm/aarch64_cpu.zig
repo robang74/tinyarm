@@ -1039,7 +1039,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             // On the .fast path a plain load or store only
                             // touches RAM: a write to decoded code (the decoded
                             // epoch) is all it can change, and the region need
-                            // not stop for it. With CTR_EL0.DIC and IDC clear,
+                            // not stop for it. With CTR_EL0.DIC clear (IDC set),
                             // the guest runs IC IVAU and an ISB before it may
                             // rely on new code, and an ISB ends a block; region
                             // block transitions and exits check decoded_epoch.
@@ -7315,6 +7315,7 @@ pub const Cpu = struct {
         const a = self.readReg(rt, width);
         const b = self.readReg(rt2, width);
         if (!try self.storePairFast(path, mem, T, addr, a, b)) {
+            try self.checkCrossPageWrite(mem, addr, @sizeOf(T) * 2);
             try self.storeVia(path, mem, T, addr, a);
             try self.storeVia(path, mem, T, addr +% @sizeOf(T), b);
         }
@@ -7870,9 +7871,15 @@ pub const Cpu = struct {
             return;
         }
 
-        // DC CVAC/CVAU/CVAP/CVADP/CIVAC, IC IVAU: no cache to maintain, but
+        // DC CVAU (crm=11): CTR_EL0.IDC=1, so data-cache clean to PoU is a NOP
+        // without address translation (EL0 UCI trap was already checked above).
+        if (op0 == 1 and op1 == 3 and crn == 7 and crm == 11 and op2 == 1) {
+            return;
+        }
+
+        // DC CVAC/CVAP/CVADP/CIVAC, IC IVAU: no cache to maintain, but
         // the address must translate (a data abort, reported as a read).
-        if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 11 or crm == 12 or crm == 13 or crm == 14)) {
+        if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 12 or crm == 13 or crm == 14)) {
             const vaddr = self.readReg(rt, 64);
             const paddr = self.translateAddress(mem, vaddr, .read) catch |err| {
                 self.debug_fault_addr = vaddr;
@@ -7980,6 +7987,15 @@ pub const Cpu = struct {
                     .read, .write => if (from_el0) esr_ec_dabort_lower_el else esr_ec_dabort_current_el,
                 };
                 if (self.debug_fault_access == .write) iss |= 1 << 6;
+                // ARMv8: synchronous Data Aborts on DC/IC cache maintenance by VA
+                // (IC IVAU, DC CVAC/CVAP/CVADP/CIVAC; not DC ZVA) report
+                // ISS.CM = 1 (bit 8) and ISS.WnR = 1 (bit 6).
+                if (self.debug_fault_access != .execute and (self.debug_insn & 0xffff_f0e0) == 0xd50b_7020) {
+                    const crm = (self.debug_insn >> 8) & 0xf;
+                    if (crm == 5 or crm == 10 or crm == 12 or crm == 13 or crm == 14) {
+                        iss |= (1 << 8) | (1 << 6);
+                    }
+                }
                 break :blk .{
                     .ec = ec,
                     .iss = iss,
@@ -9046,6 +9062,7 @@ pub const Cpu = struct {
                 const a = self.readReg(rt, width);
                 const b = self.readReg(rt2, width);
                 if (!try self.storePairFast(.full, mem, u64, addr, a, b)) {
+                    try self.checkCrossPageWrite(mem, addr, 16);
                     try self.store(mem, u64, addr, a);
                     try self.store(mem, u64, addr +% 8, b);
                 }
@@ -9053,6 +9070,7 @@ pub const Cpu = struct {
                 const a = self.readReg(rt, width);
                 const b = self.readReg(rt2, width);
                 if (!try self.storePairFast(.full, mem, u32, addr, a, b)) {
+                    try self.checkCrossPageWrite(mem, addr, 8);
                     try self.store(mem, u32, addr, a);
                     try self.store(mem, u32, addr +% 4, b);
                 }
@@ -9813,22 +9831,35 @@ pub const Cpu = struct {
         const elem_bits: u7 = @as(u7, 8) << scale;
         const elem_bytes: u64 = @as(u64, 1) << scale;
         const addr = (try self.addressBase(rn));
-        var reg = rt;
-        for (0..selem) |element| {
-            const elem_addr = addr +% @as(u64, element) * elem_bytes;
-            if (is_load) {
-                const value: u64 = switch (scale) {
+        if (is_load) {
+            var loaded: [4]u64 = undefined;
+            for (0..selem) |element| {
+                const elem_addr = addr +% @as(u64, element) * elem_bytes;
+                loaded[element] = switch (scale) {
                     0 => try self.load(mem, u8, elem_addr, .read),
                     1 => try self.load(mem, u16, elem_addr, .read),
                     2 => try self.load(mem, u32, elem_addr, .read),
                     3 => try self.load(mem, u64, elem_addr, .read),
                 };
+            }
+            var reg = rt;
+            for (0..selem) |element| {
                 if (replicate) {
-                    self.vregs[reg] = replicateElement(value, elem_bits) & vectorActiveMask(q != 0);
+                    self.vregs[reg] = replicateElement(loaded[element], elem_bits) & vectorActiveMask(q != 0);
                 } else {
-                    setVectorElement(&self.vregs[reg], index, elem_bits, value);
+                    setVectorElement(&self.vregs[reg], index, elem_bits, loaded[element]);
                 }
-            } else {
+                reg +%= 1;
+            }
+        } else {
+            const total_bytes = selem * @as(usize, @intCast(elem_bytes));
+            if (accessCrossesMinPage(addr, total_bytes)) {
+                @branchHint(.unlikely);
+                try self.checkCrossPageWrite(mem, addr, total_bytes);
+            }
+            var reg = rt;
+            for (0..selem) |element| {
+                const elem_addr = addr +% @as(u64, element) * elem_bytes;
                 const value = vectorElement(self.vregs[reg], index, elem_bits);
                 switch (scale) {
                     0 => try self.store(mem, u8, elem_addr, value),
@@ -9836,8 +9867,8 @@ pub const Cpu = struct {
                     2 => try self.store(mem, u32, elem_addr, value),
                     3 => try self.store(mem, u64, elem_addr, value),
                 }
+                reg +%= 1;
             }
-            reg +%= 1;
         }
         if (post_index) self.writeRegOrSp(rn, 64, addr +% if (rm == 31) @as(u64, selem) * elem_bytes else self.readReg(rm, 64));
     }
@@ -9873,17 +9904,38 @@ pub const Cpu = struct {
         const elements: u8 = vector_bytes / (@as(u8, 1) << size);
         const base = (try self.addressBase(rn));
         if (counts.selem == 1) {
-            var index: u8 = 0;
-            while (index < counts.rpt) : (index += 1) {
-                const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(index))) & 0x1f);
-                try self.vectorLoadStoreSized(
-                    mem,
-                    reg,
-                    base +% (@as(u64, index) * vector_bytes),
-                    vector_bytes,
-                    is_load,
-                );
-                if (is_load and !q) self.vregs[reg] &= std.math.maxInt(u64);
+            if (is_load) {
+                var loaded: [4]u128 = undefined;
+                var index: u8 = 0;
+                while (index < counts.rpt) : (index += 1) {
+                    const elem_addr = base +% (@as(u64, index) * vector_bytes);
+                    loaded[index] = if (q)
+                        try self.loadVector128(mem, elem_addr)
+                    else
+                        try self.load(mem, u64, elem_addr, .read);
+                }
+                index = 0;
+                while (index < counts.rpt) : (index += 1) {
+                    const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(index))) & 0x1f);
+                    self.vregs[reg] = loaded[index];
+                }
+            } else {
+                const total_bytes: usize = @as(usize, counts.rpt) * vector_bytes;
+                if (accessCrossesMinPage(base, total_bytes)) {
+                    @branchHint(.unlikely);
+                    try self.checkCrossPageWrite(mem, base, total_bytes);
+                }
+                var index: u8 = 0;
+                while (index < counts.rpt) : (index += 1) {
+                    const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(index))) & 0x1f);
+                    try self.vectorLoadStoreSized(
+                        mem,
+                        reg,
+                        base +% (@as(u64, index) * vector_bytes),
+                        vector_bytes,
+                        false,
+                    );
+                }
             }
             if (post_index) {
                 const writeback = if (rm == 31) @as(u64, counts.rpt) * vector_bytes else self.readReg(rm, 64);
@@ -9892,14 +9944,14 @@ pub const Cpu = struct {
             return;
         }
         var addr = base;
-        var r: u8 = 0;
-        while (r < counts.rpt) : (r += 1) {
-            var e: u8 = 0;
-            while (e < elements) : (e += 1) {
-                var xs: u8 = 0;
-                while (xs < counts.selem) : (xs += 1) {
-                    const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(r)) + @as(u6, @intCast(xs))) & 0x1f);
-                    if (is_load) {
+        if (is_load) {
+            var loaded: [4]u128 = @splat(0);
+            var r: u8 = 0;
+            while (r < counts.rpt) : (r += 1) {
+                var e: u8 = 0;
+                while (e < elements) : (e += 1) {
+                    var xs: u8 = 0;
+                    while (xs < counts.selem) : (xs += 1) {
                         const value = switch (size) {
                             0 => try self.load(mem, u8, addr, .read),
                             1 => try self.load(mem, u16, addr, .read),
@@ -9907,8 +9959,29 @@ pub const Cpu = struct {
                             3 => try self.load(mem, u64, addr, .read),
                             else => unreachable,
                         };
-                        setVectorElement(&self.vregs[reg], e, elem_bits, value);
-                    } else {
+                        setVectorElement(&loaded[r + xs], e, elem_bits, value);
+                        addr +%= elem_bytes;
+                    }
+                }
+            }
+            var index: u8 = 0;
+            while (index < counts.rpt + counts.selem - 1) : (index += 1) {
+                const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(index))) & 0x1f);
+                self.vregs[reg] = loaded[index];
+            }
+        } else {
+            const total_bytes: usize = @as(usize, counts.rpt) * @as(usize, counts.selem) * vector_bytes;
+            if (accessCrossesMinPage(base, total_bytes)) {
+                @branchHint(.unlikely);
+                try self.checkCrossPageWrite(mem, base, total_bytes);
+            }
+            var r: u8 = 0;
+            while (r < counts.rpt) : (r += 1) {
+                var e: u8 = 0;
+                while (e < elements) : (e += 1) {
+                    var xs: u8 = 0;
+                    while (xs < counts.selem) : (xs += 1) {
+                        const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(r)) + @as(u6, @intCast(xs))) & 0x1f);
                         const value = vectorElement(self.vregs[reg], e, elem_bits);
                         switch (size) {
                             0 => try self.store(mem, u8, addr, value),
@@ -9917,16 +9990,9 @@ pub const Cpu = struct {
                             3 => try self.store(mem, u64, addr, value),
                             else => unreachable,
                         }
+                        addr +%= elem_bytes;
                     }
-                    addr +%= elem_bytes;
                 }
-            }
-        }
-        if (is_load and !q) {
-            var index: u8 = 0;
-            while (index < counts.rpt + counts.selem - 1) : (index += 1) {
-                const reg: u5 = @intCast((@as(u6, rt) + @as(u6, @intCast(index))) & 0x1f);
-                self.vregs[reg] &= std.math.maxInt(u64);
             }
         }
         if (post_index) {
@@ -12896,16 +12962,35 @@ pub const Cpu = struct {
                     self.vregs[rt] = pair[0];
                     self.vregs[rt2] = pair[1];
                 } else {
-                    self.vregs[rt] = try self.loadVector128(mem, addr);
-                    self.vregs[rt2] = try self.loadVector128(mem, addr +% 16);
+                    const first = try self.loadVector128(mem, addr);
+                    const second = try self.loadVector128(mem, addr +% 16);
+                    self.vregs[rt] = first;
+                    self.vregs[rt2] = second;
                 }
             } else if (!try self.storeVectorPair128(mem, addr, self.vregs[rt], self.vregs[rt2])) {
+                try self.checkCrossPageWrite(mem, addr, 32);
                 try self.storeVector128(mem, addr, self.vregs[rt]);
                 try self.storeVector128(mem, addr +% 16, self.vregs[rt2]);
             }
+        } else if (is_load) {
+            const first: u128 = if (width_bytes == 8)
+                try self.load(mem, u64, addr, .read)
+            else
+                try self.load(mem, u32, addr, .read);
+            const second: u128 = if (width_bytes == 8)
+                try self.load(mem, u64, addr +% 8, .read)
+            else
+                try self.load(mem, u32, addr +% 4, .read);
+            self.vregs[rt] = first;
+            self.vregs[rt2] = second;
         } else {
-            try self.vectorLoadStoreSized(mem, rt, addr, width_bytes, is_load);
-            try self.vectorLoadStoreSized(mem, rt2, addr +% @as(u64, width_bytes), width_bytes, is_load);
+            const total_bytes: usize = @as(usize, width_bytes) * 2;
+            if (accessCrossesMinPage(addr, total_bytes)) {
+                @branchHint(.unlikely);
+                try self.checkCrossPageWrite(mem, addr, total_bytes);
+            }
+            try self.vectorLoadStoreSized(mem, rt, addr, width_bytes, false);
+            try self.vectorLoadStoreSized(mem, rt2, addr +% @as(u64, width_bytes), width_bytes, false);
         }
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% imm);
     }
@@ -13129,6 +13214,7 @@ pub const Cpu = struct {
                 return;
             }
         }
+        try self.checkCrossPageWrite(mem, addr, 16);
         try self.store(mem, u64, addr, @truncate(value));
         try self.store(mem, u64, addr +% 8, @truncate(value >> 64));
     }
@@ -13375,7 +13461,7 @@ pub const Cpu = struct {
             sys_tpidr_el1 => self.tpidr_el1,
             sys_cpacr_el1 => self.cpacr_el1,
             sys_csselr_el1 => self.csselr_el1,
-            sys_ctr_el0 => 0x8444_c004,
+            sys_ctr_el0 => 0x9444_c004,
             sys_dczid_el0 => 4,
             sys_nzcv => self.nzcv,
             sys_daif => self.daif,
@@ -13711,6 +13797,25 @@ pub const Cpu = struct {
             self.invalidateDecodedForStore(paddrs[index]);
         }
         self.recordWatchedStore(T, addr, paddrs[0], value);
+    }
+
+    /// Validate write translation for both pages of a multi-part store before
+    /// committing any partial writes. Only invoked on the cold page-crossing
+    /// fallback path, so same-page stores incur zero extra cost.
+    fn checkCrossPageWrite(self: *Cpu, mem: *memory.MachineMemory, addr: u64, total_bytes: usize) !void {
+        _ = self.translateAddress(mem, addr, .write) catch |err| {
+            self.debug_fault_addr = addr;
+            self.debug_fault_access = .write;
+            return err;
+        };
+        if (accessCrossesMinPage(addr, total_bytes)) {
+            const next_page = (addr & ~min_page_mask) +% min_page_size;
+            _ = self.translateAddress(mem, next_page, .write) catch |err| {
+                self.debug_fault_addr = next_page;
+                self.debug_fault_access = .write;
+                return err;
+            };
+        }
     }
 
     inline fn loadPairFast(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64) !?[2]u64 {
@@ -21569,4 +21674,263 @@ test "aarch64 FastEngine V2f cold-op bypasses match reference and decode fast" {
     try std.testing.expectEqual(results[0].vregs, results[1].vregs);
     try std.testing.expectEqual(results[0].nzcv, results[1].nzcv);
     try std.testing.expectEqualSlices(u8, &results[0].mem_snap, &results[1].mem_snap);
+}
+
+test "aarch64 FastEngine V2g sqshl/srshl and uqshl/urshl match reference" {
+    @setEvalBranchQuota(200_000);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+
+    const code = boot.ram_base_addr;
+    // AdvSIMD integer three-same: opc=9 is SQSHL/UQSHL, opc=10 is SRSHL/URSHL.
+    const program = [_]u32{
+        // SQSHL (u=0, opc=9) across all 7 arrangements
+        0x0e22_4c23, // sqshl v3.8b, v1.8b, v2.8b
+        0x4e22_4c24, // sqshl v4.16b, v1.16b, v2.16b
+        0x0e62_4c25, // sqshl v5.4h, v1.4h, v2.4h
+        0x4e62_4c26, // sqshl v6.8h, v1.8h, v2.8h
+        0x0ea2_4c27, // sqshl v7.2s, v1.2s, v2.2s
+        0x4ea2_4c28, // sqshl v8.4s, v1.4s, v2.4s
+        0x4ee2_4c29, // sqshl v9.2d, v1.2d, v2.2d
+        // SRSHL (u=0, opc=10) across all 7 arrangements
+        0x0e22_542a, // srshl v10.8b, v1.8b, v2.8b
+        0x4e22_542b, // srshl v11.16b, v1.16b, v2.16b
+        0x0e62_542c, // srshl v12.4h, v1.4h, v2.4h
+        0x4e62_542d, // srshl v13.8h, v1.8h, v2.8h
+        0x0ea2_542e, // srshl v14.2s, v1.2s, v2.2s
+        0x4ea2_542f, // srshl v15.4s, v1.4s, v2.4s
+        0x4ee2_5430, // srshl v16.2d, v1.2d, v2.2d
+        // UQSHL (u=1, opc=9) across all 7 arrangements
+        0x2e22_4c31, // uqshl v17.8b, v1.8b, v2.8b
+        0x6e22_4c32, // uqshl v18.16b, v1.16b, v2.16b
+        0x2e62_4c33, // uqshl v19.4h, v1.4h, v2.4h
+        0x6e62_4c34, // uqshl v20.8h, v1.8h, v2.8h
+        0x2ea2_4c35, // uqshl v21.2s, v1.2s, v2.2s
+        0x6ea2_4c36, // uqshl v22.4s, v1.4s, v2.4s
+        0x6ee2_4c37, // uqshl v23.2d, v1.2d, v2.2d
+        // URSHL (u=1, opc=10) across all 7 arrangements
+        0x2e22_5438, // urshl v24.8b, v1.8b, v2.8b
+        0x6e22_5439, // urshl v25.16b, v1.16b, v2.16b
+        0x2e62_543a, // urshl v26.4h, v1.4h, v2.4h
+        0x6e62_543b, // urshl v27.8h, v1.8h, v2.8h
+        0x2ea2_543c, // urshl v28.2s, v1.2s, v2.2s
+        0x6ea2_543d, // urshl v29.4s, v1.4s, v2.4s
+        0x6ee2_543e, // urshl v30.2d, v1.2d, v2.2d
+    };
+    try std.testing.expectEqual(fast_engine.FastOp.vsqshl_8b, fast_engine.debugDecodeOp(program[0]));
+    try std.testing.expectEqual(fast_engine.FastOp.vsrshl_8b, fast_engine.debugDecodeOp(program[7]));
+    try std.testing.expectEqual(fast_engine.FastOp.vuqshl_8b, fast_engine.debugDecodeOp(program[14]));
+    try std.testing.expectEqual(fast_engine.FastOp.vurshl_8b, fast_engine.debugDecodeOp(program[21]));
+
+    for (program, 0..) |insn, i| writeInsn(fixture.ram, code + i * 4, insn);
+
+    // Mixed positive (overflowing/saturating) and negative (rounding) shifts.
+    const v1: u128 = 0x7f81_c35a_f00d_4321_807f_55aa_01fe_7799;
+    const v2: u128 = 0xfe03_fd05_ff02_fc04_03ff_05fe_02fd_04fb;
+
+    var results: [2][32]u128 = undefined;
+    for ([_]bool{ false, true }, 0..) |use_fast, idx| {
+        var cpu = Cpu.init(code, 0);
+        defer cpu.deinit();
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.threaded_enabled = use_fast;
+        cpu.aot_enabled = false;
+        cpu.fast_enabled = use_fast and fast_engine.enabled;
+        cpu.vregs[1] = v1;
+        cpu.vregs[2] = v2;
+        try cpu.runFor(&fixture.mem, program.len);
+        results[idx] = cpu.vregs;
+    }
+    try std.testing.expectEqual(results[0], results[1]);
+    // Confirm SQSHL != SRSHL and UQSHL != URSHL on these inputs.
+    try std.testing.expect(results[0][3] != results[0][10]);
+    try std.testing.expect(results[0][17] != results[0][24]);
+}
+
+test "aarch64 cache maintenance data abort reports CM=1 and WnR=1 in ESR" {
+    const allocator = std.testing.allocator;
+    const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+    defer allocator.free(low);
+    const ram = try allocator.alloc(u8, 32 * 1024);
+    defer allocator.free(ram);
+    @memset(low, 0);
+    @memset(ram, 0);
+    var mem: memory.MachineMemory = .{ .low_ram = low, .ram = ram };
+
+    const l1 = boot.ram_base_addr + 0x1000;
+    const l2 = boot.ram_base_addr + 0x2000;
+    const l3 = boot.ram_base_addr + 0x3000;
+    const code_pa = boot.ram_base_addr + 0x4000;
+    const vec_pa = boot.ram_base_addr + 0x5000;
+    const code_va: u64 = 0x0000;
+    const vec_va: u64 = 0x1000;
+    const attrs = pte_valid | pte_table | pte_af;
+    try mem.writeInt(u64, l1, l2 | attrs);
+    try mem.writeInt(u64, l2, l3 | attrs);
+    try mem.writeInt(u64, l3 + 0, code_pa | attrs | pte_ap_unprivileged | pte_ap_read_only);
+    try mem.writeInt(u64, l3 + 8, vec_pa | attrs);
+    // Vector handler: `b .`
+    try mem.writeInt(u32, vec_pa + 0x400, 0x1400_0000);
+
+    const cases = [_]struct { insn: u32, expect_cm: bool }{
+        .{ .insn = 0xd50b_7e20, .expect_cm = true }, // dc civac, x0
+        .{ .insn = 0xd50b_7a20, .expect_cm = true }, // dc cvac, x0
+        .{ .insn = 0xd50b_7520, .expect_cm = true }, // ic ivau, x0
+        .{ .insn = 0xd50b_7420, .expect_cm = false }, // dc zva, x0 (not cache maintenance)
+    };
+    const linux_sctlr: u64 = sctlr_m | (1 << 14) | (1 << 15) | (1 << 26); // M | DZE | UCT | UCI
+    for (cases) |tc| {
+        try mem.writeInt(u32, code_pa, tc.insn);
+        var cpu = Cpu.init(code_va, 0);
+        defer cpu.deinit();
+        cpu.current_el = 0;
+        cpu.vbar_el1 = vec_va;
+        cpu.ttbr0_el1 = l1;
+        cpu.tcr_el1 = 25;
+        cpu.sctlr_el1 = linux_sctlr;
+        cpu.regs[0] = 0x8000_007f; // unmapped
+        try cpu.step(&mem);
+        try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+        try std.testing.expectEqual(@as(u64, 0x8000_007f), cpu.far_el1);
+        const ec = (cpu.esr_el1 >> 26) & 0x3f;
+        const cm = ((cpu.esr_el1 >> 8) & 1) != 0;
+        const wnr = ((cpu.esr_el1 >> 6) & 1) != 0;
+        try std.testing.expectEqual(esr_ec_dabort_lower_el, ec);
+        try std.testing.expectEqual(tc.expect_cm, cm);
+        try std.testing.expect(wnr);
+    }
+
+    // With CTR_EL0.IDC=1, DC CVAU is a NOP without faulting on unmapped Xt when UCI=1,
+    // still traps to EL1 when UCI=0, and MRS CTR_EL0 reports 0x9444_c004 across all engines.
+    try mem.writeInt(u32, code_pa, 0xd50b_7b20); // dc cvau, x0
+    try mem.writeInt(u32, code_pa + 4, 0xd53b_0021); // mrs x1, ctr_el0
+    for ([_]u8{ 0, 1, 2, 3 }) |engine| {
+        var cpu = Cpu.init(code_va, 0);
+        defer cpu.deinit();
+        cpu.current_el = 0;
+        cpu.vbar_el1 = vec_va;
+        cpu.ttbr0_el1 = l1;
+        cpu.tcr_el1 = 25;
+        cpu.sctlr_el1 = linux_sctlr;
+        cpu.aot_enabled = false;
+        cpu.threaded_enabled = engine >= 2;
+        cpu.fast_enabled = engine == 3 and fast_engine.enabled;
+        cpu.regs[0] = 0x8000_007f; // unmapped
+        if (engine == 0) {
+            try cpu.step(&mem);
+            try cpu.step(&mem);
+        } else {
+            try cpu.runFor(&mem, 2);
+        }
+        try std.testing.expectEqual(@as(u2, 0), cpu.current_el);
+        try std.testing.expectEqual(code_va + 8, cpu.pc);
+        try std.testing.expectEqual(@as(u64, 0x9444_c004), cpu.regs[1]);
+    }
+    // With UCI=0, DC CVAU still traps with EC=0x18 (SystemAccessTrap).
+    {
+        var cpu = Cpu.init(code_va, 0);
+        defer cpu.deinit();
+        cpu.current_el = 0;
+        cpu.vbar_el1 = vec_va;
+        cpu.ttbr0_el1 = l1;
+        cpu.tcr_el1 = 25;
+        cpu.sctlr_el1 = sctlr_m; // UCI=0
+        cpu.regs[0] = 0x8000_007f;
+        try cpu.step(&mem);
+        try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+        try std.testing.expectEqual(esr_ec_sys64, (cpu.esr_el1 >> 26) & 0x3f);
+    }
+}
+
+test "aarch64 page-crossing faulting pair and vector loads/stores leave zero partial state" {
+    const allocator = std.testing.allocator;
+    const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+    defer allocator.free(low);
+    const ram = try allocator.alloc(u8, 32 * 1024);
+    defer allocator.free(ram);
+    @memset(low, 0);
+    @memset(ram, 0);
+    var mem: memory.MachineMemory = .{ .low_ram = low, .ram = ram };
+
+    const l1 = boot.ram_base_addr + 0x1000;
+    const l2 = boot.ram_base_addr + 0x2000;
+    const l3 = boot.ram_base_addr + 0x3000;
+    const code_pa = boot.ram_base_addr + 0x4000;
+    const vec_pa = boot.ram_base_addr + 0x5000;
+    const data_pa = boot.ram_base_addr + 0x6000;
+    const code_va: u64 = 0x0000;
+    const vec_va: u64 = 0x1000;
+    const data_va: u64 = 0x2000; // page 0x2000 mapped RW; page 0x3000 UNMAPPED!
+    const unmapped_va: u64 = 0x3000;
+    const attrs = pte_valid | pte_table | pte_af;
+    try mem.writeInt(u64, l1, l2 | attrs);
+    try mem.writeInt(u64, l2, l3 | attrs);
+    try mem.writeInt(u64, l3 + 0, code_pa | attrs | pte_ap_unprivileged | pte_ap_read_only);
+    try mem.writeInt(u64, l3 + 8, vec_pa | attrs);
+    try mem.writeInt(u64, l3 + 16, data_pa | attrs | pte_ap_unprivileged);
+    // Vector handler: `wfi` (exits fast/threaded/interpreter immediately)
+    try mem.writeInt(u32, vec_pa + 0x400, 0xd503_207f);
+
+    const cases = [_]struct { insn: u32, addr: u64 }{
+        .{ .insn = 0xad40_0420, .addr = data_va + 0xff0 }, // ldp q0, q1, [x1]
+        .{ .insn = 0xad00_0420, .addr = data_va + 0xff0 }, // stp q0, q1, [x1]
+        .{ .insn = 0x6d40_0420, .addr = data_va + 0xff8 }, // ldp d0, d1, [x1]
+        .{ .insn = 0x6d00_0420, .addr = data_va + 0xff8 }, // stp d0, d1, [x1]
+        .{ .insn = 0x3d80_0020, .addr = data_va + 0xff8 }, // str q0, [x1]
+        .{ .insn = 0xa900_1424, .addr = data_va + 0xff8 }, // stp x4, x5, [x1]
+        .{ .insn = 0x4c40_2020, .addr = data_va + 0xff0 }, // ld1 {v0.2d-v3.2d}, [x1]
+        .{ .insn = 0x4c00_2020, .addr = data_va + 0xff0 }, // st1 {v0.2d-v3.2d}, [x1]
+    };
+
+    const sentinel_v = [_]u128{
+        0x1111_2222_3333_4444_5555_6666_7777_8888,
+        0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000,
+        0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        0xaaaa_5555_cccc_3333_ffff_0000_1234_5678,
+    };
+
+    const wfi_hooks: Cpu.StepHooks = .{
+        .context = undefined,
+        .after_step = struct {
+            fn stop(_: *anyopaque, cpu: *Cpu, _: *memory.MachineMemory) anyerror!void {
+                if (cpu.wfi_wait) cpu.power_down = true;
+            }
+        }.stop,
+        .interval = std.math.maxInt(u64),
+    };
+
+    for (cases) |tc| {
+        for ([_]u8{ 0, 1, 2, 3 }) |engine| {
+            @memset(ram[0x6000..0x7000], 0xa5);
+            try mem.writeInt(u32, code_pa, tc.insn);
+            try mem.writeInt(u32, code_pa + 4, 0x0000_0000);
+            var cpu = Cpu.init(code_va, 0);
+            defer cpu.deinit();
+            cpu.current_el = 0;
+            cpu.cpacr_el1 = 3 << 20;
+            cpu.vbar_el1 = vec_va;
+            cpu.ttbr0_el1 = l1;
+            cpu.tcr_el1 = 25;
+            cpu.sctlr_el1 = sctlr_m;
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine >= 2;
+            cpu.fast_enabled = engine == 3 and fast_engine.enabled;
+            cpu.regs[1] = tc.addr;
+            cpu.regs[4] = 0xdead_beef_cafe_babe;
+            cpu.regs[5] = 0x1337_c0de_f00d_face;
+            cpu.vregs[0..4].* = sentinel_v;
+            if (engine == 0) {
+                try cpu.step(&mem);
+            } else {
+                try cpu.runForWithHooks(&mem, 2_000_000, wfi_hooks);
+            }
+            try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+            try std.testing.expectEqual(unmapped_va, cpu.far_el1);
+            try std.testing.expectEqual(sentinel_v, cpu.vregs[0..4].*);
+            for (ram[0x6fe0..0x7000]) |byte| {
+                try std.testing.expectEqual(@as(u8, 0xa5), byte);
+            }
+        }
+    }
 }
