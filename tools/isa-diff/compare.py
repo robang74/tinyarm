@@ -74,9 +74,9 @@ SYSTEM_MNEMONICS = {"MRS", "MSR", "SYS", "SYSL", "DC", "IC", "AT", "TLBI", "HINT
 ALLOWED = {"hw-unstable", "unpredictable", "sb-violation", "feature-undef", "fpsr-only", "env-sysreg", "lse2-alignment", "esr", "hint-nop",
            "monitor-impdef"}
 # Exclusives and acquire/release: ARMv8.0 requires natural alignment; FEAT_LSE2
-# hardware accepts misaligned accesses within 16 bytes and orders the alignment
-# check after translation.
-ALIGNED_ACCESS = ("ldstexcl", "ldstord", "memop", "comswap")
+# hardware accepts misaligned accesses within 16 bytes and Linux sanitizes
+# non-TTBR0 alignment-fault DFSC to L0 translation fault in set_thread_esr().
+ALIGNED_ACCESS = ("ldstexcl", "ldstord", "memop", "comswap", "ldapstl")
 # System registers readable at EL0 whose values describe the machine rather
 # than the instruction (op0:op1:CRn:CRm:op2 of MRS bits 20:5): counter and
 # timer frequency, cache geometry, the ID registers Linux emulates, RNDR.
@@ -84,6 +84,15 @@ ENV_SYSREGS = {
     (3, 3, 14, 0, 0), (3, 3, 14, 0, 1), (3, 3, 14, 0, 2), (3, 3, 14, 0, 5), (3, 3, 14, 0, 6),  # CNTFRQ, CNT[PV]CT(SS)
     (3, 3, 0, 0, 1), (3, 3, 0, 0, 7),  # CTR_EL0, DCZID_EL0
     (3, 3, 2, 4, 0), (3, 3, 2, 4, 1),  # RNDR, RNDRRS
+}
+# Post-ARMv8.0 EL0-readable system registers in MRS_RS_systemmove whose
+# extensions tinyarm does not implement (FEAT_SME, FEAT_SSBS, FEAT_MTE,
+# FEAT_PMUv3).
+FEATURE_SYSREGS = {
+    (3, 3, 4, 2, 2),   # SVCR (FEAT_SME)
+    (3, 3, 4, 2, 6),   # SSBS (FEAT_SSBS)
+    (3, 3, 4, 2, 7),   # TCO (FEAT_MTE)
+    (3, 3, 9, 14, 0),  # PMUSERENR_EL0 (FEAT_PMUv3)
 }
 
 
@@ -177,20 +186,40 @@ def esr_class(esr):
     return (ec,)
 
 
-def classify(h, t, verdict, group, mnemonic, enc_name=None):
+def classify(h, t, verdict, group, mnemonic, enc_name=None, sb_viol=False):
     if h["flags"]:
         return "hw-unstable"
     word = h["word"]
+    h_undef = h["sig"] == 4 and h["pc"] == INSN_VA
+    t_undef = t["sig"] == 4 and t["pc"] == INSN_VA
     if (word & 0xFFF00000) == 0xD5300000:  # MRS
         key = (2 + ((word >> 19) & 1), (word >> 16) & 7, (word >> 12) & 15, (word >> 8) & 15, (word >> 5) & 7)
         if key in ENV_SYSREGS or (key[0] == 3 and key[1] == 0 and key[2] == 0):  # ID space (Linux emulates)
             return "env-sysreg"
+        if t_undef and not h_undef and key in FEATURE_SYSREGS:
+            return "feature-undef"
+    if (word & 0xFFF00000) == 0xD5100000:  # MSR (register)
+        key = (2 + ((word >> 19) & 1), (word >> 16) & 7, (word >> 12) & 15, (word >> 8) & 15, (word >> 5) & 7)
+        if t_undef and not h_undef and key in FEATURE_SYSREGS:
+            return "feature-undef"
+    # CTR_EL0.DIC=1 (IC IVAU) on hardware vs DIC=0 on tinyarm (so guest JITs
+    # emit IC IVAU for code-cache coherency), and CTR_EL0.IDC=1 (DC CVAU) on
+    # tinyarm vs IDC=0 on older hardware (e.g. Neoverse-V1 / AmpereOne):
+    # cache-geometry NOP vs translation fault on unmapped Xt.
+    if ((word & 0xFFFF_FFE0) == 0xD50B_7520
+            and h["sig"] == 4 and h["pc"] == INSN_VA + 4
+            and t["sig"] == 11 and t["pc"] == INSN_VA
+            and not diff_fields(h, t)):
+        return "env-sysreg"
+    if ((word & 0xFFFF_FFE0) == 0xD50B_7B20
+            and t["sig"] == 4 and t["pc"] == INSN_VA + 4
+            and h["sig"] == 11 and h["pc"] == INSN_VA
+            and not diff_fields(h, t)):
+        return "env-sysreg"
     if verdict.startswith("UNPREDICTABLE"):
         return "unpredictable"
-    if group == 1:
+    if group == 1 or sb_viol:
         return "sb-violation"
-    h_undef = h["sig"] == 4 and h["pc"] == INSN_VA
-    t_undef = t["sig"] == 4 and t["pc"] == INSN_VA
     if verdict.startswith("FEATURE"):
         # Hint-space encodings of later features (PAC, BTI) are NOPs in ARMv8.0.
         if enc_name and enc_name.endswith("_hints") and t["sig"] == 4 and t["pc"] == INSN_VA + 4:
@@ -253,8 +282,11 @@ G = {}
 
 def init_worker(args):
     G["args"] = args
-    G["encs"] = [e for e in json.load(open(args.encodings)) if e["instr_class"] in A64_CLASSES]
+    all_encs = json.load(open(args.encodings))
+    G["encs"] = [e for e in all_encs if e["instr_class"] in A64_CLASSES]
     G["decoder"] = Decoder(G["encs"])
+    G["ext_encs"] = [e for e in all_encs if e["instr_class"] not in A64_CLASSES]
+    G["ext_decoder"] = Decoder(G["ext_encs"])
     meta = json.load(open(args.cases + ".meta.json"))
     G["states"] = meta["states"]
     G["groups"] = {int(k): v for k, v in meta["groups"].items()}
@@ -289,7 +321,11 @@ def verdict_of(word):
         return cache[word]
     idx = G["decoder"].decode(word)
     if idx is None:
-        res = (None, "UNALLOCATED")
+        ext_idx = G["ext_decoder"].decode(word)
+        if ext_idx is not None:
+            res = (-1 - ext_idx, "FEATURE:" + G["ext_encs"][ext_idx]["feature"])
+        else:
+            res = (None, "UNALLOCATED")
     else:
         e = G["encs"][idx]
         if e["feature"] not in IMPLEMENTED_FEATURES:
@@ -353,8 +389,12 @@ def classify_stream(h, t, words):
     idx = G["decoder"].decode(at) if at is not None else None
     name = G["encs"][idx]["name"] if idx is not None else None
     if (t["sig"] == 7 and (t["esr"] >> 26) in (0x24, 0x25) and (t["esr"] & 0x3F) == 0x21
-            and name and any(k in name for k in ALIGNED_ACCESS + ("memop", "comswap"))):
+            and name and any(k in name for k in ALIGNED_ACCESS)):
         return "lse2-alignment", name
+    # CTR_EL0.DIC=1 (IC IVAU) on hardware skips translation and executes past
+    # the IC IVAU, whereas tinyarm (DIC=0) faults on unmapped Xt.
+    if at is not None and (at & 0xFFFF_FFE0) == 0xD50B_7520 and t["sig"] == 11 and h["pc"] > t["pc"]:
+        return "env-sysreg", name
     # A store-exclusive whose status differs: the local monitor's response to
     # an ordinary store into the marked granule is IMPLEMENTATION DEFINED
     # (hardware clears it, tinyarm keeps it).
@@ -448,8 +488,10 @@ def work(span):
             continue
         idx, verdict = verdict_of(word)
         h, t = parse(hw, i), parse(emu[0], i)
-        enc = encs[idx] if idx is not None else None
-        cat = classify(h, t, verdict, G["groups"].get(word, 3), enc["mnemonic"] if enc else None, enc["name"] if enc else None)
+        is_ext = idx is not None and idx < 0
+        enc = G["ext_encs"][-1 - idx] if is_ext else (encs[idx] if idx is not None else None)
+        sb_viol = enc is not None and not is_ext and (word & enc["sb_mask"]) != enc["sb_value"]
+        cat = classify(h, t, verdict, G["groups"].get(word, 3), enc["mnemonic"] if enc else None, enc["name"] if enc else None, sb_viol)
         if cat is None:
             continue
         totals[cat] += 1

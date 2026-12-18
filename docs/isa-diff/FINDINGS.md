@@ -1,5 +1,30 @@
 # isa-diff findings
 
+## Sweep of 2026-12-18 (v1.5.1): Graviton4 (Neoverse-V2, ARMv9.0), FastEngine V2g–V2k + `CTR_EL0.IDC=1`
+
+Hardware parity and fuzzing sweep on AWS Graviton4 (`c8g.4xlarge`, 16-core `Neoverse-V2`, ARMv9.0-A, Linux `7.0.0-1021-aws`, A64 XML 2023-03) auditing `v1.5.0`'s `FastEngine` V2g–V2k overhaul (16-byte `FastInsn` IR, 64K TLB, 319+ native handlers, direct host `FPCR` mirroring, chunk-gated FP checks, 2/3/4-op fusions, and 7 native glibc/musl loops) plus the `v1.5.1` fixes below. Unlike Graviton3 (ARMv8.4), Graviton4 natively implements every ARMv8.0–v8.5 feature TinyARM advertises (`flagm2`, `frint`, `sb`, `dcpodp`, `uscat`, `ilrcpc`, `dit`, `fcma`, `jscvt`, `asimddp`, `asimdrdm`, `sha3`, `sha512`).
+
+- **Without ARM64-on-ARM64 passthrough (`-Darm64-fast=false`: `reference`, `interpreter`, `threaded`):** **0 unexpected inconsistencies, 0 engine divergences** across all 13.59M cases.
+- **With ARM64-on-ARM64 passthrough (`-Darm64-fast=true`: `fast`):** **0 unexpected inconsistencies, 0 engine divergences** across all 13.59M cases (55.7M+ executed instructions) after fixing the `SQSHL`/`SRSHL` & `UQSHL`/`URSHL` opcode swap caught below.
+
+| sweep | cases | engines tested | unexpected inconsistencies | engine divergences |
+|---|---:|---|---:|---:|
+| single instructions, seed 401 (1,837 encodings, 5.30M words incl. 4.40M random + 46.3k `--neighbors 2`, 6 states) | 9,589,859 | `reference`, `interpreter`, `threaded` (`-Darm64-fast=false`), `fast` (`-Darm64-fast=true`) | **0** | **0** *(5,898 in `v1.5.0` before fix #1)* |
+| streams, seed 402 (46.12M instructions, 1,269 ARMv8.0–v8.5 encodings, 48 states) | 4,000,000 | `reference`, `interpreter`, `threaded`, `fast` | **0** | **0** *(63,671 in `v1.5.0` before fix #1)* |
+| targeted V2i/V2j/V2k fusion + all 7 native glibc/musl loops (`memcpy`/`memset`/`strlen`/`memcmp`, page-crossing, overlapping, faulting, non-default FPCR) | 432 | `reference`, `threaded`, `fast` | **0** | **0** |
+
+Reports: `results/2026-12-18-graviton4-v151-single/`, `results/2026-12-18-graviton4-v151-streams/`.
+
+### Defects caught and fixed in v1.5.1
+
+1. **`FastEngine` V2g `SQSHL`/`SRSHL` and `UQSHL`/`URSHL` opcodes swapped** (5,898 single + 63,671 stream `fast` divergences = 100.0% of all engine divergences in `v1.5.0`). In AdvSIMD integer three-same shifts (`src/tinyarm/aarch64_fast.zig`), `opc == 9` (`01001`) is `SQSHL`/`UQSHL` and `opc == 10` (`01010`) is `SRSHL`/`URSHL`; `v1.5.0` swapped `9` and `10` for both `u == 0` and `u == 1`. Fixed and verified with 0 divergences across all 13.59M cases.
+2. **Cache-maintenance Data Abort `ESR_EL1` missing `CM=1` and `WnR=1`** (4 `DC CIVAC` `esr` cases). Synchronous Data Aborts on `DC CVAC/CVAP/CVADP/CIVAC` and `IC IVAU` now set `ISS.CM = 1` (bit 8) and `ISS.WnR = 1` (bit 6) in `tryTakeSyncException` (keeping `DC ZVA` at `CM = 0, WnR = 1`), matching ARMv8 and Graviton4 (`0x92000145`) with zero hot-path cost.
+3. **Faulting page-crossing pair/vector loads and stores left partial register or memory state** (2 `v2k_loops` cases on faulting page-crossing `LDP Q`/`STP Q`). Although partial state on a synchronous Data Abort is architecturally UNKNOWN, buffering loaded registers before writing and pre-validating the second page on the cold page-crossing store fallback (`execVectorLoadStorePair`, `execLoadStorePair`, `execStorePairDecoded`, `storeVector128`, `execVectorSingleStructure`, `execVectorMultipleStructure`) makes all pair and structure loads/stores cleanly fault-atomic with zero same-page fast-path overhead.
+4. **`CTR_EL0.IDC = 1` (`0x9444_c004`) and `DC CVAU` NOP** (4 `DC CVAU` cases on Graviton4). Because TinyARM has unified guest RAM with no separate D-cache writeback buffer, advertising `CTR_EL0.IDC = 1` (while keeping `DIC = 0` so guest JITs continue emitting `IC IVAU` for code-cache coherency) and executing `DC CVAU` as a pure NOP after the EL0 `SCTLR_EL1.UCI` check matches Graviton4 natively and eliminates unnecessary `DC CVAU` cache-line loops in guest JITs.
+5. **Spec classifier refinements in `tools/isa-diff/compare.py`:** check XML `sb_mask`/`sb_value` on `--neighbors`/`--random` words (fixing `CFINV`/`AXFLAG`/`XAFLAG` `CRm != 0` classification across Neoverse-V1 vs V2), decode `sve`/`sve2`/`mortlach`/`mortlach2` via `ext_decoder` as `feature-undef` instead of `hw-unalloc-exec`, classify unimplemented post-ARMv8.0 EL0 `MRS`/`MSR` registers (`TCO`, `SSBS`, `SVCR`, `PMUSERENR_EL0`) as `feature-undef`, classify `CTR_EL0.DIC`/`IDC` `IC IVAU`/`DC CVAU` NOP-vs-fault differences as `env-sysreg`, and include `ldapstl` in `ALIGNED_ACCESS` (matching Linux `set_thread_esr()` non-TTBR0 sanitization).
+
+---
+
 ## Sweep of 2026-11-27 (v1.4.0): Graviton3 (Neoverse-V1), ARMv8.1–v8.5 ISA + FastEngine V2e/V2f
 
 Hardware parity and fuzzing sweep on AWS Graviton3 (`c7g.2xlarge`, 8-core Neoverse-V1, ARMv8.4-A, Linux `7.0.0-1018-aws`, A64 XML 2023-03) after adding ARMv8.1–v8.5 user-space ISA extensions (`FEAT_RDM`, `FEAT_DotProd`, `FEAT_FCMA`, `FEAT_LRCPC`, `FEAT_LRCPC2`, `FEAT_LSE2`, `FEAT_FlagM`, `FEAT_FlagM2`, `FEAT_DIT`, `FEAT_DPB`, `FEAT_DPB2`, `FEAT_SB`, `FEAT_FRINTTS`), `FastEngine` V2e passthrough for the new extensions, and `FastEngine` V2f cold-op bypasses (fixing pre-existing `LD1R` dead-code masks + adding `FCCMP`/`FCCMPE`, `FCVT{N,P,M,A}U`, `FRINTI`/`FRINTX`, `FCVT` half-precision, scalar AdvSIMD FP, `FABD`, scalar `FADDP`, `FCVTL`/`FCVTN`, `FMAXV`/`FMINV`, vector `FMOV` imm, `CASP`, `LD1`/`ST1` single-element lane, and `LD3`/`ST3`/`LD4`/`ST4`, bringing real-world `.text` native `FastEngine` coverage to 99.9993% across 6.68M instructions):
