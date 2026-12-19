@@ -43,10 +43,10 @@ const min_page_mask: u64 = min_page_size - 1;
 const page_shift: u6 = 12;
 const tlb_size = 256;
 const tlb_invalid_tag = std.math.maxInt(u64);
-const page_cache_size = 1024;
+const page_cache_size = 4096;
 const page_fast_slots = if (cpu_profile_options.page_fast_slots_enabled) 2 else 0;
-const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 16384 else 1;
-const decoded_block_cache_ways = 2;
+const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 8192 else 1;
+const decoded_block_cache_ways = 4;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
 const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 65536 else 1;
 
@@ -5044,6 +5044,46 @@ pub const Cpu = struct {
             }
         }
         const victim = empty orelse blk: {
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| {
+                    // Heat-aware replacement: never evict a compiled or hot counting
+                    // block over a cold 1-shot block (eliminates countdown starvation
+                    // on large binaries like sqlite3/cc1plus/rustc!).
+                    const start_way: usize = cache.replacement[set_index] % decoded_block_cache_ways;
+                    cache.replacement[set_index] = @intCast((start_way + 1) % decoded_block_cache_ways);
+                    const thr = wj.cur_threshold;
+                    var best_way: usize = start_way;
+                    var min_heat: u32 = std.math.maxInt(u32);
+                    for (0..decoded_block_cache_ways) |k| {
+                        const w = (start_way + k) % decoded_block_cache_ways;
+                        const e = &cache.blocks[set_base + w];
+                        const heat: u32 = if (e.jit_gen != wj.block_gen)
+                            0
+                        else if (e.jit_st == wasm_jit.jit_st_compiled)
+                            std.math.maxInt(u32)
+                        else if (e.jit_st == wasm_jit.jit_st_never)
+                            0
+                        else if (e.jit_st == wasm_jit.jit_st_trigger)
+                            std.math.maxInt(u32) - 1
+                        else
+                            thr -| e.jit_st;
+                        if (heat < min_heat) {
+                            min_heat = heat;
+                            best_way = w;
+                        }
+                    }
+                    // Age one surviving counting way slightly so abandoned warm blocks
+                    // cannot permanently occupy a way.
+                    for (1..decoded_block_cache_ways) |k| {
+                        const keep = &cache.blocks[set_base + ((best_way + k) % decoded_block_cache_ways)];
+                        if (keep.jit_gen == wj.block_gen and keep.jit_st > 0 and keep.jit_st < wasm_jit.jit_st_trigger) {
+                            keep.jit_st = keep.jit_st +| ((thr -| keep.jit_st) / 2);
+                            break;
+                        }
+                    }
+                    break :blk &cache.blocks[set_base + best_way];
+                }
+            }
             const way: usize = cache.replacement[set_index] % decoded_block_cache_ways;
             cache.replacement[set_index] = @intCast((way + 1) % decoded_block_cache_ways);
             break :blk &cache.blocks[set_base + way];
@@ -15282,7 +15322,7 @@ pub const Cpu = struct {
 
     /// Whether the interrupt controller signals an IRQ to this core now
     /// (timer levels as of the last refresh).
-    fn irqPendingNow(self: *const Cpu) bool {
+    pub fn irqPendingNow(self: *const Cpu) bool {
         if (self.smpShared()) |shared| return shared.gic.signal[self.cpu_index].load(.monotonic) < self.icc_pmr_el1;
         const bus = self.irq_bus orelse return false;
         return self.icc_pmr_el1 > @as(u64, gic_default_irq_priority) and bus.hasPendingGicIrq();

@@ -378,6 +378,12 @@ pub const Buf = struct {
     pub inline fn f64ReinterpretI64(self: *Buf) void { self.byte(0xbf); }
 
     pub inline fn i32Extend8S(self: *Buf) void { self.byte(0xc0); }
+    pub inline fn memoryCopy(self: *Buf) void {
+        self.byte(0xfc);
+        self.byte(0x0a);
+        self.byte(0x00);
+        self.byte(0x00);
+    }
     pub inline fn i32Extend16S(self: *Buf) void { self.byte(0xc1); }
     pub inline fn i64Extend8S(self: *Buf) void { self.byte(0xc2); }
     pub inline fn i64Extend16S(self: *Buf) void { self.byte(0xc3); }

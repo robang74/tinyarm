@@ -8,6 +8,7 @@ const textEncoder = new TextEncoder();
 let started = false;
 let stdinFd = null;
 let cpuWorkers = [];
+let ioWorker = null;
 
 class StdinFd extends Fd {
   constructor(sharedBuffer, initialText) {
@@ -141,6 +142,12 @@ function cleanupCpuWorkers(mailbox) {
     } catch (_) {}
   }
   cpuWorkers = [];
+  if (ioWorker) {
+    try {
+      ioWorker.terminate();
+    } catch (_) {}
+    ioWorker = null;
+  }
 }
 
 async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats) {
@@ -196,7 +203,11 @@ async function boot(message) {
   const importsMemory = moduleImports.some(i => i.module === 'env' && i.name === 'memory' && i.kind === 'memory');
 
   postStatus('mounting', 'mounting pack');
-  const root = buildRoot(message.packFiles || []);
+  const httpInodes = [];
+  const root = buildRoot(message.packFiles || [], httpInodes);
+  if (httpInodes.length > 0 && typeof SharedArrayBuffer === 'function' && typeof Atomics.wait === 'function') {
+    await startIoPrefetchWorker(httpInodes);
+  }
   stdinFd = new StdinFd(message.stdinBuffer || null, message.initialStdin || '');
 
   const stdout = new ConsoleStdout(bytes => postBytes('stdout', bytes));
@@ -389,12 +400,16 @@ function writePollEvent(view, ptr, userdata, eventType, nbytes, flags) {
 }
 
 class HttpRangeInode {
-  constructor(url, size) {
+  constructor(url, size, fileId = -1) {
     this.ino = HttpRangeInode.nextIno++;
     this.url = url;
     this.size = Number(size) || 0;
+    this.fileId = fileId;
+    this.io = null;
     this.chunkSize = 262144;
-    this.maxChunks = 128; // 32 MiB LRU cache — fast streaming & well under Safari Jetsam limits
+    const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
+    const isWebKit = /AppleWebKit/i.test(ua) && !/Chrome|Chromium|Edg|OPR|Firefox|FxiOS/i.test(ua);
+    this.maxChunks = isWebKit ? 128 : 256; // 32 MiB on Safari (Jetsam-safe), 64 MiB on desktop
     this.cache = new Map();
     this.bytesFetched = 0;
     this.httpReqs = 0;
@@ -412,30 +427,50 @@ class HttpRangeInode {
     const startByte = startChunk * this.chunkSize;
     const endByte = Math.min(this.size - 1, (startChunk + numChunks) * this.chunkSize - 1);
     if (startByte > endByte) return;
-    const xhr = new XMLHttpRequest();
-    xhr.open('GET', this.url, false);
-    xhr.setRequestHeader('Range', `bytes=${startByte}-${endByte}`);
     let bytes;
-    try {
-      xhr.responseType = 'arraybuffer';
-      xhr.send(null);
-      if (xhr.status !== 206 && xhr.status !== 200) {
-        throw new Error(`HTTP Range ${startByte}-${endByte} failed: ${xhr.status}`);
+    if (this.io && this.fileId >= 0) {
+      const {worker, ctrl, payload} = this.io;
+      Atomics.store(ctrl, 1, this.fileId);
+      Atomics.store(ctrl, 2, startChunk);
+      Atomics.store(ctrl, 3, numChunks);
+      Atomics.store(ctrl, 0, 1);
+      worker.postMessage(0);
+      while (Atomics.load(ctrl, 0) === 1) {
+        Atomics.wait(ctrl, 0, 1, 200);
       }
-      bytes = new Uint8Array(xhr.response);
-    } catch (err) {
-      if (xhr.status === 206 || xhr.status === 200) throw err;
-      const x2 = new XMLHttpRequest();
-      x2.open('GET', this.url, false);
-      x2.setRequestHeader('Range', `bytes=${startByte}-${endByte}`);
-      x2.overrideMimeType('text/plain; charset=x-user-defined');
-      x2.send(null);
-      if (x2.status !== 206 && x2.status !== 200) {
-        throw new Error(`HTTP Range ${startByte}-${endByte} failed: ${x2.status}`);
+      const st = Atomics.load(ctrl, 0);
+      const n = Atomics.load(ctrl, 4);
+      const status = Atomics.load(ctrl, 5);
+      Atomics.store(ctrl, 0, 0);
+      if (st !== 2) {
+        throw new Error(`Async HTTP Range ${startByte}-${endByte} failed: ${status}`);
       }
-      const txt = x2.responseText;
-      bytes = new Uint8Array(txt.length);
-      for (let i = 0; i < txt.length; i += 1) bytes[i] = txt.charCodeAt(i) & 0xff;
+      bytes = payload.subarray(0, n);
+    } else {
+      const xhr = new XMLHttpRequest();
+      xhr.open('GET', this.url, false);
+      xhr.setRequestHeader('Range', `bytes=${startByte}-${endByte}`);
+      try {
+        xhr.responseType = 'arraybuffer';
+        xhr.send(null);
+        if (xhr.status !== 206 && xhr.status !== 200) {
+          throw new Error(`HTTP Range ${startByte}-${endByte} failed: ${xhr.status}`);
+        }
+        bytes = new Uint8Array(xhr.response);
+      } catch (err) {
+        if (xhr.status === 206 || xhr.status === 200) throw err;
+        const x2 = new XMLHttpRequest();
+        x2.open('GET', this.url, false);
+        x2.setRequestHeader('Range', `bytes=${startByte}-${endByte}`);
+        x2.overrideMimeType('text/plain; charset=x-user-defined');
+        x2.send(null);
+        if (x2.status !== 206 && x2.status !== 200) {
+          throw new Error(`HTTP Range ${startByte}-${endByte} failed: ${x2.status}`);
+        }
+        const txt = x2.responseText;
+        bytes = new Uint8Array(txt.length);
+        for (let i = 0; i < txt.length; i += 1) bytes[i] = txt.charCodeAt(i) & 0xff;
+      }
     }
     this.httpReqs += 1;
     this.bytesFetched += bytes.byteLength;
@@ -545,7 +580,28 @@ class OpenHttpRangeFile extends Fd {
   }
 }
 
-function buildRoot(packFiles) {
+async function startIoPrefetchWorker(httpInodes) {
+  const sab = new SharedArrayBuffer(64 + 4 * 262144);
+  const ctrl = new Int32Array(sab, 0, 16);
+  const payload = new Uint8Array(sab, 64, 4 * 262144);
+  const worker = new Worker('tinyarm-io-worker.js');
+  ioWorker = worker;
+  const files = httpInodes.map(inode => ({
+    url: new URL(inode.url, self.location.href).href,
+    size: inode.size,
+  }));
+  await new Promise((resolve, reject) => {
+    worker.onmessage = ev => {
+      if (ev.data && ev.data.type === 'ready') resolve();
+    };
+    worker.onerror = err => reject(new Error(`io worker failed: ${err.message || err}`));
+    worker.postMessage({type: 'init', sab, files});
+  });
+  const io = {worker, ctrl, payload};
+  for (const inode of httpInodes) inode.io = io;
+}
+
+function buildRoot(packFiles, httpInodes) {
   const root = new Directory(new Map());
   ensureDirectory(root, 'pack');
   ensureDirectory(root, 'workspace');
@@ -554,7 +610,7 @@ function buildRoot(packFiles) {
     const path = normalizePackPath(entry.path || '');
     if (!path) continue;
     if (entry.url && Number.isFinite(entry.size)) {
-      addHttpFile(root, path, entry.url, entry.size);
+      addHttpFile(root, path, entry.url, entry.size, httpInodes);
     } else {
       addFile(root, path, entry.buffer);
     }
@@ -592,12 +648,15 @@ function addFile(root, path, buffer) {
   dir.contents.set(name, new File(buffer, {readonly: true}));
 }
 
-function addHttpFile(root, path, url, size) {
+function addHttpFile(root, path, url, size, httpInodes) {
   const parts = path.split('/').filter(Boolean);
   const name = parts.pop();
   if (!name) return;
   const dir = ensureDirectory(root, parts.join('/'));
-  dir.contents.set(name, new HttpRangeInode(url, size));
+  const fileId = httpInodes ? httpInodes.length : -1;
+  const inode = new HttpRangeInode(url, size, fileId);
+  if (httpInodes) httpInodes.push(inode);
+  dir.contents.set(name, inode);
 }
 
 function postBytes(type, bytes) {

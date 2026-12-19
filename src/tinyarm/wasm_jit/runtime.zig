@@ -49,7 +49,7 @@ pub const ras_size: usize = 16;
 pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 12288;
-pub const jit_slot_pool_mobile: u32 = 2560;
+pub const jit_slot_pool_mobile: u32 = 3072;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
 /// Retired guest instructions a basic block must execute before compiling.
@@ -57,7 +57,7 @@ pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 /// pressure) keeps one-shot compiler/CLI code in the zero-overhead interpreter.
 pub const base_threshold_default: u32 = 16384;
 pub const max_cost_shift: u32 = 2;
-pub const max_evict_backoff: u32 = 3;
+pub const max_evict_backoff: u32 = 2;
 pub const max_total_shift: u32 = 4;
 pub const evict_window: u32 = 128;
 
@@ -263,6 +263,7 @@ pub const WasmJit = struct {
     smp_irq_sig_ptr: u32 = 0,
     smp_stop_ptr: u32 = 0,
     smp_poll_ptr: u32 = 0,
+    up_irq_pending: u32 = 0,
     seen_epoch: u64 = 1,
     seen_tlb_req: u64 = 0,
     seen_cache_epoch: u64 = 0,
@@ -306,6 +307,7 @@ pub const WasmJit = struct {
     evict_backoff: u32 = 0,
     evict_win_compiles: u32 = 0,
     evict_win_evictions: u32 = 0,
+    evict_win_start_insns: u64 = 0,
     stats_enabled: bool = false,
     allocator: std.mem.Allocator = undefined,
 
@@ -488,6 +490,7 @@ pub const WasmJit = struct {
         self.evict_backoff = 0;
         self.evict_win_compiles = 0;
         self.evict_win_evictions = 0;
+        self.evict_win_start_insns = self.stats.jit_insns;
         self.recomputeThreshold();
         self.block_gen +%= 1;
         if (self.block_gen == 0) self.block_gen = 1;
@@ -603,6 +606,7 @@ pub const WasmJit = struct {
             self.seen_tlb_req = cpu.smp_tlb_done;
         } else {
             self.smp_active = 0;
+            self.up_irq_pending = @intFromBool(cpu.irqPendingNow());
         }
     }
 
@@ -739,19 +743,23 @@ pub const WasmJit = struct {
         const slot_off = alloc.slot_off;
         const table_idx = self.base_slot + slot_off;
 
-        // Rolling eviction-rate backoff: raise threshold when active working set > slot_count.
+        // Rolling thrashing-rate backoff: only raise threshold when active slot
+        // evictions are frequent *relative to retired JIT instructions* (prevents
+        // permanently locking backoff at max once the slot pool fills up!).
         self.evict_win_compiles += 1;
         if (alloc.evicted) self.evict_win_evictions += 1;
         if (self.evict_win_compiles >= evict_window) {
-            if (self.evict_win_evictions >= evict_window / 2 and self.evict_backoff < max_evict_backoff) {
+            const retired = self.stats.jit_insns -| self.evict_win_start_insns;
+            if (self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 64_000_000 and self.evict_backoff < max_evict_backoff) {
                 self.evict_backoff += 1;
                 self.recomputeThreshold();
-            } else if (self.evict_win_evictions < evict_window / 8 and self.evict_backoff > 0) {
+            } else if ((self.evict_win_evictions < evict_window / 4 or retired >= 128_000_000) and self.evict_backoff > 0) {
                 self.evict_backoff -= 1;
                 self.recomputeThreshold();
             }
             self.evict_win_compiles = 0;
             self.evict_win_evictions = 0;
+            self.evict_win_start_insns = self.stats.jit_insns;
         }
 
         // SMP compile window: mark core as not running guest code during JS/V8 compile.
@@ -1072,6 +1080,7 @@ pub const WasmJit = struct {
                     }
                     cpu.pc = fault_pc;
                     try stepSingleCold(cpu, mem);
+                    if (self.smp_active == 0) self.up_irq_pending = @intFromBool(cpu.irqPendingNow());
                     executed += 1;
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
@@ -1085,24 +1094,31 @@ pub const WasmJit = struct {
                                         self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
                                         self.syncSmpPointers(cpu);
                                     }
-                                } else if (was_cached and !is_coal and !s.inline_slow_mem) {
-                                    s.straddles +|= 1;
-                                    if (s.straddles >= 32) {
-                                        var already = false;
-                                        for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
-                                            if (spc == fault_pc) {
-                                                already = true;
-                                                break;
+                                } else if (was_cached and !is_coal and !s.inline_slow_mem and ran < 2048) {
+                                    // Only promote SIMD/vector loads (e.g. unaligned NEON `ldr q` / `ld1`)
+                                    // to inline `call_indirect` slow-mem; keep scalar GPR load loops (like
+                                    // `zstd`'s `2a4e8` +8 scan) as 100% pure leaf Wasm functions!
+                                    const f_word = if (cpu.fetchCodeWordNoFault(mem, fault_pc)) |fw| fw.insn else 0;
+                                    const is_vec_ls = (((f_word >> 25) & 5) == 4) and (((f_word >> 26) & 1) != 0);
+                                    if (is_vec_ls) {
+                                        s.straddles +|= 1;
+                                        if (s.straddles >= 32) {
+                                            var already = false;
+                                            for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
+                                                if (spc == fault_pc) {
+                                                    already = true;
+                                                    break;
+                                                }
                                             }
+                                            if (!already and s.straddle_pc_count < s.straddle_pcs.len) {
+                                                s.straddle_pcs[s.straddle_pc_count] = fault_pc;
+                                                s.straddle_pc_count += 1;
+                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
+                                            } else {
+                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, true);
+                                            }
+                                            self.syncSmpPointers(cpu);
                                         }
-                                        if (!already and s.straddle_pc_count < s.straddle_pcs.len) {
-                                            s.straddle_pcs[s.straddle_pc_count] = fault_pc;
-                                            s.straddle_pc_count += 1;
-                                            self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
-                                        } else {
-                                            self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, true);
-                                        }
-                                        self.syncSmpPointers(cpu);
                                     }
                                 }
                             }
@@ -1123,6 +1139,7 @@ pub const WasmJit = struct {
                     const fault_pc = self.exit_pc;
                     cpu.pc = fault_pc;
                     try stepSingleCold(cpu, mem);
+                    if (self.smp_active == 0) self.up_irq_pending = @intFromBool(cpu.irqPendingNow());
                     executed += 1;
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
