@@ -143,7 +143,7 @@ function cleanupCpuWorkers(mailbox) {
   cpuWorkers = [];
 }
 
-async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled) {
+async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats) {
   const mailboxSab = new SharedArrayBuffer(64 * 16);
   const mailbox = new Int32Array(mailboxSab);
   if (smpCount <= 1) {
@@ -175,6 +175,7 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled) {
           cpuIndex,
           mailboxSab,
           jitEnabled,
+          jitStats,
         });
       }),
     );
@@ -210,6 +211,7 @@ async function boot(message) {
   const env = message.env || [];
   const smpCount = parseSmpCount(args);
   const jitEnabled = message.jitEnabled !== false && !args.includes('-no-jit') && !args.includes('--no-jit');
+  const jitStats = env.some(e => e.startsWith('TINYARM_JIT_STATS=') && e.length > 'TINYARM_JIT_STATS='.length);
 
   const instance = new WASI(args, env, fds, {debug: false});
   installPollOneoff(instance);
@@ -242,7 +244,7 @@ async function boot(message) {
     if (smpCount > 1) {
       postStatus('spawning', `starting ${smpCount} Web Worker CPU cores`);
     }
-    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled);
+    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats);
     mailbox = spawned.mailbox;
 
     if (typeof TinyArmJitHost === 'function') {
@@ -280,6 +282,9 @@ async function boot(message) {
   try {
     code = instance.start(startInstance);
   } finally {
+    if (jitStats && jitHost) {
+      postBytes('stderr', textEncoder.encode(jitHost.summary() + '\n'));
+    }
     cleanupCpuWorkers(mailbox);
   }
   postStatus('exit', `exited with status ${code}`, code);

@@ -508,6 +508,9 @@ const DecodedBlock = struct {
     profile_slot: u32 = 0,
     /// Physical address the block was decoded from (see revalidateDecodedBlock).
     paddr: u64 = 0,
+    /// WasmJit per-block countdown/compiled state (only compiled in wasm_jit builds).
+    jit_st: if (wasm_jit.enabled) u32 else void = if (wasm_jit.enabled) 0 else {},
+    jit_gen: if (wasm_jit.enabled) u32 else void = if (wasm_jit.enabled) 0 else {},
     insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
     /// Threaded code for user-scalar blocks: one handler per instruction plus
     /// a block-end handler at index `len`. Unset for other dispatch kinds.
@@ -1619,6 +1622,8 @@ pub const Cpu = struct {
     fast_engine: ?*fast_engine.FastEngine = null,
     /// Enable JIT compilation (browser Wasm JIT or native ARM64 JIT when compiled in).
     jit_enabled: bool = true,
+    /// Optional base instruction-count compile threshold override (0 = default).
+    jit_threshold: u32 = 0,
     wasm_jit: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else void = if (wasm_jit.enabled) null else {},
     arm64_jit: if (arm64_jit.enabled) ?*arm64_jit.Arm64Jit else void = if (arm64_jit.enabled) null else {},
     /// Decoded blocks that got an AOT handler (diagnostics and tests).
@@ -1925,6 +1930,7 @@ pub const Cpu = struct {
         const fast_enabled = self.fast_enabled;
         const fast_eng = self.fast_engine;
         const jit_enabled = self.jit_enabled;
+        const jit_threshold = self.jit_threshold;
         const wasm_jit_ptr = self.wasm_jit;
         const arm64_jit_ptr = self.arm64_jit;
         const code_page_bits = self.code_page_bits;
@@ -1944,6 +1950,7 @@ pub const Cpu = struct {
         self.fast_enabled = fast_enabled;
         self.fast_engine = fast_eng;
         self.jit_enabled = jit_enabled;
+        self.jit_threshold = jit_threshold;
         self.wasm_jit = wasm_jit_ptr;
         self.arm64_jit = arm64_jit_ptr;
         if (self.fast_engine) |fe| fe.resetCaches();
@@ -2120,7 +2127,7 @@ pub const Cpu = struct {
                 {
                     const wj = self.wasm_jit orelse blk: {
                         const fallback_alloc = if (comptime smp.is_wasm_smp) wasm_allocator.allocator else std.heap.page_allocator;
-                        const created = try wasm_jit.WasmJit.create(self.decoded_cache_allocator orelse fallback_alloc);
+                        const created = try wasm_jit.WasmJit.create(self.decoded_cache_allocator orelse fallback_alloc, self.jit_threshold);
                         self.wasm_jit = created;
                         break :blk created;
                     };
@@ -2131,7 +2138,7 @@ pub const Cpu = struct {
                                 jlimit = @min(jlimit, next_hook_step - steps);
                             }
                         }
-                        jlimit = @min(jlimit, if (self.smpShared() != null) @as(u64, 32768) else @as(u64, 262144));
+                        jlimit = @min(jlimit, if (self.smpShared() != null) @as(u64, 131072) else @as(u64, 262144));
                         const ran = try wj.runChunk(self, mem, jlimit);
                         steps +%= ran;
                         if (hooks) |step_hooks| {
@@ -2319,7 +2326,42 @@ pub const Cpu = struct {
         self.insn_counter +%= 1;
     }
 
+    pub fn setDecodedBlockJitState(self: *Cpu, pc: u64, st: u32, gen: u32) void {
+        if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return;
+        const cache = self.decoded_cache;
+        const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
+        inline for (0..decoded_block_cache_ways) |way| {
+            const entry = &cache.blocks[set_base + way];
+            if (entry.tag == pc) {
+                entry.jit_st = st;
+                entry.jit_gen = gen;
+            }
+        }
+    }
+
+    pub fn runDecodedUntilJit(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        max_steps: u32,
+        wj: *wasm_jit.WasmJit,
+    ) !struct { steps: u64, action: wasm_jit.ColdAction } {
+        var action: wasm_jit.ColdAction = .none;
+        const steps = try self.runDecodedBlockLoop(mem, max_steps, null, wj, &action);
+        return .{ .steps = steps, .action = action };
+    }
+
     pub fn runDecodedBlockHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prefer_fast: ?*bool) !u64 {
+        return self.runDecodedBlockLoop(mem, max_steps, prefer_fast, null, null);
+    }
+
+    fn runDecodedBlockLoop(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        max_steps: u32,
+        prefer_fast: ?*bool,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        out_action: ?*wasm_jit.ColdAction,
+    ) !u64 {
         @setEvalBranchQuota(10000);
         if (!cpu_profile_options.decode_cache_enabled) return 0;
         if (max_steps == 0) return 0;
@@ -2332,7 +2374,9 @@ pub const Cpu = struct {
         while (total_steps < max_steps and !self.power_down and !self.wfi_wait and !self.irq_window) {
             var block_is_aot = false;
             var block_is_hw_simd = false;
-            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot, &block_is_hw_simd);
+            var jit_stop = false;
+            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot, &block_is_hw_simd, wj_opt, out_action, &jit_stop);
+            if (jit_stop) break;
             if (block_steps == 0) break;
             total_steps += @intCast(block_steps);
             if (prefer_fast) |pf| {
@@ -2357,7 +2401,17 @@ pub const Cpu = struct {
         return total_steps;
     }
 
-    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks, out_is_aot: *bool, out_is_hw_simd: *bool) !u64 {
+    inline fn runDecodedBlockOnceHot(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        max_steps: u32,
+        prev: *?*BlockLinks,
+        out_is_aot: *bool,
+        out_is_hw_simd: *bool,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        out_action: ?*wasm_jit.ColdAction,
+        out_jit_stop: *bool,
+    ) !u64 {
         @setEvalBranchQuota(10000);
         const start_pc = self.pc;
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
@@ -2368,6 +2422,29 @@ pub const Cpu = struct {
             linkDecodedBlock(prev.*, start_pc, found);
             break :blk found;
         };
+        if (comptime wasm_jit.enabled) {
+            if (wj_opt) |wj| {
+                if (block.jit_gen != wj.block_gen) {
+                    block.jit_gen = wj.block_gen;
+                    block.jit_st = if (wj.hasCompiledPc(self, start_pc)) wasm_jit.jit_st_compiled else wj.cur_threshold;
+                }
+                const st = block.jit_st;
+                if (st == wasm_jit.jit_st_compiled) {
+                    if (out_action) |act| act.* = .enter_compiled;
+                    out_jit_stop.* = true;
+                    return 0;
+                }
+                if (st != wasm_jit.jit_st_never) {
+                    if (st == wasm_jit.jit_st_trigger or st <= block.len) {
+                        block.jit_st = wasm_jit.jit_st_trigger;
+                        if (out_action) |act| act.* = .compile_now;
+                        out_jit_stop.* = true;
+                        return 0;
+                    }
+                    block.jit_st = st - block.len;
+                }
+            }
+        }
         prev.* = &block.links;
         out_is_aot.* = if (aot_profile_enabled) block.profile_slot != 0 else block.is_aot;
         out_is_hw_simd.* = block.is_hw_simd;
@@ -4923,18 +5000,21 @@ pub const Cpu = struct {
         var collision = false;
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
-            const write_epoch = if (self.smpShared() != null)
-                atomic64.loadU64(&self.code_write_epoch[codeWriteSlot(entry.paddr)], .acquire)
-            else
-                self.code_write_epoch[codeWriteSlot(entry.paddr)];
-            if (entry.tag == pc and
-                (entry.validity == self.block_validity or
-                    (entry.current_el == self.current_el and
-                        write_epoch <= entry.decoded_epoch and
-                        self.revalidateDecodedBlock(mem, entry, pc))))
-            {
-                if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
-                return entry;
+            if (entry.tag == pc) {
+                if (entry.validity == self.block_validity) {
+                    if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
+                    return entry;
+                }
+                if (entry.current_el == self.current_el) {
+                    const write_epoch = if (self.smpShared() != null)
+                        atomic64.loadU64(&self.code_write_epoch[codeWriteSlot(entry.paddr)], .acquire)
+                    else
+                        self.code_write_epoch[codeWriteSlot(entry.paddr)];
+                    if (write_epoch <= entry.decoded_epoch and self.revalidateDecodedBlock(mem, entry, pc)) {
+                        if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
+                        return entry;
+                    }
+                }
             }
             if (entry.tag == tlb_invalid_tag) {
                 if (empty == null) empty = entry;
@@ -5066,6 +5146,15 @@ pub const Cpu = struct {
             }
         }
         block.paddr = self.code_cache_paddr_base | (pc & min_page_mask);
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                block.jit_gen = wj.block_gen;
+                block.jit_st = if (wj.hasCompiledPc(self, pc)) wasm_jit.jit_st_compiled else wj.cur_threshold;
+            } else {
+                block.jit_gen = 0;
+                block.jit_st = 0;
+            }
+        }
     }
 
     fn classifyDecodedDispatch(pc: u64, block: *const DecodedBlock) DecodedBlockDispatch {
@@ -14566,6 +14655,7 @@ pub const Cpu = struct {
             _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(paddr)], .Max, new_epoch, .seq_cst);
             if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            shared.signalPollOthers(self.cpu_index, smp.poll_code);
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.block_generation +%= 1;
@@ -14607,6 +14697,7 @@ pub const Cpu = struct {
         if (self.smpShared()) |shared| {
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            shared.signalPollOthers(self.cpu_index, smp.poll_code);
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {
@@ -14714,6 +14805,7 @@ pub const Cpu = struct {
         self.aot_enabled = boot_cpu.aot_enabled;
         self.fast_enabled = boot_cpu.fast_enabled;
         self.jit_enabled = boot_cpu.jit_enabled;
+        self.jit_threshold = boot_cpu.jit_threshold;
         // AOT block profiling (-Daot-profile): all cores count into one table.
         self.aot_profile = boot_cpu.aot_profile;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
@@ -14754,6 +14846,7 @@ pub const Cpu = struct {
             .fast_enabled = self.fast_enabled,
             .fast_engine = self.fast_engine,
             .jit_enabled = self.jit_enabled,
+            .jit_threshold = self.jit_threshold,
             .wasm_jit = self.wasm_jit,
             .arm64_jit = self.arm64_jit,
             .aot_profile = self.aot_profile,
@@ -14801,6 +14894,7 @@ pub const Cpu = struct {
     /// power-off.
     fn smpService(self: *Cpu, hooks: ?StepHooks) !void {
         const shared = self.smpShared().?;
+        _ = shared.per_cpu[self.cpu_index].poll_flags.fetchAnd(~smp.poll_stop, .seq_cst);
         self.smpServiceTlb();
         self.smpSyncDecodedEpoch();
         // The page another core may since have decoded code from.
@@ -14823,6 +14917,7 @@ pub const Cpu = struct {
     pub fn smpServiceTlb(self: *Cpu) void {
         const shared = self.smpShared().?;
         const per = &shared.per_cpu[self.cpu_index];
+        _ = per.poll_flags.fetchAnd(~smp.poll_tlb, .seq_cst);
         const request = per.tlb_request.load(.seq_cst);
         if (request == self.smp_tlb_done) return;
         // The pages queued for this core since the last service; a full
@@ -14854,8 +14949,9 @@ pub const Cpu = struct {
     /// its stale exec_cache + RAS.
     pub fn smpSyncDecodedEpoch(self: *Cpu) void {
         const shared = self.smpShared().?;
-        const epoch = shared.decoded_epoch.load(.seq_cst);
         const per = &shared.per_cpu[self.cpu_index];
+        _ = per.poll_flags.fetchAnd(~smp.poll_code, .seq_cst);
+        const epoch = shared.decoded_epoch.load(.seq_cst);
         if (epoch != self.decoded_epoch) {
             self.decoded_epoch = epoch;
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
@@ -14993,6 +15089,7 @@ pub const Cpu = struct {
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
             for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, new_epoch, .seq_cst);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            shared.signalPollOthers(self.cpu_index, smp.poll_code);
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.block_generation +%= 1;

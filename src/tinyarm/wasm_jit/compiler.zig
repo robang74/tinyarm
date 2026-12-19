@@ -62,6 +62,7 @@ const off_jit_smp_epoch_ptr: u32 = @offsetOf(rt.WasmJit, "smp_epoch_ptr");
 const off_jit_smp_tlb_req_ptr: u32 = @offsetOf(rt.WasmJit, "smp_tlb_req_ptr");
 const off_jit_smp_irq_sig_ptr: u32 = @offsetOf(rt.WasmJit, "smp_irq_sig_ptr");
 const off_jit_smp_stop_ptr: u32 = @offsetOf(rt.WasmJit, "smp_stop_ptr");
+const off_jit_smp_poll_ptr: u32 = @offsetOf(rt.WasmJit, "smp_poll_ptr");
 const off_jit_seen_epoch: u32 = @offsetOf(rt.WasmJit, "seen_epoch");
 const off_jit_seen_tlb_req: u32 = @offsetOf(rt.WasmJit, "seen_tlb_req");
 const off_jit_last_ic_vpage: u32 = @offsetOf(rt.WasmJit, "last_ic_vpage");
@@ -84,6 +85,9 @@ pub const CompileResult = struct {
     paddrs: [max_code_pages]u64,
     vpages: [max_code_pages]u64,
     start_decoded_epoch: u64,
+    entry_count: u8,
+    entry_pcs: [max_blocks]u64,
+    entry_pos: [max_blocks]u8,
 };
 
 const TermKind = enum(u8) {
@@ -1476,24 +1480,16 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
         }
         return;
     }
-    // ISB barrier: when SMP active, check if another core published a newer
-    // decoded_epoch or TLB request; if so, exit at pc+4 to sync before next jump!
+    // ISB barrier: when SMP active, check per-CPU poll_flags (tlb | code bits)
+    // on this core's own isolated cache line; if set, exit at pc+4 to sync!
     if ((insn & 0xffff_f0ff) == 0xd503_30df) {
         if (ctx.smp_active) {
             b.atomicFence();
             b.localGet(EmitCtx.p_jit);
-            b.i32Load(2, off_jit_smp_epoch_ptr);
-            b.i64AtomicLoad(3, 0);
-            b.localGet(EmitCtx.p_jit);
-            b.i64Load(3, off_jit_seen_epoch);
-            b.i64Ne();
-            b.localGet(EmitCtx.p_jit);
-            b.i32Load(2, off_jit_smp_tlb_req_ptr);
-            b.i64AtomicLoad(3, 0);
-            b.localGet(EmitCtx.p_jit);
-            b.i64Load(3, off_jit_seen_tlb_req);
-            b.i64Ne();
-            b.i32Or();
+            b.i32Load(2, off_jit_smp_poll_ptr);
+            b.i32AtomicLoad(2, 0);
+            b.i32Const(6); // poll_tlb | poll_code
+            b.i32And();
             b.if_(.void);
             ctx.emitSmpSyncExit(pc +% 4);
             b.end();
@@ -1817,11 +1813,11 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     ctx.emitFallbackStep(pc, insn);
 }
 
-/// Emit SMP poll check on loop back-edges: returns `1` on stack if an SMP
+/// Emit SMP poll check on loop back-edges: returns non-zero on stack if an SMP
 /// event (stop, TLB request, or decoded_epoch change) requires returning to the run loop.
+/// Reads a SINGLE cache-line-isolated per-CPU `poll_flags` word every 64 back-edges!
 fn emitSmpBackedgeCheck(ctx: *EmitCtx) void {
     const b = &ctx.buf;
-    // Only poll every 64 back-edges using l_t32_3 counter (microsecond latency, <0.2% cost!)
     b.localGet(EmitCtx.l_t32_3);
     b.i32Const(1);
     b.i32Add();
@@ -1830,26 +1826,9 @@ fn emitSmpBackedgeCheck(ctx: *EmitCtx) void {
     b.i32And();
     b.i32Eqz();
     b.if_(.i32);
-    // Check stop flag (u8 atomic load -> i32AtomicLoad8U)
     b.localGet(EmitCtx.p_jit);
-    b.i32Load(2, off_jit_smp_stop_ptr);
-    b.i32AtomicLoad8U(0);
-    // Check decoded_epoch != seen_epoch
-    b.localGet(EmitCtx.p_jit);
-    b.i32Load(2, off_jit_smp_epoch_ptr);
-    b.i64AtomicLoad(3, 0);
-    b.localGet(EmitCtx.p_jit);
-    b.i64Load(3, off_jit_seen_epoch);
-    b.i64Ne();
-    b.i32Or();
-    // Check tlb_request != seen_tlb_req
-    b.localGet(EmitCtx.p_jit);
-    b.i32Load(2, off_jit_smp_tlb_req_ptr);
-    b.i64AtomicLoad(3, 0);
-    b.localGet(EmitCtx.p_jit);
-    b.i64Load(3, off_jit_seen_tlb_req);
-    b.i64Ne();
-    b.i32Or();
+    b.i32Load(2, off_jit_smp_poll_ptr);
+    b.i32AtomicLoad(2, 0);
     b.else_();
     b.i32Const(0);
     b.end();
@@ -1924,6 +1903,13 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         b.localGet(EmitCtx.p_budget);
         b.localGet(EmitCtx.l_t32_0);
         b.i32Load(2, off_jit_xfer + 8);
+        b.localTee(EmitCtx.l_t32_2);
+        b.u32Const(0x7f00_0000);
+        b.i32And();
+        b.i32Or();
+        b.localGet(EmitCtx.l_t32_2);
+        b.u32Const(0x00ff_ffff);
+        b.i32And();
         b.returnCallIndirect(W.TypeIdx.region);
         b.end();
 
@@ -1944,6 +1930,13 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         b.localGet(EmitCtx.p_budget);
         b.localGet(EmitCtx.l_t32_0);
         b.i32Load(2, off_jit_xfer + 24);
+        b.localTee(EmitCtx.l_t32_2);
+        b.u32Const(0x7f00_0000);
+        b.i32And();
+        b.i32Or();
+        b.localGet(EmitCtx.l_t32_2);
+        b.u32Const(0x00ff_ffff);
+        b.i32And();
         b.returnCallIndirect(W.TypeIdx.region);
         b.end();
 
@@ -2575,6 +2568,16 @@ pub fn compileRegion(
     ctx.buf.finishMultiModule(code_sec_pos);
 
     if (ctx.buf.overflow) return null;
+    var entry_pcs: [max_blocks]u64 = @splat(0);
+    var entry_pos: [max_blocks]u8 = @splat(0);
+    var entry_count: u8 = 0;
+    for (0..num_blocks) |bi| {
+        if (cl_info.cl_of[bi] == 0) {
+            entry_pcs[entry_count] = blocks[bi].pc;
+            entry_pos[entry_count] = cl_info.pos_of[bi];
+            entry_count += 1;
+        }
+    }
     return .{
         .wasm_len = ctx.buf.len,
         .block_count = @intCast(num_blocks),
@@ -2583,6 +2586,9 @@ pub fn compileRegion(
         .paddrs = paddrs,
         .vpages = vpages,
         .start_decoded_epoch = start_epoch,
+        .entry_count = entry_count,
+        .entry_pcs = entry_pcs,
+        .entry_pos = entry_pos,
     };
 }
 

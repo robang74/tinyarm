@@ -1,16 +1,17 @@
 //! Per-CPU Browser WebAssembly JIT runtime (`WasmJit`).
 //!
 //! Manages:
-//! - Direct-mapped 16,384-entry read/write SoftTLBs (`tlb_r`, `tlb_w`) with
+//! - L1/L2-friendly 4,096-entry read/write SoftTLBs (`tlb_r`, `tlb_w`) with
 //!   O(dirty) fill-log flushing and code-page write exclusion for exact SMC.
-//! - 2-way 1,024-set inter-module transfer cache (`xfer`) + 16-entry RAS for
-//!   `return_call_indirect` region chaining without returning to Zig.
-//! - 4-way compiled region directory backed by a pre-grown pool of 2,048 slots
-//!   in `__indirect_function_table` (zero table growth, per-CPU isolated).
-//! - Exact SMP compile windows (`per.running = 0` during JS/V8 compile) so
-//!   compiling never blocks peer-core TLB/I-cache shootdowns.
-//! - Exact slow-path & fallback helpers callable via `call_indirect` from
-//!   compiled Wasm modules.
+//! - 2-way 4,096-set inter-module transfer cache (`xfer`) with packed
+//!   multi-entry `entry_pos` + 1024-bit `xfer_vpages` Bloom filter.
+//! - 4-way 4,096-set compiled block directory backed by a pre-grown pool of
+//!   up to 8,192 Wasm table slots (4,096 on mobile WebKit), sharing ONE Wasm
+//!   instance across all cluster-0 entry PCs of each compiled region.
+//! - Zero-overhead instruction-count hotness on `DecodedBlock.jit_st` with
+//!   host compile-cost feedback (`costShift`) and rolling eviction-rate backoff.
+//! - Exact SMP compile windows (`per.running = 0` during JS/V8 compile) and a
+//!   single cache-line-isolated per-CPU `poll_flags` word for loop back-edges.
 const std = @import("std");
 const builtin = @import("builtin");
 const cpu_profile_options = @import("cpu_profile_options");
@@ -27,24 +28,50 @@ pub const cap_tail_call: u32 = 1 << 2;
 pub const cap_relaxed_fma: u32 = 1 << 3;
 pub const cap_wide_mul: u32 = 1 << 4;
 pub const cap_shared_mem: u32 = 1 << 5;
+pub const cap_mobile_webkit: u32 = 1 << 6;
 
-pub const tlb_bits: u6 = 16;
+// 4,096-entry SoftTLB (64 KiB read + 64 KiB write = 128 KiB per core):
+// covers 16 MiB active working set per core while staying resident in L1/L2!
+pub const tlb_bits: u6 = 12;
 pub const tlb_size: usize = 1 << tlb_bits;
 pub const tlb_mask: u64 = tlb_size - 1;
 pub const tlb_invalid_tag: u64 = std.math.maxInt(u64);
-pub const dirty_log_cap: usize = 2048;
+pub const dirty_log_cap: usize = 1024;
 
 pub const xfer_bits: u6 = 12;
 pub const xfer_sets: usize = 1 << xfer_bits;
 pub const xfer_mask: u64 = xfer_sets - 1;
 
 pub const ras_size: usize = 16;
-pub const block_sets: usize = 2048;
+pub const block_sets: usize = 4096;
 pub const block_ways: usize = 4;
-pub const hot_table_size: usize = 4096;
-pub const jit_slot_pool_size: u32 = 4096;
+pub const jit_slot_pool_desktop: u32 = 8192;
+pub const jit_slot_pool_mobile: u32 = 4096;
+pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
-pub const hot_threshold_default: u16 = 64;
+/// Retired guest instructions a basic block must execute before compiling.
+/// Default 32,768 (doubled on slow hosts/mobile WebKit, up to 16x under eviction
+/// pressure) keeps one-shot compiler/CLI code in the zero-overhead interpreter.
+pub const base_threshold_default: u32 = 32768;
+pub const max_cost_shift: u32 = 2;
+pub const max_evict_backoff: u32 = 3;
+pub const max_total_shift: u32 = 4;
+pub const evict_window: u32 = 256;
+
+/// `DecodedBlock.jit_st` sentinel values:
+///   0                 = blacklisted (never compile)
+///   1 .. 0x3fff_ffff  = remaining interpreted instructions before compile
+///   0x4000_0000       = reached 0, trigger compile now
+///   0x8000_0000       = compiled (present in `WasmJit.blocks`)
+pub const jit_st_never: u32 = 0;
+pub const jit_st_trigger: u32 = 0x4000_0000;
+pub const jit_st_compiled: u32 = 0x8000_0000;
+
+pub const ColdAction = enum(u8) {
+    none,
+    enter_compiled,
+    compile_now,
+};
 
 pub const ExitReason = struct {
     pub const budget: u32 = 0;
@@ -62,21 +89,39 @@ pub const TlbEntry = extern struct {
 
 pub const XferEntry = extern struct {
     tag_pc: u64 = tlb_invalid_tag,
+    /// Bits [23:0] = table_idx, bits [30:24] = cluster-0 entry block pos!
     table_idx: u32 = 0,
     el_gen: u32 = 0,
 };
 
+/// Compact 16-byte directory entry (16,384 entries = 256 KiB per core).
 pub const BlockEntry = struct {
     pc: u64 = tlb_invalid_tag,
-    table_idx: u32 = 0,
     slot_offset: u16 = 0,
+    entry_pos: u8 = 0,
     mode_bits: u8 = 0, // [1:0]=el, [2]=sa, [3]=uci, [4]=uct, [5]=fpcr_rn, [6]=fpcr_fz
     valid: bool = false,
+};
+
+/// Per-Wasm-slot metadata shared by all cluster-0 member blocks of a region.
+pub const SlotEntry = struct {
+    table_idx: u32 = 0,
     cache_epoch: u64 = 0,
     decoded_epoch: u64 = 0,
+    mode_bits: u8 = 0,
+    valid: bool = false,
+    ref: u8 = 0,
     paddr_count: u8 = 0,
+    member_count: u8 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
     vpages: [compiler.max_code_pages]u64 = @splat(0),
+    member_sets: [compiler.max_blocks]u16 = @splat(0),
+    member_ways: [compiler.max_blocks]u8 = @splat(0),
+};
+
+pub const CompiledTarget = struct {
+    table_idx: u32,
+    entry_pos: u8,
 };
 
 pub const HelperIndices = extern struct {
@@ -110,6 +155,8 @@ pub const PcHistEntry = struct {
 pub const Stats = struct {
     compiles_ok: u64 = 0,
     compiles_fail: u64 = 0,
+    compiles_refused: u64 = 0,
+    evictions: u64 = 0,
     compile_bytes: u64 = 0,
     compile_blocks: u64 = 0,
     compile_insns: u64 = 0,
@@ -147,7 +194,6 @@ pub const Stats = struct {
 
     pub fn recordFallbackOp(self: *Stats, insn: u32) void {
         self.fallback_calls += 1;
-        // Group by top 11 bits + bits 15..10 to distinguish A64 op families cleanly.
         const key = (insn & 0xffe0_0000) | ((insn >> 10) & 0x3f);
         var free_idx: ?usize = null;
         var min_idx: usize = 0;
@@ -191,6 +237,7 @@ pub const WasmJit = struct {
     smp_tlb_req_ptr: u32 = 0,
     smp_irq_sig_ptr: u32 = 0,
     smp_stop_ptr: u32 = 0,
+    smp_poll_ptr: u32 = 0,
     seen_epoch: u64 = 1,
     seen_tlb_req: u64 = 0,
     seen_cache_epoch: u64 = 0,
@@ -221,33 +268,42 @@ pub const WasmJit = struct {
     base_slot: u32 = 0,
     slot_count: u32 = 0,
     next_slot_cursor: u32 = 0,
-    slot_owner_set: [jit_slot_pool_size]u16 = @splat(0xffff),
-    slot_owner_way: [jit_slot_pool_size]u8 = @splat(0),
-    slot_ref: [jit_slot_pool_size]u8 = @splat(0),
-    hot_threshold: u16 = hot_threshold_default,
+    block_gen: u32 = 1,
+    base_threshold: u32 = base_threshold_default,
+    cur_threshold: u32 = base_threshold_default,
+    host_cost_shift: u32 = 0,
+    evict_backoff: u32 = 0,
+    evict_win_compiles: u32 = 0,
+    evict_win_evictions: u32 = 0,
     stats_enabled: bool = false,
     allocator: std.mem.Allocator = undefined,
 
     blocks: [block_sets][block_ways]BlockEntry = @splat(@splat(.{})),
     set_rr: [block_sets]u8 = @splat(0),
-    hot_tags: [hot_table_size]u64 = @splat(tlb_invalid_tag),
-    hot_counts: [hot_table_size]u16 = @splat(0),
+    slots: [jit_slot_pool_max]SlotEntry = @splat(.{}),
 
     emit_buf: [196608]u8 = undefined,
     stats: Stats = .{},
 
-    pub fn create(allocator: std.mem.Allocator) !*WasmJit {
+    pub fn create(allocator: std.mem.Allocator, base_threshold: u32) !*WasmJit {
         const self = try allocator.create(WasmJit);
+        const eff_base: u32 = if (base_threshold > 0) base_threshold else base_threshold_default;
         self.* = .{
             .allocator = allocator,
+            .base_threshold = eff_base,
+            .cur_threshold = eff_base,
         };
         if (comptime enabled) {
             self.caps = host_api.tinyarm_jit_caps();
             if ((self.caps & cap_enabled) != 0) {
-                const base = host_api.tinyarm_jit_init_slots(jit_slot_pool_size);
+                const want_slots: u32 = if ((self.caps & cap_mobile_webkit) != 0)
+                    jit_slot_pool_mobile
+                else
+                    jit_slot_pool_desktop;
+                const base = host_api.tinyarm_jit_init_slots(want_slots);
                 if (base >= 0) {
                     self.base_slot = @intCast(base);
-                    self.slot_count = jit_slot_pool_size;
+                    self.slot_count = want_slots;
                 } else {
                     self.caps = 0;
                 }
@@ -276,7 +332,7 @@ pub const WasmJit = struct {
         if (comptime enabled) {
             if (self.slot_count > 0) {
                 for (0..self.slot_count) |i| {
-                    if (self.slot_owner_set[i] != 0xffff) {
+                    if (self.slots[i].valid) {
                         host_api.tinyarm_jit_free(self.base_slot + @as(u32, @intCast(i)));
                     }
                 }
@@ -287,6 +343,12 @@ pub const WasmJit = struct {
 
     pub inline fn isAvailable(self: *const WasmJit) bool {
         return (self.caps & cap_enabled) != 0 and self.slot_count > 0;
+    }
+
+    inline fn recomputeThreshold(self: *WasmJit) void {
+        const shift: u5 = @intCast(@min(self.host_cost_shift + self.evict_backoff, max_total_shift));
+        const val: u64 = @as(u64, self.base_threshold) << shift;
+        self.cur_threshold = @intCast(@min(val, jit_st_trigger - 1));
     }
 
     pub fn flushTlb(self: *WasmJit) void {
@@ -311,7 +373,6 @@ pub const WasmJit = struct {
             }
             self.dirty_w_len = 0;
         }
-        // Code mappings may have changed; bump xfer_gen so cross-region chains re-validate.
         self.last_ic_vpage = tlb_invalid_tag;
         self.bumpXferGen();
     }
@@ -324,7 +385,6 @@ pub const WasmJit = struct {
         if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
-        // Only invalidate xfer/RAS when this VPN actually appears in xfer!
         if ((self.xfer_vpages[@intCast((vpn >> 6) & 15)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0) {
             self.bumpXferGen();
         }
@@ -352,22 +412,22 @@ pub const WasmJit = struct {
     pub fn resetAll(self: *WasmJit) void {
         self.flushTlb();
         self.invalidateCode();
-        for (&self.blocks) |*set| {
-            for (set) |*b| {
-                if (b.valid) {
-                    const slot_off = b.slot_offset;
-                    if (slot_off < self.slot_count and self.slot_owner_set[slot_off] != 0xffff) {
-                        host_api.tinyarm_jit_free(self.base_slot + slot_off);
-                        self.slot_owner_set[slot_off] = 0xffff;
-                        self.slot_ref[slot_off] = 0;
-                    }
-                    b.valid = false;
-                    b.pc = tlb_invalid_tag;
-                }
+        for (0..self.slot_count) |i| {
+            if (self.slots[i].valid) {
+                host_api.tinyarm_jit_free(self.base_slot + @as(u32, @intCast(i)));
+                self.slots[i].valid = false;
+                self.slots[i].member_count = 0;
+                self.slots[i].ref = 0;
             }
         }
-        @memset(&self.hot_tags, tlb_invalid_tag);
-        @memset(&self.hot_counts, 0);
+        for (&self.blocks) |*set| {
+            for (set) |*b| {
+                b.valid = false;
+                b.pc = tlb_invalid_tag;
+            }
+        }
+        self.block_gen +%= 1;
+        if (self.block_gen == 0) self.block_gen = 1;
     }
 
     inline fn clearRas(self: *WasmJit) void {
@@ -398,32 +458,25 @@ pub const WasmJit = struct {
         }
     }
 
-    inline fn resetHotCount(self: *WasmJit, pc: u64) void {
-        const hidx: usize = @intCast((pc >> 2) & (hot_table_size - 1));
-        if ((self.hot_tags[hidx] & ~@as(u64, 3)) == (pc & ~@as(u64, 3)) and self.hot_counts[hidx] != 0xffff) {
-            self.hot_counts[hidx] = 0;
-        }
-    }
-
-    inline fn installXfer(self: *WasmJit, pc: u64, mode_bits: u8, table_idx: u32) void {
+    inline fn installXfer(self: *WasmJit, pc: u64, mode_bits: u8, entry_pos: u8, table_idx: u32) void {
         const vpn = pc >> 12;
         self.xfer_vpages[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
         const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
         const set = &self.xfer[set_idx];
         const el_gen = self.xfer_gen | @as(u32, mode_bits);
+        const packed_idx: u32 = (@as(u32, entry_pos) << 24) | (table_idx & 0x00ff_ffff);
         if (set[0].tag_pc == pc and set[0].el_gen == el_gen) {
-            set[0].table_idx = table_idx;
+            set[0].table_idx = packed_idx;
             return;
         }
         if (set[1].tag_pc == pc and set[1].el_gen == el_gen) {
-            set[1].table_idx = table_idx;
+            set[1].table_idx = packed_idx;
             return;
         }
-        // Replace stale way first, else alternate way 0 / 1.
         const way: usize = if (set[0].el_gen != el_gen) 0 else if (set[1].el_gen != el_gen) 1 else @intCast((pc >> 12) & 1);
         set[way] = .{
             .tag_pc = pc,
-            .table_idx = table_idx,
+            .table_idx = packed_idx,
             .el_gen = el_gen,
         };
     }
@@ -469,44 +522,52 @@ pub const WasmJit = struct {
             self.smp_tlb_req_ptr = @intCast(@intFromPtr(&per.tlb_request.raw));
             self.smp_irq_sig_ptr = @intCast(@intFromPtr(&shared.gic.signal[cpu.cpu_index].raw));
             self.smp_stop_ptr = @intCast(@intFromPtr(&shared.stop.raw));
+            self.smp_poll_ptr = @intCast(@intFromPtr(&per.poll_flags.raw));
             self.seen_tlb_req = cpu.smp_tlb_done;
         } else {
             self.smp_active = 0;
         }
     }
 
-    fn allocTableSlot(self: *WasmJit, owner_set: u16, owner_way: u8) u16 {
-        // 2nd-chance clock eviction: keep hot loops resident while cycling cold code,
-        // and invalidate ONLY the evicted PC in xfer/RAS (never nuke the entire xfer table!).
+    /// Free a slot cleanly: unlink ALL cluster-0 member entries from `blocks`,
+    /// evict them from `xfer`, reset their `DecodedBlock.jit_st`, and release the
+    /// Wasm table slot back to the stub function so JS GC can collect the module.
+    fn freeSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, slot_off: u16) void {
+        const slot = &self.slots[slot_off];
+        if (!slot.valid) return;
+        for (0..slot.member_count) |m| {
+            const b = &self.blocks[slot.member_sets[m]][slot.member_ways[m]];
+            if (b.valid and b.slot_offset == slot_off) {
+                const old_pc = b.pc;
+                b.valid = false;
+                b.pc = tlb_invalid_tag;
+                self.evictXferPc(old_pc);
+                cpu.setDecodedBlockJitState(old_pc, self.cur_threshold, self.block_gen);
+            }
+        }
+        host_api.tinyarm_jit_free(self.base_slot + slot_off);
+        slot.valid = false;
+        slot.member_count = 0;
+        slot.ref = 0;
+    }
+
+    fn allocSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu) struct { slot_off: u16, evicted: bool } {
+        // 2nd-chance clock eviction over the per-CPU slot pool.
         var scanned: u32 = 0;
         while (scanned < self.slot_count * 2) : (scanned += 1) {
             const cand: u16 = @intCast(self.next_slot_cursor);
             self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
-            if (self.slot_owner_set[cand] == 0xffff) {
-                self.slot_owner_set[cand] = owner_set;
-                self.slot_owner_way[cand] = owner_way;
-                self.slot_ref[cand] = 1;
-                return cand;
+            const slot = &self.slots[cand];
+            if (!slot.valid) {
+                return .{ .slot_off = cand, .evicted = false };
             }
-            if (self.slot_ref[cand] != 0) {
-                self.slot_ref[cand] = 0;
+            if (slot.ref != 0) {
+                slot.ref = 0;
                 continue;
             }
-            const prev_set = self.slot_owner_set[cand];
-            const prev_way = self.slot_owner_way[cand];
-            const prev = &self.blocks[prev_set][prev_way];
-            if (prev.valid and prev.slot_offset == cand) {
-                const old_pc = prev.pc;
-                prev.valid = false;
-                prev.pc = tlb_invalid_tag;
-                self.evictXferPc(old_pc);
-                self.resetHotCount(old_pc);
-            }
-            host_api.tinyarm_jit_free(self.base_slot + cand);
-            self.slot_owner_set[cand] = owner_set;
-            self.slot_owner_way[cand] = owner_way;
-            self.slot_ref[cand] = 1;
-            return cand;
+            self.freeSlot(cpu, cand);
+            self.stats.evictions += 1;
+            return .{ .slot_off = cand, .evicted = true };
         }
         unreachable;
     }
@@ -524,7 +585,53 @@ pub const WasmJit = struct {
         return el | (sa << 2) | (uci << 3) | (uct << 4) | (fpcr_rn << 5) | (fpcr_fz << 6);
     }
 
-    fn lookupOrCompile(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?u32 {
+    /// Fast O(1) check used by `fillDecodedBlock` to seed `DecodedBlock.jit_st`.
+    pub fn hasCompiledPc(self: *const WasmJit, cpu: *const aarch64_cpu.Cpu, pc: u64) bool {
+        const mode_bits = currentModeBits(cpu);
+        const set_idx: usize = @intCast((pc >> 2) & (block_sets - 1));
+        for (&self.blocks[set_idx]) |*b| {
+            if (b.valid and b.pc == pc and b.mode_bits == mode_bits and self.slots[b.slot_offset].valid) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Look up an already-compiled block (with lazy epoch revalidation) without compiling.
+    fn lookupCompiled(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?CompiledTarget {
+        const mode_bits = currentModeBits(cpu);
+        const set_idx: usize = @intCast((pc >> 2) & (block_sets - 1));
+        const set = &self.blocks[set_idx];
+
+        for (set) |*b| {
+            if (!b.valid or b.pc != pc or b.mode_bits != mode_bits) continue;
+            const slot = &self.slots[b.slot_offset];
+            if (!slot.valid) {
+                b.valid = false;
+                b.pc = tlb_invalid_tag;
+                continue;
+            }
+            if (slot.cache_epoch == cpu.cache_epoch and slot.decoded_epoch == cpu.decoded_epoch) {
+                slot.ref = 1;
+                self.installXfer(pc, mode_bits, b.entry_pos, slot.table_idx);
+                return .{ .table_idx = slot.table_idx, .entry_pos = b.entry_pos };
+            }
+            if (revalidateSlot(self, cpu, mem, slot)) {
+                slot.cache_epoch = cpu.cache_epoch;
+                slot.decoded_epoch = cpu.decoded_epoch;
+                slot.ref = 1;
+                self.installXfer(pc, mode_bits, b.entry_pos, slot.table_idx);
+                return .{ .table_idx = slot.table_idx, .entry_pos = b.entry_pos };
+            }
+            // Stale slot: free slot and all of its member entries at once.
+            self.freeSlot(cpu, b.slot_offset);
+        }
+        return null;
+    }
+
+    /// Compile a multi-block region at `pc` and register ALL cluster-0 member PCs
+    /// against one shared Wasm table slot.
+    fn compileAt(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?CompiledTarget {
         const el = cpu.current_el;
         const mode_bits = currentModeBits(cpu);
         const sa_enabled = (mode_bits & (1 << 2)) != 0;
@@ -532,65 +639,15 @@ pub const WasmJit = struct {
         const uct_enabled = (mode_bits & (1 << 4)) != 0;
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
-        const set_idx: usize = @intCast((pc >> 2) & (block_sets - 1));
-        const set = &self.blocks[set_idx];
 
-        // 1. Check compiled region directory (4-way set-associative).
-        for (set) |*b| {
-            if (!b.valid or b.pc != pc or b.mode_bits != mode_bits) continue;
-            if (b.cache_epoch == cpu.cache_epoch and b.decoded_epoch == cpu.decoded_epoch) {
-                if (b.slot_offset < self.slot_count) self.slot_ref[b.slot_offset] = 1;
-                self.installXfer(pc, mode_bits, b.table_idx);
-                return b.table_idx;
-            }
-            // Revalidate across TLB/code epoch changes: check every physical page
-            // still maps to the same VA with no newer code_write_epoch!
-            if (revalidateBlock(self, cpu, mem, b)) {
-                b.cache_epoch = cpu.cache_epoch;
-                b.decoded_epoch = cpu.decoded_epoch;
-                if (b.slot_offset < self.slot_count) self.slot_ref[b.slot_offset] = 1;
-                self.installXfer(pc, mode_bits, b.table_idx);
-                return b.table_idx;
-            }
-            // Stale: invalidate this entry.
-            const slot_off = b.slot_offset;
-            if (slot_off < self.slot_count and self.slot_owner_set[slot_off] == set_idx) {
-                host_api.tinyarm_jit_free(self.base_slot + slot_off);
-                self.slot_owner_set[slot_off] = 0xffff;
-                self.slot_ref[slot_off] = 0;
-            }
-            b.valid = false;
-            b.pc = tlb_invalid_tag;
-        }
-
-        // 2. Count hotness before compiling so cold one-shot code stays in interpreter.
-        const hidx: usize = @intCast((pc >> 2) & (hot_table_size - 1));
-        const htag = (pc & ~@as(u64, 3)) | @as(u64, el);
-        if (self.hot_tags[hidx] == htag) {
-            if (self.hot_counts[hidx] == 0xffff) return null; // sticky compile-failure blacklist
-            self.hot_counts[hidx] +|= 1;
-        } else {
-            self.hot_tags[hidx] = htag;
-            self.hot_counts[hidx] = 1;
-        }
-        // Adaptive threshold: fast warmup while slots are free, higher bar once evicting
-        // so giant codebases (Clang/LLVM/rustc) stop capacity-thrashing cold regions.
-        const eff_threshold: u16 = if (self.stats.compiles_ok >= self.slot_count)
-            @max(self.hot_threshold, 192)
-        else
-            self.hot_threshold;
-        if (self.hot_counts[hidx] < eff_threshold) return null;
-
-        // 3. Compile multi-block AArch64 region to Wasm32!
-        var compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz) orelse {
+        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz) orelse {
             self.stats.compiles_fail += 1;
-            // Sticky blacklist this PC so we never waste CPU re-failing every N steps.
-            self.hot_counts[hidx] = 0xffff;
+            cpu.setDecodedBlockJitState(pc, jit_st_never, self.block_gen);
             return null;
         };
 
-        // Mark every physical code page touched by this region in `code_page_bits`
-        // AND ONLY flush `tlb_w` when a genuinely NEW page transitioned 0 -> 1!
+        // Mark every physical code page touched by this region; flush `tlb_w`
+        // ONLY when a genuinely new page transitioned 0 -> 1!
         var newly_tracked = false;
         for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
             if (cpu.trackDecodedCodePageWasNew(pa_page)) newly_tracked = true;
@@ -599,49 +656,26 @@ pub const WasmJit = struct {
             self.flushWriteTlb();
         }
 
-        // Choose victim way & table slot.
-        var way: usize = 0;
-        var found_empty = false;
-        for (set, 0..) |*b, i| {
-            if (!b.valid) {
-                way = i;
-                found_empty = true;
-                break;
-            }
-        }
-        if (!found_empty) {
-            way = self.set_rr[set_idx] % block_ways;
-            // Prefer an unreferenced way in this set before evicting a hot way.
-            for (0..block_ways) |k| {
-                const cand_way = (way + k) % block_ways;
-                const s_off = set[cand_way].slot_offset;
-                if (s_off < self.slot_count and self.slot_ref[s_off] == 0) {
-                    way = cand_way;
-                    break;
-                }
-            }
-            self.set_rr[set_idx] = @intCast((way + 1) % block_ways);
-            const old = &set[way];
-            if (old.valid) {
-                const old_pc = old.pc;
-                const old_off = old.slot_offset;
-                if (old_off < self.slot_count and self.slot_owner_set[old_off] == set_idx and self.slot_owner_way[old_off] == way) {
-                    host_api.tinyarm_jit_free(self.base_slot + old_off);
-                    self.slot_owner_set[old_off] = 0xffff;
-                    self.slot_ref[old_off] = 0;
-                }
-                old.valid = false;
-                old.pc = tlb_invalid_tag;
-                self.evictXferPc(old_pc);
-                self.resetHotCount(old_pc);
-            }
-        }
-
-        const slot_off = self.allocTableSlot(@intCast(set_idx), @intCast(way));
+        const alloc = self.allocSlot(cpu);
+        const slot_off = alloc.slot_off;
         const table_idx = self.base_slot + slot_off;
 
-        // SMP compile window: mark core as not running guest code during JS/V8
-        // compilation so peer cores' TLB/code shootdowns never stall on us!
+        // Rolling eviction-rate backoff: raise threshold when active working set > slot_count.
+        self.evict_win_compiles += 1;
+        if (alloc.evicted) self.evict_win_evictions += 1;
+        if (self.evict_win_compiles >= evict_window) {
+            if (self.evict_win_evictions >= evict_window / 2 and self.evict_backoff < max_evict_backoff) {
+                self.evict_backoff += 1;
+                self.recomputeThreshold();
+            } else if (self.evict_win_evictions < evict_window / 8 and self.evict_backoff > 0) {
+                self.evict_backoff -= 1;
+                self.recomputeThreshold();
+            }
+            self.evict_win_compiles = 0;
+            self.evict_win_evictions = 0;
+        }
+
+        // SMP compile window: mark core as not running guest code during JS/V8 compile.
         const shared = cpu.smpShared();
         if (shared) |sh| sh.beginHostWait(cpu.cpu_index);
         const rc = host_api.tinyarm_jit_compile(self.emit_buf[0..compile_res.wasm_len].ptr, @intCast(compile_res.wasm_len), table_idx);
@@ -650,43 +684,129 @@ pub const WasmJit = struct {
             cpu.smpServiceTlb();
             cpu.smpSyncDecodedEpoch();
         }
-        if (rc < 0) {
-            self.slot_owner_set[slot_off] = 0xffff;
-            self.stats.compiles_fail += 1;
-            self.hot_counts[hidx] = 0xffff;
+        if (rc == -2) {
+            // Transient GC backpressure: do NOT blacklist; retry once GC catches up.
+            self.stats.compiles_refused += 1;
+            cpu.setDecodedBlockJitState(pc, self.cur_threshold, self.block_gen);
             return null;
+        }
+        if (rc < 0) {
+            self.stats.compiles_fail += 1;
+            cpu.setDecodedBlockJitState(pc, jit_st_never, self.block_gen);
+            return null;
+        }
+        if (rc > 0) {
+            const new_shift: u32 = @min(@as(u32, @intCast(rc - 1)), max_cost_shift);
+            if (new_shift != self.host_cost_shift) {
+                self.host_cost_shift = new_shift;
+                self.recomputeThreshold();
+            }
         }
 
         // If another core modified code while we compiled, discard cleanly.
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
             host_api.tinyarm_jit_free(table_idx);
-            self.slot_owner_set[slot_off] = 0xffff;
+            cpu.setDecodedBlockJitState(pc, self.cur_threshold, self.block_gen);
             return null;
         }
 
-        set[way] = .{
-            .pc = pc,
+        const slot = &self.slots[slot_off];
+        slot.* = .{
             .table_idx = table_idx,
-            .slot_offset = slot_off,
-            .mode_bits = mode_bits,
-            .valid = true,
             .cache_epoch = cpu.cache_epoch,
             .decoded_epoch = cpu.decoded_epoch,
+            .mode_bits = mode_bits,
+            .valid = true,
+            .ref = 1,
             .paddr_count = compile_res.paddr_count,
+            .member_count = 0,
             .paddrs = compile_res.paddrs,
             .vpages = compile_res.vpages,
         };
-        self.installXfer(pc, mode_bits, table_idx);
-        self.hot_counts[hidx] = 0;
+
+        // Register ALL cluster-0 member PCs of this region against `slot_off`!
+        var primary_pos: u8 = 0;
+        for (0..compile_res.entry_count) |mi| {
+            const mpc = compile_res.entry_pcs[mi];
+            const mpos = compile_res.entry_pos[mi];
+            const set_idx: usize = @intCast((mpc >> 2) & (block_sets - 1));
+            const set = &self.blocks[set_idx];
+
+            // Skip secondary member if already registered in `blocks` for this mode_bits.
+            var already_exists = false;
+            for (set) |*b| {
+                if (b.valid and b.pc == mpc and b.mode_bits == mode_bits and self.slots[b.slot_offset].valid) {
+                    already_exists = true;
+                    break;
+                }
+            }
+            if (already_exists and mi > 0) continue;
+
+            var way: usize = 0;
+            var found_empty = false;
+            for (set, 0..) |*b, i| {
+                if (!b.valid or !self.slots[b.slot_offset].valid) {
+                    way = i;
+                    found_empty = true;
+                    break;
+                }
+            }
+            if (!found_empty) {
+                way = self.set_rr[set_idx] % block_ways;
+                for (0..block_ways) |k| {
+                    const cand_way = (way + k) % block_ways;
+                    const cand_slot = set[cand_way].slot_offset;
+                    if (cand_slot != slot_off and self.slots[cand_slot].ref == 0) {
+                        way = cand_way;
+                        break;
+                    }
+                }
+                // Never clobber an entry belonging to the slot we are currently installing.
+                if (set[way].slot_offset == slot_off) {
+                    if (mi > 0) continue;
+                }
+                self.set_rr[set_idx] = @intCast((way + 1) % block_ways);
+                const old = &set[way];
+                if (old.valid) {
+                    const old_pc = old.pc;
+                    old.valid = false;
+                    old.pc = tlb_invalid_tag;
+                    self.evictXferPc(old_pc);
+                    cpu.setDecodedBlockJitState(old_pc, self.cur_threshold, self.block_gen);
+                }
+            }
+
+            set[way] = .{
+                .pc = mpc,
+                .slot_offset = slot_off,
+                .entry_pos = mpos,
+                .mode_bits = mode_bits,
+                .valid = true,
+            };
+            slot.member_sets[slot.member_count] = @intCast(set_idx);
+            slot.member_ways[slot.member_count] = @intCast(way);
+            slot.member_count += 1;
+
+            self.installXfer(mpc, mode_bits, mpos, table_idx);
+            cpu.setDecodedBlockJitState(mpc, jit_st_compiled, self.block_gen);
+            if (mi == 0) primary_pos = mpos;
+        }
+
         self.stats.compiles_ok += 1;
         self.stats.compile_bytes += compile_res.wasm_len;
         self.stats.compile_blocks += compile_res.block_count;
         self.stats.compile_insns += compile_res.insn_count;
-        return table_idx;
+        return .{ .table_idx = table_idx, .entry_pos = primary_pos };
+    }
+
+    noinline fn stepSingleCold(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
+        @setEvalBranchQuota(20000);
+        try cpu.stepInstructionHot(mem);
     }
 
     /// Executes up to `budget` guest instructions, combining compiled Wasm
-    /// regions (with `return_call_indirect` chaining) and interpreter warmup.
+    /// regions (with multi-entry `return_call_indirect` chaining) and zero-overhead
+    /// `DecodedBlock` cold interpretation.
     pub fn runChunk(
         self: *WasmJit,
         cpu: *aarch64_cpu.Cpu,
@@ -698,19 +818,19 @@ pub const WasmJit = struct {
         const max_chunk: u64 = if (cpu.smpShared() != null) 131072 else 262144;
         const limit: u64 = @min(budget, max_chunk);
 
+        self.syncSmpPointers(cpu);
+
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
-            self.syncSmpPointers(cpu);
-            // Only enter JIT when FP traps are not active (standard FPCR check is per-op).
-            if (self.lookupOrCompile(cpu, mem, cpu.pc)) |table_idx| {
+            if (self.lookupCompiled(cpu, mem, cpu.pc)) |target| {
                 const rem: i32 = @intCast(limit - executed);
-                self.syncSmpPointers(cpu);
+                const arg_budget: i32 = rem | (@as(i32, target.entry_pos) << 24);
                 self.faulted = 0;
                 self.exit_reason = ExitReason.budget;
                 self.exit_pc = cpu.pc;
                 self.stats.jit_entries += 1;
 
-                const func: RegionFn = @ptrFromInt(table_idx);
-                const left = func(cpu, mem, self, rem);
+                const func: RegionFn = @ptrFromInt(target.table_idx);
+                const left = func(cpu, mem, self, arg_budget);
                 const ran: u64 = @intCast(@max(rem - left, 0));
                 if (ran > 0) {
                     cpu.insn_counter +%= ran;
@@ -720,12 +840,8 @@ pub const WasmJit = struct {
                 if (self.exit_reason == ExitReason.fault) {
                     self.stats.exits_fault += 1;
                     Stats.recordPc(&self.stats.fault_hist, self.exit_pc);
-                    // Exact pre-instruction architectural state was spilled to
-                    // `cpu` with `cpu.pc == faulting_pc`; re-execute that one
-                    // instruction through the reference path for 100% exact
-                    // Data Abort / Alignment / Permission / SMC handling.
                     cpu.pc = self.exit_pc;
-                    try cpu.stepInstructionHot(mem);
+                    try stepSingleCold(cpu, mem);
                     executed += 1;
                     self.stats.interp_insns += 1;
                     break;
@@ -744,21 +860,45 @@ pub const WasmJit = struct {
                 } else {
                     self.stats.exits_branch += 1;
                 }
-                // For `branch_miss` / `uncompiled`, continue the loop to look up
-                // or interpret the target PC without leaving runChunk!
                 continue;
             }
 
-            // Cold block: run one decoded block or one instruction in interpreter.
-            const rem_u32: u32 = @intCast(@min(limit - executed, 64));
-            const decoded = try cpu.runDecodedBlockHot(mem, rem_u32, null);
-            if (decoded != 0) {
-                executed += decoded;
-                self.stats.interp_insns += decoded;
-            } else {
-                try cpu.stepInstructionHot(mem);
-                executed += 1;
-                self.stats.interp_insns += 1;
+            // Cold path: run full-speed chained DecodedBlocks until a compiled
+            // block is reached, a block hits `cur_threshold`, or chunk expires!
+            const rem_u32: u32 = @intCast(limit - executed);
+            const cold = try cpu.runDecodedUntilJit(mem, rem_u32, self);
+            if (cold.steps > 0) {
+                executed += cold.steps;
+                self.stats.interp_insns += cold.steps;
+            }
+            if (cpu.power_down or cpu.wfi_wait or cpu.irq_window or executed >= limit) break;
+
+            switch (cold.action) {
+                .enter_compiled => {
+                    if (self.lookupCompiled(cpu, mem, cpu.pc) != null) continue;
+                    // Same PC under a new mode_bits (e.g. FPCR.FZ changed): compile new variant!
+                    _ = self.compileAt(cpu, mem, cpu.pc);
+                    self.syncSmpPointers(cpu);
+                    if (self.lookupCompiled(cpu, mem, cpu.pc) != null) continue;
+                    try stepSingleCold(cpu, mem);
+                    executed += 1;
+                    self.stats.interp_insns += 1;
+                },
+                .compile_now => {
+                    _ = self.compileAt(cpu, mem, cpu.pc);
+                    self.syncSmpPointers(cpu);
+                    if (self.lookupCompiled(cpu, mem, cpu.pc) != null) continue;
+                    try stepSingleCold(cpu, mem);
+                    executed += 1;
+                    self.stats.interp_insns += 1;
+                },
+                .none => {
+                    if (cold.steps == 0) {
+                        try stepSingleCold(cpu, mem);
+                        executed += 1;
+                        self.stats.interp_insns += 1;
+                    }
+                },
             }
         }
         return executed;
@@ -768,12 +908,17 @@ pub const WasmJit = struct {
         const total = self.stats.jit_insns + self.stats.interp_insns;
         const pct = if (total > 0) 100.0 * @as(f64, @floatFromInt(self.stats.jit_insns)) / @as(f64, @floatFromInt(total)) else 0.0;
         try writer.print(
-            "tinyarm-wasm-jit[cpu{d}]: caps=0x{x} compiled={d} (fail={d}, {d} B, {d} blks, {d} insns) jit={d} ({d:.1}%) interp={d} entries={d} exits(bud={d} br={d} flt={d} fb={d} smp={d}) fallback={d} ld_slow={d} st_slow={d} tlb_flush={d} code_flush={d}\n",
+            "tinyarm-wasm-jit[cpu{d}]: caps=0x{x} thr={d}(cs={d},eb={d}) compiled={d} (fail={d}, ref={d}, evict={d}, {d} B, {d} blks, {d} insns) jit={d} ({d:.1}%) interp={d} entries={d} exits(bud={d} br={d} flt={d} fb={d} smp={d}) fallback={d} ld_slow={d} st_slow={d} tlb_flush={d} code_flush={d}\n",
             .{
                 cpu_index,
                 self.caps,
+                self.cur_threshold,
+                self.host_cost_shift,
+                self.evict_backoff,
                 self.stats.compiles_ok,
                 self.stats.compiles_fail,
+                self.stats.compiles_refused,
+                self.stats.evictions,
                 self.stats.compile_bytes,
                 self.stats.compile_blocks,
                 self.stats.compile_insns,
@@ -793,7 +938,6 @@ pub const WasmJit = struct {
                 self.stats.code_flushes,
             },
         );
-        // Print top 10 fallback opcodes for trace-driven optimization.
         var sorted = self.stats.op_hist;
         std.mem.sort(OpHistEntry, &sorted, {}, struct {
             fn gt(_: void, a: OpHistEntry, b: OpHistEntry) bool {
@@ -844,19 +988,16 @@ fn compilePagesStillFresh(cpu: *const aarch64_cpu.Cpu, paddrs: []const u64, star
     return true;
 }
 
-fn revalidateBlock(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, b: *const BlockEntry) bool {
-    if (b.paddr_count == 0) return false;
-    // Verify EVERY code page (including multi-page regions!) still translates to
-    // the exact same physical page with no newer code_write_epoch!
-    for (0..b.paddr_count) |i| {
-        const pa = b.paddrs[i];
-        if (cpu.codeWriteEpochFor(pa) > b.decoded_epoch) return false;
-        const cur_pa = cpu.translateExecutePageNoFault(mem, b.vpages[i]) orelse return false;
+fn revalidateSlot(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot: *const SlotEntry) bool {
+    if (slot.paddr_count == 0) return false;
+    for (0..slot.paddr_count) |i| {
+        const pa = slot.paddrs[i];
+        if (cpu.codeWriteEpochFor(pa) > slot.decoded_epoch) return false;
+        const cur_pa = cpu.translateExecutePageNoFault(mem, slot.vpages[i]) orelse return false;
         if (cur_pa != pa) return false;
     }
-    // Re-mark code pages ONLY if cleared since last compile; flush write TLB only if newly marked.
     var remarked = false;
-    for (b.paddrs[0..b.paddr_count]) |pa| {
+    for (slot.paddrs[0..slot.paddr_count]) |pa| {
         if (cpu.trackDecodedCodePageWasNew(pa)) remarked = true;
     }
     if (remarked) jit.flushWriteTlb();
@@ -865,11 +1006,6 @@ fn revalidateBlock(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMem
 
 // ---- Indirect-call helpers invoked directly from compiled Wasm regions ------
 
-/// Meta word encoding for load/store slow helpers:
-/// bits 1..0 = size log2 (0=1B, 1=2B, 2=4B, 3=8B)
-/// bit  2    = signed extend (loads only)
-/// bit  3    = atomic acquire/release (for loads/stores)
-/// bits 31..4 = instruction PC offset from region entry? No, we pass exact `exit_pc` via jit!
 fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, insn: u32) callconv(.c) i32 {
     const jit = cpu.wasm_jit.?;
     const el_before = cpu.current_el;
@@ -907,9 +1043,6 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, ins
     return 1;
 }
 
-/// Populate `tlb_r` (bit 0 == 0) or `tlb_w` (bit 0 == 1) for the 4 KiB page
-/// containing `addr`. Bit 1 (`force_el0`) translates using unprivileged EL0
-/// permissions (used by EL1 `LDTR`/`STTR`). Returns 1 on RAM SoftTLB hit, else 0.
 fn helperFillTlb(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64, flags: i32) callconv(.c) i32 {
     const is_write = (flags & 1) != 0;
     const force_el0 = (flags & 2) != 0;
@@ -950,10 +1083,6 @@ fn helperReadCntvct(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
     return cpu.readGenericTimerCounter();
 }
 
-/// Lightweight SMP `IC IVAU, Xt` helper: translates `va`, calls `smpInvalidateDecodedAt`
-/// (deduplicated per physical 4 KiB page), and keeps `jit.seen_epoch` in sync so the
-/// issuing core stays inside its compiled `flush_icache_range` loop without spilling!
-/// Returns 0 on success, 1 on translation fault (caller exits via `emitFaultExit`).
 fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64) callconv(.c) i32 {
     const res = cpu.translateDataPageFastWithPaddr(mem, addr, .read) orelse return 1;
     const vpage = addr & ~@as(u64, 0xfff);
@@ -979,7 +1108,6 @@ fn helperLoadSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJ
     const signed: bool = (meta & 4) != 0;
     const pc = jit.exit_pc;
 
-    // Fast RAM SoftTLB fill on single-page hit.
     const bytes: u64 = @as(u64, 1) << size_log2;
     if ((addr & 0xfff) + bytes <= 4096) {
         if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
@@ -1000,8 +1128,6 @@ fn helperLoadSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJ
         }
     }
 
-    // MMIO, page-crossing, or faulting load: delegate cleanly via exact re-exec
-    // on fault so `cpu.regs`/`cpu.sp`/`cpu.nzcv` are spilled before exception entry.
     const val: u64 = switch (size_log2) {
         0 => blk: {
             const v = cpu.jitLoad(mem, u8, addr) catch return signalFaultToReexec(jit, pc);
@@ -1041,7 +1167,6 @@ fn helperStoreSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
             }
         }
     } else {
-        // Atomic page-crossing scalar store: validate BOTH pages before writing a single byte!
         const first_len: usize = 4096 - off;
         const second_len: usize = bytes - first_len;
         const addr2 = addr +% first_len;
@@ -1062,8 +1187,6 @@ fn helperStoreSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
         }
     }
 
-    // Code-page store, MMIO, page-crossing, or fault: re-execute through
-    // exact reference step (ensures zero partial writeback and exact SMC/fault).
     _ = signalFaultToReexec(jit, pc);
     return 1;
 }
@@ -1107,7 +1230,6 @@ fn helperSt128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
             }
         }
     } else {
-        // Atomic page-crossing 16B/32B store: validate BOTH pages before writing a single byte!
         const first_len: usize = 4096 - off;
         const second_len: usize = len - first_len;
         const addr2 = addr +% first_len;

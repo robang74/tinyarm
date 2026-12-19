@@ -176,7 +176,7 @@ self.onmessage = async (event) => {
   const msg = event.data || {};
   if (msg.type !== 'init') return;
 
-  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled } = msg;
+  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats } = msg;
   const mailbox = new Int32Array(mailboxSab);
   const slot = cpuIndex * 4;
 
@@ -222,6 +222,10 @@ self.onmessage = async (event) => {
       instance.exports.__stack_pointer.value = stackTop;
     }
     instance.exports.tinyarm_wasm_cpu_entry(arg);
+    if (jitStats && jitHost) {
+      const bytes = new TextEncoder().encode(jitHost.summary() + '\n');
+      postMessage({ type: 'stderr', buffer: bytes.buffer }, [bytes.buffer]);
+    }
     postMessage({ type: 'cpu-exit', cpuIndex });
   } catch (err) {
     postMessage({

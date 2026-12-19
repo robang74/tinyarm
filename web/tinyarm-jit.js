@@ -1,9 +1,10 @@
-/* TinyARM Browser / V8 Wasm JIT Host
+/* TinyARM Browser / V8 / WebKit Wasm JIT Host
  *
- * Works identically in Chrome Web Workers (tinyarm-worker.js, tinyarm-cpu-worker.js)
- * and Node.js V8 worker_threads. Each CPU core instantiates its own TinyArmJitHost
- * with its own pre-grown slots in its own __indirect_function_table, eliminating
- * cross-CPU locking during JIT compilation and execution under SMP.
+ * Works identically in Chrome/Safari Web Workers (tinyarm-worker.js,
+ * tinyarm-cpu-worker.js) and Node.js V8 worker_threads. Each CPU core
+ * instantiates its own TinyArmJitHost with its own pre-grown slots in its own
+ * __indirect_function_table, eliminating cross-CPU locking during JIT
+ * compilation and execution under SMP.
  */
 
 (function initTinyArmJitHost(globalScope) {
@@ -13,6 +14,19 @@
   const CAP_RELAXED_FMA = 1 << 3;
   const CAP_WIDE_MUL = 1 << 4;
   const CAP_SHARED_MEM = 1 << 5;
+  const CAP_MOBILE_WEBKIT = 1 << 6;
+
+  // Compile-cost feedback thresholds (microseconds per KiB of Wasm emitted).
+  const COST_SLOW_US_PER_KIB = 68;
+  const COST_NORMAL_US_PER_KIB = 54;
+  const COST_MIN_COMPILES = 64;
+
+  // Periodic GC nudge in synchronous Web Workers: FinalizationRegistry callbacks
+  // cannot run while Wasm executes synchronously, so nudge once every N frees
+  // with a single untouched, immediately-detached ArrayBuffer to prompt V8/JSC
+  // native module reclamation without stalling or refusing compiles.
+  const FREED_PER_NUDGE = 512;
+  const NUDGE_BYTES = 64 << 20;
 
   function canValidate(bytes) {
     try {
@@ -22,7 +36,17 @@
     }
   }
 
-  // Minimal valid Wasm probe modules for V8 feature detection.
+  function isMobileWebKit() {
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    return /AppleWebKit/.test(ua) && /Mobile\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua);
+  }
+
+  function detachNudges() {
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    return !/\bFirefox\//.test(ua);
+  }
+
+  // Minimal valid Wasm probe modules for browser feature detection.
   const PROBE_SIMD = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
@@ -37,19 +61,48 @@
     0x03, 0x02, 0x01, 0x00,
     0x0a, 0x06, 0x01, 0x04, 0x00, 0x12, 0x00, 0x0b,
   ];
-  const PROBE_RELAXED_FMA = [
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    0x01, 0x08, 0x01, 0x60, 0x03, 0x7b, 0x7b, 0x7b, 0x01, 0x7b,
-    0x03, 0x02, 0x01, 0x00,
-    0x0a, 0x0d, 0x01, 0x0b, 0x00,
-    0x20, 0x00, 0x20, 0x01, 0x20, 0x02, 0xfd, 0x85, 0x02, 0x0b,
-  ];
   const PROBE_WIDE_MUL = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
     0x01, 0x08, 0x01, 0x60, 0x02, 0x7e, 0x7e, 0x02, 0x7e, 0x7e,
     0x03, 0x02, 0x01, 0x00,
     0x0a, 0x0a, 0x01, 0x08, 0x00, 0x20, 0x00, 0x20, 0x01, 0xfc, 0x16, 0x0b,
   ];
+
+  // Probe relaxed_madd / relaxed_nmadd for true single-rounding FMA fusion
+  // (the Wasm spec permits unfused mul+add on hosts without hardware FMA).
+  function fmaBody(t, op) {
+    const splat = t === 0x7c ? 0x14 : 0x13;
+    const lane = t === 0x7c ? 0x21 : 0x1f;
+    const b = [0, 0x20, 0, 0xfd, splat, 0x20, 1, 0xfd, splat, 0x20, 2, 0xfd, splat, 0xfd, op, 2, 0xfd, lane, 0, 0x0b];
+    return [b.length, ...b];
+  }
+  const PROBE_RELAXED_FMA = new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    1, 15, 2,
+      0x60, 3, 0x7c, 0x7c, 0x7c, 1, 0x7c,
+      0x60, 3, 0x7d, 0x7d, 0x7d, 1, 0x7d,
+    3, 5, 4, 0, 0, 1, 1,
+    7, 17, 4, 1, 97, 0, 0, 1, 98, 0, 1, 1, 99, 0, 2, 1, 100, 0, 3,
+    10, 85, 4,
+      ...fmaBody(0x7c, 0x87),
+      ...fmaBody(0x7c, 0x88),
+      ...fmaBody(0x7d, 0x85),
+      ...fmaBody(0x7d, 0x86),
+  ]);
+
+  function detectFusedFma() {
+    try {
+      const ex = new WebAssembly.Instance(new WebAssembly.Module(PROBE_RELAXED_FMA)).exports;
+      const x = 1 + 2 ** -27, y = 1 + 2 ** -26;
+      const fx = 1 + 2 ** -12, fy = 1 + 2 ** -11;
+      return ex.a(x, x, -y) === 2 ** -54 &&
+        ex.b(x, x, y) === -(2 ** -54) &&
+        ex.c(fx, fx, -fy) === 2 ** -24 &&
+        ex.d(fx, fx, fy) === -(2 ** -24);
+    } catch (_) {
+      return false;
+    }
+  }
 
   // Minimal stub function `(i32, i32, i32, i32) -> i32 { return 0; }` used to
   // pre-populate and clear indirect table slots so freed JIT modules can be GC'd.
@@ -67,10 +120,12 @@
   function detectFeatureBits() {
     if (cachedFeatureBits !== null) return cachedFeatureBits;
     let bits = 0;
-    if (canValidate(PROBE_SIMD)) bits |= CAP_SIMD128;
+    const simd = canValidate(PROBE_SIMD);
+    if (simd) bits |= CAP_SIMD128;
     if (canValidate(PROBE_TAIL_CALL)) bits |= CAP_TAIL_CALL;
-    if (canValidate(PROBE_RELAXED_FMA)) bits |= CAP_RELAXED_FMA;
+    if (simd && detectFusedFma()) bits |= CAP_RELAXED_FMA;
     if (canValidate(PROBE_WIDE_MUL)) bits |= CAP_WIDE_MUL;
+    if (isMobileWebKit()) bits |= CAP_MOBILE_WEBKIT;
     cachedFeatureBits = bits;
     return bits;
   }
@@ -96,11 +151,25 @@
       this.compileErrors = 0;
       this.compileBytes = 0;
       this.compileMs = 0;
+      this.maxCompileMs = 0;
       this.liveModules = 0;
-      this.freedSinceGc = 0;
+      this.maxLive = 0;
+      this.freedCount = 0;
+      this.collectedCount = 0;
+      this.retained = 0;
+      this.maxRetained = 0;
+      this.gcNudges = 0;
+      this.refusedCount = 0;
+      this.mobileWebKit = isMobileWebKit();
+      this.detachNudges = detachNudges();
+      this.nudgeBytes = NUDGE_BYTES;
+      this.freedSinceNudge = 0;
+      this.slowCompiles = false;
+      this.occupiedSlots = new Set();
       this.registry = typeof FinalizationRegistry === 'function'
         ? new FinalizationRegistry(() => {
-            this.liveModules = Math.max(0, this.liveModules - 1);
+            this.collectedCount += 1;
+            this.retained = Math.max(0, this.freedCount - this.collectedCount);
           })
         : null;
       this.firstErrorLogged = false;
@@ -116,7 +185,7 @@
     caps() {
       if (!this.enabled || !this.table || !this.memory) return 0;
       let bits = CAP_ENABLED | detectFeatureBits();
-      if (this.memory.buffer instanceof SharedArrayBuffer) {
+      if (!(this.memory.buffer instanceof ArrayBuffer)) {
         bits |= CAP_SHARED_MEM;
       }
       return bits >>> 0;
@@ -132,32 +201,71 @@
       return base | 0;
     }
 
+    _nudgeGc() {
+      try {
+        const ab = new ArrayBuffer(this.nudgeBytes);
+        if (this.detachNudges && typeof ab.transfer === 'function') {
+          ab.transfer(0);
+        }
+        this.gcNudges += 1;
+      } catch (_) {
+        if (this.nudgeBytes > (1 << 20)) this.nudgeBytes >>= 1;
+      }
+    }
+
+    _costFeedback() {
+      if (this.mobileWebKit) return 2;
+      if (this.compiledCount < COST_MIN_COMPILES || this.compileBytes <= 0) return 0;
+      const usPerKiB = (this.compileMs * 1000) / (this.compileBytes / 1024);
+      this.slowCompiles = usPerKiB >= (this.slowCompiles ? COST_NORMAL_US_PER_KIB : COST_SLOW_US_PER_KIB);
+      return this.slowCompiles ? 2 : 1;
+    }
+
     compile(wasmPtr, wasmLen, tableSlot) {
       if (!this.enabled || !this.table || !this.memory) return -1;
+      if (this.freedSinceNudge >= FREED_PER_NUDGE) {
+        this.freedSinceNudge = 0;
+        this._nudgeGc();
+      }
       const t0 = performance.now();
       try {
         // WebAssembly.Module rejects a view over SharedArrayBuffer, so copy out.
         const ptr = wasmPtr >>> 0;
         const len = wasmLen >>> 0;
-        const bytes = new Uint8Array(len);
-        bytes.set(new Uint8Array(this.memory.buffer, ptr, len));
+        const slot = tableSlot >>> 0;
+        const view = new Uint8Array(this.memory.buffer, ptr, len);
+        const bytes = (this.memory.buffer instanceof ArrayBuffer) ? view : view.slice();
         const mod = new WebAssembly.Module(bytes);
         const inst = new WebAssembly.Instance(mod, {
           e: { m: this.memory, t: this.table },
         });
         const fn = inst.exports.f;
-        this.table.set(tableSlot >>> 0, fn);
         // Warm up with budget=0 (immediate return) so V8 initializes tiering cleanly
         // inside the SMP compile window instead of blocking on a hot path later.
         fn(0, 0, 0, 0);
+        this.table.set(slot, fn);
+        if (this.occupiedSlots.has(slot)) {
+          this.freedCount += 1;
+          this.freedSinceNudge += 1;
+          if (this.registry) {
+            this.retained = Math.max(0, this.freedCount - this.collectedCount);
+            if (this.retained > this.maxRetained) this.maxRetained = this.retained;
+          }
+        } else {
+          this.occupiedSlots.add(slot);
+        }
+        this.liveModules = this.occupiedSlots.size;
+        if (this.liveModules > this.maxLive) this.maxLive = this.liveModules;
         if (this.registry) {
-          this.liveModules += 1;
-          this.registry.register(fn, 1);
+          // Track the Instance (kept alive by the table slot across V8/JSC/SM).
+          this.registry.register(inst, 1);
         }
         this.compiledCount += 1;
         this.compileBytes += len;
-        this.compileMs += performance.now() - t0;
-        return 0;
+        const dt = performance.now() - t0;
+        this.compileMs += dt;
+        if (dt > this.maxCompileMs) this.maxCompileMs = dt;
+        return this._costFeedback();
       } catch (err) {
         this.compileErrors += 1;
         if (!this.firstErrorLogged) {
@@ -170,8 +278,22 @@
 
     freeSlot(tableSlot) {
       if (!this.table) return;
-      this.table.set(tableSlot >>> 0, getStubFn());
-      this.freedSinceGc += 1;
+      const slot = tableSlot >>> 0;
+      this.table.set(slot, getStubFn());
+      if (this.occupiedSlots.delete(slot)) {
+        this.freedCount += 1;
+        this.freedSinceNudge += 1;
+        this.liveModules = this.occupiedSlots.size;
+        if (this.registry) {
+          this.retained = Math.max(0, this.freedCount - this.collectedCount);
+          if (this.retained > this.maxRetained) this.maxRetained = this.retained;
+        }
+      }
+    }
+
+    summary() {
+      const usPerKiB = this.compileBytes > 0 ? (this.compileMs * 1000) / (this.compileBytes / 1024) : 0;
+      return `tinyarm-jit-host[cpu${this.cpuIndex}]: compiled=${this.compiledCount} live=${this.liveModules} maxLive=${this.maxLive} freed=${this.freedCount} bytes=${this.compileBytes} compileMs=${this.compileMs.toFixed(1)} (${usPerKiB.toFixed(1)} us/KiB, max=${this.maxCompileMs.toFixed(2)}ms) collected=${this.collectedCount} retained=${this.retained} maxRet=${this.maxRetained} gcNudges=${this.gcNudges} refused=${this.refusedCount}`;
     }
 
     imports() {

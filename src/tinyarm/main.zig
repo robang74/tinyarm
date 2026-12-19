@@ -454,6 +454,12 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
     cpu.jit_enabled = options.jit;
+    if (try optionalEnvAlloc(allocator, init, "TINYARM_JIT_THRESHOLD")) |thr_str| {
+        defer allocator.free(thr_str);
+        if (std.fmt.parseInt(u32, thr_str, 10)) |v| {
+            cpu.jit_threshold = v;
+        } else |_| {}
+    }
     const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (cores > 1) try smp.Shared.create(allocator, io, cores, &cpu, &mem, &device_bus) else null;
     defer if (machine_smp) |shared| shared.destroy();
     const machine: snapshot.Machine = .{ .cpu = &cpu, .smp = machine_smp, .image = image, .devices = &device_bus, .runtime = &runtime };

@@ -128,7 +128,14 @@ pub const HostQos = enum {
 pub const tlb_page_slots = 64;
 const full_flush_page = std.math.maxInt(u64);
 
+pub const poll_stop: u32 = 1 << 0;
+pub const poll_tlb: u32 = 1 << 1;
+pub const poll_code: u32 = 1 << 2;
+
 pub const PerCpu = struct {
+    /// Single cache-line-isolated SMP poll word checked by compiled Wasm JIT
+    /// back-edges (replaces 3 cross-core atomic loads on stop/epoch/tlb_req).
+    poll_flags: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     power: std.atomic.Value(PowerState) = .init(.off),
     /// 1 while the core runs guest code and so may use its translations. A core
     /// that is not running acts on TLB requests before it runs again.
@@ -325,6 +332,7 @@ pub const Shared = struct {
     /// Stops every core and waits for their threads.
     pub fn stopAll(self: *Shared) void {
         self.stop.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
         for (0..self.cpu_count) |index| self.kick(@intCast(index));
         if (comptime is_wasm_smp) {
             for (self.per_cpu[1..]) |*per| {
@@ -385,7 +393,18 @@ pub const Shared = struct {
     /// stopAll without joining (from a core thread).
     fn stopAll0(self: *Shared) void {
         self.stop.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
         for (0..self.cpu_count) |index| self.kick(@intCast(index));
+    }
+
+    pub inline fn signalPollAll(self: *Shared, bits: u32) void {
+        for (self.per_cpu) |*per| _ = per.poll_flags.fetchOr(bits, .seq_cst);
+    }
+
+    pub inline fn signalPollOthers(self: *Shared, from: u32, bits: u32) void {
+        for (self.per_cpu, 0..) |*per, index| {
+            if (index != from) _ = per.poll_flags.fetchOr(bits, .seq_cst);
+        }
     }
 
     /// Wakes core `index` if it sleeps (WFI, power-off).
@@ -489,6 +508,7 @@ pub const Shared = struct {
     /// off, so the boot core can save the machine. resumeOthers undoes it.
     pub fn pauseOthers(self: *Shared) void {
         self.pause_requested.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
         for (1..self.cpu_count) |index| self.kick(@intCast(index));
         for (self.per_cpu[1..]) |*per| {
             var spins: u32 = 0;
@@ -628,6 +648,7 @@ pub const Shared = struct {
             }
             per.queueTlbPage(page orelse full_flush_page);
             _ = per.tlb_request.fetchMax(generation, .seq_cst);
+            _ = per.poll_flags.fetchOr(poll_tlb, .seq_cst);
             targets |= @as(u64, 1) << @intCast(index);
         }
         return .{ .generation = generation, .targets = targets };
