@@ -33,11 +33,15 @@ fn emitSpAlignCheck(ctx: *EmitCtx, pc: u64, rn: u5) void {
 /// Emit SoftTLB lookup for `l_va` (already set!) for `bytes` width (`1,2,4,8,16,32,64`).
 /// Leaves `1` on stack if fast-path hit (`l_tlbe` points to entry), or `0` on miss/page-crossing.
 pub fn emitTlbProbe(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
+    emitTlbProbeEl(ctx, is_write, bytes, ctx.el);
+}
+
+pub fn emitTlbProbeEl(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2) void {
     const b = &ctx.buf;
     const tlb_off = if (is_write) off_tlb_w else off_tlb_r;
 
     // Compact 32-bit index: l_tlbe = jit + (((i32(va) >> 8) & (tlb_mask << 4)))
-    // Since tlb_bits = 14, bits 25..12 of va all lie inside the low 32 bits!
+    // Since tlb_bits <= 20, all index bits lie inside the low 32 bits of va!
     b.localGet(EmitCtx.p_jit);
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
@@ -48,7 +52,7 @@ pub fn emitTlbProbe(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
     b.i32Add();
     b.localTee(EmitCtx.l_tlbe);
 
-    // Single-comparison check: tag == (((va + (bytes - 1)) >> 12) | (el << 52))
+    // Single-comparison check: tag == (((va + (bytes - 1)) >> 12) | (probe_el << 52))
     // Simultaneously validates entry, VA page match, EL match, AND non-page-crossing!
     b.i64Load(3, tlb_off);
     b.localGet(EmitCtx.l_va);
@@ -58,8 +62,8 @@ pub fn emitTlbProbe(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
     }
     b.i64Const(12);
     b.i64ShrU();
-    if (ctx.el != 0) {
-        b.u64Const(@as(u64, ctx.el) << 52);
+    if (probe_el != 0) {
+        b.u64Const(@as(u64, probe_el) << 52);
         b.i64Or();
     }
     b.i64Eq();
@@ -81,8 +85,13 @@ inline fn emitComputeHptr(ctx: *EmitCtx, is_write: bool) void {
 /// Ensure `l_va .. l_va + bytes - 1` is mapped in SoftTLB (`is_write`) and compute `l_hptr`.
 /// On miss, populates SoftTLB via `helperFillTlb` if in-page; otherwise calls `emitFaultExit(pc)`.
 fn emitEnsureTlbAndHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) void {
+    emitEnsureTlbAndHptrEl(ctx, pc, is_write, bytes, false);
+}
+
+fn emitEnsureTlbAndHptrEl(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32, force_el0: bool) void {
     const b = &ctx.buf;
-    emitTlbProbe(ctx, is_write, bytes);
+    const probe_el: u2 = if (force_el0) 0 else ctx.el;
+    emitTlbProbeEl(ctx, is_write, bytes, probe_el);
     b.i32Eqz();
     b.if_(.void);
     if (bytes > 1) {
@@ -98,7 +107,7 @@ fn emitEnsureTlbAndHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) void
     b.localGet(EmitCtx.p_mem);
     b.localGet(EmitCtx.p_jit);
     b.localGet(EmitCtx.l_va);
-    b.i32Const(if (is_write) 1 else 0);
+    b.i32Const((if (is_write) @as(i32, 1) else 0) | (if (force_el0) @as(i32, 2) else 0));
     b.u32Const(ctx.helpers.fill_tlb);
     b.callIndirect(W.TypeIdx.fill_tlb);
     b.i32Eqz();
@@ -390,6 +399,45 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     // ---- DMB (memory barrier) -----------------------------------------------
     if ((insn & 0xffff_f0ff) == 0xd503_30bf) {
         if (ctx.smp_active) b.atomicFence();
+        return true;
+    }
+
+    // ---- Load/Store Unprivileged (LDTR/STTR, used by Linux copy_to/from_user)
+    // Encoding: size[31:30] 111 0(V) 00 opc[23:22] 0 imm9[20:12] 10 Rn Rt
+    if ((insn & 0x3f20_0c00) == 0x3800_0800) {
+        const size: u2 = @truncate((insn >> 30) & 3);
+        const opc: u2 = @truncate((insn >> 22) & 3);
+        if ((opc == 2 and size == 3) or (opc == 3 and size >= 2)) return false;
+        const imm9_u: u64 = (insn >> 12) & 0x1ff;
+        const imm9_s: i64 = @as(i64, @bitCast(imm9_u << 55)) >> 55;
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const is_load = (opc != 0);
+        const signed = (opc >= 2);
+        const sx64 = (opc == 2);
+        const bytes: u32 = @as(u32, 1) << size;
+
+        emitSpAlignCheck(ctx, pc, rn);
+        ctx.getXOrSp(rn);
+        if (imm9_s != 0) {
+            b.i64Const(imm9_s);
+            b.i64Add();
+        }
+        b.localSet(EmitCtx.l_va);
+
+        // Always probe/fill EL0 SoftTLB (LDTR/STTR always use unprivileged EL0 translation!).
+        emitEnsureTlbAndHptrEl(ctx, pc, !is_load, bytes, true);
+        if (is_load) {
+            if (rt_reg != 31) {
+                b.localGet(EmitCtx.l_hptr);
+                emitDirectLoadOp(b, size, signed, sx64, 0);
+                ctx.setX(rt_reg);
+            }
+        } else {
+            b.localGet(EmitCtx.l_hptr);
+            ctx.getX(rt_reg);
+            emitDirectStoreOp(b, size, 0);
+        }
         return true;
     }
 
@@ -813,13 +861,37 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.v128Load(4, off_temp_v128);
                     ctx.setV(rt2);
                 } else {
+                    // Page-crossing STP Q: write 32 bytes atomically via st128_slow (meta=1)!
+                    b.localGet(EmitCtx.p_jit);
+                    ctx.getV(rt1);
+                    b.v128Store(4, off_temp_v128);
+                    b.localGet(EmitCtx.p_jit);
+                    ctx.getV(rt2);
+                    b.v128Store(4, off_temp_v128 + 16);
+                    b.localGet(EmitCtx.p_jit);
+                    b.u64Const(pc);
+                    b.i64Store(3, off_exit_pc);
+                    b.localGet(EmitCtx.p_cpu);
+                    b.localGet(EmitCtx.p_mem);
+                    b.localGet(EmitCtx.p_jit);
+                    b.localGet(EmitCtx.l_va);
+                    b.localGet(EmitCtx.p_jit);
+                    b.u32Const(off_temp_v128);
+                    b.i32Add();
+                    b.i32Const(1); // meta=1 -> 32-byte atomic pair store!
+                    b.u32Const(ctx.helpers.st128_slow);
+                    b.callIndirect(W.TypeIdx.mem128_slow);
+                    b.if_(.void);
                     ctx.emitFaultExit(pc);
+                    b.end();
                 }
                 b.end();
                 b.end();
             } else {
                 const sz: u2 = if (opc == 0) 2 else 3;
-                emitEnsureTlbAndHptr(ctx, pc, !is_load, total_bytes);
+                emitTlbProbe(ctx, !is_load, total_bytes);
+                b.if_(.void);
+                emitComputeHptr(ctx, !is_load);
                 if (is_load) {
                     b.localGet(EmitCtx.l_hptr);
                     if (opc == 0) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
@@ -837,6 +909,114 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i64x2ExtractLane(0);
                     emitDirectStoreOp(b, sz, elem_bytes);
                 }
+                b.else_();
+                b.localGet(EmitCtx.l_va);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.u32Const(4096 - total_bytes);
+                b.i32LeU();
+                b.if_(.void);
+                b.localGet(EmitCtx.p_cpu);
+                b.localGet(EmitCtx.p_mem);
+                b.localGet(EmitCtx.p_jit);
+                b.localGet(EmitCtx.l_va);
+                b.i32Const(if (is_load) 0 else 1);
+                b.u32Const(ctx.helpers.fill_tlb);
+                b.callIndirect(W.TypeIdx.fill_tlb);
+                b.i32Eqz();
+                b.if_(.void);
+                ctx.emitFaultExit(pc);
+                b.end();
+                emitComputeHptr(ctx, !is_load);
+                if (is_load) {
+                    b.localGet(EmitCtx.l_hptr);
+                    if (opc == 0) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
+                    ctx.setV(rt1);
+                    b.localGet(EmitCtx.l_hptr);
+                    if (opc == 0) b.v128Load32Zero(0, elem_bytes) else b.v128Load64Zero(0, elem_bytes);
+                    ctx.setV(rt2);
+                } else {
+                    b.localGet(EmitCtx.l_hptr);
+                    ctx.getV(rt1);
+                    b.i64x2ExtractLane(0);
+                    emitDirectStoreOp(b, sz, 0);
+                    b.localGet(EmitCtx.l_hptr);
+                    ctx.getV(rt2);
+                    b.i64x2ExtractLane(0);
+                    emitDirectStoreOp(b, sz, elem_bytes);
+                }
+                b.else_();
+                if (is_load) {
+                    // Page-crossing LDP S/D: load both lanes via load_slow before committing rt1/rt2!
+                    b.localGet(EmitCtx.p_jit);
+                    b.u64Const(pc);
+                    b.i64Store(3, off_exit_pc);
+                    b.localGet(EmitCtx.p_cpu);
+                    b.localGet(EmitCtx.p_mem);
+                    b.localGet(EmitCtx.p_jit);
+                    b.localGet(EmitCtx.l_va);
+                    b.u32Const(@as(u32, sz));
+                    b.u32Const(ctx.helpers.load_slow);
+                    b.callIndirect(W.TypeIdx.load_slow);
+                    b.localSet(EmitCtx.l_t64_0);
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_faulted);
+                    b.if_(.void);
+                    ctx.emitFaultExit(pc);
+                    b.end();
+                    b.localGet(EmitCtx.p_cpu);
+                    b.localGet(EmitCtx.p_mem);
+                    b.localGet(EmitCtx.p_jit);
+                    b.localGet(EmitCtx.l_va);
+                    b.u64Const(elem_bytes);
+                    b.i64Add();
+                    b.u32Const(@as(u32, sz));
+                    b.u32Const(ctx.helpers.load_slow);
+                    b.callIndirect(W.TypeIdx.load_slow);
+                    b.localSet(EmitCtx.l_t64_1);
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_faulted);
+                    b.if_(.void);
+                    ctx.emitFaultExit(pc);
+                    b.end();
+                    b.v128Const(0, 0);
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i64x2ReplaceLane(0);
+                    ctx.setV(rt1);
+                    b.v128Const(0, 0);
+                    b.localGet(EmitCtx.l_t64_1);
+                    b.i64x2ReplaceLane(0);
+                    ctx.setV(rt2);
+                } else {
+                    // Page-crossing STP S/D: atomic 8B/16B store via st128_slow!
+                    b.localGet(EmitCtx.p_jit);
+                    ctx.getV(rt1);
+                    b.i64x2ExtractLane(0);
+                    emitDirectStoreOp(b, sz, off_temp_v128);
+                    b.localGet(EmitCtx.p_jit);
+                    ctx.getV(rt2);
+                    b.i64x2ExtractLane(0);
+                    emitDirectStoreOp(b, sz, off_temp_v128 + elem_bytes);
+                    b.localGet(EmitCtx.p_jit);
+                    b.u64Const(pc);
+                    b.i64Store(3, off_exit_pc);
+                    b.localGet(EmitCtx.p_cpu);
+                    b.localGet(EmitCtx.p_mem);
+                    b.localGet(EmitCtx.p_jit);
+                    b.localGet(EmitCtx.l_va);
+                    b.localGet(EmitCtx.p_jit);
+                    b.u32Const(off_temp_v128);
+                    b.i32Add();
+                    b.i32Const(if (opc == 0) 2 else 0);
+                    b.u32Const(ctx.helpers.st128_slow);
+                    b.callIndirect(W.TypeIdx.mem128_slow);
+                    b.if_(.void);
+                    ctx.emitFaultExit(pc);
+                    b.end();
+                }
+                b.end();
+                b.end();
             }
             if (mode == 1 or mode == 3) {
                 ctx.getXOrSp(rn);
@@ -891,15 +1071,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
         b.else_();
         if (is_load) {
-            // Fill SoftTLB on single-page miss by loading word 0 & word 1 via slow helper ONLY if in-page;
-            // if page-crossing, fault-exit to exact reference so page-crossing pair faults are atomic!
-            b.localGet(EmitCtx.l_va);
-            b.i32WrapI64();
-            b.i32Const(0xfff);
-            b.i32And();
-            b.u32Const(4096 - total_bytes);
-            b.i32LeU();
-            b.if_(.void);
+            // Load both words via load_slow (handles single-page SoftTLB fill AND page-crossing cleanly!).
+            // Neither rt1, rt2, nor rn is modified until BOTH words succeed with faulted == 0.
             b.localGet(EmitCtx.p_jit);
             b.u64Const(pc);
             b.i64Store(3, off_exit_pc);
@@ -916,7 +1089,6 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.if_(.void);
             ctx.emitFaultExit(pc);
             b.end();
-            // Now SoftTLB is filled for this page — load second word directly via helper too
             b.localGet(EmitCtx.p_cpu);
             b.localGet(EmitCtx.p_mem);
             b.localGet(EmitCtx.p_jit);
@@ -932,11 +1104,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.if_(.void);
             ctx.emitFaultExit(pc);
             b.end();
-            b.else_();
-            ctx.emitFaultExit(pc);
-            b.end();
         } else {
-            // For STP miss: check in-page -> fill SoftTLB via store_slow on word 0, then store word 1!
+            // For STP miss: if in-page -> fill SoftTLB once & store directly;
+            // if page-crossing -> atomic 8B/16B store via st128_slow (zero fault exits when mapped!).
             b.localGet(EmitCtx.l_va);
             b.i32WrapI64();
             b.i32Const(0xfff);
@@ -944,6 +1114,31 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.u32Const(4096 - total_bytes);
             b.i32LeU();
             b.if_(.void);
+            b.localGet(EmitCtx.p_cpu);
+            b.localGet(EmitCtx.p_mem);
+            b.localGet(EmitCtx.p_jit);
+            b.localGet(EmitCtx.l_va);
+            b.i32Const(1);
+            b.u32Const(ctx.helpers.fill_tlb);
+            b.callIndirect(W.TypeIdx.fill_tlb);
+            b.i32Eqz();
+            b.if_(.void);
+            ctx.emitFaultExit(pc);
+            b.end();
+            emitComputeHptr(ctx, true);
+            b.localGet(EmitCtx.l_hptr);
+            ctx.getX(rt1);
+            emitDirectStoreOp(b, sz, 0);
+            b.localGet(EmitCtx.l_hptr);
+            ctx.getX(rt2);
+            emitDirectStoreOp(b, sz, elem_bytes);
+            b.else_();
+            b.localGet(EmitCtx.p_jit);
+            ctx.getX(rt1);
+            emitDirectStoreOp(b, sz, off_temp_v128);
+            b.localGet(EmitCtx.p_jit);
+            ctx.getX(rt2);
+            emitDirectStoreOp(b, sz, off_temp_v128 + elem_bytes);
             b.localGet(EmitCtx.p_jit);
             b.u64Const(pc);
             b.i64Store(3, off_exit_pc);
@@ -951,28 +1146,15 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.localGet(EmitCtx.p_mem);
             b.localGet(EmitCtx.p_jit);
             b.localGet(EmitCtx.l_va);
-            ctx.getX(rt1);
-            b.u32Const(@as(u32, sz));
-            b.u32Const(ctx.helpers.store_slow);
-            b.callIndirect(W.TypeIdx.store_slow);
-            b.if_(.void);
-            ctx.emitFaultExit(pc);
-            b.end();
-            b.localGet(EmitCtx.p_cpu);
-            b.localGet(EmitCtx.p_mem);
             b.localGet(EmitCtx.p_jit);
-            b.localGet(EmitCtx.l_va);
-            b.u64Const(elem_bytes);
-            b.i64Add();
-            ctx.getX(rt2);
-            b.u32Const(@as(u32, sz));
-            b.u32Const(ctx.helpers.store_slow);
-            b.callIndirect(W.TypeIdx.store_slow);
+            b.u32Const(off_temp_v128);
+            b.i32Add();
+            b.i32Const(if (is64) 0 else 2);
+            b.u32Const(ctx.helpers.st128_slow);
+            b.callIndirect(W.TypeIdx.mem128_slow);
             b.if_(.void);
             ctx.emitFaultExit(pc);
             b.end();
-            b.else_();
-            ctx.emitFaultExit(pc);
             b.end();
         }
         b.end();
@@ -996,55 +1178,115 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         return true;
     }
 
-    // ---- AdvSIMD Structure Load/Store: LD1/ST1 (multiple, 1..4 regs) & LD1R -
-    if (ctx.has_simd and
-        ((insn & 0xbf00_0000) == 0x0c00_0000 or // LD1/ST1 multiple (no wb or post-index)
-            (insn & 0xbf60_f000) == 0x0d40_c000)) // LD1R (no wb or post-index)
-    {
+    // ---- AdvSIMD Structure Load/Store: LD1..LD4/ST1..ST4 (multiple, single-lane & replicate)
+    if (ctx.has_simd and (insn & 0xbe00_0000) == 0x0c00_0000) {
         const q = ((insn >> 30) & 1) != 0;
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rt0: u5 = @truncate(insn & 0x1f);
 
-        if ((insn & 0xbf60_f000) == 0x0d40_c000) {
-            // LD1R {Vt.<T>}, [Xn]{, #imm / Xm}
+        if ((insn & 0xbf00_0000) == 0x0d00_0000) {
+            // Single-element LD1..LD4 / ST1..ST4 and LD1R..LD4R (exact match to aarch64_cpu.execVectorSingleStructure)
             const post = ((insn >> 23) & 1) != 0;
             const rm: u5 = @truncate((insn >> 16) & 0x1f);
             if (!post and rm != 0) return false;
-            const size: u2 = @truncate((insn >> 10) & 3);
-            const bytes: u32 = @as(u32, 1) << size;
+            const is_load = ((insn >> 22) & 1) != 0;
+            const opcode: u3 = @truncate((insn >> 13) & 0x7);
+            const s_bit: u8 = @truncate((insn >> 12) & 1);
+            const sz_bits: u2 = @truncate((insn >> 10) & 3);
+            const selem: u32 = (((@as(u32, opcode & 1) << 1) | ((insn >> 21) & 1)) + 1);
+            const q_u8: u8 = if (q) 1 else 0;
+
+            var scale: u2 = @truncate(opcode >> 1);
+            var replicate = false;
+            var lane_idx: u8 = 0;
+            switch (scale) {
+                0 => lane_idx = (q_u8 << 3) | (s_bit << 2) | sz_bits,
+                1 => {
+                    if ((sz_bits & 1) != 0) return false;
+                    lane_idx = (q_u8 << 2) | (s_bit << 1) | (sz_bits >> 1);
+                },
+                2 => {
+                    if ((sz_bits & 2) != 0) return false;
+                    if ((sz_bits & 1) == 0) {
+                        lane_idx = (q_u8 << 1) | s_bit;
+                    } else {
+                        if (s_bit != 0) return false;
+                        lane_idx = q_u8;
+                        scale = 3;
+                    }
+                },
+                3 => {
+                    if (!is_load or s_bit != 0) return false;
+                    scale = sz_bits;
+                    replicate = true;
+                },
+            }
+            const elem_bytes: u32 = @as(u32, 1) << scale;
+            const total_bytes: u32 = selem * elem_bytes;
             emitSpAlignCheck(ctx, pc, rn);
             ctx.getXOrSp(rn);
             b.localSet(EmitCtx.l_va);
-            emitEnsureTlbAndHptr(ctx, pc, false, bytes);
-            b.localGet(EmitCtx.l_hptr);
-            b.v128LoadSplat(size, 0, 0);
-            if (!q) {
-                b.i64Const(0);
-                b.i64x2ReplaceLane(1);
+            emitEnsureTlbAndHptr(ctx, pc, !is_load, total_bytes);
+
+            var reg = rt0;
+            for (0..selem) |elem| {
+                const off: u32 = @intCast(elem * elem_bytes);
+                if (replicate) {
+                    b.localGet(EmitCtx.l_hptr);
+                    if (scale == 3 and !q) {
+                        b.v128Load64Zero(0, off);
+                    } else {
+                        b.v128LoadSplat(scale, 0, off);
+                        if (!q) {
+                            b.i64Const(0);
+                            b.i64x2ReplaceLane(1);
+                        }
+                    }
+                    ctx.setV(reg);
+                } else if (is_load) {
+                    b.localGet(EmitCtx.l_hptr);
+                    ctx.getV(reg);
+                    b.v128LoadLane(scale, 0, off, lane_idx);
+                    ctx.setV(reg);
+                } else {
+                    b.localGet(EmitCtx.l_hptr);
+                    ctx.getV(reg);
+                    b.v128StoreLane(scale, 0, off, lane_idx);
+                }
+                reg +%= 1;
             }
-            ctx.setV(rt0);
             if (post) {
                 ctx.getXOrSp(rn);
-                if (rm == 31) b.u64Const(bytes) else ctx.getX(rm);
+                if (rm == 31) b.u64Const(total_bytes) else ctx.getX(rm);
                 b.i64Add();
                 ctx.setXOrSp(rn);
             }
             return true;
         }
 
-        // LD1 / ST1 multiple structures
+        // LD1/ST1..LD4/ST4 multiple structures
         const post = ((insn >> 23) & 1) != 0;
         const is_load = ((insn >> 22) & 1) != 0;
         if (post and ((insn >> 21) & 1) != 0) return false;
         const rm: u5 = @truncate((insn >> 16) & 0x1f);
         if (!post and ((insn >> 16) & 0x3f) != 0) return false;
         const opcode: u4 = @truncate((insn >> 12) & 0xf);
+        const esize_log2: u2 = @truncate((insn >> 10) & 3);
+        const StructKind = enum { ld1, ld2, ld3, ld4 };
+        const skind: StructKind = switch (opcode) {
+            0b0111, 0b1010, 0b0110, 0b0010 => .ld1,
+            0b1000 => .ld2,
+            0b0100 => .ld3,
+            0b0000 => .ld4,
+            else => return false,
+        };
+        if (skind != .ld1 and esize_log2 == 3 and !q) return false;
         const nregs: u32 = switch (opcode) {
             0b0111 => 1,
-            0b1010 => 2,
-            0b0110 => 3,
-            0b0010 => 4,
-            else => return false,
+            0b1010, 0b1000 => 2,
+            0b0110, 0b0100 => 3,
+            0b0010, 0b0000 => 4,
+            else => unreachable,
         };
         const reg_bytes: u32 = if (q) 16 else 8;
         const total_bytes: u32 = nregs * reg_bytes;
@@ -1052,25 +1294,359 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         ctx.getXOrSp(rn);
         b.localSet(EmitCtx.l_va);
         emitEnsureTlbAndHptr(ctx, pc, !is_load, total_bytes);
-        var ri: u32 = 0;
-        while (ri < nregs) : (ri += 1) {
-            const vreg: u5 = @truncate((@as(u32, rt0) + ri) & 31);
-            const off: u32 = ri * reg_bytes;
-            if (is_load) {
-                b.localGet(EmitCtx.l_hptr);
-                if (q) b.v128Load(0, off) else b.v128Load64Zero(0, off);
-                ctx.setV(vreg);
-            } else {
-                b.localGet(EmitCtx.l_hptr);
-                if (q) {
-                    ctx.getV(vreg);
-                    b.v128Store(0, off);
-                } else {
-                    ctx.getV(vreg);
-                    b.i64x2ExtractLane(0);
-                    b.i64Store(0, off);
+
+        const esz: usize = @as(usize, 1) << esize_log2;
+        const uzpMask = struct {
+            fn make(elem_sz: usize, odd: bool) [16]u8 {
+                var m: [16]u8 = undefined;
+                const count = 16 / elem_sz;
+                for (0..count) |e| {
+                    const src_elem = 2 * e + @as(usize, if (odd) 1 else 0);
+                    for (0..elem_sz) |bi| m[e * elem_sz + bi] = @intCast(src_elem * elem_sz + bi);
                 }
+                return m;
             }
+        }.make;
+        const zipMask = struct {
+            fn make(elem_sz: usize, high: bool) [16]u8 {
+                var m: [16]u8 = undefined;
+                const half_elems = 8 / elem_sz;
+                const base = if (high) half_elems else 0;
+                for (0..half_elems) |e| {
+                    for (0..elem_sz) |bi| {
+                        m[(2 * e) * elem_sz + bi] = @intCast((base + e) * elem_sz + bi);
+                        m[(2 * e + 1) * elem_sz + bi] = @intCast(16 + (base + e) * elem_sz + bi);
+                    }
+                }
+                return m;
+            }
+        }.make;
+
+        const r0_reg: u5 = rt0;
+        const r1_reg: u5 = @truncate((@as(u32, rt0) + 1) & 31);
+        const r2_reg: u5 = @truncate((@as(u32, rt0) + 2) & 31);
+        const r3_reg: u5 = @truncate((@as(u32, rt0) + 3) & 31);
+
+        switch (skind) {
+            .ld1 => {
+                var ri: u32 = 0;
+                while (ri < nregs) : (ri += 1) {
+                    const vreg: u5 = @truncate((@as(u32, rt0) + ri) & 31);
+                    const off: u32 = ri * reg_bytes;
+                    if (is_load) {
+                        b.localGet(EmitCtx.l_hptr);
+                        if (q) b.v128Load(0, off) else b.v128Load64Zero(0, off);
+                        ctx.setV(vreg);
+                    } else {
+                        b.localGet(EmitCtx.l_hptr);
+                        if (q) {
+                            ctx.getV(vreg);
+                            b.v128Store(0, off);
+                        } else {
+                            ctx.getV(vreg);
+                            b.i64x2ExtractLane(0);
+                            b.i64Store(0, off);
+                        }
+                    }
+                }
+            },
+            .ld2 => {
+                if (is_load) {
+                    if (q) {
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 16);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzpMask(esz, false));
+                        ctx.setV(r0_reg);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzpMask(esz, true));
+                        ctx.setV(r1_reg);
+                    } else {
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        b.localSet(ctx.v_tmp0);
+                        b.v128Const(0, 0);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzpMask(esz, false));
+                        ctx.setV(r0_reg);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzpMask(esz, true));
+                        ctx.setV(r1_reg);
+                    }
+                } else {
+                    if (q) {
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(r0_reg);
+                        ctx.getV(r1_reg);
+                        b.i8x16Shuffle(zipMask(esz, false));
+                        b.v128Store(0, 0);
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(r0_reg);
+                        ctx.getV(r1_reg);
+                        b.i8x16Shuffle(zipMask(esz, true));
+                        b.v128Store(0, 16);
+                    } else {
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(r0_reg);
+                        ctx.getV(r1_reg);
+                        b.i8x16Shuffle(zipMask(esz, false));
+                        b.v128Store(0, 0);
+                    }
+                }
+            },
+            .ld3 => {
+                if (is_load) {
+                    if (q) {
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 16);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 32);
+                        ctx.setV(r2_reg); // hold raw2 temporarily in r2_reg (distinct from r0_reg/r1_reg!)
+                        const dst_regs = [3]u5{ r0_reg, r1_reg, r2_reg };
+                        const elems = 16 / esz;
+                        for (0..3) |k| {
+                            var m01: [16]u8 = @splat(0);
+                            var m2: [16]u8 = undefined;
+                            for (0..elems) |e| {
+                                const src_base = (3 * e + k) * esz;
+                                for (0..esz) |bi| {
+                                    const d = e * esz + bi;
+                                    const s = src_base + bi;
+                                    if (s < 32) {
+                                        m01[d] = @intCast(s);
+                                        m2[d] = @intCast(d);
+                                    } else {
+                                        m2[d] = @intCast(16 + (s - 32));
+                                    }
+                                }
+                            }
+                            b.localGet(ctx.v_tmp0);
+                            b.localGet(ctx.v_tmp1);
+                            b.i8x16Shuffle(m01);
+                            ctx.getV(r2_reg);
+                            b.i8x16Shuffle(m2);
+                            ctx.setV(dst_regs[k]);
+                        }
+                    } else {
+                        // q == 0: 24 bytes -> 16B in v_tmp0, 8B+zero in v_tmp1
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load64Zero(0, 16);
+                        b.localSet(ctx.v_tmp1);
+                        const dst_regs = [3]u5{ r0_reg, r1_reg, r2_reg };
+                        const elems = 8 / esz;
+                        for (0..3) |k| {
+                            var m: [16]u8 = @splat(24); // lane 24 in v_tmp1 is guaranteed 0!
+                            for (0..elems) |e| {
+                                const src_base = (3 * e + k) * esz;
+                                for (0..esz) |bi| m[e * esz + bi] = @intCast(src_base + bi);
+                            }
+                            b.localGet(ctx.v_tmp0);
+                            b.localGet(ctx.v_tmp1);
+                            b.i8x16Shuffle(m);
+                            ctx.setV(dst_regs[k]);
+                        }
+                    }
+                } else {
+                    const n_chunks: usize = if (q) 3 else 2;
+                    for (0..n_chunks) |c| {
+                        var m01: [16]u8 = @splat(0);
+                        var m2: [16]u8 = @splat(0);
+                        const chunk_bytes: usize = if (!q and c == 1) 8 else 16;
+                        for (0..chunk_bytes) |i| {
+                            const pos = c * 16 + i;
+                            const elem_idx = pos / esz;
+                            const bi = pos % esz;
+                            const src_reg = elem_idx % 3;
+                            const e = elem_idx / 3;
+                            const sb = e * esz + bi;
+                            if (src_reg == 0) {
+                                m01[i] = @intCast(sb);
+                                m2[i] = @intCast(i);
+                            } else if (src_reg == 1) {
+                                m01[i] = @intCast(16 + sb);
+                                m2[i] = @intCast(i);
+                            } else {
+                                m2[i] = @intCast(16 + sb);
+                            }
+                        }
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(r0_reg);
+                        ctx.getV(r1_reg);
+                        b.i8x16Shuffle(m01);
+                        ctx.getV(r2_reg);
+                        b.i8x16Shuffle(m2);
+                        if (!q and c == 1) {
+                            b.i64x2ExtractLane(0);
+                            b.i64Store(0, 16);
+                        } else {
+                            b.v128Store(0, @intCast(c * 16));
+                        }
+                    }
+                }
+            },
+            .ld4 => {
+                const uzp0 = uzpMask(esz, false);
+                const uzp1 = uzpMask(esz, true);
+                const zip0 = zipMask(esz, false);
+                const zip1 = zipMask(esz, true);
+                if (is_load) {
+                    if (q) {
+                        // Radix-2 2-stage transpose using r0..r3 as intermediate storage!
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 16);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r0_reg); // a02
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r1_reg); // a13
+
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 32);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 48);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r2_reg); // b02
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r3_reg); // b13
+
+                        // Stage 2: (a02, b02) -> (v0, v2) and (a13, b13) -> (v1, v3)
+                        ctx.getV(r0_reg);
+                        b.localSet(ctx.v_tmp0);
+                        ctx.getV(r2_reg);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r0_reg);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r2_reg);
+
+                        ctx.getV(r1_reg);
+                        b.localSet(ctx.v_tmp0);
+                        ctx.getV(r3_reg);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r1_reg);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r3_reg);
+                    } else {
+                        // q == 0: 32 bytes -> 2 loads + 2-stage transpose with zero upper 64 bits!
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 16);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r0_reg); // a02
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r1_reg); // a13
+
+                        b.v128Const(0, 0);
+                        b.localSet(ctx.v_tmp1);
+                        ctx.getV(r0_reg);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r0_reg);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r2_reg);
+
+                        ctx.getV(r1_reg);
+                        b.localSet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp0);
+                        ctx.setV(r1_reg);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(uzp1);
+                        ctx.setV(r3_reg);
+                    }
+                } else {
+                    // ST4: inverse radix-2 transpose via zip1/zip2
+                    ctx.getV(r0_reg);
+                    ctx.getV(r2_reg);
+                    b.i8x16Shuffle(zip0);
+                    b.localSet(ctx.v_tmp0);
+                    ctx.getV(r1_reg);
+                    ctx.getV(r3_reg);
+                    b.i8x16Shuffle(zip0);
+                    b.localSet(ctx.v_tmp1);
+                    b.localGet(EmitCtx.l_hptr);
+                    b.localGet(ctx.v_tmp0);
+                    b.localGet(ctx.v_tmp1);
+                    b.i8x16Shuffle(zip0);
+                    b.v128Store(0, 0);
+                    b.localGet(EmitCtx.l_hptr);
+                    b.localGet(ctx.v_tmp0);
+                    b.localGet(ctx.v_tmp1);
+                    b.i8x16Shuffle(zip1);
+                    b.v128Store(0, 16);
+                    if (q) {
+                        ctx.getV(r0_reg);
+                        ctx.getV(r2_reg);
+                        b.i8x16Shuffle(zip1);
+                        b.localSet(ctx.v_tmp0);
+                        ctx.getV(r1_reg);
+                        ctx.getV(r3_reg);
+                        b.i8x16Shuffle(zip1);
+                        b.localSet(ctx.v_tmp1);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(zip0);
+                        b.v128Store(0, 32);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.localGet(ctx.v_tmp0);
+                        b.localGet(ctx.v_tmp1);
+                        b.i8x16Shuffle(zip1);
+                        b.v128Store(0, 48);
+                    }
+                }
+            },
         }
         if (post) {
             ctx.getXOrSp(rn);

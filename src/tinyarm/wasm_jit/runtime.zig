@@ -28,11 +28,11 @@ pub const cap_relaxed_fma: u32 = 1 << 3;
 pub const cap_wide_mul: u32 = 1 << 4;
 pub const cap_shared_mem: u32 = 1 << 5;
 
-pub const tlb_bits: u6 = 14;
+pub const tlb_bits: u6 = 16;
 pub const tlb_size: usize = 1 << tlb_bits;
 pub const tlb_mask: u64 = tlb_size - 1;
 pub const tlb_invalid_tag: u64 = std.math.maxInt(u64);
-pub const dirty_log_cap: usize = 512;
+pub const dirty_log_cap: usize = 2048;
 
 pub const xfer_bits: u6 = 12;
 pub const xfer_sets: usize = 1 << xfer_bits;
@@ -42,9 +42,9 @@ pub const ras_size: usize = 16;
 pub const block_sets: usize = 2048;
 pub const block_ways: usize = 4;
 pub const hot_table_size: usize = 4096;
-pub const jit_slot_pool_size: u32 = 8192;
+pub const jit_slot_pool_size: u32 = 4096;
 
-pub const hot_threshold_default: u16 = 32;
+pub const hot_threshold_default: u16 = 64;
 
 pub const ExitReason = struct {
     pub const budget: u32 = 0;
@@ -70,12 +70,13 @@ pub const BlockEntry = struct {
     pc: u64 = tlb_invalid_tag,
     table_idx: u32 = 0,
     slot_offset: u16 = 0,
-    mode_bits: u8 = 0, // [1:0]=el, [2]=sa, [3]=uci, [4]=uct, [5]=fpcr_zero
+    mode_bits: u8 = 0, // [1:0]=el, [2]=sa, [3]=uci, [4]=uct, [5]=fpcr_rn, [6]=fpcr_fz
     valid: bool = false,
     cache_epoch: u64 = 0,
     decoded_epoch: u64 = 0,
     paddr_count: u8 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
+    vpages: [compiler.max_code_pages]u64 = @splat(0),
 };
 
 pub const HelperIndices = extern struct {
@@ -86,11 +87,19 @@ pub const HelperIndices = extern struct {
     st128_slow: u32 = 0,
     dc_zva_slow: u32 = 0,
     fill_tlb: u32 = 0,
+    crypto: u32 = 0,
+    aes_sbox_ptr: u32 = 0,
+    aes_inv_sbox_ptr: u32 = 0,
 };
 
 pub const OpHistEntry = struct {
     key: u32 = 0,
     sample_insn: u32 = 0,
+    count: u64 = 0,
+};
+
+pub const PcHistEntry = struct {
+    pc: u64 = 0,
     count: u64 = 0,
 };
 
@@ -114,6 +123,23 @@ pub const Stats = struct {
     exits_fallback: u64 = 0,
     exits_smp: u64 = 0,
     op_hist: [64]OpHistEntry = @splat(.{}),
+    budget_hist: [16]PcHistEntry = @splat(.{}),
+    fault_hist: [16]PcHistEntry = @splat(.{}),
+
+    pub fn recordPc(hist: *[16]PcHistEntry, pc: u64) void {
+        var free_idx: ?usize = null;
+        var min_idx: usize = 0;
+        for (hist, 0..) |*e, i| {
+            if (e.count != 0 and e.pc == pc) {
+                e.count += 1;
+                return;
+            }
+            if (e.count == 0 and free_idx == null) free_idx = i;
+            if (e.count < hist[min_idx].count) min_idx = i;
+        }
+        const idx = free_idx orelse min_idx;
+        hist[idx] = .{ .pc = pc, .count = 1 };
+    }
 
     pub fn recordFallbackOp(self: *Stats, insn: u32) void {
         self.fallback_calls += 1;
@@ -154,7 +180,7 @@ pub const WasmJit = struct {
     exit_reason: u32 = 0,
     exit_insn: u32 = 0,
     faulted: u32 = 0,
-    xfer_gen: u32 = 1, // shifted left by 2; low 2 bits hold EL!
+    xfer_gen: u32 = 128, // shifted left by 7; low 7 bits hold full mode_bits!
     ras_sp: u32 = 0,
     smp_active: u32 = 0,
     smp_epoch_ptr: u32 = 0,
@@ -167,7 +193,7 @@ pub const WasmJit = struct {
     cur_el: u32 = 0,
     last_mode_bits: u8 = 0xff,
     helpers: HelperIndices = .{},
-    temp_v128: [16]u8 align(16) = @splat(0),
+    temp_v128: [32]u8 align(16) = @splat(0),
 
     ras_pc: [ras_size]u64 = @splat(tlb_invalid_tag),
     ras_idx: [ras_size]u32 = @splat(0),
@@ -189,6 +215,7 @@ pub const WasmJit = struct {
     next_slot_cursor: u32 = 0,
     slot_owner_set: [jit_slot_pool_size]u16 = @splat(0xffff),
     slot_owner_way: [jit_slot_pool_size]u8 = @splat(0),
+    slot_ref: [jit_slot_pool_size]u8 = @splat(0),
     hot_threshold: u16 = hot_threshold_default,
     stats_enabled: bool = false,
     allocator: std.mem.Allocator = undefined,
@@ -225,6 +252,9 @@ pub const WasmJit = struct {
                 .st128_slow = @intCast(@intFromPtr(&helperSt128Slow)),
                 .dc_zva_slow = @intCast(@intFromPtr(&helperDcZvaSlow)),
                 .fill_tlb = @intCast(@intFromPtr(&helperFillTlb)),
+                .crypto = @intCast(@intFromPtr(&helperCrypto)),
+                .aes_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_sbox_table)),
+                .aes_inv_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_inv_sbox_table)),
             };
         }
         return self;
@@ -309,6 +339,7 @@ pub const WasmJit = struct {
                     if (slot_off < self.slot_count and self.slot_owner_set[slot_off] != 0xffff) {
                         host_api.tinyarm_jit_free(self.base_slot + slot_off);
                         self.slot_owner_set[slot_off] = 0xffff;
+                        self.slot_ref[slot_off] = 0;
                     }
                     b.valid = false;
                     b.pc = tlb_invalid_tag;
@@ -325,9 +356,9 @@ pub const WasmJit = struct {
     }
 
     inline fn bumpXferGen(self: *WasmJit) void {
-        self.xfer_gen +%= 4;
+        self.xfer_gen +%= 128;
         if (self.xfer_gen == 0) {
-            self.xfer_gen = 4;
+            self.xfer_gen = 128;
             for (&self.xfer) |*set| {
                 set[0].tag_pc = tlb_invalid_tag;
                 set[1].tag_pc = tlb_invalid_tag;
@@ -336,10 +367,27 @@ pub const WasmJit = struct {
         self.clearRas();
     }
 
-    inline fn installXfer(self: *WasmJit, pc: u64, el: u2, table_idx: u32) void {
+    inline fn evictXferPc(self: *WasmJit, pc: u64) void {
         const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
         const set = &self.xfer[set_idx];
-        const el_gen = self.xfer_gen | @as(u32, el);
+        if (set[0].tag_pc == pc) set[0].tag_pc = tlb_invalid_tag;
+        if (set[1].tag_pc == pc) set[1].tag_pc = tlb_invalid_tag;
+        for (&self.ras_pc) |*r| {
+            if (r.* == pc) r.* = tlb_invalid_tag;
+        }
+    }
+
+    inline fn resetHotCount(self: *WasmJit, pc: u64) void {
+        const hidx: usize = @intCast((pc >> 2) & (hot_table_size - 1));
+        if ((self.hot_tags[hidx] & ~@as(u64, 3)) == (pc & ~@as(u64, 3)) and self.hot_counts[hidx] != 0xffff) {
+            self.hot_counts[hidx] = 0;
+        }
+    }
+
+    inline fn installXfer(self: *WasmJit, pc: u64, mode_bits: u8, table_idx: u32) void {
+        const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
+        const set = &self.xfer[set_idx];
+        const el_gen = self.xfer_gen | @as(u32, mode_bits);
         if (set[0].tag_pc == pc and set[0].el_gen == el_gen) {
             set[0].table_idx = table_idx;
             return;
@@ -405,22 +453,39 @@ pub const WasmJit = struct {
     }
 
     fn allocTableSlot(self: *WasmJit, owner_set: u16, owner_way: u8) u16 {
-        const slot_off: u16 = @intCast(self.next_slot_cursor);
-        self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
-        const prev_set = self.slot_owner_set[slot_off];
-        if (prev_set != 0xffff) {
-            const prev_way = self.slot_owner_way[slot_off];
+        // 2nd-chance clock eviction: keep hot loops resident while cycling cold code,
+        // and invalidate ONLY the evicted PC in xfer/RAS (never nuke the entire xfer table!).
+        var scanned: u32 = 0;
+        while (scanned < self.slot_count * 2) : (scanned += 1) {
+            const cand: u16 = @intCast(self.next_slot_cursor);
+            self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
+            if (self.slot_owner_set[cand] == 0xffff) {
+                self.slot_owner_set[cand] = owner_set;
+                self.slot_owner_way[cand] = owner_way;
+                self.slot_ref[cand] = 1;
+                return cand;
+            }
+            if (self.slot_ref[cand] != 0) {
+                self.slot_ref[cand] = 0;
+                continue;
+            }
+            const prev_set = self.slot_owner_set[cand];
+            const prev_way = self.slot_owner_way[cand];
             const prev = &self.blocks[prev_set][prev_way];
-            if (prev.valid and prev.slot_offset == slot_off) {
+            if (prev.valid and prev.slot_offset == cand) {
+                const old_pc = prev.pc;
                 prev.valid = false;
                 prev.pc = tlb_invalid_tag;
-                self.bumpXferGen();
+                self.evictXferPc(old_pc);
+                self.resetHotCount(old_pc);
             }
-            host_api.tinyarm_jit_free(self.base_slot + slot_off);
+            host_api.tinyarm_jit_free(self.base_slot + cand);
+            self.slot_owner_set[cand] = owner_set;
+            self.slot_owner_way[cand] = owner_way;
+            self.slot_ref[cand] = 1;
+            return cand;
         }
-        self.slot_owner_set[slot_off] = owner_set;
-        self.slot_owner_way[slot_off] = owner_way;
-        return slot_off;
+        unreachable;
     }
 
     inline fn currentModeBits(cpu: *const aarch64_cpu.Cpu) u8 {
@@ -431,21 +496,19 @@ pub const WasmJit = struct {
             @intFromBool((cpu.sctlr_el1 & (1 << 3)) != 0);
         const uci: u8 = @intFromBool(el >= 1 or (cpu.sctlr_el1 & (1 << 26)) != 0);
         const uct: u8 = @intFromBool(el >= 1 or (cpu.sctlr_el1 & (1 << 15)) != 0);
-        const fpcr_z: u8 = @intFromBool(cpu.fpcr == 0);
-        return el | (sa << 2) | (uci << 3) | (uct << 4) | (fpcr_z << 5);
+        const fpcr_rn: u8 = @intFromBool((cpu.fpcr & (3 << 22)) == 0);
+        const fpcr_fz: u8 = @intFromBool((cpu.fpcr & (1 << 24)) != 0);
+        return el | (sa << 2) | (uci << 3) | (uct << 4) | (fpcr_rn << 5) | (fpcr_fz << 6);
     }
 
     fn lookupOrCompile(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?u32 {
         const el = cpu.current_el;
         const mode_bits = currentModeBits(cpu);
-        if (mode_bits != self.last_mode_bits) {
-            self.last_mode_bits = mode_bits;
-            self.bumpXferGen();
-        }
         const sa_enabled = (mode_bits & (1 << 2)) != 0;
         const uci_enabled = (mode_bits & (1 << 3)) != 0;
         const uct_enabled = (mode_bits & (1 << 4)) != 0;
-        const fpcr_zero = (mode_bits & (1 << 5)) != 0;
+        const fpcr_rn = (mode_bits & (1 << 5)) != 0;
+        const fpcr_fz = (mode_bits & (1 << 6)) != 0;
         const set_idx: usize = @intCast((pc >> 2) & (block_sets - 1));
         const set = &self.blocks[set_idx];
 
@@ -453,7 +516,8 @@ pub const WasmJit = struct {
         for (set) |*b| {
             if (!b.valid or b.pc != pc or b.mode_bits != mode_bits) continue;
             if (b.cache_epoch == cpu.cache_epoch and b.decoded_epoch == cpu.decoded_epoch) {
-                self.installXfer(pc, el, b.table_idx);
+                if (b.slot_offset < self.slot_count) self.slot_ref[b.slot_offset] = 1;
+                self.installXfer(pc, mode_bits, b.table_idx);
                 return b.table_idx;
             }
             // Revalidate across TLB/code epoch changes: check every physical page
@@ -461,7 +525,8 @@ pub const WasmJit = struct {
             if (revalidateBlock(self, cpu, mem, b)) {
                 b.cache_epoch = cpu.cache_epoch;
                 b.decoded_epoch = cpu.decoded_epoch;
-                self.installXfer(pc, el, b.table_idx);
+                if (b.slot_offset < self.slot_count) self.slot_ref[b.slot_offset] = 1;
+                self.installXfer(pc, mode_bits, b.table_idx);
                 return b.table_idx;
             }
             // Stale: invalidate this entry.
@@ -469,6 +534,7 @@ pub const WasmJit = struct {
             if (slot_off < self.slot_count and self.slot_owner_set[slot_off] == set_idx) {
                 host_api.tinyarm_jit_free(self.base_slot + slot_off);
                 self.slot_owner_set[slot_off] = 0xffff;
+                self.slot_ref[slot_off] = 0;
             }
             b.valid = false;
             b.pc = tlb_invalid_tag;
@@ -484,10 +550,16 @@ pub const WasmJit = struct {
             self.hot_tags[hidx] = htag;
             self.hot_counts[hidx] = 1;
         }
-        if (self.hot_counts[hidx] < self.hot_threshold) return null;
+        // Adaptive threshold: fast warmup while slots are free, higher bar once evicting
+        // so giant codebases (Clang/LLVM/rustc) stop capacity-thrashing cold regions.
+        const eff_threshold: u16 = if (self.stats.compiles_ok >= self.slot_count)
+            @max(self.hot_threshold, 192)
+        else
+            self.hot_threshold;
+        if (self.hot_counts[hidx] < eff_threshold) return null;
 
         // 3. Compile multi-block AArch64 region to Wasm32!
-        var compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_zero) orelse {
+        var compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz) orelse {
             self.stats.compiles_fail += 1;
             // Sticky blacklist this PC so we never waste CPU re-failing every N steps.
             self.hot_counts[hidx] = 0xffff;
@@ -516,16 +588,29 @@ pub const WasmJit = struct {
         }
         if (!found_empty) {
             way = self.set_rr[set_idx] % block_ways;
-            self.set_rr[set_idx] +%= 1;
+            // Prefer an unreferenced way in this set before evicting a hot way.
+            for (0..block_ways) |k| {
+                const cand_way = (way + k) % block_ways;
+                const s_off = set[cand_way].slot_offset;
+                if (s_off < self.slot_count and self.slot_ref[s_off] == 0) {
+                    way = cand_way;
+                    break;
+                }
+            }
+            self.set_rr[set_idx] = @intCast((way + 1) % block_ways);
             const old = &set[way];
             if (old.valid) {
+                const old_pc = old.pc;
                 const old_off = old.slot_offset;
                 if (old_off < self.slot_count and self.slot_owner_set[old_off] == set_idx and self.slot_owner_way[old_off] == way) {
                     host_api.tinyarm_jit_free(self.base_slot + old_off);
                     self.slot_owner_set[old_off] = 0xffff;
+                    self.slot_ref[old_off] = 0;
                 }
                 old.valid = false;
-                self.bumpXferGen();
+                old.pc = tlb_invalid_tag;
+                self.evictXferPc(old_pc);
+                self.resetHotCount(old_pc);
             }
         }
 
@@ -566,8 +651,10 @@ pub const WasmJit = struct {
             .decoded_epoch = cpu.decoded_epoch,
             .paddr_count = compile_res.paddr_count,
             .paddrs = compile_res.paddrs,
+            .vpages = compile_res.vpages,
         };
-        self.installXfer(pc, el, table_idx);
+        self.installXfer(pc, mode_bits, table_idx);
+        self.hot_counts[hidx] = 0;
         self.stats.compiles_ok += 1;
         self.stats.compile_bytes += compile_res.wasm_len;
         self.stats.compile_blocks += compile_res.block_count;
@@ -585,7 +672,7 @@ pub const WasmJit = struct {
     ) !u64 {
         if (comptime !enabled) return 0;
         var executed: u64 = 0;
-        const max_chunk: u64 = if (cpu.smpShared() != null) 32768 else 262144;
+        const max_chunk: u64 = if (cpu.smpShared() != null) 131072 else 262144;
         const limit: u64 = @min(budget, max_chunk);
 
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
@@ -609,6 +696,7 @@ pub const WasmJit = struct {
                 }
                 if (self.exit_reason == ExitReason.fault) {
                     self.stats.exits_fault += 1;
+                    Stats.recordPc(&self.stats.fault_hist, self.exit_pc);
                     // Exact pre-instruction architectural state was spilled to
                     // `cpu` with `cpu.pc == faulting_pc`; re-execute that one
                     // instruction through the reference path for 100% exact
@@ -629,6 +717,7 @@ pub const WasmJit = struct {
                 }
                 if (self.exit_reason == ExitReason.budget) {
                     self.stats.exits_budget += 1;
+                    Stats.recordPc(&self.stats.budget_hist, cpu.pc);
                 } else {
                     self.stats.exits_branch += 1;
                 }
@@ -696,6 +785,32 @@ pub const WasmJit = struct {
             printed += 1;
         }
         if (printed > 0) try writer.writeByte('\n');
+
+        var b_sorted = self.stats.budget_hist;
+        std.mem.sort(PcHistEntry, &b_sorted, {}, struct {
+            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool { return a.count > b.count; }
+        }.gt);
+        var bp: usize = 0;
+        for (b_sorted) |e| {
+            if (e.count == 0 or bp >= 6) break;
+            if (bp == 0) try writer.writeAll("  top budget PCs:");
+            try writer.print(" 0x{x}({d})", .{ e.pc, e.count });
+            bp += 1;
+        }
+        if (bp > 0) try writer.writeByte('\n');
+
+        var f_sorted = self.stats.fault_hist;
+        std.mem.sort(PcHistEntry, &f_sorted, {}, struct {
+            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool { return a.count > b.count; }
+        }.gt);
+        var fp: usize = 0;
+        for (f_sorted) |e| {
+            if (e.count == 0 or fp >= 6) break;
+            if (fp == 0) try writer.writeAll("  top fault PCs:");
+            try writer.print(" 0x{x}({d})", .{ e.pc, e.count });
+            fp += 1;
+        }
+        if (fp > 0) try writer.writeByte('\n');
     }
 };
 
@@ -707,15 +822,15 @@ fn compilePagesStillFresh(cpu: *const aarch64_cpu.Cpu, paddrs: []const u64, star
 }
 
 fn revalidateBlock(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, b: *const BlockEntry) bool {
-    // Check that none of the physical code pages have been written since compile.
-    for (b.paddrs[0..b.paddr_count]) |pa| {
+    if (b.paddr_count == 0) return false;
+    // Verify EVERY code page (including multi-page regions!) still translates to
+    // the exact same physical page with no newer code_write_epoch!
+    for (0..b.paddr_count) |i| {
+        const pa = b.paddrs[i];
         if (cpu.codeWriteEpochFor(pa) > b.decoded_epoch) return false;
+        const cur_pa = cpu.translateExecutePageNoFault(mem, b.vpages[i]) orelse return false;
+        if (cur_pa != pa) return false;
     }
-    // Verify the entry PC still translates to the same physical page!
-    const pa0 = cpu.translateExecutePageNoFault(mem, b.pc) orelse return false;
-    if (b.paddr_count == 0 or pa0 != b.paddrs[0]) return false;
-    // For multi-page regions, flush conservatively on TLB/cache_epoch change.
-    if (b.paddr_count > 1 and b.cache_epoch != cpu.cache_epoch) return false;
     // Re-mark code pages in case a concurrent flush cleared the bit.
     var remarked = false;
     for (b.paddrs[0..b.paddr_count]) |pa| {
@@ -769,14 +884,22 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, ins
     return 1;
 }
 
-/// Populate `tlb_r` (`is_write == 0`) or `tlb_w` (`is_write != 0`) for the 4 KiB
-/// page containing `addr`. Returns 1 if the page is now mapped in SoftTLB (RAM
-/// and, for writes, not a tracked code page), or 0 if caller must fault-exit.
-fn helperFillTlb(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64, is_write: i32) callconv(.c) i32 {
-    if (is_write == 0) {
+/// Populate `tlb_r` (bit 0 == 0) or `tlb_w` (bit 0 == 1) for the 4 KiB page
+/// containing `addr`. Bit 1 (`force_el0`) translates using unprivileged EL0
+/// permissions (used by EL1 `LDTR`/`STTR`). Returns 1 on RAM SoftTLB hit, else 0.
+fn helperFillTlb(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64, flags: i32) callconv(.c) i32 {
+    const is_write = (flags & 1) != 0;
+    const force_el0 = (flags & 2) != 0;
+    const saved_el = cpu.current_el;
+    const target_el: u2 = if (force_el0) 0 else saved_el;
+    if (force_el0) cpu.current_el = 0;
+    defer if (force_el0) {
+        cpu.current_el = saved_el;
+    };
+    if (!is_write) {
         jit.stats.load_slow_calls += 1;
         if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
-            jit.fillTlbR(addr & ~@as(u64, 0xfff), cpu.current_el, host_page);
+            jit.fillTlbR(addr & ~@as(u64, 0xfff), target_el, host_page);
             return 1;
         }
         return 0;
@@ -784,12 +907,16 @@ fn helperFillTlb(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJi
         jit.stats.store_slow_calls += 1;
         if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
-                jit.fillTlbW(addr & ~@as(u64, 0xfff), cpu.current_el, res.host_page);
+                jit.fillTlbW(addr & ~@as(u64, 0xfff), target_el, res.host_page);
                 return 1;
             }
         }
         return 0;
     }
+}
+
+fn helperCrypto(cpu: *aarch64_cpu.Cpu, insn: u32) callconv(.c) void {
+    cpu.execCryptoFast(insn);
 }
 
 fn signalFaultToReexec(jit: *WasmJit, pc: u64) u64 {
@@ -851,12 +978,12 @@ fn helperStoreSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
     const size_log2: u2 = @truncate(meta & 3);
     const pc = jit.exit_pc;
 
-    const bytes: u64 = @as(u64, 1) << size_log2;
-    if ((addr & 0xfff) + bytes <= 4096) {
+    const bytes: usize = @as(usize, 1) << size_log2;
+    const off: usize = @intCast(addr & 0xfff);
+    if (off + bytes <= 4096) {
         if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
                 jit.fillTlbW(addr & ~@as(u64, 0xfff), cpu.current_el, res.host_page);
-                const off: usize = @intCast(addr & 0xfff);
                 switch (size_log2) {
                     0 => res.host_page[off] = @truncate(val),
                     1 => std.mem.writeInt(u16, res.host_page[off..][0..2], @truncate(val), .little),
@@ -864,6 +991,26 @@ fn helperStoreSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
                     3 => std.mem.writeInt(u64, res.host_page[off..][0..8], val, .little),
                 }
                 return 0;
+            }
+        }
+    } else {
+        // Atomic page-crossing scalar store: validate BOTH pages before writing a single byte!
+        const first_len: usize = 4096 - off;
+        const second_len: usize = bytes - first_len;
+        const addr2 = addr +% first_len;
+        if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res1| {
+            if (!cpu.isTrackedCodePage(res1.paddr_base)) {
+                if (cpu.translateDataPageFastWithPaddr(mem, addr2, .write)) |res2| {
+                    if (!cpu.isTrackedCodePage(res2.paddr_base)) {
+                        var raw: [8]u8 = undefined;
+                        std.mem.writeInt(u64, &raw, val, .little);
+                        jit.fillTlbW(addr & ~@as(u64, 0xfff), cpu.current_el, res1.host_page);
+                        jit.fillTlbW(addr2 & ~@as(u64, 0xfff), cpu.current_el, res2.host_page);
+                        @memcpy(res1.host_page[off..][0..first_len], raw[0..first_len]);
+                        @memcpy(res2.host_page[0..second_len], raw[first_len..bytes]);
+                        return 0;
+                    }
+                }
             }
         }
     }
@@ -894,17 +1041,40 @@ fn helperLd128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
     return 0;
 }
 
-fn helperSt128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64, src_ptr: u32, _: u32) callconv(.c) i32 {
+fn helperSt128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64, src_ptr: u32, meta: u32) callconv(.c) i32 {
     jit.stats.store_slow_calls += 1;
     const pc = jit.exit_pc;
-    const src: *const [16]u8 = @ptrFromInt(src_ptr);
-    if ((addr & 0xfff) + 16 <= 4096) {
+    const len: usize = switch (meta) {
+        1 => 32,
+        2 => 8,
+        else => 16,
+    };
+    const src: [*]const u8 = @ptrFromInt(src_ptr);
+    const off: usize = @intCast(addr & 0xfff);
+    if (off + len <= 4096) {
         if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
                 jit.fillTlbW(addr & ~@as(u64, 0xfff), cpu.current_el, res.host_page);
-                const off: usize = @intCast(addr & 0xfff);
-                @memcpy(res.host_page[off..][0..16], src);
+                @memcpy(res.host_page[off..][0..len], src[0..len]);
                 return 0;
+            }
+        }
+    } else {
+        // Atomic page-crossing 16B/32B store: validate BOTH pages before writing a single byte!
+        const first_len: usize = 4096 - off;
+        const second_len: usize = len - first_len;
+        const addr2 = addr +% first_len;
+        if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res1| {
+            if (!cpu.isTrackedCodePage(res1.paddr_base)) {
+                if (cpu.translateDataPageFastWithPaddr(mem, addr2, .write)) |res2| {
+                    if (!cpu.isTrackedCodePage(res2.paddr_base)) {
+                        jit.fillTlbW(addr & ~@as(u64, 0xfff), cpu.current_el, res1.host_page);
+                        jit.fillTlbW(addr2 & ~@as(u64, 0xfff), cpu.current_el, res2.host_page);
+                        @memcpy(res1.host_page[off..][0..first_len], src[0..first_len]);
+                        @memcpy(res2.host_page[0..second_len], src[first_len..len]);
+                        return 0;
+                    }
+                }
             }
         }
     }

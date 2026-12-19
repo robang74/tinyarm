@@ -11,18 +11,34 @@ const Alignment = std.mem.Alignment;
 const math = std.math;
 
 const page_size: usize = 64 * 1024;
+const huge_threshold: usize = 1024 * 1024;
 const max_usize = math.maxInt(usize);
 const bigpage_count = max_usize / page_size;
 const min_class = math.log2(math.ceilPowerOfTwoAssert(usize, 1 + @sizeOf(usize)));
 const size_class_count = math.log2(page_size) - min_class;
 const big_size_class_count = math.log2(bigpage_count) + 1;
 
+const HugeFree = struct {
+    addr: usize = 0,
+    pages: usize = 0,
+};
+
 const State = struct {
     lock: std.atomic.Mutex = .unlocked,
     next_addrs: [size_class_count]usize = @splat(0),
     frees: [size_class_count]usize = @splat(0),
     big_frees: [big_size_class_count]usize = @splat(0),
+    huge_frees: [16]HugeFree = @splat(.{}),
 };
+
+inline fn isHuge(len: usize, alignment: Alignment) bool {
+    return len >= huge_threshold and alignment.toByteUnits() <= page_size;
+}
+
+inline fn exactPages(len: usize) ?usize {
+    const aligned = math.add(usize, len, page_size - 1) catch return null;
+    return aligned / page_size;
+}
 
 var state: State = .{};
 
@@ -61,6 +77,20 @@ fn allocBigPages(pow2_pages: usize) ?usize {
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
     if (len == 0) return @ptrFromInt(alignment.toByteUnits());
+    if (isHuge(len, alignment)) {
+        const pages = exactPages(len) orelse return null;
+        lockState();
+        defer unlockState();
+        for (&state.huge_frees) |*slot| {
+            if (slot.addr != 0 and slot.pages == pages) {
+                const addr = slot.addr;
+                slot.* = .{};
+                return @ptrFromInt(addr);
+            }
+        }
+        const addr = allocBigPages(pages) orelse return null;
+        return @ptrFromInt(addr);
+    }
     const info = slotSizeAndClass(len, alignment) orelse return null;
     lockState();
     defer unlockState();
@@ -99,6 +129,13 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
 
 fn resize(_: *anyopaque, buf: []u8, alignment: Alignment, new_len: usize, _: usize) bool {
     if (buf.len == 0) return new_len == 0;
+    if (isHuge(buf.len, alignment)) {
+        if (!isHuge(new_len, alignment)) return false;
+        const old_pages = exactPages(buf.len) orelse return false;
+        const new_pages = exactPages(new_len) orelse return false;
+        return old_pages == new_pages;
+    }
+    if (isHuge(new_len, alignment)) return false;
     const old_info = slotSizeAndClass(buf.len, alignment) orelse return false;
     if (new_len == 0) return true;
     const new_info = slotSizeAndClass(new_len, alignment) orelse return false;
@@ -112,6 +149,19 @@ fn remap(ctx: *anyopaque, buf: []u8, alignment: Alignment, new_len: usize, ret_a
 
 fn free(_: *anyopaque, buf: []u8, alignment: Alignment, _: usize) void {
     if (buf.len == 0) return;
+    if (isHuge(buf.len, alignment)) {
+        const pages = exactPages(buf.len) orelse return;
+        const addr = @intFromPtr(buf.ptr);
+        lockState();
+        defer unlockState();
+        for (&state.huge_frees) |*slot| {
+            if (slot.addr == 0) {
+                slot.* = .{ .addr = addr, .pages = pages };
+                return;
+            }
+        }
+        return;
+    }
     const info = slotSizeAndClass(buf.len, alignment) orelse return;
     const addr = @intFromPtr(buf.ptr);
     const node: *usize = @ptrFromInt(addr);

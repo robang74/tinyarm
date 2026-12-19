@@ -44,6 +44,8 @@ pub const TypeIdx = struct {
     pub const dc_zva: u32 = 5;
     /// (cpu: i32, mem: i32, jit: i32, addr: i64, is_write: i32) -> i32  (fill SoftTLB)
     pub const fill_tlb: u32 = 6;
+    /// (cpu: i32, insn: i32) -> ()  (AES / SHA1 / SHA256 fast crypto)
+    pub const crypto: u32 = 7;
 };
 
 pub const Buf = struct {
@@ -338,6 +340,7 @@ pub const Buf = struct {
     pub inline fn f32Sub(self: *Buf) void { self.byte(0x93); }
     pub inline fn f32Mul(self: *Buf) void { self.byte(0x94); }
     pub inline fn f32Div(self: *Buf) void { self.byte(0x95); }
+    pub inline fn f32Copysign(self: *Buf) void { self.byte(0x98); }
 
     pub inline fn f64Abs(self: *Buf) void { self.byte(0x99); }
     pub inline fn f64Neg(self: *Buf) void { self.byte(0x9a); }
@@ -350,6 +353,7 @@ pub const Buf = struct {
     pub inline fn f64Sub(self: *Buf) void { self.byte(0xa1); }
     pub inline fn f64Mul(self: *Buf) void { self.byte(0xa2); }
     pub inline fn f64Div(self: *Buf) void { self.byte(0xa3); }
+    pub inline fn f64Copysign(self: *Buf) void { self.byte(0xa6); }
 
     // ---- Conversions & reinterprets -----------------------------------------
 
@@ -505,9 +509,9 @@ pub const Buf = struct {
         // Magic + version 1
         self.bytes(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
 
-        // Section 1: Type (7 function types matching TypeIdx)
+        // Section 1: Type (8 function types matching TypeIdx)
         const type_pos = self.beginSection(1);
-        self.u32Leb(7);
+        self.u32Leb(8);
         // type 0: (i32, i32, i32, i32) -> (i32)
         self.bytes(&.{ 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f });
         // type 1: (i32, i32, i64, i32) -> (i32)
@@ -522,6 +526,8 @@ pub const Buf = struct {
         self.bytes(&.{ 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7e, 1, 0x7f });
         // type 6: (i32, i32, i32, i64, i32) -> (i32)  (fill_tlb)
         self.bytes(&.{ 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f });
+        // type 7: (i32, i32) -> ()  (crypto)
+        self.bytes(&.{ 0x60, 2, 0x7f, 0x7f, 0 });
         self.endSection(type_pos);
 
         // Section 2: Import (`e.m` memory 0, `e.t` table 0)

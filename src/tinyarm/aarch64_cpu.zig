@@ -11152,6 +11152,12 @@ pub const Cpu = struct {
         return false;
     }
 
+    /// Direct crypto execution helper for WASM JIT (AES + SHA1/SHA256).
+    /// Caller guarantees `insn` is a valid AES/SHA encoding and `vregs` holds inputs.
+    pub fn execCryptoFast(self: *Cpu, insn: u32) void {
+        _ = self.tryExecuteCrypto(insn) catch {};
+    }
+
     /// FEAT_SHA512 (SHA512H/H2/SU0/SU1) and FEAT_SHA3 (EOR3, BCAX, RAX1,
     /// XAR). Returns false for anything else in the 0xce space.
     fn tryExecuteCryptoSha512Sha3(self: *Cpu, insn: u32) !bool {
@@ -15819,6 +15825,8 @@ fn aesSbox(comptime inverse: bool) [256]u8 {
 
 const aes_sbox = aesSbox(false);
 const aes_inv_sbox = aesSbox(true);
+pub const aes_sbox_table = aes_sbox;
+pub const aes_inv_sbox_table = aes_inv_sbox;
 
 /// The state's byte i is row i % 4 of column i / 4; ShiftRows rotates row r
 /// left by r columns.
@@ -15838,18 +15846,22 @@ fn aesSubBytes(state: u128, box: *const [256]u8) u128 {
     return @bitCast(bytes);
 }
 
+inline fn aesXtime4(v: @Vector(4, u32)) @Vector(4, u32) {
+    const hi = (v >> @splat(7)) & @as(@Vector(4, u32), @splat(0x0101_0101));
+    return ((v & @as(@Vector(4, u32), @splat(0x7f7f_7f7f))) << @splat(1)) ^ (hi * @as(@Vector(4, u32), @splat(0x1b)));
+}
+
+inline fn aesRotr4(v: @Vector(4, u32), comptime k: u5) @Vector(4, u32) {
+    return (v >> @splat(k)) | (v << @splat(@as(u5, @intCast(32 - @as(u6, k)))));
+}
+
 fn aesMixColumns(state: u128, inverse: bool) u128 {
-    const in: [16]u8 = @bitCast(state);
-    const coeffs: [4]u8 = if (inverse) .{ 14, 11, 13, 9 } else .{ 2, 3, 1, 1 };
-    var out: [16]u8 = undefined;
-    for (0..4) |col| {
-        for (0..4) |row| {
-            var acc: u8 = 0;
-            for (0..4) |k| acc ^= gfMultiply(coeffs[(k + 4 - row) % 4], in[col * 4 + k]);
-            out[col * 4 + row] = acc;
-        }
+    var x: @Vector(4, u32) = @bitCast(state);
+    if (inverse) {
+        x ^= aesXtime4(aesXtime4(x ^ aesRotr4(x, 16)));
     }
-    return @bitCast(out);
+    const r1 = aesRotr4(x, 8);
+    return @bitCast(aesXtime4(x ^ r1) ^ r1 ^ aesRotr4(x, 16) ^ aesRotr4(x, 24));
 }
 
 fn lane32(value: u128, index: u7) u32 {

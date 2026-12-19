@@ -72,6 +72,7 @@ pub const CompileResult = struct {
     insn_count: u16,
     paddr_count: u8,
     paddrs: [max_code_pages]u64,
+    vpages: [max_code_pages]u64,
     start_decoded_epoch: u64,
 };
 
@@ -163,10 +164,12 @@ pub const EmitCtx = struct {
 
     buf: W.Buf,
     el: u2,
+    mode_bits: u8 = 0,
     sa_enabled: bool,
     uci_enabled: bool = true,
     uct_enabled: bool = true,
-    fpcr_zero: bool = true,
+    fpcr_rn: bool = true,
+    fpcr_fz: bool = false,
     has_simd: bool,
     has_tail_call: bool,
     has_relaxed_fma: bool,
@@ -1032,11 +1035,12 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, uci_enabled: bool, smp_active: bool) s
     return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
 }
 
-fn recordCodePage(paddrs: *[max_code_pages]u64, count: *u8, pa_page: u64) bool {
-    for (paddrs[0..count.*]) |p| {
-        if (p == pa_page) return true;
+fn recordCodePage(vpages: *[max_code_pages]u64, paddrs: *[max_code_pages]u64, count: *u8, vpage: u64, pa_page: u64) bool {
+    for (0..count.*) |i| {
+        if (vpages[i] == vpage and paddrs[i] == pa_page) return true;
     }
     if (count.* >= max_code_pages) return false;
+    vpages[count.*] = vpage;
     paddrs[count.*] = pa_page;
     count.* += 1;
     return true;
@@ -1114,10 +1118,21 @@ fn scanUsageCluster(
             if (is_fp_simd) {
                 if (ctx.has_simd) {
                     v_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
+                    // AdvSIMD by-element H-size ops encode Rm in bits [19:16] with bit 20 as index bit!
+                    if ((insn & 0x9f00_0400) == 0x0f00_0000) {
+                        v_mask |= @as(u32, 1) << (r16 & 0xf);
+                    }
+                    // Multi-register TBL/TBX reads up to 4 consecutive V regs starting at r5 (Rn)!
+                    if ((insn & 0xbf20_8c00) == 0x0e00_0000) {
+                        v_mask |= (@as(u32, 1) << @as(u5, @truncate(r5 +% 1))) |
+                            (@as(u32, 1) << @as(u5, @truncate(r5 +% 2))) |
+                            (@as(u32, 1) << @as(u5, @truncate(r5 +% 3)));
+                    }
                 }
                 // Only mark GPRs / NZCV for FP/SIMD encodings that actually read/write GPRs or NZCV!
                 const may_touch_gpr =
                     ((insn & 0x5f20_fc00) == 0x1e20_0000) or // FMOV/SCVTF/FCVTZ GPR<->FP
+                    ((insn & 0x7f20_0000) == 0x1e00_0000) or // Fixed-point SCVTF/UCVTF/FCVTZS/FCVTZU
                     ((insn & 0x9f20_8400) == 0x0e00_0400); // AdvSIMD copy (DUP gen, UMOV, SMOV, INS gen)
                 if (may_touch_gpr) {
                     if (r0 != 31) {
@@ -1140,8 +1155,8 @@ fn scanUsageCluster(
                     if ((insn & 0x3a00_0000) == 0x2800_0000) {
                         v_mask |= (@as(u32, 1) << r10);
                     }
-                    // AdvSIMD structure LD1/ST1/LD2/ST2/LD3/LD4 touches up to 4 consecutive V regs!
-                    if ((insn & 0xbf00_0000) == 0x0c00_0000) {
+                    // AdvSIMD structure LD1..LD4 / ST1..ST4 (multiple & single/replicate) touches up to 4 consecutive V regs!
+                    if ((insn & 0xbe00_0000) == 0x0c00_0000) {
                         v_mask |= (@as(u32, 1) << @as(u5, @truncate(r0 +% 1))) |
                             (@as(u32, 1) << @as(u5, @truncate(r0 +% 2))) |
                             (@as(u32, 1) << @as(u5, @truncate(r0 +% 3)));
@@ -1670,11 +1685,11 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         b.i32Add();
         b.localSet(EmitCtx.l_t32_0);
 
-        // l_t32_1 = jit.xfer_gen | el
+        // l_t32_1 = jit.xfer_gen | mode_bits
         b.localGet(EmitCtx.p_jit);
         b.i32Load(2, off_jit_xfer_gen);
-        if (ctx.el != 0) {
-            b.u32Const(ctx.el);
+        if (ctx.mode_bits != 0) {
+            b.u32Const(ctx.mode_bits);
             b.i32Or();
         }
         b.localSet(EmitCtx.l_t32_1);
@@ -1910,7 +1925,8 @@ pub fn compileRegion(
     sa_enabled: bool,
     uci_enabled: bool,
     uct_enabled: bool,
-    fpcr_zero: bool,
+    fpcr_rn: bool,
+    fpcr_fz: bool,
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
     const smp_active = jit.smp_active != 0;
@@ -1921,6 +1937,7 @@ pub fn compileRegion(
     var entries: [max_region_insns]InsnEntry = undefined;
     var num_insns: usize = 0;
     var paddrs: [max_code_pages]u64 = @splat(0);
+    var vpages: [max_code_pages]u64 = @splat(0);
     var paddr_count: u8 = 0;
 
     var queue: [max_blocks]u64 = undefined;
@@ -1949,7 +1966,7 @@ pub fn compileRegion(
             // Stop before crossing into an existing block header (except on insn 0)
             if (b_len > 0 and findBlock(blocks[0..num_blocks], cur_pc) >= 0) break;
             const fetched = cpu.fetchCodeWordNoFault(mem, cur_pc) orelse break;
-            if (!recordCodePage(&paddrs, &paddr_count, fetched.paddr_base)) break;
+            if (!recordCodePage(&vpages, &paddrs, &paddr_count, cur_pc & ~@as(u64, 0xfff), fetched.paddr_base)) break;
             const word = fetched.insn;
 
             const t = decodeTerm(cur_pc, word, el, uci_enabled, smp_active);
@@ -1959,21 +1976,24 @@ pub fn compileRegion(
                     var leaf_words: [12]u32 = undefined;
                     var leaf_pcs: [12]u64 = undefined;
                     var leaf_paddrs: [4]u64 = undefined;
+                    var leaf_vpages: [4]u64 = undefined;
                     var leaf_paddr_cnt: usize = 0;
                     var leaf_len: usize = 0;
                     var leaf_ok = false;
                     var lpc = t.taken_pc;
                     while (leaf_len < 12) {
                         const lf = cpu.fetchCodeWordNoFault(mem, lpc) orelse break;
+                        const lvpage = lpc & ~@as(u64, 0xfff);
                         var seen_pa = false;
-                        for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
-                            if (pa == lf.paddr_base) {
+                        for (0..leaf_paddr_cnt) |pi| {
+                            if (leaf_vpages[pi] == lvpage and leaf_paddrs[pi] == lf.paddr_base) {
                                 seen_pa = true;
                                 break;
                             }
                         }
                         if (!seen_pa) {
                             if (leaf_paddr_cnt >= leaf_paddrs.len) break;
+                            leaf_vpages[leaf_paddr_cnt] = lvpage;
                             leaf_paddrs[leaf_paddr_cnt] = lf.paddr_base;
                             leaf_paddr_cnt += 1;
                         }
@@ -1990,8 +2010,8 @@ pub fn compileRegion(
                     }
                     if (leaf_ok) {
                         var pages_fit = true;
-                        for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
-                            if (!recordCodePage(&paddrs, &paddr_count, pa)) {
+                        for (0..leaf_paddr_cnt) |pi| {
+                            if (!recordCodePage(&vpages, &paddrs, &paddr_count, leaf_vpages[pi], leaf_paddrs[pi])) {
                                 pages_fit = false;
                                 break;
                             }
@@ -2021,6 +2041,7 @@ pub fn compileRegion(
                         var sk_words: [6]u32 = undefined;
                         var sk_pcs: [6]u64 = undefined;
                         var sk_paddrs: [2]u64 = undefined;
+                        var sk_vpages: [2]u64 = undefined;
                         var sk_paddr_cnt: usize = 0;
                         var sk_ok = true;
                         var spc = cur_pc +% 4;
@@ -2038,9 +2059,10 @@ pub fn compileRegion(
                                 sk_ok = false;
                                 break;
                             }
+                            const svpage = spc & ~@as(u64, 0xfff);
                             var seen_pa = false;
-                            for (sk_paddrs[0..sk_paddr_cnt]) |pa| {
-                                if (pa == sf.paddr_base) {
+                            for (0..sk_paddr_cnt) |pi| {
+                                if (sk_vpages[pi] == svpage and sk_paddrs[pi] == sf.paddr_base) {
                                     seen_pa = true;
                                     break;
                                 }
@@ -2050,6 +2072,7 @@ pub fn compileRegion(
                                     sk_ok = false;
                                     break;
                                 }
+                                sk_vpages[sk_paddr_cnt] = svpage;
                                 sk_paddrs[sk_paddr_cnt] = sf.paddr_base;
                                 sk_paddr_cnt += 1;
                             }
@@ -2059,8 +2082,8 @@ pub fn compileRegion(
                         }
                         if (sk_ok) {
                             var pages_fit = true;
-                            for (sk_paddrs[0..sk_paddr_cnt]) |pa| {
-                                if (!recordCodePage(&paddrs, &paddr_count, pa)) {
+                            for (0..sk_paddr_cnt) |pi| {
+                                if (!recordCodePage(&vpages, &paddrs, &paddr_count, sk_vpages[pi], sk_paddrs[pi])) {
                                     pages_fit = false;
                                     break;
                                 }
@@ -2298,13 +2321,21 @@ pub fn compileRegion(
 
     // 3. Emit Wasm module (1 function if single cluster, `cl_info.nc` functions with
     //    direct `return_call` (`0x12`) between SCC clusters otherwise)!
+    const mode_bits: u8 = @as(u8, el) |
+        (@as(u8, @intFromBool(sa_enabled)) << 2) |
+        (@as(u8, @intFromBool(uci_enabled)) << 3) |
+        (@as(u8, @intFromBool(uct_enabled)) << 4) |
+        (@as(u8, @intFromBool(fpcr_rn)) << 5) |
+        (@as(u8, @intFromBool(fpcr_fz)) << 6);
     var ctx = EmitCtx{
         .buf = W.Buf.init(&jit.emit_buf),
         .el = el,
+        .mode_bits = mode_bits,
         .sa_enabled = sa_enabled,
         .uci_enabled = uci_enabled,
         .uct_enabled = uct_enabled,
-        .fpcr_zero = fpcr_zero,
+        .fpcr_rn = fpcr_rn,
+        .fpcr_fz = fpcr_fz,
         .has_simd = (jit.caps & rt.cap_simd128) != 0,
         .has_tail_call = has_tail_call,
         .has_relaxed_fma = (jit.caps & rt.cap_relaxed_fma) != 0,
@@ -2314,7 +2345,7 @@ pub fn compileRegion(
     };
 
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
-    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 512, 32768, 1, @intCast(cl_info.nc));
+    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 512, 57344, 1, @intCast(cl_info.nc));
 
     var cl_blocks: [max_blocks]usize = undefined;
     for (0..cl_info.nc) |c| {
@@ -2337,6 +2368,7 @@ pub fn compileRegion(
         .insn_count = @intCast(num_insns),
         .paddr_count = paddr_count,
         .paddrs = paddrs,
+        .vpages = vpages,
         .start_decoded_epoch = start_epoch,
     };
 }
