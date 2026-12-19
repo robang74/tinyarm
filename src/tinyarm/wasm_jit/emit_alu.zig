@@ -1105,6 +1105,132 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 ctx.setX(rd);
                 return true;
             },
+            16...23 => { // CRC32B/H/W/X & CRC32CB/CH/CW/CX (slicing-by-4 parallel table lookups)
+                if ((insn & 0x2000_0000) != 0) return false;
+                const size_bits: u2 = @truncate(opcode & 0x3);
+                if (is64 != (size_bits == 3)) return false;
+                if (rd == 31) return true;
+                const tbl: u32 = if (opcode >= 20) ctx.helpers.crc32c_table_ptr else ctx.helpers.crc32_table_ptr;
+                switch (size_bits) {
+                    0 => { // 1 byte: (acc >> 8) ^ T0[(acc ^ val) & 0xff]
+                        ctx.getW(rn);
+                        b.localTee(EmitCtx.l_t32_0);
+                        b.i32Const(8);
+                        b.i32ShrU();
+                        b.localGet(EmitCtx.l_t32_0);
+                        ctx.getW(rm);
+                        b.i32Xor();
+                        b.i32Const(2);
+                        b.i32Shl();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl);
+                        b.i32Xor();
+                    },
+                    1 => { // 2 bytes: c = acc ^ (val & 0xffff); (c >> 16) ^ T1[b0] ^ T0[b1]
+                        ctx.getW(rn);
+                        ctx.getW(rm);
+                        b.u32Const(0xffff);
+                        b.i32And();
+                        b.i32Xor();
+                        b.localTee(EmitCtx.l_t32_0);
+                        b.i32Const(16);
+                        b.i32ShrU();
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(2);
+                        b.i32Shl();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 1024);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(6);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl);
+                        b.i32Xor();
+                    },
+                    2 => { // 4 bytes: c = acc ^ val32; T3[b0] ^ T2[b1] ^ T1[b2] ^ T0[b3]
+                        ctx.getW(rn);
+                        ctx.getW(rm);
+                        b.i32Xor();
+                        b.localTee(EmitCtx.l_t32_0);
+                        b.i32Const(2);
+                        b.i32Shl();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 3072);
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(6);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 2048);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(14);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 1024);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(22);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl);
+                        b.i32Xor();
+                    },
+                    3 => { // 8 bytes: two 4-byte slicing-by-4 parallel steps!
+                        ctx.getX(rm);
+                        b.localTee(EmitCtx.l_t64_0);
+                        b.i32WrapI64();
+                        ctx.getW(rn);
+                        b.i32Xor();
+                        inline for (0..2) |half| {
+                            if (half == 1) {
+                                b.localGet(EmitCtx.l_t64_0);
+                                b.i64Const(32);
+                                b.i64ShrU();
+                                b.i32WrapI64();
+                                b.i32Xor();
+                            }
+                            b.localTee(EmitCtx.l_t32_0);
+                            b.i32Const(2);
+                            b.i32Shl();
+                            b.i32Const(0x3fc);
+                            b.i32And();
+                            b.i32Load(2, tbl + 3072);
+                            b.localGet(EmitCtx.l_t32_0);
+                            b.i32Const(6);
+                            b.i32ShrU();
+                            b.i32Const(0x3fc);
+                            b.i32And();
+                            b.i32Load(2, tbl + 2048);
+                            b.i32Xor();
+                            b.localGet(EmitCtx.l_t32_0);
+                            b.i32Const(14);
+                            b.i32ShrU();
+                            b.i32Const(0x3fc);
+                            b.i32And();
+                            b.i32Load(2, tbl + 1024);
+                            b.i32Xor();
+                            b.localGet(EmitCtx.l_t32_0);
+                            b.i32Const(22);
+                            b.i32ShrU();
+                            b.i32Const(0x3fc);
+                            b.i32And();
+                            b.i32Load(2, tbl);
+                            b.i32Xor();
+                        }
+                    },
+                }
+                b.i64ExtendI32U();
+                ctx.setX(rd);
+                return true;
+            },
             else => return false,
         }
     }

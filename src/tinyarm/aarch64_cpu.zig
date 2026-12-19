@@ -15658,7 +15658,7 @@ fn signBit(width: u8) u64 {
 }
 
 fn crc32Update(accumulator: u32, value: u64, bytes: u4, reflected_poly: u32) u32 {
-    const table = if (reflected_poly == 0x82f6_3b78) &crc32c_table else &crc32_table;
+    const table = if (reflected_poly == 0x82f6_3b78) &crc32c_s4_table[0] else &crc32_s4_table[0];
     var crc = accumulator;
     const count: usize = @intCast(bytes);
     for (0..count) |index| {
@@ -15668,19 +15668,25 @@ fn crc32Update(accumulator: u32, value: u64, bytes: u4, reflected_poly: u32) u32
     return crc;
 }
 
-fn crc32Table(comptime reflected_poly: u32) [256]u32 {
-    @setEvalBranchQuota(10_000);
-    var table: [256]u32 = undefined;
-    for (&table, 0..) |*entry, i| {
-        var crc: u32 = i;
+fn crc32S4Table(comptime reflected_poly: u32) [4][256]u32 {
+    @setEvalBranchQuota(20_000);
+    var t: [4][256]u32 = undefined;
+    for (&t[0], 0..) |*entry, i| {
+        var crc: u32 = @intCast(i);
         for (0..8) |_| crc = (crc >> 1) ^ if ((crc & 1) != 0) reflected_poly else 0;
         entry.* = crc;
     }
-    return table;
+    for (1..4) |s| {
+        for (0..256) |i| {
+            const prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][prev & 0xff];
+        }
+    }
+    return t;
 }
 
-const crc32_table = crc32Table(0xedb8_8320);
-const crc32c_table = crc32Table(0x82f6_3b78);
+pub const crc32_s4_table = crc32S4Table(0xedb8_8320);
+pub const crc32c_s4_table = crc32S4Table(0x82f6_3b78);
 
 inline fn signExtend(value: u64, bits: u7) u64 {
     if (bits == 64) return value;

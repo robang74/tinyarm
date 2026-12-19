@@ -49,7 +49,7 @@ pub const ras_size: usize = 16;
 pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 12288;
-pub const jit_slot_pool_mobile: u32 = 4096;
+pub const jit_slot_pool_mobile: u32 = 2560;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
 /// Retired guest instructions a basic block must execute before compiling.
@@ -157,6 +157,8 @@ pub const HelperIndices = extern struct {
     aes_sbox_ptr: u32 = 0,
     aes_inv_sbox_ptr: u32 = 0,
     recip_est_ptr: u32 = 0,
+    crc32_table_ptr: u32 = 0,
+    crc32c_table_ptr: u32 = 0,
 };
 
 pub const OpHistEntry = struct {
@@ -345,6 +347,10 @@ pub const WasmJit = struct {
                 if (base >= 0) {
                     self.base_slot = @intCast(base);
                     self.slot_count = want_slots;
+                    if ((self.caps & cap_mobile_webkit) != 0 and base_threshold == 0) {
+                        self.host_cost_shift = 1;
+                        self.recomputeThreshold();
+                    }
                 } else {
                     self.caps = 0;
                 }
@@ -364,6 +370,8 @@ pub const WasmJit = struct {
                 .aes_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_sbox_table)),
                 .aes_inv_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_inv_sbox_table)),
                 .recip_est_ptr = @intCast(@intFromPtr(&aarch64_cpu.recip_est_table)),
+                .crc32_table_ptr = @intCast(@intFromPtr(&aarch64_cpu.crc32_s4_table)),
+                .crc32c_table_ptr = @intCast(@intFromPtr(&aarch64_cpu.crc32c_s4_table)),
             };
         }
         return self;

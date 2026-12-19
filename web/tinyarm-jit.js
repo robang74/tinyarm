@@ -26,6 +26,7 @@
   // with a single untouched, immediately-detached ArrayBuffer to prompt V8/JSC
   // native module reclamation without stalling or refusing compiles.
   const FREED_PER_NUDGE = 512;
+  const FREED_PER_NUDGE_WEBKIT = 256;
   const NUDGE_BYTES = 64 << 20;
 
   function canValidate(bytes) {
@@ -36,9 +37,12 @@
     }
   }
 
-  function isMobileWebKit() {
+  // Match all Safari/WebKit browsers, including iPadOS 13+ desktop-mode Safari
+  // (whose UA reports `Macintosh; Intel Mac OS X` without `Mobile/`), so JSC's
+  // fixed ExecutableAllocator pool is never exhausted by large compiler runs.
+  function isWebKit() {
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    return /AppleWebKit/.test(ua) && /Mobile\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua);
+    return /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|CriOS\/|Edg\/|Firefox\/|FxiOS\//.test(ua);
   }
 
   function detachNudges() {
@@ -125,7 +129,7 @@
     if (canValidate(PROBE_TAIL_CALL)) bits |= CAP_TAIL_CALL;
     if (simd && detectFusedFma()) bits |= CAP_RELAXED_FMA;
     if (canValidate(PROBE_WIDE_MUL)) bits |= CAP_WIDE_MUL;
-    if (isMobileWebKit()) bits |= CAP_MOBILE_WEBKIT;
+    if (isWebKit()) bits |= CAP_MOBILE_WEBKIT;
     cachedFeatureBits = bits;
     return bits;
   }
@@ -160,7 +164,8 @@
       this.maxRetained = 0;
       this.gcNudges = 0;
       this.refusedCount = 0;
-      this.mobileWebKit = isMobileWebKit();
+      this.mobileWebKit = isWebKit();
+      this.freedPerNudge = this.mobileWebKit ? FREED_PER_NUDGE_WEBKIT : FREED_PER_NUDGE;
       this.detachNudges = detachNudges();
       this.nudgeBytes = NUDGE_BYTES;
       this.freedSinceNudge = 0;
@@ -223,7 +228,7 @@
 
     compile(wasmPtr, wasmLen, tableSlot) {
       if (!this.enabled || !this.table || !this.memory) return -1;
-      if (this.freedSinceNudge >= FREED_PER_NUDGE) {
+      if (this.freedSinceNudge >= this.freedPerNudge) {
         this.freedSinceNudge = 0;
         this._nudgeGc();
       }

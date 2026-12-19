@@ -2539,12 +2539,14 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // =========================================================================
-    // 7. ADVSIMD SHIFT BY IMMEDIATE (SHL, SSHR, USHR, SSHLL/USHLL, SHRN)
+    // 7. ADVSIMD SHIFT BY IMMEDIATE (Vector + Scalar D: SHL, SSHR, USHR, SSRA,
+    //    USRA, SRSHR, URSHR, SRSRA, URSRA, SRI, SLI, SSHLL/USHLL, SHRN)
     // =========================================================================
-    if ((insn & 0x9f80_0400) == 0x0f00_0400) {
+    if ((insn & 0x9f80_0400) == 0x0f00_0400 or (insn & 0xdf80_0400) == 0x5f00_0400) {
+        const is_scalar = (insn & 0x1000_0000) != 0;
         const immh: u4 = @truncate((insn >> 19) & 0xf);
         if (immh == 0) return false;
-        const q = ((insn >> 30) & 1) != 0;
+        const q = if (is_scalar) false else ((insn >> 30) & 1) != 0;
         const u = ((insn >> 29) & 1) != 0;
         const immb: u3 = @truncate((insn >> 16) & 7);
         const opcode: u5 = @truncate((insn >> 11) & 0x1f);
@@ -2552,11 +2554,12 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const rd: u5 = @truncate(insn & 0x1f);
         const immhb: u7 = (@as(u7, immh) << 3) | immb;
         const size: u2 = if ((immh & 8) != 0) 3 else if ((immh & 4) != 0) 2 else if ((immh & 2) != 0) 1 else 0;
+        if (is_scalar and size != 3) return false;
         const esize: u7 = @as(u7, 8) << size;
 
         // SHL (u=0, op=10)
         if (!u and opcode == 0b01010) {
-            if (size == 3 and !q) return false;
+            if (!is_scalar and size == 3 and !q) return false;
             const sh: u7 = immhb - esize;
             ctx.getV(rn);
             if (sh != 0) {
@@ -2575,7 +2578,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
 
         // SSHR (u=0, op=0) / USHR (u=1, op=0)
         if (opcode == 0b00000) {
-            if (size == 3 and !q) return false;
+            if (!is_scalar and size == 3 and !q) return false;
             const sh: u7 = esize * 2 - immhb;
             if (u and sh == esize) {
                 b.v128Const(0, 0);
@@ -2597,7 +2600,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
 
         // SSRA (u=0, op=2) / USRA (u=1, op=2): Vd = Vd + (Vn >> sh)
         if (opcode == 0b00010) {
-            if (size == 3 and !q) return false;
+            if (!is_scalar and size == 3 and !q) return false;
             const sh: u7 = esize * 2 - immhb;
             ctx.getV(rd);
             if (u and sh == esize) {
@@ -2626,7 +2629,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
 
         // SRI (u=1, op=8) / SLI (u=1, op=10): Shift Right/Left and Insert!
         if (u and (opcode == 0b01000 or opcode == 0b01010)) {
-            if (size == 3 and !q) return false;
+            if (!is_scalar and size == 3 and !q) return false;
             const is_sri = (opcode == 0b01000);
             const sh: u7 = if (is_sri) (esize * 2 - immhb) else (immhb - esize);
             if (is_sri and sh == esize) {
@@ -2699,7 +2702,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
 
         // SRSHR (u=0, op=4) / URSHR (u=1, op=4) & SRSRA (u=0, op=6) / URSRA (u=1, op=6)
         if (opcode == 0b00100 or opcode == 0b00110) {
-            if (size == 3 and !q) return false;
+            if (!is_scalar and size == 3 and !q) return false;
             const is_acc = (opcode == 0b00110);
             const sh: u7 = esize * 2 - immhb;
             const add_op: u32 = switch (size) {
