@@ -137,11 +137,15 @@ async function handleRequest() {
     Atomics.store(ctrl, 0, 2);
     Atomics.notify(ctrl, 0, 1);
 
-    // Overlap background read-ahead with guest CPU execution!
-    const isSeq = startChunk >= f.lastEndChunk - 1 && startChunk <= f.lastEndChunk + 4;
+    // Only schedule background read-ahead on genuine sequential streams (3+
+    // contiguous spans in a row) so random ext4 inode reads over Wi-Fi/WAN never
+    // waste bandwidth on unneeded blocks.
+    const isSeq = startChunk >= f.lastEndChunk - 1 && startChunk <= f.lastEndChunk + 2;
     f.seqStreak = isSeq ? Math.min(f.seqStreak + 1, 8) : 0;
     f.lastEndChunk = startChunk + numChunks;
-    schedulePrefetch(f, startChunk + numChunks, f.seqStreak >= 1 ? 2 : 1);
+    if (f.seqStreak >= 2) {
+      schedulePrefetch(f, startChunk + numChunks, 1);
+    }
   } catch (err) {
     Atomics.store(ctrl, 4, 0);
     Atomics.store(ctrl, 5, (err && err.httpStatus) || 500);

@@ -413,6 +413,8 @@ class HttpRangeInode {
     this.cache = new Map();
     this.bytesFetched = 0;
     this.httpReqs = 0;
+    this.lastFetchedEnd = -1;
+    this.seqStreak = 0;
   }
 
   stat() {
@@ -499,12 +501,18 @@ class HttpRangeInode {
     let c = firstChunk;
     while (c <= lastChunk) {
       if (!this.cache.has(c)) {
-        // Coalesce up to 4 contiguous missing chunks (256 KiB) per HTTP round-trip
+        // Adaptive coalescing: fetch only needed chunks (typically 1 = 256 KiB)
+        // on random ext4 seeks, scaling up to 4 contiguous chunks (1 MiB) once
+        // sequential streaming is detected.
+        const isSeq = c >= this.lastFetchedEnd - 1 && c <= this.lastFetchedEnd + 2;
+        this.seqStreak = isSeq ? Math.min(this.seqStreak + 1, 8) : 0;
+        const maxRun = this.seqStreak >= 1 ? 4 : Math.min(4, Math.max(1, lastChunk - c + 1));
         let run = 1;
-        while (run < 4 && !this.cache.has(c + run) && (c + run) * this.chunkSize < this.size) {
+        while (run < maxRun && !this.cache.has(c + run) && (c + run) * this.chunkSize < this.size) {
           run += 1;
         }
         this.fetchSpan(c, run);
+        this.lastFetchedEnd = c + run;
       }
       const chunk = this.cache.get(c);
       this.cache.delete(c);

@@ -49,7 +49,7 @@ pub const ras_size: usize = 16;
 pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 12288;
-pub const jit_slot_pool_mobile: u32 = 3072;
+pub const jit_slot_pool_mobile: u32 = 2560;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
 /// Retired guest instructions a basic block must execute before compiling.
@@ -743,17 +743,30 @@ pub const WasmJit = struct {
         const slot_off = alloc.slot_off;
         const table_idx = self.base_slot + slot_off;
 
-        // Rolling thrashing-rate backoff: only raise threshold when active slot
-        // evictions are frequent *relative to retired JIT instructions* (prevents
-        // permanently locking backoff at max once the slot pool fills up!).
+        // Rolling eviction-rate backoff:
+        // - Desktop (V8/SM): gate on true thrashing rate (evictions per retired
+        //   JIT instructions) so full-pool steady state never locks backoff at max.
+        // - Mobile/Safari WebKit: JSC's fixed ExecutableAllocator does not reclaim
+        //   evicted modules mid-worker-loop (`collected=0`), so step threshold up
+        //   on eviction pressure (capped at `max_evict_backoff = 2`, i.e. 131K) to
+        //   stay safely inside JSC's executable pool without hitting LLInt fallback.
         self.evict_win_compiles += 1;
         if (alloc.evicted) self.evict_win_evictions += 1;
         if (self.evict_win_compiles >= evict_window) {
             const retired = self.stats.jit_insns -| self.evict_win_start_insns;
-            if (self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 64_000_000 and self.evict_backoff < max_evict_backoff) {
+            const is_webkit = (self.caps & cap_mobile_webkit) != 0;
+            const high_pressure = if (is_webkit)
+                (self.evict_win_evictions >= evict_window / 2)
+            else
+                (self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 64_000_000);
+            const low_pressure = if (is_webkit)
+                (self.evict_win_evictions < evict_window / 8)
+            else
+                (self.evict_win_evictions < evict_window / 4 or retired >= 128_000_000);
+            if (high_pressure and self.evict_backoff < max_evict_backoff) {
                 self.evict_backoff += 1;
                 self.recomputeThreshold();
-            } else if ((self.evict_win_evictions < evict_window / 4 or retired >= 128_000_000) and self.evict_backoff > 0) {
+            } else if (low_pressure and self.evict_backoff > 0) {
                 self.evict_backoff -= 1;
                 self.recomputeThreshold();
             }
