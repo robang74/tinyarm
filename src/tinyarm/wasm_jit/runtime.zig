@@ -809,7 +809,25 @@ pub const WasmJit = struct {
             .vpages = compile_res.vpages,
         };
 
-        // Register ALL cluster-0 member PCs of this region against `slot_off`!
+        // Register ALL enterable member PCs of this region against `slot_off`!
+        const primary_pos = self.registerSlotMembers(cpu, slot_off, mode_bits, table_idx, &compile_res);
+
+        self.stats.compiles_ok += 1;
+        self.stats.compile_bytes += compile_res.wasm_len;
+        self.stats.compile_blocks += compile_res.block_count;
+        self.stats.compile_insns += compile_res.insn_count;
+        return .{ .table_idx = table_idx, .slot_offset = slot_off, .entry_pos = primary_pos };
+    }
+
+    fn registerSlotMembers(
+        self: *WasmJit,
+        cpu: *aarch64_cpu.Cpu,
+        slot_off: u16,
+        mode_bits: u8,
+        table_idx: u32,
+        compile_res: *const compiler.CompileResult,
+    ) u8 {
+        const slot = &self.slots[slot_off];
         var primary_pos: u8 = 0;
         for (0..compile_res.entry_count) |mi| {
             const mpc = compile_res.entry_pcs[mi];
@@ -877,12 +895,7 @@ pub const WasmJit = struct {
             cpu.setDecodedBlockJitState(mpc, jit_st_compiled, self.block_gen);
             if (mi == 0) primary_pos = mpos;
         }
-
-        self.stats.compiles_ok += 1;
-        self.stats.compile_bytes += compile_res.wasm_len;
-        self.stats.compile_blocks += compile_res.block_count;
-        self.stats.compile_insns += compile_res.insn_count;
-        return .{ .table_idx = table_idx, .slot_offset = slot_off, .entry_pos = primary_pos };
+        return primary_pos;
     }
 
     fn findSlotByEntryPc(self: *const WasmJit, entry_pc: u64, mode_bits: u8) ?u16 {
@@ -906,6 +919,9 @@ pub const WasmJit = struct {
 
     /// Recompile a slot in-place with updated coalescing / targeted straddle-PC
     /// inline slow-mem flags after repeated true page-straddle exits.
+    /// Detaches old member entries and bumps `xfer_gen` before re-registering so
+    /// changed CFGs / `entry_pos` layouts (e.g. newly demand-paged code pages)
+    /// can never leave stale `entry_pos` pointers in `blocks` or `xfer`.
     fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool) void {
         const slot = &self.slots[slot_off];
         if (!slot.valid) return;
@@ -938,6 +954,16 @@ pub const WasmJit = struct {
             slot.inline_slow_mem = inline_slow_mem;
             return;
         };
+
+        // Track any newly discovered physical code pages from the recompiled CFG.
+        var newly_tracked = false;
+        for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
+            if (cpu.trackDecodedCodePageWasNew(pa_page)) newly_tracked = true;
+        }
+        if (newly_tracked) {
+            self.flushWriteTlb();
+        }
+
         const shared = cpu.smpShared();
         if (shared) |sh| sh.beginHostWait(cpu.cpu_index);
         const rc = host_api.tinyarm_jit_compile(self.emit_buf[0..compile_res.wasm_len].ptr, @intCast(compile_res.wasm_len), slot.table_idx);
@@ -946,14 +972,48 @@ pub const WasmJit = struct {
             cpu.smpServiceTlb();
             cpu.smpSyncDecodedEpoch();
         }
+        if (rc < 0) {
+            slot.no_coalesce = !allow_coalesce;
+            slot.inline_slow_mem = inline_slow_mem;
+            slot.faults = 0;
+            slot.straddles = 0;
+            return;
+        }
+
+        // If another core modified code during recompile, discard the slot cleanly.
+        if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
+            self.freeSlot(cpu, slot_off);
+            self.bumpXferGen();
+            return;
+        }
+
+        // Detach all previous `blocks` members & invalidate `xfer`/`ras` so no stale
+        // `entry_pos` survives if newly mapped pages changed the cluster/RPO layout!
+        for (0..slot.member_count) |m| {
+            const b = &self.blocks[slot.member_sets[m]][slot.member_ways[m]];
+            if (b.valid and b.slot_offset == slot_off) {
+                const old_pc = b.pc;
+                b.valid = false;
+                b.pc = tlb_invalid_tag;
+                cpu.setDecodedBlockJitState(old_pc, self.cur_threshold, self.block_gen);
+            }
+        }
+        self.bumpXferGen();
+
+        slot.cache_epoch = cpu.cache_epoch;
+        slot.decoded_epoch = cpu.decoded_epoch;
         slot.no_coalesce = !allow_coalesce;
         slot.inline_slow_mem = inline_slow_mem;
         slot.faults = 0;
         slot.straddles = 0;
-        if (rc >= 0) {
-            self.stats.compiles_ok += 1;
-            self.stats.compile_bytes += compile_res.wasm_len;
-        }
+        slot.paddr_count = compile_res.paddr_count;
+        slot.paddrs = compile_res.paddrs;
+        slot.vpages = compile_res.vpages;
+        slot.member_count = 0;
+
+        _ = self.registerSlotMembers(cpu, slot_off, mode_bits, slot.table_idx, &compile_res);
+        self.stats.compiles_ok += 1;
+        self.stats.compile_bytes += compile_res.wasm_len;
     }
 
     noinline fn stepSingleCold(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) !void {
