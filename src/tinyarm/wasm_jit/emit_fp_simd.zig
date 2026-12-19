@@ -3714,6 +3714,27 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
     }
 
+    // ---- Scalar AdvSIMD integer ABS / NEG Dd, Dn ----------------------------
+    if ((insn & 0xdffe_fc00) == 0x5ee0_b800) {
+        const is_neg = ((insn >> 29) & 1) != 0;
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (is_neg) {
+            b.v128Const(0, 0);
+            b.i64Const(0);
+            ctx.getV(rn);
+            b.i64x2ExtractLane(0);
+            b.i64Sub();
+            b.i64x2ReplaceLane(0);
+        } else {
+            ctx.getV(rn);
+            b.simdOp(0xc0); // i64x2.abs
+            clearUpperIfNotQ(b, false);
+        }
+        ctx.setV(rd);
+        return true;
+    }
+
     // ---- Scalar AdvSIMD integer compare-with-zero: CMGT/CMGE/CMEQ/CMLE/CMLT Dd, Dn, #0
     if ((insn & 0xdffe_0c00) == 0x5ee0_0800) {
         const u = ((insn >> 29) & 1) != 0;

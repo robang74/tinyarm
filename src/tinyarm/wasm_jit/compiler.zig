@@ -54,6 +54,7 @@ const off_cpu_smp_ic_targets: u32 = @offsetOf(aarch64_cpu.Cpu, "smp_ic_targets")
 const off_cpu_smp_ic_last_page: u32 = @offsetOf(aarch64_cpu.Cpu, "smp_ic_last_page");
 
 const off_jit_exit_pc: u32 = @offsetOf(rt.WasmJit, "exit_pc");
+const off_jit_fault_entry_pc: u32 = @offsetOf(rt.WasmJit, "fault_entry_pc");
 const off_jit_exit_reason: u32 = @offsetOf(rt.WasmJit, "exit_reason");
 const off_jit_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_jit_xfer_gen: u32 = @offsetOf(rt.WasmJit, "xfer_gen");
@@ -103,13 +104,13 @@ const TermKind = enum(u8) {
     exit_step, // terminator executes via step_one and exits
 };
 
-const InsnKind = enum(u8) {
+pub const InsnKind = enum(u8) {
     normal,
     set_lr,
     skip_if,
 };
 
-const InsnEntry = struct {
+pub const InsnEntry = struct {
     pc: u64 = 0,
     word: u32 = 0,
     kind: InsnKind = .normal,
@@ -138,6 +139,22 @@ pub const HoistInfo = struct {
     min_off: u64 = 0,
     max_end: u64 = 0,
     slot: u8 = 0,
+};
+
+pub const MemPlanMode = enum(u2) {
+    normal,
+    head,
+    use,
+};
+
+pub const MemPlan = struct {
+    mode: MemPlanMode = .normal,
+    slot: u2 = 0,
+    is_write: bool = false,
+    head_rn: u5 = 0,
+    head_off: i64 = 0,
+    head_span: u16 = 0,
+    delta: u16 = 0,
 };
 
 pub const EmitCtx = struct {
@@ -177,6 +194,7 @@ pub const EmitCtx = struct {
     pub const n_fixed_i64: u32 = 12;
 
     buf: W.Buf,
+    entry_pc: u64 = 0,
     el: u2,
     mode_bits: u8 = 0,
     sa_enabled: bool,
@@ -206,6 +224,7 @@ pub const EmitCtx = struct {
     v_tmp1: u32 = 0xffff_ffff,
     v_loc: [32]u32 = @splat(0xffff_ffff),
     v_mask: u32 = 0,
+    v_write_mask: u32 = 0,
 
     // Compile-time lazy flag state
     flag_state: FlagState = .materialized,
@@ -221,6 +240,13 @@ pub const EmitCtx = struct {
     hoists: [max_hoists]HoistInfo = undefined,
     hoist_count: u8 = 0,
     hoists_active: bool = false,
+
+    // Intra-block symbolic SoftTLB coalescing plan & SP alignment tracking
+    mem_plan: [max_block_insns]MemPlan = @splat(.{}),
+    mem_plan_active: bool = false,
+    allow_coalesce: bool = true,
+    cur_blk_idx: u8 = 0xff,
+    sp_aligned_known: bool = false,
 
     // ---- Register accessors -------------------------------------------------
 
@@ -789,9 +815,9 @@ pub const EmitCtx = struct {
             b.localGet(l_nzcv);
             b.i32Store(2, off_cpu_nzcv);
         }
-        if (self.has_simd and self.v_mask != 0) {
+        if (self.has_simd and self.v_write_mask != 0) {
             for (0..32) |v| {
-                if (self.v_loc[v] != 0xffff_ffff) {
+                if (self.v_loc[v] != 0xffff_ffff and ((self.v_write_mask >> @intCast(v)) & 1) != 0) {
                     b.localGet(p_cpu);
                     b.localGet(self.v_loc[v]);
                     b.v128Store(4, off_cpu_vregs + @as(u32, @intCast(v)) * 16);
@@ -852,11 +878,27 @@ pub const EmitCtx = struct {
         b.u64Const(pc);
         b.localSet(l_npc);
         b.localGet(p_jit);
+        b.u64Const(self.entry_pc);
+        b.i64Store(3, off_jit_fault_entry_pc);
+        b.localGet(p_jit);
         b.u32Const(rt.ExitReason.fault);
         b.i32Store(2, off_jit_exit_reason);
         b.localGet(p_jit);
         b.i32Const(1);
         b.i32Store(2, off_jit_faulted);
+        b.br(b.nest - self.exit_base);
+    }
+
+    /// Compact fault exit when `helperLoadSlow`/`helperStoreSlow`/`helper*Slow`
+    /// already populated `jit.exit_reason = fault` and `jit.faulted = 1`.
+    pub fn emitFaultExitFromHelper(self: *EmitCtx, pc: u64) void {
+        const b = &self.buf;
+        self.emitEnsureFlagsMaterializedCold();
+        b.u64Const(pc);
+        b.localSet(l_npc);
+        b.localGet(p_jit);
+        b.u64Const(self.entry_pc);
+        b.i64Store(3, off_jit_fault_entry_pc);
         b.br(b.nest - self.exit_base);
     }
 
@@ -1118,6 +1160,7 @@ fn scanUsageCluster(
     var x_mask: u32 = 0;
     var x_write: u32 = 0;
     var v_mask: u32 = 0;
+    var v_write: u32 = 0;
     var uses_nzcv = false;
     var writes_nzcv = false;
     var uses_tpidr = false;
@@ -1144,7 +1187,12 @@ fn scanUsageCluster(
 
             if (is_fp_simd) {
                 if (ctx.has_simd) {
-                    v_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
+                    v_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r16);
+                    v_write |= @as(u32, 1) << r0;
+                    // 4-register FP (FMADD/FMSUB/FNMADD/FNMSUB) and SHA3/SHA512 also read Ra (r10)
+                    if ((insn & 0x5f00_0000) == 0x1f00_0000 or (insn & 0xff00_0000) == 0xce00_0000) {
+                        v_mask |= @as(u32, 1) << r10;
+                    }
                     // AdvSIMD by-element H-size ops encode Rm in bits [19:16] with bit 20 as index bit!
                     if ((insn & 0x9f00_0400) == 0x0f00_0000) {
                         v_mask |= @as(u32, 1) << (r16 & 0xf);
@@ -1178,20 +1226,57 @@ fn scanUsageCluster(
             if (is_vec_ls) {
                 if (ctx.has_simd) {
                     v_mask |= (@as(u32, 1) << r0);
-                    // LDP/STP also touches rt2 in r10
-                    if ((insn & 0x3a00_0000) == 0x2800_0000) {
-                        v_mask |= (@as(u32, 1) << r10);
+                    if ((insn & 0x3b00_0000) == 0x1800_0000) {
+                        // Literal V load: no GPRs touched at all!
+                        v_write |= @as(u32, 1) << r0;
+                        continue;
                     }
-                    // AdvSIMD structure LD1..LD4 / ST1..ST4 (multiple & single/replicate) touches up to 4 consecutive V regs!
+                    if ((insn & 0x3b00_0000) == 0x3900_0000) {
+                        // Unsigned-offset V load/store: reads rn only!
+                        if (((insn >> 22) & 1) != 0) v_write |= @as(u32, 1) << r0;
+                        x_mask |= @as(u32, 1) << r5;
+                        continue;
+                    }
+                    if ((insn & 0x3b20_0000) == 0x3800_0000) {
+                        // Unscaled / pre / post V load/store
+                        const m: u2 = @truncate((insn >> 10) & 3);
+                        if (((insn >> 22) & 1) != 0) v_write |= @as(u32, 1) << r0;
+                        x_mask |= @as(u32, 1) << r5;
+                        if (m == 1 or m == 3) x_write |= @as(u32, 1) << r5;
+                        continue;
+                    }
+                    if ((insn & 0x3b20_0c00) == 0x3820_0800) {
+                        // Register-offset V load/store
+                        if (((insn >> 22) & 1) != 0) v_write |= @as(u32, 1) << r0;
+                        x_mask |= @as(u32, 1) << r5;
+                        if (r16 != 31) x_mask |= @as(u32, 1) << r16;
+                        continue;
+                    }
+                    if ((insn & 0x3a00_0000) == 0x2800_0000) {
+                        // LDP/STP V
+                        const m: u3 = @truncate((insn >> 23) & 7);
+                        v_mask |= (@as(u32, 1) << r10);
+                        if (((insn >> 22) & 1) != 0) {
+                            v_write |= (@as(u32, 1) << r0) | (@as(u32, 1) << r10);
+                        }
+                        x_mask |= @as(u32, 1) << r5;
+                        if (m == 1 or m == 3) x_write |= @as(u32, 1) << r5;
+                        continue;
+                    }
+                    // AdvSIMD structure LD1..LD4 / ST1..ST4
                     if ((insn & 0xbe00_0000) == 0x0c00_0000) {
-                        v_mask |= (@as(u32, 1) << @as(u5, @truncate(r0 +% 1))) |
+                        const m4 = (@as(u32, 1) << r0) |
+                            (@as(u32, 1) << @as(u5, @truncate(r0 +% 1))) |
                             (@as(u32, 1) << @as(u5, @truncate(r0 +% 2))) |
                             (@as(u32, 1) << @as(u5, @truncate(r0 +% 3)));
+                        v_mask |= m4;
+                        if (((insn >> 22) & 1) != 0) v_write |= m4;
+                    } else {
+                        v_write |= @as(u32, 1) << r0;
                     }
                 }
-                // Base register rn (may be SP = 31!) and optional index rm
                 x_mask |= @as(u32, 1) << r5;
-                x_write |= @as(u32, 1) << r5; // conservative for pre/post index
+                x_write |= @as(u32, 1) << r5;
                 if (r16 != 31) x_mask |= @as(u32, 1) << r16;
                 continue;
             }
@@ -1212,6 +1297,11 @@ fn scanUsageCluster(
                     }
                 } else if ((insn & 0xffff_ffe0) == 0xd51b_4200) {
                     writes_nzcv = true;
+                    if (r0 != 31) x_mask |= @as(u32, 1) << r0;
+                } else if ((insn & 0xffff_f01f) == 0xd503_201f or (insn & 0xffff_f09f) == 0xd503_309f) {
+                    // HINT / DMB / DSB / ISB touch no GPRs
+                } else if ((insn & 0xfff0_0000) == 0xd510_0000 or (insn & 0xfff8_0000) == 0xd508_0000) {
+                    // MSR / SYS (IC/DC/TLBI) only READ r0
                     if (r0 != 31) x_mask |= @as(u32, 1) << r0;
                 } else if (r0 != 31) {
                     x_mask |= @as(u32, 1) << r0;
@@ -1245,41 +1335,153 @@ fn scanUsageCluster(
                 continue;
             }
 
-            // General integer ALU & GPR load/store: conservative register bits
-            const touches_sp_rn = is_ls or
-                (insn & 0x1f80_0000) == 0x1100_0000 or // ADD/SUB imm
-                (insn & 0x1f20_0000) == 0x0b20_0000; // ADD/SUB ext
-            const touches_sp_rd = ((insn & 0x3f80_0000) == 0x1100_0000) or // ADD/SUB imm (S=0)
-                ((insn & 0x3f20_0000) == 0x0b20_0000) or // ADD/SUB ext (S=0)
-                ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3); // logical imm (not ANDS)
+            // Exact GPR Load/Store register masks (eliminates phantom imm12/imm9/imm7 GPR locals!)
+            if (is_ls) {
+                if ((insn & 0x3b00_0000) == 0x3900_0000) { // Unsigned-offset LDR/STR
+                    const opc = (insn >> 22) & 3;
+                    x_mask |= @as(u32, 1) << r5;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        if (opc != 0) x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+                if ((insn & 0x3b20_0000) == 0x3800_0000) { // Unscaled / Pre / Post / Unpriv LDR/STR
+                    const m: u2 = @truncate((insn >> 10) & 3);
+                    const opc = (insn >> 22) & 3;
+                    x_mask |= @as(u32, 1) << r5;
+                    if (m == 1 or m == 3) x_write |= @as(u32, 1) << r5;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        if (opc != 0) x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+                if ((insn & 0x3b20_0c00) == 0x3820_0800) { // Register-offset LDR/STR
+                    const opc = (insn >> 22) & 3;
+                    x_mask |= @as(u32, 1) << r5;
+                    if (r16 != 31) x_mask |= @as(u32, 1) << r16;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        if (opc != 0) x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+                if ((insn & 0x3b00_0000) == 0x1800_0000) { // Literal LDR
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+                if ((insn & 0x3a00_0000) == 0x2800_0000) { // LDP / STP / LDPSW / LDNP / STNP
+                    const m: u3 = @truncate((insn >> 23) & 7);
+                    const is_load = ((insn >> 22) & 1) != 0;
+                    x_mask |= @as(u32, 1) << r5;
+                    if (m == 1 or m == 3) x_write |= @as(u32, 1) << r5;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        if (is_load) x_write |= @as(u32, 1) << r0;
+                    }
+                    if (r10 != 31) {
+                        x_mask |= @as(u32, 1) << r10;
+                        if (is_load) x_write |= @as(u32, 1) << r10;
+                    }
+                    continue;
+                }
+                // Exclusives / LSE atomics: conservative
+                if (r0 != 31) {
+                    x_mask |= @as(u32, 1) << r0;
+                    x_write |= @as(u32, 1) << r0;
+                }
+                x_mask |= @as(u32, 1) << r5;
+                if (r16 != 31) {
+                    x_mask |= @as(u32, 1) << r16;
+                    x_write |= @as(u32, 1) << r16;
+                }
+                if (r10 != 31) {
+                    x_mask |= @as(u32, 1) << r10;
+                    x_write |= @as(u32, 1) << r10;
+                }
+                continue;
+            }
 
-            if (r0 != 31 or touches_sp_rd) {
+            // Exact Data Processing - Immediate (op0 == 0b100x)
+            if ((op0 & 0xe) == 0x8) {
+                if ((insn & 0x1f00_0000) == 0x1000_0000 or (insn & 0x1f80_0000) == 0x1280_0000) {
+                    // ADR / ADRP / MOVZ / MOVN / MOVK: only r0!
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+                if ((insn & 0x1f80_0000) == 0x1100_0000) { // ADD/SUB imm
+                    const sets_flags = (insn & 0x2000_0000) != 0;
+                    x_mask |= @as(u32, 1) << r5; // Rn may be SP!
+                    if (r0 != 31 or !sets_flags) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    if (sets_flags) writes_nzcv = true;
+                    continue;
+                }
+                if ((insn & 0x1f80_0000) == 0x1200_0000) { // Logical imm
+                    const is_ands = ((insn >> 29) & 3) == 3;
+                    if (r5 != 31) x_mask |= @as(u32, 1) << r5;
+                    if (r0 != 31 or !is_ands) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    if (is_ands) writes_nzcv = true;
+                    continue;
+                }
+                if ((insn & 0x1f80_0000) == 0x1300_0000) { // Bitfield SBFM/BFM/UBFM
+                    if (r5 != 31) x_mask |= @as(u32, 1) << r5;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+                if ((insn & 0x1f80_0000) == 0x1380_0000) { // Extract EXTR
+                    if (r5 != 31) x_mask |= @as(u32, 1) << r5;
+                    if (r16 != 31) x_mask |= @as(u32, 1) << r16;
+                    if (r0 != 31) {
+                        x_mask |= @as(u32, 1) << r0;
+                        x_write |= @as(u32, 1) << r0;
+                    }
+                    continue;
+                }
+            }
+
+            // General Data Processing - Register & fallback: exact operand bits
+            const touches_sp_rn = (insn & 0x1f20_0000) == 0x0b20_0000; // ADD/SUB ext
+            const touches_sp_rd = (insn & 0x3f20_0000) == 0x0b20_0000; // ADD/SUB ext (S=0)
+            const is_ccmp = (insn & 0x1fe0_0410) == 0x1a40_0000;
+
+            if (!is_ccmp and (r0 != 31 or touches_sp_rd)) {
                 x_mask |= @as(u32, 1) << r0;
                 x_write |= @as(u32, 1) << r0;
             }
             if (r5 != 31 or touches_sp_rn) {
                 x_mask |= @as(u32, 1) << r5;
-                if (is_ls) x_write |= @as(u32, 1) << r5; // pre/post index writeback
             }
-            if (r16 != 31) {
+            if (r16 != 31 and !(is_ccmp and ((insn >> 11) & 1) != 0)) {
                 x_mask |= @as(u32, 1) << r16;
-                if (is_ls) x_write |= @as(u32, 1) << r16; // CAS/STXR writes Rs
             }
-            if (r10 != 31 and (is_ls or (insn & 0x1f00_0000) == 0x1b00_0000)) {
-                x_mask |= @as(u32, 1) << r10;
-                if (is_ls) x_write |= @as(u32, 1) << r10; // LDP writes Rt2
+            if (r10 != 31 and (insn & 0x1f00_0000) == 0x1b00_0000) {
+                x_mask |= @as(u32, 1) << r10; // MADD/MSUB/SMADDL/UMADDL Ra
             }
 
             // Flag readers/writers
-            if ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) writes_nzcv = true; // ADDS/SUBS imm
             if ((insn & 0x1f00_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0) writes_nzcv = true; // ADDS/SUBS reg
-            if ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) writes_nzcv = true; // ANDS imm
             if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) writes_nzcv = true; // ANDS/BICS reg
             if ((insn & 0x1fe0_fc00) == 0x1a00_0000) { // ADC/SBC
                 uses_nzcv = true;
                 if ((insn & 0x2000_0000) != 0) writes_nzcv = true;
             }
-            if ((insn & 0x1fe0_0410) == 0x1a40_0000) { // CCMP/CCMN
+            if (is_ccmp) {
                 uses_nzcv = true;
                 writes_nzcv = true;
             }
@@ -1292,6 +1494,7 @@ fn scanUsageCluster(
     ctx.uses_nzcv_in = uses_nzcv;
     ctx.writes_nzcv = writes_nzcv;
     ctx.v_mask = v_mask;
+    ctx.v_write_mask = v_write;
 
     var next_loc: u32 = EmitCtx.first_dyn_i64;
     var counts: LocalCounts = .{};
@@ -2076,18 +2279,80 @@ fn emitClusterTransfer(ctx: *EmitCtx, target_global_bb: usize, target_pc: u64, c
 }
 
 /// Emit a single basic block's body instructions (excluding terminator if terminator is a branch).
+fn updateSpAlignedState(ctx: *EmitCtx, insn: u32) void {
+    if (!ctx.sp_aligned_known) return;
+    const r0: u5 = @truncate(insn & 0x1f);
+    const r5: u5 = @truncate((insn >> 5) & 0x1f);
+    const op0 = (insn >> 25) & 0xf;
+    if ((op0 & 0x7) == 0x7) return; // FP/SIMD never writes SP
+    if ((insn & 0xffc0_0000) == 0xd500_0000) {
+        ctx.sp_aligned_known = false;
+        return;
+    }
+    // 64-bit ADD/SUB SP, SP, #imm12 (S=0): keeps 16-byte alignment iff (imm & 15) == 0!
+    if ((insn & 0xbf80_0000) == 0x9100_0000) {
+        if (r0 == 31) {
+            const sh = (insn >> 22) & 1;
+            const imm12 = (insn >> 10) & 0xfff;
+            const imm: u64 = if (sh != 0) imm12 << 12 else imm12;
+            if (r5 != 31 or (imm & 15) != 0) ctx.sp_aligned_known = false;
+        }
+        return;
+    }
+    // Load/Store pair pre/post-index on SP: keeps alignment iff (byte_off & 15) == 0!
+    if ((insn & 0x3a00_0000) == 0x2800_0000) {
+        const mode: u3 = @truncate((insn >> 23) & 7);
+        if ((mode == 1 or mode == 3) and r5 == 31) {
+            const opc: u2 = @truncate((insn >> 30) & 3);
+            const is_vec = ((insn >> 26) & 1) != 0;
+            const shift: u3 = if (is_vec) (@as(u3, opc) + 2) else (if ((opc & 2) != 0) @as(u3, 3) else @as(u3, 2));
+            const imm7_raw: u64 = (insn >> 15) & 0x7f;
+            const imm7: i64 = @as(i64, @bitCast(imm7_raw << 57)) >> 57;
+            const byte_off: i64 = imm7 << shift;
+            if ((@as(u64, @bitCast(byte_off)) & 15) != 0) ctx.sp_aligned_known = false;
+        }
+        return;
+    }
+    // Load/Store unscaled/pre/post on SP
+    if ((insn & 0x3b20_0000) == 0x3800_0000) {
+        const mode: u2 = @truncate((insn >> 10) & 3);
+        if ((mode == 1 or mode == 3) and r5 == 31) {
+            const simm9_raw: u64 = (insn >> 12) & 0x1ff;
+            const simm9: i64 = @as(i64, @bitCast(simm9_raw << 55)) >> 55;
+            if ((@as(u64, @bitCast(simm9)) & 15) != 0) ctx.sp_aligned_known = false;
+        }
+        return;
+    }
+    // Any other instruction that could write SP (e.g. ADD/SUB ext, logical imm with r0==31)
+    if (r0 == 31 and (((insn & 0x3f80_0000) == 0x1100_0000) or
+        ((insn & 0x3f20_0000) == 0x0b20_0000) or
+        ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3)))
+    {
+        ctx.sp_aligned_known = false;
+    }
+}
+
 fn emitBlockBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry) void {
     const b = &ctx.buf;
     const body_len: usize = switch (blk.term) {
         .fallthrough => blk.insn_len,
         else => blk.insn_len - 1,
     };
+    ctx.sp_aligned_known = false;
+    const body_slice = entries[blk.insn_start .. blk.insn_start + body_len];
+    if (ctx.allow_coalesce and !ctx.hoists_active and body_len >= 2) {
+        ctx.mem_plan_active = emit_mem.planBlockMem(ctx, body_slice);
+    } else {
+        ctx.mem_plan_active = false;
+    }
     var i: usize = 0;
     while (i < body_len) {
-        const e = entries[blk.insn_start + i];
+        const e = body_slice[i];
         switch (e.kind) {
             .normal => {
+                ctx.cur_blk_idx = @intCast(i);
                 emitInsn(ctx, e.pc, e.word);
+                updateSpAlignedState(ctx, e.word);
                 i += 1;
             },
             .set_lr => {
@@ -2099,12 +2364,15 @@ fn emitBlockBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry) v
                 const t = decodeTerm(e.pc, e.word, ctx.el, ctx.uci_enabled, ctx.smp_active);
                 const skip_n: usize = e.extra;
                 const saved_fl = ctx.saveFlags();
+                const saved_sp_aligned = ctx.sp_aligned_known;
                 emitCondFor(ctx, t.kind, t.cond, t.reg, t.bit_pos, t.is64);
                 b.i32Eqz(); // Execute skipped body when branch is NOT taken!
                 b.if_(.void);
+                ctx.cur_blk_idx = 0xff;
                 for (0..skip_n) |k| {
-                    const se = entries[blk.insn_start + i + 1 + k];
+                    const se = body_slice[i + 1 + k];
                     emitInsn(ctx, se.pc, se.word);
+                    updateSpAlignedState(ctx, se.word);
                 }
                 // Account for the conditionally executed instructions!
                 b.localGet(EmitCtx.p_budget);
@@ -2113,10 +2381,17 @@ fn emitBlockBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry) v
                 b.localSet(EmitCtx.p_budget);
                 b.end();
                 ctx.restoreFlags(saved_fl);
+                if (!ctx.sp_aligned_known) {
+                    ctx.sp_aligned_known = false;
+                } else {
+                    ctx.sp_aligned_known = saved_sp_aligned;
+                }
                 i += 1 + skip_n;
             },
         }
     }
+    ctx.mem_plan_active = false;
+    ctx.cur_blk_idx = 0xff;
 }
 
 /// Compile a multi-block region starting at `entry_pc` into `jit.emit_buf`.
@@ -2133,6 +2408,7 @@ pub fn compileRegion(
     uct_enabled: bool,
     fpcr_rn: bool,
     fpcr_fz: bool,
+    allow_coalesce: bool,
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
     const smp_active = jit.smp_active != 0;
@@ -2382,7 +2658,7 @@ pub fn compileRegion(
                     q_tail += 1;
                 }
             },
-            .fallthrough => {
+            .fallthrough, .branch_link => {
                 if (absDiff(cur_pc, entry_pc) <= 2048 and q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0) {
                     queue[q_tail] = cur_pc;
                     q_tail += 1;
@@ -2535,6 +2811,7 @@ pub fn compileRegion(
         (@as(u8, @intFromBool(fpcr_fz)) << 6);
     var ctx = EmitCtx{
         .buf = W.Buf.init(&jit.emit_buf),
+        .entry_pc = entry_pc,
         .el = el,
         .mode_bits = mode_bits,
         .sa_enabled = sa_enabled,
@@ -2548,6 +2825,7 @@ pub fn compileRegion(
         .has_wide_mul = (jit.caps & rt.cap_wide_mul) != 0,
         .smp_active = smp_active,
         .helpers = jit.helpers,
+        .allow_coalesce = allow_coalesce,
     };
 
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
@@ -2695,7 +2973,7 @@ fn emitClusterFunc(
                 b.i32And();
                 b.localTee(EmitCtx.l_t32_2);
                 b.if_(.void);
-                const tlb_off: u32 = if (h.is_write) @offsetOf(rt.WasmJit, "tlb_w") else @offsetOf(rt.WasmJit, "tlb_r");
+                const tlb_off: u32 = @offsetOf(rt.WasmJit, "tlb");
                 b.localGet(EmitCtx.l_va);
                 b.i32WrapI64();
                 b.localGet(EmitCtx.l_tlbe);

@@ -219,6 +219,7 @@ pub fn build(b: *std.Build) void {
         .target = web_target,
         .optimize = wasi_optimize,
         .single_threaded = false,
+        .strip = wasi_optimize != .debug,
         .link_libc = false,
         .imports = &.{
             .{ .name = "cpu_profile_options", .module = web_cpu_profile_options.createModule() },

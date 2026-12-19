@@ -7,8 +7,7 @@ const aarch64_cpu = @import("../aarch64_cpu.zig");
 const compiler = @import("compiler.zig");
 const EmitCtx = compiler.EmitCtx;
 
-const off_tlb_r: u32 = @offsetOf(rt.WasmJit, "tlb_r");
-const off_tlb_w: u32 = @offsetOf(rt.WasmJit, "tlb_w");
+const off_tlb: u32 = @offsetOf(rt.WasmJit, "tlb");
 const off_exit_pc: u32 = @offsetOf(rt.WasmJit, "exit_pc");
 const off_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
@@ -18,9 +17,489 @@ const off_cpu_excl_valid: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_valid");
 const off_cpu_excl_addr: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_addr");
 const off_cpu_excl_val: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_value");
 
-/// Emit SP 16-byte alignment check when `ctx.sa_enabled` and `rn == 31`.
+// ---- Intra-block symbolic SoftTLB coalescer ---------------------------------
+
+const SymVal = struct {
+    root: u16 = 0,
+    off: i64 = 0,
+};
+
+const MemOpDesc = struct {
+    rn: u5,
+    acc_off: i64,
+    wb_off: i64,
+    size: u16,
+    is_write: bool,
+    is_vec: bool,
+    rt1: u5,
+    rt2: u5,
+    is_pair: bool,
+};
+
+const max_sym_off: i64 = 0x1000_0000;
+const max_cluster_span: i64 = 128;
+const max_clusters: usize = 16;
+
+fn inSymRange(v: i64) bool {
+    return v >= -max_sym_off and v <= max_sym_off;
+}
+
+fn decodeCoalescableMemOp(insn: u32, has_simd: bool) ?MemOpDesc {
+    // 1. Unsigned-offset load/store: [Xn, #uimm * scale]
+    if ((insn & 0x3b00_0000) == 0x3900_0000) {
+        const size: u2 = @truncate((insn >> 30) & 3);
+        const is_vec = ((insn >> 26) & 1) != 0;
+        const opc: u2 = @truncate((insn >> 22) & 3);
+        const imm12: u64 = (insn >> 10) & 0xfff;
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        if (is_vec) {
+            if (!has_simd) return null;
+            if (size != 0 and (opc & 2) != 0) return null;
+            const is_128 = (size == 0 and (opc & 2) != 0);
+            const shift: u3 = if (is_128) 4 else size;
+            return .{
+                .rn = rn,
+                .acc_off = @intCast(imm12 << shift),
+                .wb_off = 0,
+                .size = @as(u16, 1) << shift,
+                .is_write = (opc & 1) == 0,
+                .is_vec = true,
+                .rt1 = rt_reg,
+                .rt2 = 31,
+                .is_pair = false,
+            };
+        }
+        if ((size == 3 and opc >= 2) or (size == 2 and opc == 3)) return null;
+        return .{
+            .rn = rn,
+            .acc_off = @intCast(imm12 << size),
+            .wb_off = 0,
+            .size = @as(u16, 1) << size,
+            .is_write = (opc == 0),
+            .is_vec = false,
+            .rt1 = rt_reg,
+            .rt2 = 31,
+            .is_pair = false,
+        };
+    }
+    // 2. Unscaled / pre-index / post-index load/store (exclude mode==2 LDTR/STTR)
+    if ((insn & 0x3b20_0000) == 0x3800_0000) {
+        const mode: u2 = @truncate((insn >> 10) & 3);
+        if (mode == 2) return null;
+        const size: u2 = @truncate((insn >> 30) & 3);
+        const is_vec = ((insn >> 26) & 1) != 0;
+        const opc: u2 = @truncate((insn >> 22) & 3);
+        const simm9_raw: u64 = (insn >> 12) & 0x1ff;
+        const simm9: i64 = @as(i64, @bitCast(simm9_raw << 55)) >> 55;
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        if (is_vec) {
+            if (!has_simd) return null;
+            if (size != 0 and (opc & 2) != 0) return null;
+            const is_128 = (size == 0 and (opc & 2) != 0);
+            const shift: u3 = if (is_128) 4 else size;
+            return .{
+                .rn = rn,
+                .acc_off = if (mode == 1) 0 else simm9,
+                .wb_off = if (mode == 1 or mode == 3) simm9 else 0,
+                .size = @as(u16, 1) << shift,
+                .is_write = (opc & 1) == 0,
+                .is_vec = true,
+                .rt1 = rt_reg,
+                .rt2 = 31,
+                .is_pair = false,
+            };
+        }
+        if ((size == 3 and opc >= 2) or (size == 2 and opc == 3)) return null;
+        if ((mode == 1 or mode == 3) and rn != 31 and rt_reg == rn) return null;
+        return .{
+            .rn = rn,
+            .acc_off = if (mode == 1) 0 else simm9,
+            .wb_off = if (mode == 1 or mode == 3) simm9 else 0,
+            .size = @as(u16, 1) << size,
+            .is_write = (opc == 0),
+            .is_vec = false,
+            .rt1 = rt_reg,
+            .rt2 = 31,
+            .is_pair = false,
+        };
+    }
+    // 3. Load/Store Pair (LDP / STP / LDPSW / LDNP / STNP)
+    if ((insn & 0x3a00_0000) == 0x2800_0000) {
+        const opc: u2 = @truncate((insn >> 30) & 3);
+        const is_vec = ((insn >> 26) & 1) != 0;
+        const mode: u3 = @truncate((insn >> 23) & 7);
+        if (mode > 3) return null;
+        const is_load = ((insn >> 22) & 1) != 0;
+        const imm7_raw: u64 = (insn >> 15) & 0x7f;
+        const imm7: i64 = @as(i64, @bitCast(imm7_raw << 57)) >> 57;
+        const rt2: u5 = @truncate((insn >> 10) & 0x1f);
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rt1: u5 = @truncate(insn & 0x1f);
+        if (is_vec) {
+            if (!has_simd or opc == 3) return null;
+            const shift: u3 = @as(u3, opc) + 2;
+            const byte_off: i64 = imm7 << shift;
+            return .{
+                .rn = rn,
+                .acc_off = if (mode == 1) 0 else byte_off,
+                .wb_off = if (mode == 1 or mode == 3) byte_off else 0,
+                .size = (@as(u16, 1) << shift) * 2,
+                .is_write = !is_load,
+                .is_vec = true,
+                .rt1 = rt1,
+                .rt2 = rt2,
+                .is_pair = true,
+            };
+        }
+        if (opc == 3 or (opc == 1 and !is_load)) return null;
+        if (is_load and rt1 == rt2) return null;
+        if ((mode == 1 or mode == 3) and rn != 31 and (rt1 == rn or rt2 == rn)) return null;
+        const shift: u3 = if (opc == 2) 3 else 2;
+        const byte_off: i64 = imm7 << shift;
+        return .{
+            .rn = rn,
+            .acc_off = if (mode == 1) 0 else byte_off,
+            .wb_off = if (mode == 1 or mode == 3) byte_off else 0,
+            .size = (@as(u16, 1) << shift) * 2,
+            .is_write = !is_load,
+            .is_vec = false,
+            .rt1 = rt1,
+            .rt2 = rt2,
+            .is_pair = true,
+        };
+    }
+    return null;
+}
+
+/// Analyze a basic block's instructions and coalesce consecutive memory accesses
+/// sharing a symbolic base pointer (within a 512-byte window, no intervening TLB
+/// flush or conditional skip) into a single SoftTLB probe cached in `l_hoist_ptr0..3`.
+pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
+    const n = @min(body.len, compiler.max_block_insns);
+    if (n < 2) return false;
+
+    const Node = struct {
+        eligible: bool = false,
+        is_write: bool = false,
+        epoch: u8 = 0,
+        seg: u8 = 0,
+        rn: u5 = 0,
+        root: u16 = 0,
+        sym_off: i64 = 0,
+        eff_off: i64 = 0,
+        size: u16 = 0,
+        cluster: u8 = 0xff,
+    };
+    const Cluster = struct {
+        epoch: u8 = 0,
+        seg: u8 = 0,
+        is_write: bool = false,
+        root: u16 = 0,
+        min_off: i64 = 0,
+        max_end: i64 = 0,
+        first_k: u8 = 0,
+        last_k: u8 = 0,
+        count: u8 = 0,
+        slot: u8 = 0xff,
+    };
+
+    var syms: [32]SymVal = undefined;
+    for (0..32) |r| syms[r] = .{ .root = @intCast(r), .off = 0 };
+    var next_root: u16 = 32;
+    var epoch: u8 = 0;
+    var seg: u8 = 0;
+
+    var nodes: [compiler.max_block_insns]Node = @splat(.{});
+    var mem_count: usize = 0;
+
+    var i: usize = 0;
+    while (i < n) {
+        const e = body[i];
+        if (e.kind == .skip_if) {
+            seg +|= 1;
+            for (0..32) |r| {
+                syms[r] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+            }
+            i += 1 + e.extra;
+            continue;
+        }
+        if (e.kind == .set_lr) {
+            syms[30] = .{ .root = next_root, .off = 0 };
+            next_root +%= 1;
+            i += 1;
+            continue;
+        }
+
+        const insn = e.word;
+        if (decodeCoalescableMemOp(insn, ctx.has_simd)) |m| {
+            const sv = syms[m.rn];
+            if (inSymRange(sv.off) and inSymRange(m.acc_off)) {
+                const eff = sv.off + m.acc_off;
+                if (inSymRange(eff)) {
+                    nodes[i] = .{
+                        .eligible = true,
+                        .is_write = m.is_write,
+                        .epoch = epoch,
+                        .seg = seg,
+                        .rn = m.rn,
+                        .root = sv.root,
+                        .sym_off = sv.off,
+                        .eff_off = eff,
+                        .size = m.size,
+                    };
+                    mem_count += 1;
+                }
+            }
+            if (m.wb_off != 0) {
+                if (inSymRange(syms[m.rn].off + m.wb_off)) {
+                    syms[m.rn].off += m.wb_off;
+                } else {
+                    syms[m.rn] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+            }
+            if (!m.is_write and !m.is_vec) {
+                if (m.rt1 != 31) {
+                    syms[m.rt1] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+                if (m.is_pair and m.rt2 != 31) {
+                    syms[m.rt2] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // System instructions: HINT / DMB / MRS keep epoch; anything else bumps epoch & resets syms.
+        if ((insn & 0xffc0_0000) == 0xd500_0000) {
+            if ((insn & 0xffff_f01f) == 0xd503_201f and insn != 0xd503_207f and (ctx.smp_active or insn != 0xd503_205f)) {
+                i += 1;
+                continue;
+            }
+            if ((insn & 0xffff_f0ff) == 0xd503_30bf) { // DMB
+                i += 1;
+                continue;
+            }
+            if ((insn & 0xfff0_0000) == 0xd530_0000) { // MRS
+                const rd: u5 = @truncate(insn & 0x1f);
+                if (rd != 31) {
+                    syms[rd] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+                i += 1;
+                continue;
+            }
+            epoch +|= 1;
+            for (0..32) |r| {
+                syms[r] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        const r0: u5 = @truncate(insn & 0x1f);
+        const r5: u5 = @truncate((insn >> 5) & 0x1f);
+        const r16: u5 = @truncate((insn >> 16) & 0x1f);
+        const op0 = (insn >> 25) & 0xf;
+
+        // 64-bit ADD/SUB Xd, Xn, #imm12 (S=0): exact symbolic propagation!
+        if ((insn & 0xbf80_0000) == 0x9100_0000) {
+            const sh = (insn >> 22) & 3;
+            if (sh <= 1) {
+                const is_sub = (insn & 0x4000_0000) != 0;
+                const imm12: i64 = @intCast((insn >> 10) & 0xfff);
+                const delta: i64 = if (sh == 1) (imm12 << 12) else imm12;
+                const signed_d = if (is_sub) -delta else delta;
+                const src = syms[r5];
+                if (inSymRange(src.off + signed_d)) {
+                    syms[r0] = .{ .root = src.root, .off = src.off + signed_d };
+                } else {
+                    syms[r0] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        // 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm, lsl #0): exact symbolic copy!
+        if ((insn & 0xffe0_ffe0) == 0xaa00_03e0) {
+            if (r0 != 31) {
+                if (r16 != 31) {
+                    syms[r0] = syms[r16];
+                } else {
+                    syms[r0] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Pure FP/SIMD data-processing ops (non-GPR-writing) leave all GPR syms untouched!
+        if ((op0 & 0x7) == 0x7) {
+            const may_touch_gpr =
+                ((insn & 0x5f20_fc00) == 0x1e20_0000) or
+                ((insn & 0x7f20_0000) == 0x1e00_0000) or
+                ((insn & 0x9f20_8400) == 0x0e00_0400);
+            if (may_touch_gpr and r0 != 31) {
+                syms[r0] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+            }
+            i += 1;
+            continue;
+        }
+        // Conservative GPR invalidation for all other ALU/load-store/atomic instructions.
+        const is_ls = (op0 & 0x5) == 0x4;
+        if (is_ls) {
+            // Non-coalesced load/store (reg-off, literal, LD1..4, atomic, exclusive)
+            if (r0 != 31) {
+                syms[r0] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+            }
+            // Pre/post/LD1..4/atomic may modify rn/r10/r16
+            if ((insn & 0x3b20_0c00) != 0x3820_0800 and (insn & 0x3b00_0000) != 0x1800_0000) {
+                syms[r5] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+                const r10: u5 = @truncate((insn >> 10) & 0x1f);
+                if (r10 != 31) {
+                    syms[r10] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+                if (r16 != 31) {
+                    syms[r16] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+            }
+        } else {
+            const writes_sp = ((insn & 0x3f80_0000) == 0x1100_0000) or
+                ((insn & 0x3f20_0000) == 0x0b20_0000) or
+                ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3);
+            if (r0 != 31 or writes_sp) {
+                syms[r0] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+            }
+        }
+        i += 1;
+    }
+
+    if (mem_count < 2) return false;
+
+    // Form clusters greedily: allow same-RW or W->R sharing (unified SoftTLB: W => R!).
+    var clusters: [max_clusters]Cluster = @splat(.{});
+    var n_cl: usize = 0;
+
+    for (0..n) |k| {
+        const nd = &nodes[k];
+        if (!nd.eligible) continue;
+        var matched: ?usize = null;
+        for (0..n_cl) |ci| {
+            const c = &clusters[ci];
+            if (c.epoch != nd.epoch or c.seg != nd.seg or c.root != nd.root) continue;
+            // Same RW, or W->R (never R->W so a read never causes a spurious write fault!).
+            if (!c.is_write and nd.is_write) continue;
+            const lo = @min(c.min_off, nd.eff_off);
+            const hi = @max(c.max_end, nd.eff_off + @as(i64, nd.size));
+            if (hi - lo > max_cluster_span) continue;
+            c.min_off = lo;
+            c.max_end = hi;
+            c.last_k = @intCast(k);
+            c.count += 1;
+            matched = ci;
+            break;
+        }
+        if (matched) |ci| {
+            nd.cluster = @intCast(ci);
+        } else if (n_cl < max_clusters) {
+            const ci = n_cl;
+            n_cl += 1;
+            clusters[ci] = .{
+                .epoch = nd.epoch,
+                .seg = nd.seg,
+                .is_write = nd.is_write,
+                .root = nd.root,
+                .min_off = nd.eff_off,
+                .max_end = nd.eff_off + @as(i64, nd.size),
+                .first_k = @intCast(k),
+                .last_k = @intCast(k),
+                .count = 1,
+            };
+            nd.cluster = @intCast(ci);
+        }
+    }
+
+    // Linear-scan allocate up to 4 cache locals (`l_hoist_ptr0..3`).
+    var slot_until: [compiler.max_hoists]i16 = @splat(-1);
+    var any_assigned = false;
+    for (0..n_cl) |ci| {
+        const c = &clusters[ci];
+        if (c.count < 2) continue;
+        for (0..compiler.max_hoists) |s| {
+            if (slot_until[s] < @as(i16, c.first_k)) {
+                c.slot = @intCast(s);
+                slot_until[s] = @intCast(c.last_k);
+                any_assigned = true;
+                break;
+            }
+        }
+    }
+    if (!any_assigned) return false;
+
+    for (0..n) |k| {
+        ctx.mem_plan[k] = .{};
+        const nd = &nodes[k];
+        if (nd.cluster == 0xff) continue;
+        const c = &clusters[nd.cluster];
+        if (c.slot == 0xff) continue;
+        ctx.mem_plan[k] = .{
+            .mode = if (k == c.first_k) .head else .use,
+            .slot = @intCast(c.slot),
+            .is_write = c.is_write,
+            .head_rn = nd.rn,
+            .head_off = c.min_off - nd.sym_off,
+            .head_span = @intCast(c.max_end - c.min_off),
+            .delta = @intCast(nd.eff_off - c.min_off),
+        };
+    }
+    return true;
+}
+
+const CachedPtr = struct {
+    slot: u8,
+    off: u32,
+};
+
+/// Resolve an intra-block coalesced host pointer (emitting the `.head` TLB probe
+/// into `l_hoist_ptr0 + slot` on the first op of a cluster).
+fn resolveCoalescedPtr(ctx: *EmitCtx, pc: u64) ?CachedPtr {
+    if (!ctx.mem_plan_active or ctx.cur_blk_idx >= compiler.max_block_insns) return null;
+    const p = ctx.mem_plan[ctx.cur_blk_idx];
+    switch (p.mode) {
+        .normal => return null,
+        .head => {
+            const b = &ctx.buf;
+            ctx.getXOrSp(p.head_rn);
+            if (p.head_off != 0) {
+                b.i64Const(p.head_off);
+                b.i64Add();
+            }
+            b.localSet(EmitCtx.l_va);
+            emitEnsureTlbAndHptr(ctx, pc, p.is_write, p.head_span);
+            b.localGet(EmitCtx.l_hptr);
+            b.localSet(EmitCtx.l_hoist_ptr0 + @as(u32, p.slot));
+            return .{ .slot = p.slot, .off = p.delta };
+        },
+        .use => return .{ .slot = p.slot, .off = p.delta },
+    }
+}
+
+/// Emit SP 16-byte alignment check when `ctx.sa_enabled` and `rn == 31` (deduplicated!).
 fn emitSpAlignCheck(ctx: *EmitCtx, pc: u64, rn: u5) void {
-    if (!ctx.sa_enabled or rn != 31) return;
+    if (!ctx.sa_enabled or rn != 31 or ctx.sp_aligned_known) return;
     const b = &ctx.buf;
     ctx.getXOrSp(31);
     b.i32WrapI64();
@@ -29,9 +508,10 @@ fn emitSpAlignCheck(ctx: *EmitCtx, pc: u64, rn: u5) void {
     b.if_(.void);
     ctx.emitFaultExit(pc);
     b.end();
+    ctx.sp_aligned_known = true;
 }
 
-/// Emit SoftTLB lookup for `l_va` (already set!) for `bytes` width (`1,2,4,8,16,32,64`).
+/// Emit unified SoftTLB lookup for `l_va` (already set!) for `bytes` width.
 /// Leaves `1` on stack if fast-path hit (`l_tlbe` points to entry), or `0` on miss/page-crossing.
 pub fn emitTlbProbe(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
     emitTlbProbeEl(ctx, is_write, bytes, ctx.el);
@@ -39,10 +519,9 @@ pub fn emitTlbProbe(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
 
 pub fn emitTlbProbeEl(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2) void {
     const b = &ctx.buf;
-    const tlb_off = if (is_write) off_tlb_w else off_tlb_r;
 
-    // Compact 32-bit index: l_tlbe = jit + (((i32(va) >> 8) & (tlb_mask << 4)))
-    // Since tlb_bits <= 20, all index bits lie inside the low 32 bits of va!
+    // Compact 32-bit index into unified `tlb` (off_tlb < 512 fits in ARM64 imm12!):
+    // l_tlbe = jit + (((i32(va) >> 8) & (tlb_mask << 4)))
     b.localGet(EmitCtx.p_jit);
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
@@ -53,32 +532,38 @@ pub fn emitTlbProbeEl(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2) v
     b.i32Add();
     b.localTee(EmitCtx.l_tlbe);
 
-    // Single-comparison check: tag == (((va + (bytes - 1)) >> 12) | (probe_el << 52))
-    // Simultaneously validates entry, VA page match, EL match, AND non-page-crossing!
-    b.i64Load(3, tlb_off);
+    // Unified tag check:
+    //   entry.tag layout: [54:53]=el, [52:1]=vpn, [0]=ro_or_code (0=RW, 1=RO/code)
+    //   WRITE requires bit 0 == 0 (no mask); READ masks bit 0 with `i64.const -2` (2B LEB!).
+    b.i64Load(3, off_tlb);
+    if (!is_write) {
+        b.i64Const(-2);
+        b.i64And();
+    }
     b.localGet(EmitCtx.l_va);
     if (bytes > 1) {
         b.u64Const(bytes - 1);
         b.i64Add();
     }
-    b.i64Const(12);
+    b.i64Const(11);
     b.i64ShrU();
+    b.i64Const(-2);
+    b.i64And();
     if (probe_el != 0) {
-        b.u64Const(@as(u64, probe_el) << 52);
+        b.u64Const(@as(u64, probe_el) << 53);
         b.i64Or();
     }
     b.i64Eq();
 }
 
 /// After `emitTlbProbe` returned true (or `helperFillTlb` returned 1), compute
-/// `l_hptr = i32(va) + i32(delta)` using low 32 bits of `delta` (exact on Wasm32!).
-inline fn emitComputeHptr(ctx: *EmitCtx, is_write: bool) void {
+/// `l_hptr = i32(va) + entry.delta` (exact on Wasm32!).
+inline fn emitComputeHptr(ctx: *EmitCtx, _: bool) void {
     const b = &ctx.buf;
-    const tlb_off = if (is_write) off_tlb_w else off_tlb_r;
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
     b.localGet(EmitCtx.l_tlbe);
-    b.i32Load(2, tlb_off + 8); // low 32 bits of delta
+    b.i32Load(2, off_tlb + 8);
     b.i32Add();
     b.localSet(EmitCtx.l_hptr);
 }
@@ -172,7 +657,7 @@ fn emitScalarLoad(
     b.localGet(EmitCtx.p_jit);
     b.i32Load(2, off_faulted);
     b.if_(.void);
-    ctx.emitFaultExit(pc);
+    ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.localGet(dst_local);
     b.end();
@@ -238,7 +723,7 @@ fn emitScalarStore(
     b.u32Const(ctx.helpers.store_slow);
     b.callIndirect(W.TypeIdx.store_slow);
     b.if_(.void);
-    ctx.emitFaultExit(pc);
+    ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.end();
 }
@@ -282,11 +767,94 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, hoist_slot: ?u8, hoist_off: u32) 
     b.u32Const(ctx.helpers.ld128_slow);
     b.callIndirect(W.TypeIdx.mem128_slow);
     b.if_(.void);
-    ctx.emitFaultExit(pc);
+    ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.localGet(EmitCtx.p_jit);
     b.v128Load(4, off_temp_v128);
     ctx.setV(vt);
+    b.end();
+}
+
+/// Emit scalar FP load (S=4B / D=8B) directly into `v_loc[vt]` via `v128.load{32,64}_zero`!
+fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, hoist_slot: ?u8, hoist_off: u32) void {
+    const b = &ctx.buf;
+    if (size <= 1) {
+        emitScalarLoad(ctx, pc, size, false, false, hoist_slot, hoist_off, EmitCtx.l_t64_0);
+        b.v128Const(0, 0);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64x2ReplaceLane(0);
+        ctx.setV(vt);
+        return;
+    }
+    if (hoist_slot) |hs| {
+        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+        if (size == 2) b.v128Load32Zero(0, hoist_off) else b.v128Load64Zero(0, hoist_off);
+        ctx.setV(vt);
+        return;
+    }
+    const bytes: u32 = @as(u32, 1) << size;
+    emitTlbProbe(ctx, false, bytes);
+    b.if_(.void);
+    emitComputeHptr(ctx, false);
+    b.localGet(EmitCtx.l_hptr);
+    if (size == 2) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
+    ctx.setV(vt);
+    b.else_();
+    b.localGet(EmitCtx.p_jit);
+    b.u64Const(pc);
+    b.i64Store(3, off_exit_pc);
+    b.localGet(EmitCtx.p_cpu);
+    b.localGet(EmitCtx.p_mem);
+    b.localGet(EmitCtx.p_jit);
+    b.localGet(EmitCtx.l_va);
+    b.u32Const(@as(u32, size));
+    b.u32Const(ctx.helpers.load_slow);
+    b.callIndirect(W.TypeIdx.load_slow);
+    b.localSet(EmitCtx.l_t64_0);
+    b.localGet(EmitCtx.p_jit);
+    b.i32Load(2, off_faulted);
+    b.if_(.void);
+    ctx.emitFaultExitFromHelper(pc);
+    b.end();
+    b.v128Const(0, 0);
+    b.localGet(EmitCtx.l_t64_0);
+    b.i64x2ReplaceLane(0);
+    ctx.setV(vt);
+    b.end();
+}
+
+/// Emit scalar FP store (B/H/S/D) directly from `v_loc[vt]` via `v128.store{8,16,32,64}_lane`!
+fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, hoist_slot: ?u8, hoist_off: u32) void {
+    const b = &ctx.buf;
+    if (hoist_slot) |hs| {
+        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+        ctx.getV(vt);
+        b.v128StoreLane(size, 0, hoist_off, 0);
+        return;
+    }
+    const bytes: u32 = @as(u32, 1) << size;
+    emitTlbProbe(ctx, true, bytes);
+    b.if_(.void);
+    emitComputeHptr(ctx, true);
+    b.localGet(EmitCtx.l_hptr);
+    ctx.getV(vt);
+    b.v128StoreLane(size, 0, 0, 0);
+    b.else_();
+    b.localGet(EmitCtx.p_jit);
+    b.u64Const(pc);
+    b.i64Store(3, off_exit_pc);
+    b.localGet(EmitCtx.p_cpu);
+    b.localGet(EmitCtx.p_mem);
+    b.localGet(EmitCtx.p_jit);
+    b.localGet(EmitCtx.l_va);
+    ctx.getV(vt);
+    b.i64x2ExtractLane(0);
+    b.u32Const(@as(u32, size));
+    b.u32Const(ctx.helpers.store_slow);
+    b.callIndirect(W.TypeIdx.store_slow);
+    b.if_(.void);
+    ctx.emitFaultExitFromHelper(pc);
+    b.end();
     b.end();
 }
 
@@ -323,7 +891,7 @@ fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, hoist_slot: ?u8, hoist_off: u32)
     b.u32Const(ctx.helpers.st128_slow);
     b.callIndirect(W.TypeIdx.mem128_slow);
     b.if_(.void);
-    ctx.emitFaultExit(pc);
+    ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.end();
 }
@@ -487,7 +1055,10 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const byte_off: u64 = imm12 << shift;
             emitSpAlignCheck(ctx, pc, rn);
 
-            const hoist = ctx.findHoisted(rn, !is_load, byte_off, @as(u32, 1) << shift);
+            const hoist: ?CachedPtr = if (ctx.findHoisted(rn, !is_load, byte_off, @as(u32, 1) << shift)) |h|
+                .{ .slot = h.slot, .off = h.off }
+            else
+                resolveCoalescedPtr(ctx, pc);
             if (hoist == null) {
                 ctx.getXOrSp(rn);
                 if (byte_off != 0) {
@@ -504,18 +1075,10 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 }
                 return true;
             }
-            // Scalar FP B/H/S/D load/store into V register (zeroing upper bits on load!)
             if (is_load) {
-                emitScalarLoad(ctx, pc, size, false, false, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0, EmitCtx.l_t64_0);
-                b.v128Const(0, 0);
-                b.localGet(EmitCtx.l_t64_0);
-                b.i64x2ReplaceLane(0);
-                ctx.setV(rt_reg);
+                emitLoadVecScalar(ctx, pc, size, rt_reg, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0);
             } else {
-                ctx.getV(rt_reg);
-                b.i64x2ExtractLane(0);
-                b.localSet(EmitCtx.l_t64_0);
-                emitScalarStore(ctx, pc, size, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0, EmitCtx.l_t64_0);
+                emitStoreVecScalar(ctx, pc, size, rt_reg, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0);
             }
             return true;
         }
@@ -531,7 +1094,10 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const byte_off: u64 = imm12 << size;
         emitSpAlignCheck(ctx, pc, rn);
 
-        const hoist = ctx.findHoisted(rn, !is_load, byte_off, @as(u32, 1) << size);
+        const hoist: ?CachedPtr = if (ctx.findHoisted(rn, !is_load, byte_off, @as(u32, 1) << size)) |h|
+            .{ .slot = h.slot, .off = h.off }
+        else
+            resolveCoalescedPtr(ctx, pc);
         if (hoist == null) {
             ctx.getXOrSp(rn);
             if (byte_off != 0) {
@@ -573,27 +1139,23 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const is_128 = (size == 0 and (opc & 2) != 0);
             const is_load = (opc & 1) != 0;
             emitSpAlignCheck(ctx, pc, rn);
-            ctx.getXOrSp(rn);
-            if (mode == 0 or mode == 3) {
-                if (simm9 != 0) {
-                    b.i64Const(simm9);
-                    b.i64Add();
+            const coal = resolveCoalescedPtr(ctx, pc);
+            if (coal == null) {
+                ctx.getXOrSp(rn);
+                if (mode == 0 or mode == 3) {
+                    if (simm9 != 0) {
+                        b.i64Const(simm9);
+                        b.i64Add();
+                    }
                 }
+                b.localSet(EmitCtx.l_va);
             }
-            b.localSet(EmitCtx.l_va);
             if (is_128) {
-                if (is_load) emitLoad128(ctx, pc, rt_reg, null, 0) else emitStore128(ctx, pc, rt_reg, null, 0);
+                if (is_load) emitLoad128(ctx, pc, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0) else emitStore128(ctx, pc, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0);
             } else if (is_load) {
-                emitScalarLoad(ctx, pc, size, false, false, null, 0, EmitCtx.l_t64_0);
-                b.v128Const(0, 0);
-                b.localGet(EmitCtx.l_t64_0);
-                b.i64x2ReplaceLane(0);
-                ctx.setV(rt_reg);
+                emitLoadVecScalar(ctx, pc, size, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0);
             } else {
-                ctx.getV(rt_reg);
-                b.i64x2ExtractLane(0);
-                b.localSet(EmitCtx.l_t64_0);
-                emitScalarStore(ctx, pc, size, null, 0, EmitCtx.l_t64_0);
+                emitStoreVecScalar(ctx, pc, size, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0);
             }
             if (mode == 1 or mode == 3) {
                 ctx.getXOrSp(rn);
@@ -615,17 +1177,20 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const sx64 = (opc == 2);
         emitSpAlignCheck(ctx, pc, rn);
 
-        ctx.getXOrSp(rn);
-        if (mode == 0 or mode == 3) {
-            if (simm9 != 0) {
-                b.i64Const(simm9);
-                b.i64Add();
+        const coal = resolveCoalescedPtr(ctx, pc);
+        if (coal == null) {
+            ctx.getXOrSp(rn);
+            if (mode == 0 or mode == 3) {
+                if (simm9 != 0) {
+                    b.i64Const(simm9);
+                    b.i64Add();
+                }
             }
+            b.localSet(EmitCtx.l_va);
         }
-        b.localSet(EmitCtx.l_va);
 
         if (is_load) {
-            emitScalarLoad(ctx, pc, size, signed, sx64, null, 0, EmitCtx.l_t64_0);
+            emitScalarLoad(ctx, pc, size, signed, sx64, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0, EmitCtx.l_t64_0);
             if (rt_reg != 31) {
                 b.localGet(EmitCtx.l_t64_0);
                 ctx.setX(rt_reg);
@@ -633,7 +1198,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         } else {
             ctx.getX(rt_reg);
             b.localSet(EmitCtx.l_t64_0);
-            emitScalarStore(ctx, pc, size, null, 0, EmitCtx.l_t64_0);
+            emitScalarStore(ctx, pc, size, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0, EmitCtx.l_t64_0);
         }
         if (mode == 1 or mode == 3) {
             ctx.getXOrSp(rn);
@@ -691,16 +1256,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             if (is_128) {
                 if (is_load) emitLoad128(ctx, pc, rt_reg, null, 0) else emitStore128(ctx, pc, rt_reg, null, 0);
             } else if (is_load) {
-                emitScalarLoad(ctx, pc, size, false, false, null, 0, EmitCtx.l_t64_0);
-                b.v128Const(0, 0);
-                b.localGet(EmitCtx.l_t64_0);
-                b.i64x2ReplaceLane(0);
-                ctx.setV(rt_reg);
+                emitLoadVecScalar(ctx, pc, size, rt_reg, null, 0);
             } else {
-                ctx.getV(rt_reg);
-                b.i64x2ExtractLane(0);
-                b.localSet(EmitCtx.l_t64_0);
-                emitScalarStore(ctx, pc, size, null, 0, EmitCtx.l_t64_0);
+                emitStoreVecScalar(ctx, pc, size, rt_reg, null, 0);
             }
             return true;
         }
@@ -781,6 +1339,51 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const total_bytes: u32 = elem_bytes * 2;
             const byte_off: i64 = imm7 << shift;
             emitSpAlignCheck(ctx, pc, rn);
+
+            if (resolveCoalescedPtr(ctx, pc)) |coal| {
+                const ptr_loc = EmitCtx.l_hoist_ptr0 + coal.slot;
+                if (opc == 2) {
+                    if (is_load) {
+                        b.localGet(ptr_loc);
+                        b.v128Load(0, coal.off);
+                        ctx.setV(rt1);
+                        b.localGet(ptr_loc);
+                        b.v128Load(0, coal.off + 16);
+                        ctx.setV(rt2);
+                    } else {
+                        b.localGet(ptr_loc);
+                        ctx.getV(rt1);
+                        b.v128Store(0, coal.off);
+                        b.localGet(ptr_loc);
+                        ctx.getV(rt2);
+                        b.v128Store(0, coal.off + 16);
+                    }
+                } else {
+                    const sz: u2 = if (opc == 0) 2 else 3;
+                    if (is_load) {
+                        b.localGet(ptr_loc);
+                        if (opc == 0) b.v128Load32Zero(0, coal.off) else b.v128Load64Zero(0, coal.off);
+                        ctx.setV(rt1);
+                        b.localGet(ptr_loc);
+                        if (opc == 0) b.v128Load32Zero(0, coal.off + elem_bytes) else b.v128Load64Zero(0, coal.off + elem_bytes);
+                        ctx.setV(rt2);
+                    } else {
+                        b.localGet(ptr_loc);
+                        ctx.getV(rt1);
+                        b.v128StoreLane(sz, 0, coal.off, 0);
+                        b.localGet(ptr_loc);
+                        ctx.getV(rt2);
+                        b.v128StoreLane(sz, 0, coal.off + elem_bytes, 0);
+                    }
+                }
+                if (mode == 1 or mode == 3) {
+                    ctx.getXOrSp(rn);
+                    b.i64Const(byte_off);
+                    b.i64Add();
+                    ctx.setXOrSp(rn);
+                }
+                return true;
+            }
 
             ctx.getXOrSp(rn);
             if (mode != 1 and byte_off != 0) {
@@ -1068,6 +1671,40 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const total_bytes: u32 = elem_bytes * 2;
         const byte_off: i64 = imm7 << sz;
         emitSpAlignCheck(ctx, pc, rn);
+
+        if (resolveCoalescedPtr(ctx, pc)) |coal| {
+            const ptr_loc = EmitCtx.l_hoist_ptr0 + coal.slot;
+            if (is_load) {
+                b.localGet(ptr_loc);
+                emitDirectLoadOp(b, sz, signed, true, coal.off);
+                b.localSet(EmitCtx.l_t64_0);
+                b.localGet(ptr_loc);
+                emitDirectLoadOp(b, sz, signed, true, coal.off + elem_bytes);
+                b.localSet(EmitCtx.l_t64_1);
+                if (rt1 != 31) {
+                    b.localGet(EmitCtx.l_t64_0);
+                    ctx.setX(rt1);
+                }
+                if (rt2 != 31) {
+                    b.localGet(EmitCtx.l_t64_1);
+                    ctx.setX(rt2);
+                }
+            } else {
+                b.localGet(ptr_loc);
+                ctx.getX(rt1);
+                emitDirectStoreOp(b, sz, coal.off);
+                b.localGet(ptr_loc);
+                ctx.getX(rt2);
+                emitDirectStoreOp(b, sz, coal.off + elem_bytes);
+            }
+            if (mode == 1 or mode == 3) {
+                ctx.getXOrSp(rn);
+                b.i64Const(byte_off);
+                b.i64Add();
+                ctx.setXOrSp(rn);
+            }
+            return true;
+        }
 
         // Single SoftTLB fast path covering BOTH words atomically (zero partial fault!).
         // On miss/page-crossing, call slow helper for word 0 (to fill SoftTLB) OR

@@ -2294,6 +2294,14 @@ pub const Cpu = struct {
     }
 
     pub inline fn stepInstructionHot(self: *Cpu, mem: *memory.MachineMemory) !void {
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            try self.stepInstructionOnceWasm(mem);
+        } else {
+            try self.stepInstructionInner(mem, false);
+        }
+    }
+
+    noinline fn stepInstructionOnceWasm(self: *Cpu, mem: *memory.MachineMemory) !void {
         try self.stepInstructionInner(mem, false);
     }
 
@@ -2339,6 +2347,12 @@ pub const Cpu = struct {
         }
     }
 
+    /// Execute at most ONE decoded basic block without triggering JIT compilation
+    /// (used to finish a basic block cleanly after a mid-block straddle exit).
+    pub fn runDecodedOneBlockCold(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32) !u64 {
+        return self.runDecodedBlockLoop(mem, max_steps, null, null, null, true);
+    }
+
     pub fn runDecodedUntilJit(
         self: *Cpu,
         mem: *memory.MachineMemory,
@@ -2346,12 +2360,12 @@ pub const Cpu = struct {
         wj: *wasm_jit.WasmJit,
     ) !struct { steps: u64, action: wasm_jit.ColdAction } {
         var action: wasm_jit.ColdAction = .none;
-        const steps = try self.runDecodedBlockLoop(mem, max_steps, null, wj, &action);
+        const steps = try self.runDecodedBlockLoop(mem, max_steps, null, wj, &action, false);
         return .{ .steps = steps, .action = action };
     }
 
     pub fn runDecodedBlockHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prefer_fast: ?*bool) !u64 {
-        return self.runDecodedBlockLoop(mem, max_steps, prefer_fast, null, null);
+        return self.runDecodedBlockLoop(mem, max_steps, prefer_fast, null, null, false);
     }
 
     fn runDecodedBlockLoop(
@@ -2361,6 +2375,7 @@ pub const Cpu = struct {
         prefer_fast: ?*bool,
         wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
         out_action: ?*wasm_jit.ColdAction,
+        single_block: bool,
     ) !u64 {
         @setEvalBranchQuota(10000);
         if (!cpu_profile_options.decode_cache_enabled) return 0;
@@ -2379,6 +2394,7 @@ pub const Cpu = struct {
             if (jit_stop) break;
             if (block_steps == 0) break;
             total_steps += @intCast(block_steps);
+            if (single_block) break;
             if (prefer_fast) |pf| {
                 if (block_is_hw_simd) {
                     hw_simd_hits += 1;
@@ -2493,7 +2509,11 @@ pub const Cpu = struct {
                 if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
             },
         }
+        return self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps);
+    }
 
+    inline fn runDecodedGeneralBlockHot(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock, max_steps: u32) !u64 {
+        @setEvalBranchQuota(10000);
         const block_cache_epoch = block.cache_epoch;
         const block_decoded_epoch = block.decoded_epoch;
         const step_limit: u8 = if (max_steps < @as(u32, block.len)) @intCast(max_steps) else block.len;
@@ -2553,6 +2573,7 @@ pub const Cpu = struct {
     }
 
     inline fn runDecodedUserScalarBlockHot(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock, max_steps: u32) !u64 {
+        @setEvalBranchQuota(10000);
         const block_cache_epoch = block.cache_epoch;
         const block_decoded_epoch = block.decoded_epoch;
         const step_limit: u8 = if (max_steps < @as(u32, block.len)) @intCast(max_steps) else block.len;
