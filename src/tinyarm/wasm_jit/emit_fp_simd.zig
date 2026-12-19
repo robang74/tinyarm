@@ -1540,6 +1540,41 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             return true;
         }
 
+        // ---- Integer SMAXP/UMAXP (opcode == 20) & SMINP/UMINP (opcode == 21)
+        if ((opcode == 0b10100 or opcode == 0b10101) and size <= 2) {
+            const is_min = (opcode == 0b10101);
+            const esz: u8 = @as(u8, 1) << size;
+            if (!q) {
+                ctx.getV(rn);
+                ctx.getV(rm);
+                b.i8x16Shuffle(.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+                b.localSet(ctx.v_tmp0);
+                b.localGet(ctx.v_tmp0);
+                b.localGet(ctx.v_tmp0);
+                b.i8x16Shuffle(makePairwiseLanes(esz, false));
+                b.localGet(ctx.v_tmp0);
+                b.localGet(ctx.v_tmp0);
+                b.i8x16Shuffle(makePairwiseLanes(esz, true));
+            } else {
+                ctx.getV(rn);
+                ctx.getV(rm);
+                b.i8x16Shuffle(makePairwiseLanes(esz, false));
+                ctx.getV(rn);
+                ctx.getV(rm);
+                b.i8x16Shuffle(makePairwiseLanes(esz, true));
+            }
+            const op: u32 = switch (size) {
+                0 => if (is_min) (if (u) 0x77 else 0x76) else (if (u) 0x79 else 0x78),
+                1 => if (is_min) (if (u) 0x97 else 0x96) else (if (u) 0x99 else 0x98),
+                2 => if (is_min) (if (u) 0xb7 else 0xb6) else (if (u) 0xb9 else 0xb8),
+                else => unreachable,
+            };
+            b.simdOp(op);
+            clearUpperIfNotQ(b, q);
+            ctx.setV(rd);
+            return true;
+        }
+
         // ---- Integer ADDP (u=0, opcode == 23) -------------------------------
         if (!u and opcode == 0b10111) {
             if (size == 3 and !q) return false;
@@ -1610,6 +1645,37 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             else
                 (if (is_f64) 0x108 else 0x106); // relaxed_nmadd: c - a*b
             b.simdOp(fma_op);
+            b.localSet(ctx.v_tmp0);
+            commitVecFpResult(ctx, pc, insn, rd, is_f64, q);
+            return true;
+        }
+
+        // FRECPS (u=0, sz_hi=0, op=31): 2.0 - a*b; FRSQRTS (u=0, sz_hi=1, op=31): (3.0 - a*b) * 0.5
+        if (!u and opcode == 0b11111 and ctx.has_relaxed_fma) {
+            if (!ctx.fpcr_rn) return false;
+            getVFp(ctx, rn, is_f64);
+            getVFp(ctx, rm, is_f64);
+            if (is_f64) {
+                const c: u64 = if (sz_hi == 0) @bitCast(@as(f64, 2.0)) else @bitCast(@as(f64, 3.0));
+                b.v128Const(c, c);
+                b.simdOp(0x108); // f64x2.relaxed_nmadd: c - a*b
+                if (sz_hi != 0) {
+                    const half: u64 = @bitCast(@as(f64, 0.5));
+                    b.v128Const(half, half);
+                    b.simdOp(0xf2); // f64x2.mul
+                }
+            } else {
+                const c32: u32 = if (sz_hi == 0) @bitCast(@as(f32, 2.0)) else @bitCast(@as(f32, 3.0));
+                const c64: u64 = @as(u64, c32) | (@as(u64, c32) << 32);
+                b.v128Const(c64, c64);
+                b.simdOp(0x106); // f32x4.relaxed_nmadd: c - a*b
+                if (sz_hi != 0) {
+                    const h32: u32 = @bitCast(@as(f32, 0.5));
+                    const h64: u64 = @as(u64, h32) | (@as(u64, h32) << 32);
+                    b.v128Const(h64, h64);
+                    b.simdOp(0xe6); // f32x4.mul
+                }
+            }
             b.localSet(ctx.v_tmp0);
             commitVecFpResult(ctx, pc, insn, rd, is_f64, q);
             return true;
@@ -3554,6 +3620,251 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.i64x2ReplaceLane(0);
         ctx.setV(rd);
         return true;
+    }
+
+    // ---- Scalar AdvSIMD FABD Sd/Dd, Sn/Dn, Sm/Dm (0x7ea0_d400) --------------
+    if ((insn & 0xffa0_fc00) == 0x7ea0_d400) {
+        if (!ctx.fpcr_rn) return false;
+        const is_f64 = ((insn >> 22) & 1) != 0;
+        const rm: u5 = @truncate((insn >> 16) & 0x1f);
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (is_f64) {
+            getDFp(ctx, rn);
+            getDFp(ctx, rm);
+            b.f64Sub();
+            b.f64Abs();
+            commitScalarF64(ctx, pc, insn, rd);
+        } else {
+            getSFp(ctx, rn);
+            getSFp(ctx, rm);
+            b.f32Sub();
+            b.f32Abs();
+            commitScalarF32(ctx, pc, insn, rd);
+        }
+        return true;
+    }
+
+    // ---- Scalar AdvSIMD FRECPS / FRSQRTS Sd/Dd, Sn/Dn, Sm/Dm ----------------
+    if (ctx.has_relaxed_fma and ctx.fpcr_rn and ((insn & 0xffa0_fc00) == 0x5e20_fc00 or (insn & 0xffa0_fc00) == 0x5ea0_fc00)) {
+        const is_rsqrts = ((insn >> 23) & 1) != 0;
+        const is_f64 = ((insn >> 22) & 1) != 0;
+        const rm: u5 = @truncate((insn >> 16) & 0x1f);
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rd: u5 = @truncate(insn & 0x1f);
+        getVFp(ctx, rn, is_f64);
+        getVFp(ctx, rm, is_f64);
+        if (is_f64) {
+            const c: u64 = if (is_rsqrts) @bitCast(@as(f64, 3.0)) else @bitCast(@as(f64, 2.0));
+            b.v128Const(c, c);
+            b.simdOp(0x108);
+            if (is_rsqrts) {
+                const half: u64 = @bitCast(@as(f64, 0.5));
+                b.v128Const(half, half);
+                b.simdOp(0xf2);
+            }
+            b.f64x2ExtractLane(0);
+            commitScalarF64(ctx, pc, insn, rd);
+        } else {
+            const c32: u32 = if (is_rsqrts) @bitCast(@as(f32, 3.0)) else @bitCast(@as(f32, 2.0));
+            const c64: u64 = @as(u64, c32) | (@as(u64, c32) << 32);
+            b.v128Const(c64, c64);
+            b.simdOp(0x106);
+            if (is_rsqrts) {
+                const h32: u32 = @bitCast(@as(f32, 0.5));
+                const h64: u64 = @as(u64, h32) | (@as(u64, h32) << 32);
+                b.v128Const(h64, h64);
+                b.simdOp(0xe6);
+            }
+            b.f32x4ExtractLane(0);
+            commitScalarF32(ctx, pc, insn, rd);
+        }
+        return true;
+    }
+
+    // ---- Scalar AdvSIMD integer Three-Same: CMGT/CMGE/CMHI/CMHS/CMEQ/CMTST (D)
+    if ((insn & 0xdfe0_0400) == 0x5ee0_0400) {
+        const u = ((insn >> 29) & 1) != 0;
+        const opcode: u5 = @truncate((insn >> 11) & 0x1f);
+        if (opcode == 0b00110 or opcode == 0b00111 or opcode == 0b10001) {
+            const rm: u5 = @truncate((insn >> 16) & 0x1f);
+            const rn: u5 = @truncate((insn >> 5) & 0x1f);
+            const rd: u5 = @truncate(insn & 0x1f);
+            b.v128Const(0, 0);
+            b.i32Const(0);
+            ctx.getV(rn);
+            b.i64x2ExtractLane(0);
+            ctx.getV(rm);
+            b.i64x2ExtractLane(0);
+            switch (opcode) {
+                0b00110 => if (u) b.i64GtU() else b.i64GtS(), // CMHI / CMGT
+                0b00111 => if (u) b.i64GeU() else b.i64GeS(), // CMHS / CMGE
+                0b10001 => if (u) b.i64Eq() else { // CMEQ / CMTST
+                    b.i64And();
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
+                else => unreachable,
+            }
+            b.i32Sub(); // 0 or -1
+            b.i64ExtendI32S(); // 0 or 0xffff_ffff_ffff_ffff
+            b.i64x2ReplaceLane(0);
+            ctx.setV(rd);
+            return true;
+        }
+    }
+
+    // ---- Scalar AdvSIMD integer compare-with-zero: CMGT/CMGE/CMEQ/CMLE/CMLT Dd, Dn, #0
+    if ((insn & 0xdffe_0c00) == 0x5ee0_0800) {
+        const u = ((insn >> 29) & 1) != 0;
+        const opcode: u5 = @truncate((insn >> 12) & 0x1f);
+        if (opcode == 0b01000 or opcode == 0b01001 or (opcode == 0b01010 and !u)) {
+            const rn: u5 = @truncate((insn >> 5) & 0x1f);
+            const rd: u5 = @truncate(insn & 0x1f);
+            b.v128Const(0, 0);
+            b.i32Const(0);
+            ctx.getV(rn);
+            b.i64x2ExtractLane(0);
+            switch (opcode) {
+                0b01000 => { b.i64Const(0); if (u) b.i64GeS() else b.i64GtS(); }, // CMGE#0 / CMGT#0
+                0b01001 => if (u) { b.i64Const(0); b.i64LeS(); } else b.i64Eqz(), // CMLE#0 / CMEQ#0
+                0b01010 => { b.i64Const(0); b.i64LtS(); }, // CMLT#0
+                else => unreachable,
+            }
+            b.i32Sub();
+            b.i64ExtendI32S();
+            b.i64x2ReplaceLane(0);
+            ctx.setV(rd);
+            return true;
+        }
+    }
+
+    // ---- FRECPE / FRSQRTE / FRECPX (inline fast path for FRECPE.4S/.2S/S + 1-reg helper!)
+    {
+        const is_frecpe_vec = (insn & 0xbfbf_fc00) == 0x0ea1_d800;
+        const is_frsqrte_vec = (insn & 0xbfbf_fc00) == 0x2ea1_d800;
+        const is_frecpe_sc = (insn & 0xffbf_fc00) == 0x5ea1_d800;
+        const is_frsqrte_sc = (insn & 0xffbf_fc00) == 0x7ea1_d800;
+        const is_frecpx = (insn & 0xffbf_fc00) == 0x5ea1_f800;
+        if (is_frecpe_vec or is_frsqrte_vec or is_frecpe_sc or is_frsqrte_sc or is_frecpx) {
+            const q = ((insn >> 30) & 1) != 0;
+            const is_f64 = ((insn >> 22) & 1) != 0;
+            const is_scalar = is_frecpe_sc or is_frsqrte_sc or is_frecpx;
+            if (!is_scalar and is_f64 and !q) return false;
+            const rn: u5 = @truncate((insn >> 5) & 0x1f);
+            const rd: u5 = @truncate(insn & 0x1f);
+
+            // Ultra-fast inline normal path for FRECPE f32 (.4S, .2S, S):
+            // 100% bit-exact for exp in [1..252] (both FPCR=0 & FPCR.FZ=1), zero helper call!
+            if ((is_frecpe_vec or is_frecpe_sc) and !is_f64 and ctx.fpcr_rn) {
+                const n_lanes: usize = if (is_frecpe_sc) 1 else if (q) 4 else 2;
+                ctx.getV(rn);
+                b.localSet(ctx.v_tmp0);
+                // Check if all active lanes have biased exponent in [1..252]:
+                // ((bits & 0x7f800000) - 0x00800000) <u 0x7e000000 (252 << 23)
+                b.localGet(ctx.v_tmp0);
+                if (n_lanes < 4) {
+                    // Mask inactive lanes to 1.0 (0x3f800000) so they never trigger edge path!
+                    const one_w: u64 = 0x3f80_0000_3f80_0000;
+                    b.v128Const(one_w, one_w);
+                    if (n_lanes == 1) {
+                        b.i8x16Shuffle(.{ 0, 1, 2, 3, 16, 17, 18, 19, 16, 17, 18, 19, 16, 17, 18, 19 });
+                    } else {
+                        b.i8x16Shuffle(.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 16, 17, 18, 19 });
+                    }
+                }
+                b.v128Const(0x7f80_0000_7f80_0000, 0x7f80_0000_7f80_0000);
+                b.simdOp(0x4e); // v128.and (exp bits)
+                b.v128Const(0x0080_0000_0080_0000, 0x0080_0000_0080_0000);
+                b.simdOp(0xb1); // i32x4.sub (exp - 1)
+                b.v128Const(0x7e00_0000_7e00_0000, 0x7e00_0000_7e00_0000); // 252 << 23
+                b.simdOp(0x40); // i32x4.ge_u (non-zero if exp==0 or exp>=253)
+                b.simdOp(0x53); // v128.any_true
+                b.if_(.void);
+                // Rare edge lane (0/subnormal/Inf/NaN/overflow): 1-reg helper!
+                b.localGet(EmitCtx.p_cpu);
+                b.localGet(ctx.v_tmp0);
+                b.v128Store(4, off_cpu_vregs + @as(u32, rn) * 16);
+                b.localGet(EmitCtx.p_cpu);
+                b.u32Const(insn);
+                b.u32Const(ctx.helpers.float_est);
+                b.callIndirect(W.TypeIdx.crypto);
+                b.localGet(EmitCtx.p_cpu);
+                b.v128Load(4, off_cpu_vregs + @as(u32, rd) * 16);
+                ctx.setV(rd);
+                b.else_();
+                // Fast inline bit-exact FRECPE via 256-byte recip_est_table!
+                b.v128Const(0, 0);
+                inline for (0..4) |lane| {
+                    if (lane < n_lanes) {
+                        b.localGet(ctx.v_tmp0);
+                        b.i32x4ExtractLane(@intCast(lane));
+                        b.localTee(EmitCtx.l_t32_0);
+                        // sign | ((253 << 23) - (x & 0x7f800000))
+                        b.u32Const(0x8000_0000);
+                        b.i32And();
+                        b.u32Const(253 << 23);
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.u32Const(0x7f80_0000);
+                        b.i32And();
+                        b.i32Sub();
+                        b.i32Or();
+                        // | (recip_est_table[(x >> 15) & 0xff] << 15)
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(15);
+                        b.i32ShrU();
+                        b.i32Const(0xff);
+                        b.i32And();
+                        b.i32Load8U(ctx.helpers.recip_est_ptr);
+                        b.i32Const(15);
+                        b.i32Shl();
+                        b.i32Or();
+                        b.i32x4ReplaceLane(@intCast(lane));
+                    }
+                }
+                ctx.setV(rd);
+                b.end();
+                return true;
+            }
+
+            // All other forms (FRECPE.2D/D, FRSQRTE, FRECPX): 1-reg lightweight helper (ZERO full spill!)
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getV(rn);
+            b.v128Store(4, off_cpu_vregs + @as(u32, rn) * 16);
+            b.localGet(EmitCtx.p_cpu);
+            b.u32Const(insn);
+            b.u32Const(ctx.helpers.float_est);
+            b.callIndirect(W.TypeIdx.crypto);
+            b.localGet(EmitCtx.p_cpu);
+            b.v128Load(4, off_cpu_vregs + @as(u32, rd) * 16);
+            ctx.setV(rd);
+            return true;
+        }
+    }
+
+    // ---- Across-Lanes Float: FMAXV / FMINV / FMAXNMV / FMINNMV (.4S) --------
+    if ((insn & 0xff7f_cc00) == 0x6e30_c800) {
+        const opcode: u5 = @truncate((insn >> 12) & 0x1f);
+        if (ctx.fpcr_rn and (opcode == 0x0c or opcode == 0x0f)) {
+            const is_min = ((insn >> 23) & 1) != 0;
+            const rn: u5 = @truncate((insn >> 5) & 0x1f);
+            const rd: u5 = @truncate(insn & 0x1f);
+            const mm_op: u32 = if (is_min) 0xe8 else 0xe9; // f32x4.min / f32x4.max
+            getVFp(ctx, rn, false);
+            b.localTee(ctx.v_tmp0);
+            b.localGet(ctx.v_tmp0);
+            b.localGet(ctx.v_tmp0);
+            b.i8x16Shuffle(.{ 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11 });
+            b.simdOp(mm_op); // [mm(0,1), mm(0,1), mm(2,3), mm(2,3)]
+            b.localTee(ctx.v_tmp0);
+            b.localGet(ctx.v_tmp0);
+            b.localGet(ctx.v_tmp0);
+            b.i8x16Shuffle(.{ 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7 });
+            b.simdOp(mm_op); // lane 0 = mm(mm(0,1), mm(2,3))
+            b.f32x4ExtractLane(0);
+            commitScalarF32(ctx, pc, insn, rd);
+            return true;
+        }
     }
 
     // ---- Across-Lanes: ADDV / SMAXV / UMAXV / SMINV / UMINV -----------------

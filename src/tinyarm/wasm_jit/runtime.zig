@@ -88,8 +88,12 @@ pub const HelperIndices = extern struct {
     dc_zva_slow: u32 = 0,
     fill_tlb: u32 = 0,
     crypto: u32 = 0,
+    float_est: u32 = 0,
+    ic_ivau: u32 = 0,
+    read_cntvct: u32 = 0,
     aes_sbox_ptr: u32 = 0,
     aes_inv_sbox_ptr: u32 = 0,
+    recip_est_ptr: u32 = 0,
 };
 
 pub const OpHistEntry = struct {
@@ -190,6 +194,7 @@ pub const WasmJit = struct {
     seen_epoch: u64 = 1,
     seen_tlb_req: u64 = 0,
     seen_cache_epoch: u64 = 0,
+    last_ic_vpage: u64 = tlb_invalid_tag,
     cur_el: u32 = 0,
     last_mode_bits: u8 = 0xff,
     helpers: HelperIndices = .{},
@@ -197,6 +202,9 @@ pub const WasmJit = struct {
 
     ras_pc: [ras_size]u64 = @splat(tlb_invalid_tag),
     ras_idx: [ras_size]u32 = @splat(0),
+    /// 1024-bit VPN Bloom filter of pages installed in `xfer` so `flushTlbPage`
+    /// skips `bumpXferGen()` on data/heap/stack TLBIs!
+    xfer_vpages: [16]u64 = @splat(0),
 
     xfer: [xfer_sets][2]XferEntry = @splat(@splat(.{})),
     tlb_r: [tlb_size]TlbEntry = @splat(.{}),
@@ -253,8 +261,12 @@ pub const WasmJit = struct {
                 .dc_zva_slow = @intCast(@intFromPtr(&helperDcZvaSlow)),
                 .fill_tlb = @intCast(@intFromPtr(&helperFillTlb)),
                 .crypto = @intCast(@intFromPtr(&helperCrypto)),
+                .float_est = @intCast(@intFromPtr(&helperFloatEst)),
+                .ic_ivau = @intCast(@intFromPtr(&helperIcIvau)),
+                .read_cntvct = @intCast(@intFromPtr(&helperReadCntvct)),
                 .aes_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_sbox_table)),
                 .aes_inv_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_inv_sbox_table)),
+                .recip_est_ptr = @intCast(@intFromPtr(&aarch64_cpu.recip_est_table)),
             };
         }
         return self;
@@ -300,14 +312,22 @@ pub const WasmJit = struct {
             self.dirty_w_len = 0;
         }
         // Code mappings may have changed; bump xfer_gen so cross-region chains re-validate.
+        self.last_ic_vpage = tlb_invalid_tag;
         self.bumpXferGen();
     }
 
     pub fn flushTlbPage(self: *WasmJit, vpage: u64) void {
-        const idx: usize = @intCast((vpage >> 12) & tlb_mask);
+        const vpn = vpage >> 12;
+        const idx: usize = @intCast(vpn & tlb_mask);
         self.tlb_r[idx].tag = tlb_invalid_tag;
         self.tlb_w[idx].tag = tlb_invalid_tag;
-        self.bumpXferGen();
+        if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
+            self.last_ic_vpage = tlb_invalid_tag;
+        }
+        // Only invalidate xfer/RAS when this VPN actually appears in xfer!
+        if ((self.xfer_vpages[@intCast((vpn >> 6) & 15)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0) {
+            self.bumpXferGen();
+        }
     }
 
     pub fn flushWriteTlb(self: *WasmJit) void {
@@ -325,8 +345,8 @@ pub const WasmJit = struct {
 
     pub fn invalidateCode(self: *WasmJit) void {
         self.stats.code_flushes += 1;
+        self.last_ic_vpage = tlb_invalid_tag;
         self.bumpXferGen();
-        self.clearRas();
     }
 
     pub fn resetAll(self: *WasmJit) void {
@@ -364,6 +384,7 @@ pub const WasmJit = struct {
                 set[1].tag_pc = tlb_invalid_tag;
             }
         }
+        @memset(&self.xfer_vpages, 0);
         self.clearRas();
     }
 
@@ -385,6 +406,8 @@ pub const WasmJit = struct {
     }
 
     inline fn installXfer(self: *WasmJit, pc: u64, mode_bits: u8, table_idx: u32) void {
+        const vpn = pc >> 12;
+        self.xfer_vpages[@intCast((vpn >> 6) & 15)] |= @as(u64, 1) << @intCast(vpn & 63);
         const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
         const set = &self.xfer[set_idx];
         const el_gen = self.xfer_gen | @as(u32, mode_bits);
@@ -567,10 +590,10 @@ pub const WasmJit = struct {
         };
 
         // Mark every physical code page touched by this region in `code_page_bits`
-        // AND ONLY flush `tlb_w` when a genuinely NEW page is tracked (avoids 6,000+ redundant flushes!).
+        // AND ONLY flush `tlb_w` when a genuinely NEW page transitioned 0 -> 1!
         var newly_tracked = false;
         for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
-            if (cpu.trackDecodedCodePage(pa_page)) newly_tracked = true;
+            if (cpu.trackDecodedCodePageWasNew(pa_page)) newly_tracked = true;
         }
         if (newly_tracked) {
             self.flushWriteTlb();
@@ -831,10 +854,10 @@ fn revalidateBlock(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMem
         const cur_pa = cpu.translateExecutePageNoFault(mem, b.vpages[i]) orelse return false;
         if (cur_pa != pa) return false;
     }
-    // Re-mark code pages in case a concurrent flush cleared the bit.
+    // Re-mark code pages ONLY if cleared since last compile; flush write TLB only if newly marked.
     var remarked = false;
     for (b.paddrs[0..b.paddr_count]) |pa| {
-        if (cpu.trackDecodedCodePage(pa)) remarked = true;
+        if (cpu.trackDecodedCodePageWasNew(pa)) remarked = true;
     }
     if (remarked) jit.flushWriteTlb();
     return true;
@@ -917,6 +940,30 @@ fn helperFillTlb(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJi
 
 fn helperCrypto(cpu: *aarch64_cpu.Cpu, insn: u32) callconv(.c) void {
     cpu.execCryptoFast(insn);
+}
+
+fn helperFloatEst(cpu: *aarch64_cpu.Cpu, insn: u32) callconv(.c) void {
+    cpu.execFloatEstFast(insn);
+}
+
+fn helperReadCntvct(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
+    return cpu.readGenericTimerCounter();
+}
+
+/// Lightweight SMP `IC IVAU, Xt` helper: translates `va`, calls `smpInvalidateDecodedAt`
+/// (deduplicated per physical 4 KiB page), and keeps `jit.seen_epoch` in sync so the
+/// issuing core stays inside its compiled `flush_icache_range` loop without spilling!
+/// Returns 0 on success, 1 on translation fault (caller exits via `emitFaultExit`).
+fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64) callconv(.c) i32 {
+    const res = cpu.translateDataPageFastWithPaddr(mem, addr, .read) orelse return 1;
+    const vpage = addr & ~@as(u64, 0xfff);
+    jit.fillTlbR(vpage, cpu.current_el, res.host_page);
+    if (cpu.smpShared() != null) {
+        cpu.smpInvalidateDecodedAt(res.paddr_base);
+        jit.seen_epoch = cpu.decoded_epoch;
+    }
+    jit.last_ic_vpage = vpage;
+    return 0;
 }
 
 fn signalFaultToReexec(jit: *WasmJit, pc: u64) u64 {

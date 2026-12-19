@@ -11158,6 +11158,24 @@ pub const Cpu = struct {
         _ = self.tryExecuteCrypto(insn) catch {};
     }
 
+    pub fn execFloatEstFast(self: *Cpu, insn: u32) void {
+        if ((insn & 0xbfbf_fc00) == 0x0ea1_d800) {
+            self.execFloatEstimate(insn, .recip, false) catch {};
+        } else if ((insn & 0xbfbf_fc00) == 0x2ea1_d800) {
+            self.execFloatEstimate(insn, .rsqrt, false) catch {};
+        } else if ((insn & 0xffbf_fc00) == 0x5ea1_d800) {
+            self.execFloatEstimate(insn, .recip, true) catch {};
+        } else if ((insn & 0xffbf_fc00) == 0x7ea1_d800) {
+            self.execFloatEstimate(insn, .rsqrt, true) catch {};
+        } else if ((insn & 0xffbf_fc00) == 0x5ea1_f800) {
+            self.execFloatEstimate(insn, .exponent, true) catch {};
+        }
+    }
+
+    pub inline fn readGenericTimerCounter(self: *Cpu) u64 {
+        return self.genericTimerCounter();
+    }
+
     /// FEAT_SHA512 (SHA512H/H2/SU0/SU1) and FEAT_SHA3 (EOR3, BCAX, RAX1,
     /// XAR). Returns false for anything else in the 0xce space.
     fn tryExecuteCryptoSha512Sha3(self: *Cpu, insn: u32) !bool {
@@ -14474,6 +14492,28 @@ pub const Cpu = struct {
         return true;
     }
 
+    /// Like `trackDecodedCodePage`, but returns `true` ONLY when the bit
+    /// transitioned `0 -> 1` (so callers only flush `tlb_w` for genuinely new
+    /// code pages instead of flushing on every compile/revalidation!).
+    pub inline fn trackDecodedCodePageWasNew(self: *Cpu, paddr_base: u64) bool {
+        const page = paddr_base >> page_shift;
+        if (page >= decoded_code_page_limit) return false;
+        const word = &self.code_page_bits[@intCast(page / 64)];
+        const bit = @as(u64, 1) << @intCast(page % 64);
+        if (self.smpShared() != null) {
+            if ((atomic64.loadU64(word, .acquire) & bit) != 0) return false;
+            const prev = atomic64.rmwU64(word, .Or, bit, .seq_cst);
+            if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            return (prev & bit) == 0;
+        } else {
+            const prev = word.*;
+            if ((prev & bit) != 0) return false;
+            word.* = prev | bit;
+            if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            return true;
+        }
+    }
+
     pub inline fn isTrackedCodePage(self: *const Cpu, paddr_base: u64) bool {
         const page = paddr_base >> page_shift;
         if (page >= decoded_code_page_limit) return false;
@@ -15827,6 +15867,16 @@ const aes_sbox = aesSbox(false);
 const aes_inv_sbox = aesSbox(true);
 pub const aes_sbox_table = aes_sbox;
 pub const aes_inv_sbox_table = aes_inv_sbox;
+
+/// 256-entry exact ARMv8 RecipEstimate lookup table (`recipEstimate(256 + i) & 0xff`).
+pub const recip_est_table: [256]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [256]u8 = undefined;
+    for (0..256) |i| {
+        t[i] = @truncate(recipEstimate(256 + @as(u32, @intCast(i))) & 0xff);
+    }
+    break :blk t;
+};
 
 /// The state's byte i is row i % 4 of column i / 4; ShiftRows rotates row r
 /// left by r columns.

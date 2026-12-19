@@ -44,8 +44,10 @@ pub const TypeIdx = struct {
     pub const dc_zva: u32 = 5;
     /// (cpu: i32, mem: i32, jit: i32, addr: i64, is_write: i32) -> i32  (fill SoftTLB)
     pub const fill_tlb: u32 = 6;
-    /// (cpu: i32, insn: i32) -> ()  (AES / SHA1 / SHA256 fast crypto)
+    /// (cpu: i32, insn: i32) -> ()  (AES / SHA1 / SHA256 / FRECPE fast helper)
     pub const crypto: u32 = 7;
+    /// (cpu: i32) -> i64  (read CNTVCT_EL0 / CNTPCT_EL0 without spilling)
+    pub const read_u64: u32 = 8;
 };
 
 pub const Buf = struct {
@@ -509,9 +511,9 @@ pub const Buf = struct {
         // Magic + version 1
         self.bytes(&.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
 
-        // Section 1: Type (8 function types matching TypeIdx)
+        // Section 1: Type (9 function types matching TypeIdx)
         const type_pos = self.beginSection(1);
-        self.u32Leb(8);
+        self.u32Leb(9);
         // type 0: (i32, i32, i32, i32) -> (i32)
         self.bytes(&.{ 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f });
         // type 1: (i32, i32, i64, i32) -> (i32)
@@ -526,8 +528,10 @@ pub const Buf = struct {
         self.bytes(&.{ 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7e, 1, 0x7f });
         // type 6: (i32, i32, i32, i64, i32) -> (i32)  (fill_tlb)
         self.bytes(&.{ 0x60, 5, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f, 1, 0x7f });
-        // type 7: (i32, i32) -> ()  (crypto)
+        // type 7: (i32, i32) -> ()  (crypto / float_est)
         self.bytes(&.{ 0x60, 2, 0x7f, 0x7f, 0 });
+        // type 8: (i32) -> (i64)  (read_u64 / cntvct)
+        self.bytes(&.{ 0x60, 1, 0x7f, 1, 0x7e });
         self.endSection(type_pos);
 
         // Section 2: Import (`e.m` memory 0, `e.t` table 0)

@@ -13,6 +13,7 @@ const off_exit_pc: u32 = @offsetOf(rt.WasmJit, "exit_pc");
 const off_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
 const off_helpers: u32 = @offsetOf(rt.WasmJit, "helpers");
+const off_last_ic_vpage: u32 = @offsetOf(rt.WasmJit, "last_ic_vpage");
 const off_cpu_excl_valid: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_valid");
 const off_cpu_excl_addr: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_addr");
 const off_cpu_excl_val: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_value");
@@ -359,6 +360,33 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.u32Const(ctx.helpers.fill_tlb);
         b.callIndirect(W.TypeIdx.fill_tlb);
         b.i32Eqz();
+        b.if_(.void);
+        ctx.emitFaultExit(pc);
+        b.end();
+        b.end();
+        return true;
+    }
+    // Fast inline SMP `IC IVAU, Xt`: 63/64 cache lines per 4 KiB page match `last_ic_vpage`
+    // + `tlb_r` hit -> zero helper call, zero spill! New pages invoke lightweight `helperIcIvau`.
+    if (ctx.uci_enabled and ctx.smp_active and (insn & 0xffff_ffe0) == 0xd50b_7520) {
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        ctx.getX(rt_reg);
+        b.localTee(EmitCtx.l_va);
+        b.u64Const(~@as(u64, 0xfff));
+        b.i64And();
+        b.localGet(EmitCtx.p_jit);
+        b.i64Load(3, off_last_ic_vpage);
+        b.i64Eq();
+        emitTlbProbe(ctx, false, 1);
+        b.i32And();
+        b.i32Eqz();
+        b.if_(.void);
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.p_mem);
+        b.localGet(EmitCtx.p_jit);
+        b.localGet(EmitCtx.l_va);
+        b.u32Const(ctx.helpers.ic_ivau);
+        b.callIndirect(W.TypeIdx.dc_zva);
         b.if_(.void);
         ctx.emitFaultExit(pc);
         b.end();

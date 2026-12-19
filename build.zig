@@ -62,7 +62,11 @@ pub fn build(b: *std.Build) void {
     web_cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
     web_cpu_profile_options.addOption(bool, "decode_cache_enabled", decode_cache_enabled);
     web_cpu_profile_options.addOption(bool, "trace_fusion_enabled", trace_fusion_enabled);
-    web_cpu_profile_options.addOption(bool, "threaded_dispatch_enabled", threaded_dispatch_enabled);
+    // Threaded dispatch tail-calls through __indirect_function_table on every
+    // interpreted instruction, which bloats tinyarm.wasm (+50%) and slows down
+    // wasm32 cold/non-JIT execution by 6-14% in V8/JSC compared to the tight
+    // single-function decoded block loop (JIT still uses tail_call for chaining).
+    web_cpu_profile_options.addOption(bool, "threaded_dispatch_enabled", false);
     web_cpu_profile_options.addOption(bool, "aot_profile_enabled", aot_profile_enabled);
     web_cpu_profile_options.addOption(bool, "helper_trace_fusion_enabled", helper_trace_fusion_enabled);
     web_cpu_profile_options.addOption(bool, "kernel_trace_fusion_enabled", kernel_trace_fusion_enabled);
