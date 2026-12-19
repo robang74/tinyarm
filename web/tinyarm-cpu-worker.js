@@ -42,16 +42,19 @@ function makeMinimalWasi(memory, cpuIndex, postLog) {
     },
     clock_res_get: (clockId, resPtr) => {
       const v = new DataView(memory.buffer);
-      v.setBigUint64(resPtr, 1000n, true);
+      v.setBigUint64(resPtr >>> 0, 1000n, true);
       return ERRNO_SUCCESS;
     },
     clock_time_get: (clockId, _precision, timePtr) => {
       const v = new DataView(memory.buffer);
-      v.setBigUint64(timePtr, nowNs(clockId), true);
+      v.setBigUint64(timePtr >>> 0, nowNs(clockId), true);
       return ERRNO_SUCCESS;
     },
     fd_write: (fd, iovsPtr, iovsLen, nwrittenPtr) => {
       if (fd !== 1 && fd !== 2) return ERRNO_BADF;
+      iovsPtr >>>= 0;
+      iovsLen >>>= 0;
+      nwrittenPtr >>>= 0;
       const v = new DataView(memory.buffer);
       const mem = new Uint8Array(memory.buffer);
       let total = 0;
@@ -106,6 +109,10 @@ function makeMinimalWasi(memory, cpuIndex, postLog) {
     path_symlink: () => ERRNO_NOSYS,
     path_unlink_file: () => ERRNO_NOSYS,
     poll_oneoff: (subsPtr, eventsPtr, nsubs, neventsPtr) => {
+      subsPtr >>>= 0;
+      eventsPtr >>>= 0;
+      nsubs >>>= 0;
+      neventsPtr >>>= 0;
       if (nsubs === 0 || !neventsPtr) return ERRNO_INVAL;
       const v = new DataView(memory.buffer);
       let emitted = 0;
@@ -139,7 +146,7 @@ function makeMinimalWasi(memory, cpuIndex, postLog) {
       throw new Error(`cpu${cpuIndex} proc_exit(${code})`);
     },
     random_get: (bufPtr, bufLen) => {
-      const dst = new Uint8Array(memory.buffer, bufPtr, bufLen);
+      const dst = new Uint8Array(memory.buffer, bufPtr >>> 0, bufLen >>> 0);
       let off = 0;
       while (off < bufLen) {
         const n = Math.min(65536, bufLen - off);

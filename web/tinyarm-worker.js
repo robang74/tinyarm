@@ -225,7 +225,18 @@ async function boot(message) {
     if (typeof SharedArrayBuffer === 'undefined') {
       throw new Error('SharedArrayBuffer unavailable: serve TinyARM with COOP/COEP headers for Web SMP/JIT');
     }
-    memory = new WebAssembly.Memory({initial: 512, maximum: 32768, shared: true});
+    const reqMaxPages = Number.isFinite(message.maxMemoryPages)
+      ? Math.max(512, Math.min(57344, message.maxMemoryPages | 0))
+      : 57344;
+    for (const cap of [reqMaxPages, 32768, 16384, 8192]) {
+      try {
+        memory = new WebAssembly.Memory({initial: 512, maximum: cap, shared: true});
+        break;
+      } catch (_) {}
+    }
+    if (!memory) {
+      throw new Error('Failed to allocate shared WebAssembly.Memory');
+    }
     importObj.env = {memory};
 
     if (smpCount > 1) {
@@ -276,6 +287,10 @@ async function boot(message) {
 
 function installPollOneoff(instance) {
   instance.wasiImport.poll_oneoff = (subscriptionsPtr, eventsPtr, subscriptionCount, eventCountPtr) => {
+    subscriptionsPtr >>>= 0;
+    eventsPtr >>>= 0;
+    subscriptionCount >>>= 0;
+    eventCountPtr >>>= 0;
     if (subscriptionCount === 0 || !eventCountPtr) return wasi.ERRNO_INVAL;
     const memory = instance.inst && instance.inst.exports && instance.inst.exports.memory;
     if (!memory) return wasi.ERRNO_INVAL;
@@ -368,6 +383,163 @@ function writePollEvent(view, ptr, userdata, eventType, nbytes, flags) {
   view.setUint32(ptr + 28, 0, true);
 }
 
+class HttpRangeInode {
+  constructor(url, size) {
+    this.ino = HttpRangeInode.nextIno++;
+    this.url = url;
+    this.size = Number(size) || 0;
+    this.chunkSize = 262144;
+    this.maxChunks = 128; // 32 MiB LRU cache — fast streaming & well under Safari Jetsam limits
+    this.cache = new Map();
+    this.bytesFetched = 0;
+    this.httpReqs = 0;
+  }
+
+  stat() {
+    return new wasi.Filestat(this.ino, wasi.FILETYPE_REGULAR_FILE, BigInt(this.size));
+  }
+
+  path_open() {
+    return {ret: 0, fd_obj: new OpenHttpRangeFile(this)};
+  }
+
+  fetchSpan(startChunk, numChunks) {
+    const startByte = startChunk * this.chunkSize;
+    const endByte = Math.min(this.size - 1, (startChunk + numChunks) * this.chunkSize - 1);
+    if (startByte > endByte) return;
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', this.url, false);
+    xhr.setRequestHeader('Range', `bytes=${startByte}-${endByte}`);
+    let bytes;
+    try {
+      xhr.responseType = 'arraybuffer';
+      xhr.send(null);
+      if (xhr.status !== 206 && xhr.status !== 200) {
+        throw new Error(`HTTP Range ${startByte}-${endByte} failed: ${xhr.status}`);
+      }
+      bytes = new Uint8Array(xhr.response);
+    } catch (err) {
+      if (xhr.status === 206 || xhr.status === 200) throw err;
+      const x2 = new XMLHttpRequest();
+      x2.open('GET', this.url, false);
+      x2.setRequestHeader('Range', `bytes=${startByte}-${endByte}`);
+      x2.overrideMimeType('text/plain; charset=x-user-defined');
+      x2.send(null);
+      if (x2.status !== 206 && x2.status !== 200) {
+        throw new Error(`HTTP Range ${startByte}-${endByte} failed: ${x2.status}`);
+      }
+      const txt = x2.responseText;
+      bytes = new Uint8Array(txt.length);
+      for (let i = 0; i < txt.length; i += 1) bytes[i] = txt.charCodeAt(i) & 0xff;
+    }
+    this.httpReqs += 1;
+    this.bytesFetched += bytes.byteLength;
+    for (let i = 0; i < numChunks; i += 1) {
+      const off = i * this.chunkSize;
+      if (off >= bytes.byteLength) break;
+      const slice = bytes.subarray(off, Math.min(bytes.byteLength, off + this.chunkSize));
+      const copy = new Uint8Array(slice.length);
+      copy.set(slice);
+      const cid = startChunk + i;
+      if (this.cache.has(cid)) this.cache.delete(cid);
+      this.cache.set(cid, copy);
+      while (this.cache.size > this.maxChunks) {
+        this.cache.delete(this.cache.keys().next().value);
+      }
+    }
+  }
+
+  readRange(offset, length) {
+    if (offset < 0 || offset >= this.size || length <= 0) return new Uint8Array(0);
+    const actual = Math.min(length, this.size - offset);
+    const out = new Uint8Array(actual);
+    const firstChunk = Math.floor(offset / this.chunkSize);
+    const lastChunk = Math.floor((offset + actual - 1) / this.chunkSize);
+
+    let c = firstChunk;
+    while (c <= lastChunk) {
+      if (!this.cache.has(c)) {
+        // Coalesce up to 4 contiguous missing chunks (256 KiB) per HTTP round-trip
+        let run = 1;
+        while (run < 4 && !this.cache.has(c + run) && (c + run) * this.chunkSize < this.size) {
+          run += 1;
+        }
+        this.fetchSpan(c, run);
+      }
+      const chunk = this.cache.get(c);
+      this.cache.delete(c);
+      this.cache.set(c, chunk);
+      const chunkStart = c * this.chunkSize;
+      const srcOff = Math.max(0, offset - chunkStart);
+      const dstOff = Math.max(0, chunkStart - offset);
+      const copyLen = Math.min(chunk.length - srcOff, actual - dstOff);
+      out.set(chunk.subarray(srcOff, srcOff + copyLen), dstOff);
+      c += 1;
+    }
+    return out;
+  }
+}
+HttpRangeInode.nextIno = 0x100000n;
+
+class OpenHttpRangeFile extends Fd {
+  constructor(inode) {
+    super();
+    this.inode = inode;
+    this.file_pos = 0n;
+  }
+
+  fd_fdstat_get() {
+    return {ret: 0, fdstat: new wasi.Fdstat(wasi.FILETYPE_REGULAR_FILE, 0)};
+  }
+
+  fd_filestat_get() {
+    return {ret: 0, filestat: this.inode.stat()};
+  }
+
+  fd_read(size) {
+    const data = this.inode.readRange(Number(this.file_pos), Number(size));
+    this.file_pos += BigInt(data.length);
+    return {ret: 0, data};
+  }
+
+  fd_pread(size, offset) {
+    const data = this.inode.readRange(Number(offset), Number(size));
+    return {ret: 0, data};
+  }
+
+  fd_seek(offset, whence) {
+    let next;
+    switch (whence) {
+      case wasi.WHENCE_SET:
+        next = offset;
+        break;
+      case wasi.WHENCE_CUR:
+        next = this.file_pos + offset;
+        break;
+      case wasi.WHENCE_END:
+        next = BigInt(this.inode.size) + offset;
+        break;
+      default:
+        return {ret: wasi.ERRNO_INVAL, offset: 0n};
+    }
+    if (next < 0n) return {ret: wasi.ERRNO_INVAL, offset: 0n};
+    this.file_pos = next;
+    return {ret: 0, offset: this.file_pos};
+  }
+
+  fd_tell() {
+    return {ret: 0, offset: this.file_pos};
+  }
+
+  fd_write() {
+    return {ret: wasi.ERRNO_BADF, nwritten: 0};
+  }
+
+  fd_pwrite() {
+    return {ret: wasi.ERRNO_BADF, nwritten: 0};
+  }
+}
+
 function buildRoot(packFiles) {
   const root = new Directory(new Map());
   ensureDirectory(root, 'pack');
@@ -376,7 +548,11 @@ function buildRoot(packFiles) {
   for (const entry of packFiles) {
     const path = normalizePackPath(entry.path || '');
     if (!path) continue;
-    addFile(root, path, entry.buffer);
+    if (entry.url && Number.isFinite(entry.size)) {
+      addHttpFile(root, path, entry.url, entry.size);
+    } else {
+      addFile(root, path, entry.buffer);
+    }
   }
   return root;
 }
@@ -409,6 +585,14 @@ function addFile(root, path, buffer) {
   if (!name) return;
   const dir = ensureDirectory(root, parts.join('/'));
   dir.contents.set(name, new File(buffer, {readonly: true}));
+}
+
+function addHttpFile(root, path, url, size) {
+  const parts = path.split('/').filter(Boolean);
+  const name = parts.pop();
+  if (!name) return;
+  const dir = ensureDirectory(root, parts.join('/'));
+  dir.contents.set(name, new HttpRangeInode(url, size));
 }
 
 function postBytes(type, bytes) {
