@@ -30,34 +30,36 @@ pub const cap_wide_mul: u32 = 1 << 4;
 pub const cap_shared_mem: u32 = 1 << 5;
 pub const cap_mobile_webkit: u32 = 1 << 6;
 
-// Unified 16,384-entry SoftTLB (256 KiB total per core, placed right after the
-// hot header so off_tlb < 512 fits in ARM64 imm12!). Covers 64 MiB active RAM
-// with single-entry RW sharing (bit 0 of tag = ro_or_code).
+// Split 16K read + 16K write SoftTLBs (256 KiB + 256 KiB = 512 KiB total per core,
+// placed right after the hot header so `off_tlb_r < 512` fits in ARM64 imm12!).
+// 64 MiB stride avoids 32 MiB V8/mmap arena aliasing in zlib/Node/compilers.
+// Tag layout: `(el << 52) | vpn` -> for EL0 (`el == 0`), tag is literally `va >> 12`
+// with ZERO bit masks on every load and store!
 pub const tlb_bits: u6 = 14;
 pub const tlb_size: usize = 1 << tlb_bits;
 pub const tlb_mask: u64 = tlb_size - 1;
 pub const tlb_invalid_tag: u64 = std.math.maxInt(u64);
 pub const dirty_log_cap: usize = 2048;
 
-pub const xfer_bits: u6 = 12;
+pub const xfer_bits: u6 = 13;
 pub const xfer_sets: usize = 1 << xfer_bits;
 pub const xfer_mask: u64 = xfer_sets - 1;
 
 pub const ras_size: usize = 16;
-pub const block_sets: usize = 4096;
+pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
-pub const jit_slot_pool_desktop: u32 = 8192;
+pub const jit_slot_pool_desktop: u32 = 12288;
 pub const jit_slot_pool_mobile: u32 = 4096;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
 /// Retired guest instructions a basic block must execute before compiling.
-/// Default 32,768 (doubled on slow hosts/mobile WebKit, up to 16x under eviction
+/// Default 16,384 (doubled on slow hosts/mobile WebKit, up to 16x under eviction
 /// pressure) keeps one-shot compiler/CLI code in the zero-overhead interpreter.
-pub const base_threshold_default: u32 = 32768;
+pub const base_threshold_default: u32 = 16384;
 pub const max_cost_shift: u32 = 2;
 pub const max_evict_backoff: u32 = 3;
 pub const max_total_shift: u32 = 4;
-pub const evict_window: u32 = 256;
+pub const evict_window: u32 = 128;
 
 /// `DecodedBlock.jit_st` sentinel values:
 ///   0                 = blacklisted (never compile)
@@ -81,11 +83,15 @@ pub const ExitReason = struct {
     pub const fault: u32 = 3;
     pub const smp_event: u32 = 4;
     pub const uncompiled: u32 = 5;
+    pub const tlb_miss_r: u32 = 6;
+    pub const tlb_miss_w: u32 = 7;
+    pub const tlb_miss_coal_r: u32 = 8;
+    pub const tlb_miss_coal_w: u32 = 9;
 };
 
 pub const TlbEntry = extern struct {
-    /// Bits [52:1] = vpn (va >> 12), bits [54:53] = el (0..3),
-    /// bit [0] = ro_or_code (0 = writable non-code RAM, 1 = RO or tracked code page).
+    /// Bits [51:0] = vpn (va >> 12), bits [53:52] = el (0..3).
+    /// For EL0 (`el == 0`), `tag == va >> 12` directly!
     tag: u64 = tlb_invalid_tag,
     delta: u32 = 0,
     _pad: u32 = 0,
@@ -117,7 +123,11 @@ pub const SlotEntry = struct {
     valid: bool = false,
     ref: u8 = 0,
     no_coalesce: bool = false,
+    inline_slow_mem: bool = false,
     faults: u16 = 0,
+    straddles: u16 = 0,
+    straddle_pc_count: u8 = 0,
+    straddle_pcs: [4]u64 = @splat(0),
     paddr_count: u8 = 0,
     member_count: u8 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
@@ -178,12 +188,15 @@ pub const Stats = struct {
     code_flushes: u64 = 0,
     exits_budget: u64 = 0,
     exits_branch: u64 = 0,
+    exits_br_hit: u64 = 0,
     exits_fault: u64 = 0,
+    exits_tlb_miss: u64 = 0,
     exits_fallback: u64 = 0,
     exits_smp: u64 = 0,
     op_hist: [64]OpHistEntry = @splat(.{}),
     budget_hist: [16]PcHistEntry = @splat(.{}),
     fault_hist: [16]PcHistEntry = @splat(.{}),
+    br_hist: [16]PcHistEntry = @splat(.{}),
 
     pub fn recordPc(hist: *[16]PcHistEntry, pc: u64) void {
         var free_idx: ?usize = null;
@@ -235,6 +248,7 @@ pub const RegionFn = *const fn (*aarch64_cpu.Cpu, *memory.MachineMemory, *WasmJi
 pub const WasmJit = struct {
     // Hot fields placed first so Wasm load/store offsets from `jit` are small.
     exit_pc: u64 = 0,
+    exit_va: u64 = 0,
     fault_entry_pc: u64 = 0,
     exit_reason: u32 = 0,
     exit_insn: u32 = 0,
@@ -256,22 +270,26 @@ pub const WasmJit = struct {
     helpers: HelperIndices = .{},
     temp_v128: [32]u8 align(16) = @splat(0),
 
-    /// Unified 16K SoftTLB placed right after the hot header so `off_tlb < 512`
-    /// fits in a single ARM64 `ldr` immediate offset and 2-byte Wasm LEB128!
-    tlb: [tlb_size]TlbEntry = @splat(.{}),
+    /// Split 8K read + 8K write SoftTLBs placed right after the hot header so
+    /// `off_tlb_r < 512` fits in ARM64 imm12 and 2-byte LEB128!
+    tlb_r: [tlb_size]TlbEntry = undefined,
+    tlb_w: [tlb_size]TlbEntry = undefined,
 
-    ras_pc: [ras_size]u64 = @splat(tlb_invalid_tag),
-    ras_idx: [ras_size]u32 = @splat(0),
+    ras_pc: [ras_size]u64 = undefined,
+    ras_idx: [ras_size]u32 = undefined,
     /// 1024-bit VPN Bloom filter of pages installed in `xfer` so `flushTlbPage`
     /// skips `bumpXferGen()` on data/heap/stack TLBIs!
     xfer_vpages: [16]u64 = @splat(0),
+    /// 1024-bit PFN Bloom filter of physical code pages installed in `xfer` so
+    /// `invalidateCodePage` skips `bumpXferGen()` when Linux zeroes unrelated pages!
+    xfer_ppages: [16]u64 = @splat(0),
 
-    xfer: [xfer_sets][2]XferEntry = @splat(@splat(.{})),
+    xfer: [xfer_sets][2]XferEntry = undefined,
 
-    dirty_tlb: [dirty_log_cap]u16 = @splat(0),
-    dirty_tlb_len: u32 = 0,
-    dirty_tlb_overflow: bool = false,
-    dirty_w: [dirty_log_cap]u16 = @splat(0),
+    dirty_r: [dirty_log_cap]u16 = undefined,
+    dirty_r_len: u32 = 0,
+    dirty_r_overflow: bool = false,
+    dirty_w: [dirty_log_cap]u16 = undefined,
     dirty_w_len: u32 = 0,
     dirty_w_overflow: bool = false,
 
@@ -289,9 +307,9 @@ pub const WasmJit = struct {
     stats_enabled: bool = false,
     allocator: std.mem.Allocator = undefined,
 
-    blocks: [block_sets][block_ways]BlockEntry = @splat(@splat(.{})),
+    blocks: [block_sets][block_ways]BlockEntry = undefined,
     set_rr: [block_sets]u8 = @splat(0),
-    slots: [jit_slot_pool_max]SlotEntry = @splat(.{}),
+    slots: [jit_slot_pool_max]SlotEntry = undefined,
 
     emit_buf: [196608]u8 = undefined,
     stats: Stats = .{},
@@ -304,6 +322,18 @@ pub const WasmJit = struct {
             .base_threshold = eff_base,
             .cur_threshold = eff_base,
         };
+        for (&self.tlb_r) |*e| e.* = .{};
+        for (&self.tlb_w) |*e| e.* = .{};
+        @memset(&self.ras_pc, tlb_invalid_tag);
+        @memset(&self.ras_idx, 0);
+        for (&self.xfer) |*set| {
+            set[0] = .{};
+            set[1] = .{};
+        }
+        for (&self.blocks) |*set| {
+            for (set) |*b| b.* = .{};
+        }
+        for (&self.slots) |*s| s.* = .{};
         if (comptime enabled) {
             self.caps = host_api.tinyarm_jit_caps();
             if ((self.caps & cap_enabled) != 0) {
@@ -364,18 +394,26 @@ pub const WasmJit = struct {
 
     pub fn flushTlb(self: *WasmJit) void {
         self.stats.tlb_flushes += 1;
-        if (self.dirty_tlb_overflow) {
-            for (&self.tlb) |*e| e.tag = tlb_invalid_tag;
-            self.dirty_tlb_overflow = false;
-            self.dirty_tlb_len = 0;
+        if (self.dirty_r_overflow) {
+            for (&self.tlb_r) |*e| e.tag = tlb_invalid_tag;
+            self.dirty_r_overflow = false;
+            self.dirty_r_len = 0;
         } else {
-            for (self.dirty_tlb[0..self.dirty_tlb_len]) |idx| {
-                self.tlb[idx].tag = tlb_invalid_tag;
+            for (self.dirty_r[0..self.dirty_r_len]) |idx| {
+                self.tlb_r[idx].tag = tlb_invalid_tag;
             }
-            self.dirty_tlb_len = 0;
+            self.dirty_r_len = 0;
         }
-        self.dirty_w_overflow = false;
-        self.dirty_w_len = 0;
+        if (self.dirty_w_overflow) {
+            for (&self.tlb_w) |*e| e.tag = tlb_invalid_tag;
+            self.dirty_w_overflow = false;
+            self.dirty_w_len = 0;
+        } else {
+            for (self.dirty_w[0..self.dirty_w_len]) |idx| {
+                self.tlb_w[idx].tag = tlb_invalid_tag;
+            }
+            self.dirty_w_len = 0;
+        }
         self.last_ic_vpage = tlb_invalid_tag;
         self.bumpXferGen();
     }
@@ -383,7 +421,8 @@ pub const WasmJit = struct {
     pub fn flushTlbPage(self: *WasmJit, vpage: u64) void {
         const vpn = vpage >> 12;
         const idx: usize = @intCast(vpn & tlb_mask);
-        self.tlb[idx].tag = tlb_invalid_tag;
+        self.tlb_r[idx].tag = tlb_invalid_tag;
+        self.tlb_w[idx].tag = tlb_invalid_tag;
         if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
@@ -392,18 +431,15 @@ pub const WasmJit = struct {
         }
     }
 
-    /// Revoke write permission on cached SoftTLB entries (setting bit 0 = `ro_or_code`)
-    /// when a new code page is tracked, while preserving all cached read mappings!
+    /// Clear ONLY `tlb_w` when a new code page is tracked, preserving all `tlb_r`!
     pub fn flushWriteTlb(self: *WasmJit) void {
         if (self.dirty_w_overflow) {
-            for (&self.tlb) |*e| {
-                if (e.tag != tlb_invalid_tag) e.tag |= 1;
-            }
+            for (&self.tlb_w) |*e| e.tag = tlb_invalid_tag;
             self.dirty_w_overflow = false;
             self.dirty_w_len = 0;
         } else {
             for (self.dirty_w[0..self.dirty_w_len]) |idx| {
-                if (self.tlb[idx].tag != tlb_invalid_tag) self.tlb[idx].tag |= 1;
+                self.tlb_w[idx].tag = tlb_invalid_tag;
             }
             self.dirty_w_len = 0;
         }
@@ -413,6 +449,15 @@ pub const WasmJit = struct {
         self.stats.code_flushes += 1;
         self.last_ic_vpage = tlb_invalid_tag;
         self.bumpXferGen();
+    }
+
+    pub fn invalidateCodePage(self: *WasmJit, pa_page: u64) void {
+        self.stats.code_flushes += 1;
+        self.last_ic_vpage = tlb_invalid_tag;
+        const pfn = pa_page >> 12;
+        if ((self.xfer_ppages[@intCast((pfn >> 6) & 15)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0) {
+            self.bumpXferGen();
+        }
     }
 
     pub fn resetAll(self: *WasmJit) void {
@@ -432,6 +477,10 @@ pub const WasmJit = struct {
                 b.pc = tlb_invalid_tag;
             }
         }
+        self.evict_backoff = 0;
+        self.evict_win_compiles = 0;
+        self.evict_win_evictions = 0;
+        self.recomputeThreshold();
         self.block_gen +%= 1;
         if (self.block_gen == 0) self.block_gen = 1;
     }
@@ -451,7 +500,15 @@ pub const WasmJit = struct {
             }
         }
         @memset(&self.xfer_vpages, 0);
+        @memset(&self.xfer_ppages, 0);
         self.clearRas();
+    }
+
+    inline fn markXferSlotPages(self: *WasmJit, slot: *const SlotEntry) void {
+        for (slot.paddrs[0..slot.paddr_count]) |pa| {
+            const pfn = pa >> 12;
+            self.xfer_ppages[@intCast((pfn >> 6) & 15)] |= @as(u64, 1) << @intCast(pfn & 63);
+        }
     }
 
     inline fn evictXferPc(self: *WasmJit, pc: u64) void {
@@ -490,36 +547,25 @@ pub const WasmJit = struct {
     inline fn fillTlbR(self: *WasmJit, vpage: u64, el: u2, host_page: [*]u8) void {
         const vpn = vpage >> 12;
         const idx: usize = @intCast(vpn & tlb_mask);
-        const base_tag = (vpn << 1) | (@as(u64, el) << 53);
-        // Never downgrade an already-writable entry for the exact same (vpn, el)!
-        if (self.tlb[idx].tag == base_tag) return;
+        const tag = vpn | (@as(u64, el) << 52);
         const delta: u32 = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage);
-        if (self.tlb[idx].tag == tlb_invalid_tag) {
-            if (self.dirty_tlb_len < dirty_log_cap) {
-                self.dirty_tlb[self.dirty_tlb_len] = @intCast(idx);
-                self.dirty_tlb_len += 1;
+        if (self.tlb_r[idx].tag == tlb_invalid_tag) {
+            if (self.dirty_r_len < dirty_log_cap) {
+                self.dirty_r[self.dirty_r_len] = @intCast(idx);
+                self.dirty_r_len += 1;
             } else {
-                self.dirty_tlb_overflow = true;
+                self.dirty_r_overflow = true;
             }
         }
-        self.tlb[idx] = .{ .tag = base_tag | 1, .delta = delta };
+        self.tlb_r[idx] = .{ .tag = tag, .delta = delta };
     }
 
     inline fn fillTlbW(self: *WasmJit, vpage: u64, el: u2, host_page: [*]u8) void {
         const vpn = vpage >> 12;
         const idx: usize = @intCast(vpn & tlb_mask);
-        const base_tag = (vpn << 1) | (@as(u64, el) << 53);
+        const tag = vpn | (@as(u64, el) << 52);
         const delta: u32 = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage);
-        const prev_tag = self.tlb[idx].tag;
-        if (prev_tag == tlb_invalid_tag) {
-            if (self.dirty_tlb_len < dirty_log_cap) {
-                self.dirty_tlb[self.dirty_tlb_len] = @intCast(idx);
-                self.dirty_tlb_len += 1;
-            } else {
-                self.dirty_tlb_overflow = true;
-            }
-        }
-        if ((prev_tag & 1) != 0) {
+        if (self.tlb_w[idx].tag == tlb_invalid_tag) {
             if (self.dirty_w_len < dirty_log_cap) {
                 self.dirty_w[self.dirty_w_len] = @intCast(idx);
                 self.dirty_w_len += 1;
@@ -527,7 +573,11 @@ pub const WasmJit = struct {
                 self.dirty_w_overflow = true;
             }
         }
-        self.tlb[idx] = .{ .tag = base_tag, .delta = delta };
+        self.tlb_w[idx] = .{ .tag = tag, .delta = delta };
+        // Also warm tlb_r on write miss so subsequent reads never miss!
+        if (self.tlb_r[idx].tag != tag) {
+            self.fillTlbR(vpage, el, host_page);
+        }
     }
 
     fn syncSmpPointers(self: *WasmJit, cpu: *aarch64_cpu.Cpu) void {
@@ -632,6 +682,7 @@ pub const WasmJit = struct {
             }
             if (slot.cache_epoch == cpu.cache_epoch and slot.decoded_epoch == cpu.decoded_epoch) {
                 slot.ref = 1;
+                self.markXferSlotPages(slot);
                 self.installXfer(pc, mode_bits, b.entry_pos, slot.table_idx);
                 return .{ .table_idx = slot.table_idx, .slot_offset = b.slot_offset, .entry_pos = b.entry_pos };
             }
@@ -639,6 +690,7 @@ pub const WasmJit = struct {
                 slot.cache_epoch = cpu.cache_epoch;
                 slot.decoded_epoch = cpu.decoded_epoch;
                 slot.ref = 1;
+                self.markXferSlotPages(slot);
                 self.installXfer(pc, mode_bits, b.entry_pos, slot.table_idx);
                 return .{ .table_idx = slot.table_idx, .slot_offset = b.slot_offset, .entry_pos = b.entry_pos };
             }
@@ -659,7 +711,7 @@ pub const WasmJit = struct {
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
-        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true) orelse {
+        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, false, &.{}) orelse {
             self.stats.compiles_fail += 1;
             cpu.setDecodedBlockJitState(pc, jit_st_never, self.block_gen);
             return null;
@@ -739,7 +791,10 @@ pub const WasmJit = struct {
             .valid = true,
             .ref = 1,
             .no_coalesce = false,
+            .inline_slow_mem = false,
             .faults = 0,
+            .straddles = 0,
+            .straddle_pc_count = 0,
             .paddr_count = compile_res.paddr_count,
             .member_count = 0,
             .paddrs = compile_res.paddrs,
@@ -809,6 +864,7 @@ pub const WasmJit = struct {
             slot.member_ways[slot.member_count] = @intCast(way);
             slot.member_count += 1;
 
+            self.markXferSlotPages(slot);
             self.installXfer(mpc, mode_bits, mpos, table_idx);
             cpu.setDecodedBlockJitState(mpc, jit_st_compiled, self.block_gen);
             if (mi == 0) primary_pos = mpos;
@@ -833,11 +889,18 @@ pub const WasmJit = struct {
         return null;
     }
 
-    /// Recompile a slot in-place with intra-block TLB coalescing disabled after
-    /// repeated non-exception straddle exits (e.g. page-crossing memcpy loops).
-    fn recompileSlotNoCoalesce(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16) void {
+    inline fn checkTlbAlreadyCached(self: *const WasmJit, va: u64, el: u2, is_write: bool) bool {
+        const vpn = va >> 12;
+        const idx: usize = @intCast(vpn & tlb_mask);
+        const want = vpn | (@as(u64, el) << 52);
+        return if (is_write) (self.tlb_w[idx].tag == want) else (self.tlb_r[idx].tag == want);
+    }
+
+    /// Recompile a slot in-place with updated coalescing / targeted straddle-PC
+    /// inline slow-mem flags after repeated true page-straddle exits.
+    fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool) void {
         const slot = &self.slots[slot_off];
-        if (!slot.valid or slot.no_coalesce) return;
+        if (!slot.valid) return;
         const pc = slot.entry_pc;
         const mode_bits = slot.mode_bits;
         if (mode_bits != currentModeBits(cpu)) return;
@@ -848,8 +911,23 @@ pub const WasmJit = struct {
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
-        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, false) orelse {
-            slot.no_coalesce = true;
+        const compile_res = compiler.compileRegion(
+            self,
+            cpu,
+            mem,
+            pc,
+            el,
+            sa_enabled,
+            uci_enabled,
+            uct_enabled,
+            fpcr_rn,
+            fpcr_fz,
+            allow_coalesce,
+            inline_slow_mem,
+            slot.straddle_pcs[0..slot.straddle_pc_count],
+        ) orelse {
+            slot.no_coalesce = !allow_coalesce;
+            slot.inline_slow_mem = inline_slow_mem;
             return;
         };
         const shared = cpu.smpShared();
@@ -860,8 +938,10 @@ pub const WasmJit = struct {
             cpu.smpServiceTlb();
             cpu.smpSyncDecodedEpoch();
         }
-        slot.no_coalesce = true;
+        slot.no_coalesce = !allow_coalesce;
+        slot.inline_slow_mem = inline_slow_mem;
         slot.faults = 0;
+        slot.straddles = 0;
         if (rc >= 0) {
             self.stats.compiles_ok += 1;
             self.stats.compile_bytes += compile_res.wasm_len;
@@ -888,9 +968,14 @@ pub const WasmJit = struct {
         const limit: u64 = @min(budget, max_chunk);
 
         self.syncSmpPointers(cpu);
+        var prev_was_br = false;
 
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
             if (self.lookupCompiled(cpu, mem, cpu.pc)) |target| {
+                if (prev_was_br) {
+                    self.stats.exits_br_hit += 1;
+                    prev_was_br = false;
+                }
                 const rem: i32 = @intCast(limit - executed);
                 const arg_budget: i32 = rem | (@as(i32, target.entry_pos) << 24);
                 self.faulted = 0;
@@ -906,6 +991,64 @@ pub const WasmJit = struct {
                     executed += ran;
                     self.stats.jit_insns += ran;
                 }
+                if (self.exit_reason >= ExitReason.tlb_miss_r and self.exit_reason <= ExitReason.tlb_miss_coal_w) {
+                    self.stats.exits_tlb_miss += 1;
+                    const fault_pc = self.exit_pc;
+                    const miss_va = self.exit_va;
+                    const is_coal = (self.exit_reason >= ExitReason.tlb_miss_coal_r);
+                    const is_write = (self.exit_reason == ExitReason.tlb_miss_w or self.exit_reason == ExitReason.tlb_miss_coal_w);
+                    const was_cached = self.checkTlbAlreadyCached(miss_va, cpu.current_el, is_write);
+                    var filled = was_cached;
+                    if (!was_cached) {
+                        filled = (helperFillTlb(cpu, mem, self, miss_va, if (is_write) 1 else 0) != 0);
+                    }
+                    cpu.pc = fault_pc;
+                    try stepSingleCold(cpu, mem);
+                    executed += 1;
+                    self.stats.interp_insns += 1;
+                    if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
+                        if (was_cached or (is_coal and !filled)) {
+                            const fault_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
+                            const s = &self.slots[fault_slot];
+                            if (s.valid) {
+                                if (is_coal and !s.no_coalesce) {
+                                    s.faults +|= 1;
+                                    if (s.faults >= 8) {
+                                        self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
+                                        self.syncSmpPointers(cpu);
+                                    }
+                                } else if (was_cached and !is_coal and !s.inline_slow_mem) {
+                                    s.straddles +|= 1;
+                                    if (s.straddles >= 32) {
+                                        var already = false;
+                                        for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
+                                            if (spc == fault_pc) {
+                                                already = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!already and s.straddle_pc_count < s.straddle_pcs.len) {
+                                            s.straddle_pcs[s.straddle_pc_count] = fault_pc;
+                                            s.straddle_pc_count += 1;
+                                            self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
+                                        } else {
+                                            self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, true);
+                                        }
+                                        self.syncSmpPointers(cpu);
+                                    }
+                                }
+                            }
+                        }
+                        if (executed < limit) {
+                            const rem_blk = try cpu.runDecodedOneBlockCold(mem, @intCast(limit - executed));
+                            executed += rem_blk;
+                            self.stats.interp_insns += rem_blk;
+                        }
+                        if (cpu.decoded_epoch != self.seen_epoch) break;
+                        continue;
+                    }
+                    break;
+                }
                 if (self.exit_reason == ExitReason.fault) {
                     self.stats.exits_fault += 1;
                     Stats.recordPc(&self.stats.fault_hist, self.exit_pc);
@@ -915,20 +1058,15 @@ pub const WasmJit = struct {
                     executed += 1;
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
-                        // Non-exception fault exit (e.g. coalesced span straddling a 4 KiB page):
-                        // locate the EXACT faulting slot (even across return_call_indirect chains!)
-                        // and recompile it in-place without coalescing after 8 straddles!
                         const fault_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
                         const s = &self.slots[fault_slot];
                         if (s.valid and !s.no_coalesce) {
                             s.faults +|= 1;
                             if (s.faults >= 8) {
-                                self.recompileSlotNoCoalesce(cpu, mem, fault_slot);
+                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
                                 self.syncSmpPointers(cpu);
                             }
                         }
-                        // Finish the rest of this single basic block in the interpreter so we
-                        // never compile duplicate mid-block modules at `fault_pc + 4`!
                         if (executed < limit) {
                             const rem_blk = try cpu.runDecodedOneBlockCold(mem, @intCast(limit - executed));
                             executed += rem_blk;
@@ -950,9 +1088,12 @@ pub const WasmJit = struct {
                     Stats.recordPc(&self.stats.budget_hist, cpu.pc);
                 } else {
                     self.stats.exits_branch += 1;
+                    if ((self.stats.exits_branch & 63) == 0) Stats.recordPc(&self.stats.br_hist, cpu.pc);
+                    prev_was_br = true;
                 }
                 continue;
             }
+            prev_was_br = false;
 
             // Cold path: run full-speed chained DecodedBlocks until a compiled
             // block is reached, a block hits `cur_threshold`, or chunk expires!
@@ -999,7 +1140,7 @@ pub const WasmJit = struct {
         const total = self.stats.jit_insns + self.stats.interp_insns;
         const pct = if (total > 0) 100.0 * @as(f64, @floatFromInt(self.stats.jit_insns)) / @as(f64, @floatFromInt(total)) else 0.0;
         try writer.print(
-            "tinyarm-wasm-jit[cpu{d}]: caps=0x{x} thr={d}(cs={d},eb={d}) compiled={d} (fail={d}, ref={d}, evict={d}, {d} B, {d} blks, {d} insns) jit={d} ({d:.1}%) interp={d} entries={d} exits(bud={d} br={d} flt={d} fb={d} smp={d}) fallback={d} ld_slow={d} st_slow={d} tlb_flush={d} code_flush={d}\n",
+            "tinyarm-wasm-jit[cpu{d}]: caps=0x{x} thr={d}(cs={d},eb={d}) compiled={d} (fail={d}, ref={d}, evict={d}, {d} B, {d} blks, {d} insns) jit={d} ({d:.1}%) interp={d} entries={d} exits(bud={d} br={d}(hit={d}) tlb={d} flt={d} fb={d} smp={d}) fallback={d} ld_slow={d} st_slow={d} tlb_flush={d} code_flush={d}\n",
             .{
                 cpu_index,
                 self.caps,
@@ -1019,6 +1160,8 @@ pub const WasmJit = struct {
                 self.stats.jit_entries,
                 self.stats.exits_budget,
                 self.stats.exits_branch,
+                self.stats.exits_br_hit,
+                self.stats.exits_tlb_miss,
                 self.stats.exits_fault,
                 self.stats.exits_fallback,
                 self.stats.exits_smp,
@@ -1069,6 +1212,18 @@ pub const WasmJit = struct {
             fp += 1;
         }
         if (fp > 0) try writer.writeByte('\n');
+        var br_sorted = self.stats.br_hist;
+        std.mem.sort(PcHistEntry, &br_sorted, {}, struct {
+            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool { return a.count > b.count; }
+        }.gt);
+        var brp: usize = 0;
+        for (br_sorted) |e| {
+            if (e.count == 0 or brp >= 6) break;
+            if (brp == 0) try writer.writeAll("  top br_miss PCs(x64):");
+            try writer.print(" 0x{x}({d})", .{ e.pc, e.count });
+            brp += 1;
+        }
+        if (brp > 0) try writer.writeByte('\n');
     }
 };
 
@@ -1081,11 +1236,14 @@ fn compilePagesStillFresh(cpu: *const aarch64_cpu.Cpu, paddrs: []const u64, star
 
 fn revalidateSlot(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot: *const SlotEntry) bool {
     if (slot.paddr_count == 0) return false;
+    const need_va_check = (slot.cache_epoch != cpu.cache_epoch);
     for (0..slot.paddr_count) |i| {
         const pa = slot.paddrs[i];
         if (cpu.codeWriteEpochFor(pa) > slot.decoded_epoch) return false;
-        const cur_pa = cpu.translateExecutePageNoFault(mem, slot.vpages[i]) orelse return false;
-        if (cur_pa != pa) return false;
+        if (need_va_check) {
+            const cur_pa = cpu.translateExecutePageNoFault(mem, slot.vpages[i]) orelse return false;
+            if (cur_pa != pa) return false;
+        }
     }
     var remarked = false;
     for (slot.paddrs[0..slot.paddr_count]) |pa| {

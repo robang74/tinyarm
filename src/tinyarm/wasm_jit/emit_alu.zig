@@ -172,16 +172,18 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     if ((insn & 0x1f80_0000) == 0x1100_0000) {
         const is64 = (insn & 0x8000_0000) != 0;
         const is_sub = (insn & 0x4000_0000) != 0;
-        const set_flags = (insn & 0x2000_0000) != 0;
+        const set_flags_arch = (insn & 0x2000_0000) != 0;
         const sh = (insn >> 22) & 3;
         if (sh > 1) return false; // unallocated
         const imm12: u64 = (insn >> 10) & 0xfff;
         const imm: u64 = if (sh == 1) imm12 << 12 else imm12;
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
+        const set_flags = set_flags_arch and !ctx.isCurrentInsnFlagsDead();
+        if (set_flags_arch and !set_flags and rd == 31) return true; // dead CMP/CMN imm!
 
         // Fast-path: ADD/ADDS/SUB/SUBS immediate directly on Wasm stack (zero l_fl_a/l_fl_b writes!).
-        if (!set_flags and imm == 0) {
+        if (!set_flags_arch and imm == 0) {
             if (is64) {
                 ctx.getXOrSp(rn);
                 ctx.setXOrSp(rd);
@@ -212,6 +214,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             ctx.flag_imm = imm;
             ctx.deferred_loop_state = .materialized;
             ctx.flags_dirty = true;
+            ctx.setX(rd);
+        } else if (set_flags_arch) {
             ctx.setX(rd);
         } else {
             ctx.setXOrSp(rd);
@@ -554,7 +558,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (!is64 and imm6 >= 32) return false;
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
-        const set_flags = (opc == 3);
+        const set_flags = (opc == 3) and !ctx.isCurrentInsnFlagsDead();
+        if (opc == 3 and !set_flags and rd == 31) return true; // dead TST reg!
 
         // Fast-path: MOV Xd, Xm (`ORR Xd, XZR, Xm`)
         if (opc == 1 and !invert and rn == 31 and imm6 == 0) {
@@ -566,28 +571,59 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             return true;
         }
 
-        if (is64) ctx.getX(rn) else {
+        if (is64) {
+            ctx.getX(rn);
+            emitShiftedReg(ctx, true, rm, shift_type, imm6);
+            if (invert) {
+                b.u64Const(std.math.maxInt(u64));
+                b.i64Xor();
+            }
+            switch (opc) {
+                0, 3 => b.i64And(),
+                1 => b.i64Or(),
+                2 => b.i64Xor(),
+            }
+        } else {
             ctx.getW(rn);
+            if (rm == 31) {
+                b.i32Const(0);
+            } else {
+                ctx.getW(rm);
+                if (imm6 != 0) {
+                    b.i32Const(@intCast(imm6 & 31));
+                    switch (shift_type) {
+                        0 => b.i32Shl(),
+                        1 => b.i32ShrU(),
+                        2 => b.i32ShrS(),
+                        3 => b.i32Rotr(),
+                    }
+                }
+            }
+            if (invert) {
+                b.i32Const(-1);
+                b.i32Xor();
+            }
+            switch (opc) {
+                0, 3 => b.i32And(),
+                1 => b.i32Or(),
+                2 => b.i32Xor(),
+            }
             b.i64ExtendI32U();
         }
-        emitShiftedReg(ctx, is64, rm, shift_type, imm6);
-        if (invert) {
-            b.u64Const(if (is64) std.math.maxInt(u64) else 0xffff_ffff);
-            b.i64Xor();
-        }
-        switch (opc) {
-            0, 3 => b.i64And(),
-            1 => b.i64Or(),
-            2 => b.i64Xor(),
-        }
         if (set_flags) {
-            b.localTee(EmitCtx.l_fl_r);
+            if (rd == 31) {
+                b.localSet(EmitCtx.l_fl_r);
+            } else {
+                b.localTee(EmitCtx.l_fl_r);
+                ctx.setX(rd);
+            }
             ctx.flag_state = if (is64) .logic64 else .logic32;
             ctx.flag_imm = null;
             ctx.deferred_loop_state = .materialized;
             ctx.flags_dirty = true;
+        } else {
+            ctx.setX(rd);
         }
-        ctx.setX(rd);
         return true;
     }
 
@@ -595,7 +631,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     if ((insn & 0x1f20_0000) == 0x0b00_0000) {
         const is64 = (insn & 0x8000_0000) != 0;
         const is_sub = (insn & 0x4000_0000) != 0;
-        const set_flags = (insn & 0x2000_0000) != 0;
+        const set_flags_arch = (insn & 0x2000_0000) != 0;
         const shift_type: u2 = @truncate((insn >> 22) & 3);
         if (shift_type == 3) return false; // reserved
         const rm: u5 = @truncate((insn >> 16) & 0x1f);
@@ -603,15 +639,77 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (!is64 and imm6 >= 32) return false;
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
+        const set_flags = set_flags_arch and !ctx.isCurrentInsnFlagsDead();
+        if (set_flags_arch and !set_flags and rd == 31) return true; // dead CMP/CMN reg!
 
-        if (is64) ctx.getX(rn) else {
+        if (!set_flags) {
+            // Direct-on-stack fast path (zero l_t64_0 / l_t64_1 spills!)
+            if (is64) {
+                ctx.getX(rn);
+                emitShiftedReg(ctx, true, rm, shift_type, imm6);
+                if (is_sub) b.i64Sub() else b.i64Add();
+            } else {
+                ctx.getW(rn);
+                ctx.getW(rm);
+                if (imm6 != 0) {
+                    b.i32Const(@intCast(imm6 & 31));
+                    switch (shift_type) {
+                        0 => b.i32Shl(),
+                        1 => b.i32ShrU(),
+                        2 => b.i32ShrS(),
+                        3 => unreachable,
+                    }
+                }
+                if (is_sub) b.i32Sub() else b.i32Add();
+                b.i64ExtendI32U();
+            }
+            ctx.setX(rd);
+            return true;
+        }
+
+        if (is64) {
+            ctx.getX(rn);
+            b.localTee(EmitCtx.l_fl_a);
+            emitShiftedReg(ctx, true, rm, shift_type, imm6);
+            b.localTee(EmitCtx.l_fl_b);
+            if (is_sub) b.i64Sub() else b.i64Add();
+        } else {
             ctx.getW(rn);
+            b.localTee(EmitCtx.l_t32_0);
+            b.i64ExtendI32U();
+            b.localSet(EmitCtx.l_fl_a);
+            if (rm == 31) {
+                b.i32Const(0);
+            } else {
+                ctx.getW(rm);
+                if (imm6 != 0) {
+                    b.i32Const(@intCast(imm6 & 31));
+                    switch (shift_type) {
+                        0 => b.i32Shl(),
+                        1 => b.i32ShrU(),
+                        2 => b.i32ShrS(),
+                        3 => unreachable,
+                    }
+                }
+            }
+            b.localTee(EmitCtx.l_t32_1);
+            b.i64ExtendI32U();
+            b.localSet(EmitCtx.l_fl_b);
+            b.localGet(EmitCtx.l_t32_0);
+            b.localGet(EmitCtx.l_t32_1);
+            if (is_sub) b.i32Sub() else b.i32Add();
             b.i64ExtendI32U();
         }
-        b.localSet(EmitCtx.l_t64_0);
-        emitShiftedReg(ctx, is64, rm, shift_type, imm6);
-        b.localSet(EmitCtx.l_t64_1);
-        finishAddSub(ctx, is64, is_sub, set_flags, rd, false);
+        if (rd == 31) {
+            b.localSet(EmitCtx.l_fl_r);
+        } else {
+            b.localTee(EmitCtx.l_fl_r);
+            ctx.setX(rd);
+        }
+        ctx.flag_state = if (is_sub) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32);
+        ctx.flag_imm = null;
+        ctx.deferred_loop_state = .materialized;
+        ctx.flags_dirty = true;
         return true;
     }
 

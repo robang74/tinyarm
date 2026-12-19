@@ -1779,6 +1779,91 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             return true;
         }
 
+        // CLS (u=0, op=4, size<=2) / CLZ (u=1, op=4, size<=2)
+        if (opcode == 0b00100 and size <= 2) {
+            const lanes: usize = (@as(usize, if (q) 16 else 8)) >> size;
+            ctx.getV(rn);
+            b.localSet(ctx.v_tmp0);
+            b.v128Const(0, 0);
+            for (0..lanes) |lane| {
+                const l: u8 = @intCast(lane);
+                b.localGet(ctx.v_tmp0);
+                if (u) {
+                    // CLZ
+                    switch (size) {
+                        0 => {
+                            b.i8x16ExtractLaneU(l);
+                            b.i32Const(24);
+                            b.i32Shl();
+                            b.u32Const(0x0080_0000);
+                            b.i32Or();
+                            b.i32Clz();
+                            b.i8x16ReplaceLane(l);
+                        },
+                        1 => {
+                            b.i16x8ExtractLaneU(l);
+                            b.i32Const(16);
+                            b.i32Shl();
+                            b.u32Const(0x0000_8000);
+                            b.i32Or();
+                            b.i32Clz();
+                            b.i16x8ReplaceLane(l);
+                        },
+                        2 => {
+                            b.i32x4ExtractLane(l);
+                            b.i32Clz();
+                            b.i32x4ReplaceLane(l);
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    // CLS: count leading copies of sign bit minus 1
+                    switch (size) {
+                        0 => b.i8x16ExtractLaneS(l),
+                        1 => b.i16x8ExtractLaneS(l),
+                        2 => b.i32x4ExtractLane(l),
+                        else => unreachable,
+                    }
+                    b.localTee(EmitCtx.l_t32_0);
+                    b.localGet(EmitCtx.l_t32_0);
+                    b.i32Const(31);
+                    b.i32ShrS();
+                    b.i32Xor();
+                    switch (size) {
+                        0 => {
+                            b.i32Const(24);
+                            b.i32Shl();
+                            b.u32Const(0x0080_0000);
+                            b.i32Or();
+                            b.i32Clz();
+                            b.i32Const(1);
+                            b.i32Sub();
+                            b.i8x16ReplaceLane(l);
+                        },
+                        1 => {
+                            b.i32Const(16);
+                            b.i32Shl();
+                            b.u32Const(0x0000_8000);
+                            b.i32Or();
+                            b.i32Clz();
+                            b.i32Const(1);
+                            b.i32Sub();
+                            b.i16x8ReplaceLane(l);
+                        },
+                        2 => {
+                            b.i32Clz();
+                            b.i32Const(1);
+                            b.i32Sub();
+                            b.i32x4ReplaceLane(l);
+                        },
+                        else => unreachable,
+                    }
+                }
+            }
+            ctx.setV(rd);
+            return true;
+        }
+
         // REV64 (u=0, op=0, size<=2), REV32 (u=1, op=0, size<=1), REV16 (u=0, op=1, size==0)
         if ((!u and opcode == 0b00000 and size <= 2) or
             (u and opcode == 0b00000 and size <= 1) or

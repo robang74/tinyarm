@@ -7,7 +7,8 @@ const aarch64_cpu = @import("../aarch64_cpu.zig");
 const compiler = @import("compiler.zig");
 const EmitCtx = compiler.EmitCtx;
 
-const off_tlb: u32 = @offsetOf(rt.WasmJit, "tlb");
+const off_tlb_r: u32 = @offsetOf(rt.WasmJit, "tlb_r");
+const off_tlb_w: u32 = @offsetOf(rt.WasmJit, "tlb_w");
 const off_exit_pc: u32 = @offsetOf(rt.WasmJit, "exit_pc");
 const off_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
@@ -17,11 +18,13 @@ const off_cpu_excl_valid: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_valid");
 const off_cpu_excl_addr: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_addr");
 const off_cpu_excl_val: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_value");
 
-// ---- Intra-block symbolic SoftTLB coalescer ---------------------------------
+// ---- Intra-block symbolic SoftTLB coalescer & Shape C region hoister --------
 
 const SymVal = struct {
+    is_const: bool = false,
     root: u16 = 0,
     off: i64 = 0,
+    const_val: u64 = 0,
 };
 
 const MemOpDesc = struct {
@@ -173,22 +176,376 @@ fn decodeCoalescableMemOp(insn: u32, has_simd: bool) ?MemOpDesc {
     return null;
 }
 
-/// Analyze a basic block's instructions and coalesce consecutive memory accesses
-/// sharing a symbolic base pointer (within a 512-byte window, no intervening TLB
-/// flush or conditional skip) into a single SoftTLB probe cached in `l_hoist_ptr0..3`.
-pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
+fn stepSymNonMem(syms: *[32]SymVal, next_root: *u16, pc: u64, insn: u32) void {
+    const r0: u5 = @truncate(insn & 0x1f);
+    const r5: u5 = @truncate((insn >> 5) & 0x1f);
+    const r16: u5 = @truncate((insn >> 16) & 0x1f);
+    const op0 = (insn >> 25) & 0xf;
+
+    // ADR / ADRP: exact constant page/address tracking!
+    if ((insn & 0x1f00_0000) == 0x1000_0000) {
+        if (r0 != 31) {
+            const immlo: u64 = (insn >> 29) & 3;
+            const immhi: u64 = (insn >> 5) & 0x7_ffff;
+            const imm21_u: u64 = (immhi << 2) | immlo;
+            const imm21_s: i64 = @as(i64, @bitCast(imm21_u << 43)) >> 43;
+            const val: u64 = if ((insn & 0x8000_0000) != 0)
+                (pc & ~@as(u64, 0xfff)) +% @as(u64, @bitCast(imm21_s << 12))
+            else
+                pc +% @as(u64, @bitCast(imm21_s));
+            syms[r0] = .{ .is_const = true, .const_val = val };
+        }
+        return;
+    }
+    // 64-bit ADD/SUB Xd, Xn, #imm12 (S=0): exact symbolic & constant propagation!
+    if ((insn & 0xbf80_0000) == 0x9100_0000) {
+        const sh = (insn >> 22) & 3;
+        if (sh <= 1) {
+            const is_sub = (insn & 0x4000_0000) != 0;
+            const imm12: i64 = @intCast((insn >> 10) & 0xfff);
+            const delta: i64 = if (sh == 1) (imm12 << 12) else imm12;
+            const signed_d = if (is_sub) -delta else delta;
+            const src = syms[r5];
+            if (src.is_const) {
+                syms[r0] = .{ .is_const = true, .const_val = src.const_val +% @as(u64, @bitCast(signed_d)) };
+            } else if (inSymRange(src.off + signed_d)) {
+                syms[r0] = .{ .root = src.root, .off = src.off + signed_d };
+            } else {
+                syms[r0] = .{ .root = next_root.*, .off = 0 };
+                next_root.* +%= 1;
+            }
+            return;
+        }
+    }
+    // 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm, lsl #0): exact symbolic/constant copy!
+    if ((insn & 0xffe0_ffe0) == 0xaa00_03e0) {
+        if (r0 != 31) {
+            if (r16 != 31) {
+                syms[r0] = syms[r16];
+            } else {
+                syms[r0] = .{ .root = next_root.*, .off = 0 };
+                next_root.* +%= 1;
+            }
+        }
+        return;
+    }
+    // Pure FP/SIMD data-processing ops (non-GPR-writing) leave all GPR syms untouched!
+    if ((op0 & 0x7) == 0x7) {
+        const may_touch_gpr =
+            ((insn & 0x5f20_fc00) == 0x1e20_0000) or
+            ((insn & 0x7f20_0000) == 0x1e00_0000) or
+            ((insn & 0x9f20_8400) == 0x0e00_0400);
+        if (may_touch_gpr and r0 != 31) {
+            syms[r0] = .{ .root = next_root.*, .off = 0 };
+            next_root.* +%= 1;
+        }
+        return;
+    }
+    // Conservative GPR invalidation for all other ALU/load-store/atomic instructions.
+    const is_ls = (op0 & 0x5) == 0x4;
+    if (is_ls) {
+        if (r0 != 31) {
+            syms[r0] = .{ .root = next_root.*, .off = 0 };
+            next_root.* +%= 1;
+        }
+        if ((insn & 0x3b20_0c00) != 0x3820_0800 and (insn & 0x3b00_0000) != 0x1800_0000) {
+            syms[r5] = .{ .root = next_root.*, .off = 0 };
+            next_root.* +%= 1;
+            const r10: u5 = @truncate((insn >> 10) & 0x1f);
+            if (r10 != 31) {
+                syms[r10] = .{ .root = next_root.*, .off = 0 };
+                next_root.* +%= 1;
+            }
+            if (r16 != 31) {
+                syms[r16] = .{ .root = next_root.*, .off = 0 };
+                next_root.* +%= 1;
+            }
+        }
+    } else {
+        const writes_sp = ((insn & 0x3f80_0000) == 0x1100_0000) or
+            ((insn & 0x3f20_0000) == 0x0b20_0000) or
+            ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3);
+        if (r0 != 31 or writes_sp) {
+            syms[r0] = .{ .root = next_root.*, .off = 0 };
+            next_root.* +%= 1;
+        }
+    }
+}
+
+/// True iff `insn` is a plain loop-invariant memory op covered by a dominated
+/// `rg_hoist` slot in `dom_rg_mask` (guaranteed non-faulting, zero TLB/SP checks).
+pub fn isInsnDominatedRgHoist(ctx: *const EmitCtx, insn: u32, dom_rg_mask: u8) bool {
+    if (dom_rg_mask == 0 or ctx.rg_hoist_count == 0) return false;
+    const m = decodeCoalescableMemOp(insn, ctx.has_simd) orelse return false;
+    if (m.wb_off != 0) return false;
+    if (ctx.sa_enabled and m.rn == 31) return false;
+    for (0..ctx.rg_hoist_count) |s| {
+        if ((dom_rg_mask & (@as(u8, 1) << @intCast(s))) == 0) continue;
+        const h = ctx.rg_hoists[s];
+        if (!h.is_const and h.rn == m.rn and (h.is_write or !m.is_write) and
+            m.acc_off >= h.min_off and m.acc_off + @as(i64, m.size) <= h.min_off + @as(i64, h.span))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Region-wide loop-invariant SoftTLB hoisting planner for cyclic Shape C clusters!
+/// Finds up to 4 loop-invariant base registers (never written anywhere in the cluster)
+/// or constant `ADRP`/`ADR` pages and installs them into `ctx.rg_hoists`.
+pub fn findClusterRgHoists(
+    ctx: *EmitCtx,
+    cl_blocks: []const usize,
+    all_blocks: []const compiler.Block,
+    entries: []const compiler.InsnEntry,
+) u8 {
+    // Reject if any block in the cluster contains an exit_step or TLB-mutating system op.
+    for (cl_blocks) |gbi| {
+        const blk = &all_blocks[gbi];
+        if (blk.term == .exit_step) return 0;
+        const body_len: usize = switch (blk.term) {
+            .fallthrough => blk.insn_len,
+            else => blk.insn_len - 1,
+        };
+        for (entries[blk.insn_start .. blk.insn_start + body_len]) |e| {
+            if (e.kind != .normal) continue;
+            const insn = e.word;
+            if ((insn & 0xffc0_0000) == 0xd500_0000) {
+                if ((insn & 0xffff_f01f) == 0xd503_201f and insn != 0xd503_207f and (ctx.smp_active or insn != 0xd503_205f)) continue;
+                if ((insn & 0xffff_f0ff) == 0xd503_30bf) continue; // DMB
+                if ((insn & 0xfff0_0000) == 0xd530_0000) continue; // MRS
+                return 0;
+            }
+        }
+    }
+
+    const Cand = struct {
+        valid: bool = false,
+        is_const: bool = false,
+        is_write: bool = false,
+        rn: u5 = 0,
+        min_off: i64 = 0, // or const_page << 12 when is_const
+        max_end: i64 = 0,
+        hits: u16 = 0,
+    };
+    var cands: [16]Cand = @splat(.{});
+    var n_cand: usize = 0;
+
+    for (cl_blocks, 0..) |gbi, cl_pos| {
+        const blk = &all_blocks[gbi];
+        const body_len: usize = switch (blk.term) {
+            .fallthrough => blk.insn_len,
+            else => blk.insn_len - 1,
+        };
+        const body = entries[blk.insn_start .. blk.insn_start + body_len];
+        var syms: [32]SymVal = undefined;
+        for (0..32) |r| syms[r] = .{ .root = @intCast(r), .off = 0 };
+        var next_root: u16 = 32;
+
+        var i: usize = 0;
+        while (i < body.len) {
+            const e = body[i];
+            if (e.kind == .skip_if) {
+                for (0..32) |r| {
+                    syms[r] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+                i += 1 + e.extra;
+                continue;
+            }
+            if (e.kind == .set_lr) {
+                syms[30] = .{ .root = next_root, .off = 0 };
+                next_root +%= 1;
+                i += 1;
+                continue;
+            }
+            const insn = e.word;
+            if (decodeCoalescableMemOp(insn, ctx.has_simd)) |m| {
+                const sv = syms[m.rn];
+                if (sv.is_const) {
+                    const addr = sv.const_val +% @as(u64, @bitCast(m.acc_off));
+                    if ((addr & 0xfff) + m.size <= 4096) {
+                        const page_addr: i64 = @bitCast(addr & ~@as(u64, 0xfff));
+                        var matched = false;
+                        for (0..n_cand) |ci| {
+                            const c = &cands[ci];
+                            if (c.is_const and c.min_off == page_addr and (c.is_write or !m.is_write or cl_pos == 0)) {
+                                if (m.is_write) c.is_write = true;
+                                c.hits +|= 1;
+                                matched = true;
+                                break;
+                            }
+                        }
+                        if (!matched and n_cand < cands.len) {
+                            cands[n_cand] = .{
+                                .valid = true,
+                                .is_const = true,
+                                .is_write = m.is_write,
+                                .min_off = page_addr,
+                                .max_end = page_addr + 1,
+                                .hits = 1,
+                            };
+                            n_cand += 1;
+                        }
+                    }
+                } else if (sv.root < 32 and ((ctx.x_write_mask >> @intCast(sv.root)) & 1) == 0 and inSymRange(sv.off) and inSymRange(m.acc_off)) {
+                    const eff = sv.off + m.acc_off;
+                    if (inSymRange(eff)) {
+                        const rn_root: u5 = @intCast(sv.root);
+                        var matched = false;
+                        for (0..n_cand) |ci| {
+                            const c = &cands[ci];
+                            // Unify reads into an existing write hoist (in ARMv8 every writable page is readable!),
+                            // and allow B0 writes to promote a B0 read candidate of the same base.
+                            if (!c.is_const and c.rn == rn_root and (c.is_write or !m.is_write or cl_pos == 0)) {
+                                const lo = @min(c.min_off, eff);
+                                const hi = @max(c.max_end, eff + @as(i64, m.size));
+                                if (hi - lo <= max_cluster_span) {
+                                    c.min_off = lo;
+                                    c.max_end = hi;
+                                    if (m.is_write) c.is_write = true;
+                                    c.hits +|= 1;
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!matched and n_cand < cands.len) {
+                            cands[n_cand] = .{
+                                .valid = true,
+                                .is_const = false,
+                                .is_write = m.is_write,
+                                .rn = rn_root,
+                                .min_off = eff,
+                                .max_end = eff + @as(i64, m.size),
+                                .hits = 1,
+                            };
+                            n_cand += 1;
+                        }
+                    }
+                }
+                if (m.wb_off != 0) {
+                    if (syms[m.rn].is_const) {
+                        syms[m.rn].const_val +%= @as(u64, @bitCast(m.wb_off));
+                    } else if (inSymRange(syms[m.rn].off + m.wb_off)) {
+                        syms[m.rn].off += m.wb_off;
+                    } else {
+                        syms[m.rn] = .{ .root = next_root, .off = 0 };
+                        next_root +%= 1;
+                    }
+                }
+                if (!m.is_write and !m.is_vec) {
+                    if (m.rt1 != 31) {
+                        syms[m.rt1] = .{ .root = next_root, .off = 0 };
+                        next_root +%= 1;
+                    }
+                    if (m.is_pair and m.rt2 != 31) {
+                        syms[m.rt2] = .{ .root = next_root, .off = 0 };
+                        next_root +%= 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if ((insn & 0xffc0_0000) == 0xd500_0000) {
+                if ((insn & 0xfff0_0000) == 0xd530_0000) { // MRS
+                    const rd: u5 = @truncate(insn & 0x1f);
+                    if (rd != 31) {
+                        syms[rd] = .{ .root = next_root, .off = 0 };
+                        next_root +%= 1;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            stepSymNonMem(&syms, &next_root, e.pc, insn);
+            i += 1;
+        }
+    }
+
+    var picked: u8 = 0;
+    while (picked < compiler.max_hoists) {
+        var best: ?usize = null;
+        for (0..n_cand) |ci| {
+            if (!cands[ci].valid) continue;
+            if (best == null or cands[ci].hits > cands[best.?].hits) best = ci;
+        }
+        const bi = best orelse break;
+        const c = cands[bi];
+        cands[bi].valid = false;
+        ctx.rg_hoists[picked] = .{
+            .is_const = c.is_const,
+            .is_write = c.is_write,
+            .rn = c.rn,
+            .min_off = c.min_off,
+            .span = if (c.is_const) 1 else @intCast(c.max_end - c.min_off),
+        };
+        picked += 1;
+    }
+    return picked;
+}
+
+pub const PlanBlockResult = struct {
+    active: bool = false,
+    rg_uncond: u8 = 0,
+};
+
+const RegOffMemDesc = struct {
+    rn: u5,
+    rm: u5,
+    option: u3,
+    shift: u3,
+    size: u16,
+    is_write: bool,
+    rt: u5,
+};
+
+fn decodeRegOffMemOp(insn: u32) ?RegOffMemDesc {
+    if ((insn & 0x3b20_0c00) != 0x3820_0800) return null;
+    const is_vec = ((insn >> 26) & 1) != 0;
+    if (is_vec) return null;
+    const size: u2 = @truncate((insn >> 30) & 3);
+    const opc: u2 = @truncate((insn >> 22) & 3);
+    const option: u3 = @truncate((insn >> 13) & 7);
+    if (option != 2 and option != 3 and option != 6 and option != 7) return null;
+    if ((size == 3 and opc >= 2) or (size == 2 and opc == 3)) return null;
+    const s_bit = ((insn >> 12) & 1) != 0;
+    const rm: u5 = @truncate((insn >> 16) & 0x1f);
+    const rn: u5 = @truncate((insn >> 5) & 0x1f);
+    const rt_reg: u5 = @truncate(insn & 0x1f);
+    if (rm == 31) return null;
+    return .{
+        .rn = rn,
+        .rm = rm,
+        .option = option,
+        .shift = if (s_bit) @as(u3, size) else 0,
+        .size = @as(u16, 1) << size,
+        .is_write = (opc == 0),
+        .rt = rt_reg,
+    };
+}
+
+/// Analyze a basic block's instructions for Shape C region-hoisted loop bases
+/// (`l_rg_ptr0..3`) and intra-block symbolic/constant/reg-offset SoftTLB coalescing (`l_hoist_ptr0..3`).
+pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask: u8) PlanBlockResult {
     const n = @min(body.len, compiler.max_block_insns);
-    if (n < 2) return false;
+    if (n == 0 or (n < 2 and ctx.rg_hoist_count == 0)) return .{};
 
     const Node = struct {
         eligible: bool = false,
         is_write: bool = false,
+        is_const: bool = false,
+        is_reg: bool = false,
         epoch: u8 = 0,
         seg: u8 = 0,
         rn: u5 = 0,
         root: u16 = 0,
+        rm_root: u16 = 0,
+        reg_meta: u8 = 0,
         sym_off: i64 = 0,
         eff_off: i64 = 0,
+        const_addr: u64 = 0,
         size: u16 = 0,
         cluster: u8 = 0xff,
     };
@@ -196,7 +553,12 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
         epoch: u8 = 0,
         seg: u8 = 0,
         is_write: bool = false,
+        is_const: bool = false,
+        is_reg: bool = false,
         root: u16 = 0,
+        rm_root: u16 = 0,
+        reg_meta: u8 = 0,
+        const_page: u64 = 0,
         min_off: i64 = 0,
         max_end: i64 = 0,
         first_k: u8 = 0,
@@ -204,6 +566,8 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
         count: u8 = 0,
         slot: u8 = 0xff,
     };
+
+    for (0..n) |k| ctx.mem_plan[k] = .{};
 
     var syms: [32]SymVal = undefined;
     for (0..32) |r| syms[r] = .{ .root = @intCast(r), .off = 0 };
@@ -213,6 +577,9 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
 
     var nodes: [compiler.max_block_insns]Node = @splat(.{});
     var mem_count: usize = 0;
+    var rg_seen: u8 = dom_rg_mask;
+    var rg_uncond: u8 = dom_rg_mask;
+    var any_rg = false;
 
     var i: usize = 0;
     while (i < n) {
@@ -236,25 +603,96 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
         const insn = e.word;
         if (decodeCoalescableMemOp(insn, ctx.has_simd)) |m| {
             const sv = syms[m.rn];
-            if (inSymRange(sv.off) and inSymRange(m.acc_off)) {
-                const eff = sv.off + m.acc_off;
-                if (inSymRange(eff)) {
-                    nodes[i] = .{
-                        .eligible = true,
-                        .is_write = m.is_write,
-                        .epoch = epoch,
-                        .seg = seg,
-                        .rn = m.rn,
-                        .root = sv.root,
-                        .sym_off = sv.off,
-                        .eff_off = eff,
-                        .size = m.size,
-                    };
-                    mem_count += 1;
+            var claimed_rg = false;
+            // 1. Check Shape C region-hoisted loop bases first!
+            if (ctx.rg_hoist_count > 0) {
+                if (sv.is_const) {
+                    const addr = sv.const_val +% @as(u64, @bitCast(m.acc_off));
+                    if ((addr & 0xfff) + m.size <= 4096) {
+                        const page_i64: i64 = @bitCast(addr & ~@as(u64, 0xfff));
+                        for (0..ctx.rg_hoist_count) |s| {
+                            const h = ctx.rg_hoists[s];
+                            if (h.is_const and h.min_off == page_i64 and (h.is_write or !m.is_write)) {
+                                const sbit = @as(u8, 1) << @intCast(s);
+                                const is_first = (rg_seen & sbit) == 0;
+                                rg_seen |= sbit;
+                                rg_uncond |= sbit;
+                                ctx.mem_plan[i] = .{
+                                    .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
+                                    .slot = @intCast(s),
+                                    .delta = @intCast(addr & 0xfff),
+                                };
+                                any_rg = true;
+                                claimed_rg = true;
+                                break;
+                            }
+                        }
+                    }
+                } else if (sv.root < 32 and inSymRange(sv.off) and inSymRange(m.acc_off)) {
+                    const eff = sv.off + m.acc_off;
+                    if (inSymRange(eff)) {
+                        for (0..ctx.rg_hoist_count) |s| {
+                            const h = ctx.rg_hoists[s];
+                            if (!h.is_const and h.rn == sv.root and (h.is_write or !m.is_write) and
+                                eff >= h.min_off and eff + @as(i64, m.size) <= h.min_off + @as(i64, h.span))
+                            {
+                                const sbit = @as(u8, 1) << @intCast(s);
+                                const is_first = (rg_seen & sbit) == 0;
+                                rg_seen |= sbit;
+                                rg_uncond |= sbit;
+                                ctx.mem_plan[i] = .{
+                                    .mode = if (is_first) .rg_hoist_head else .rg_hoist_use,
+                                    .slot = @intCast(s),
+                                    .delta = @intCast(eff - h.min_off),
+                                };
+                                any_rg = true;
+                                claimed_rg = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Otherwise record for intra-block coalescing (symbolic or const page)!
+            if (!claimed_rg and ctx.allow_coalesce) {
+                if (sv.is_const) {
+                    const addr = sv.const_val +% @as(u64, @bitCast(m.acc_off));
+                    if ((addr & 0xfff) + m.size <= 4096) {
+                        nodes[i] = .{
+                            .eligible = true,
+                            .is_write = m.is_write,
+                            .is_const = true,
+                            .epoch = epoch,
+                            .seg = seg,
+                            .rn = m.rn,
+                            .const_addr = addr,
+                            .size = m.size,
+                        };
+                        mem_count += 1;
+                    }
+                } else if (inSymRange(sv.off) and inSymRange(m.acc_off)) {
+                    const eff = sv.off + m.acc_off;
+                    if (inSymRange(eff)) {
+                        nodes[i] = .{
+                            .eligible = true,
+                            .is_write = m.is_write,
+                            .is_const = false,
+                            .epoch = epoch,
+                            .seg = seg,
+                            .rn = m.rn,
+                            .root = sv.root,
+                            .sym_off = sv.off,
+                            .eff_off = eff,
+                            .size = m.size,
+                        };
+                        mem_count += 1;
+                    }
                 }
             }
             if (m.wb_off != 0) {
-                if (inSymRange(syms[m.rn].off + m.wb_off)) {
+                if (syms[m.rn].is_const) {
+                    syms[m.rn].const_val +%= @as(u64, @bitCast(m.wb_off));
+                } else if (inSymRange(syms[m.rn].off + m.wb_off)) {
                     syms[m.rn].off += m.wb_off;
                 } else {
                     syms[m.rn] = .{ .root = next_root, .off = 0 };
@@ -273,6 +711,35 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
             }
             i += 1;
             continue;
+        }
+
+        // Same-address GPR reg-offset load/store coalescing (e.g. `ldrh [x6, x1]` + `strh [x6, x1]`!)
+        if (ctx.allow_coalesce) {
+            if (decodeRegOffMemOp(insn)) |rmo| {
+                const sv_n = syms[rmo.rn];
+                const sv_m = syms[rmo.rm];
+                if (!sv_n.is_const and !sv_m.is_const and sv_n.off == 0 and sv_m.off == 0) {
+                    nodes[i] = .{
+                        .eligible = true,
+                        .is_write = rmo.is_write,
+                        .is_reg = true,
+                        .epoch = epoch,
+                        .seg = seg,
+                        .rn = rmo.rn,
+                        .root = sv_n.root,
+                        .rm_root = sv_m.root,
+                        .reg_meta = (@as(u8, rmo.option) << 3) | rmo.shift,
+                        .size = rmo.size,
+                    };
+                    mem_count += 1;
+                }
+                if (!rmo.is_write and rmo.rt != 31) {
+                    syms[rmo.rt] = .{ .root = next_root, .off = 0 };
+                    next_root +%= 1;
+                }
+                i += 1;
+                continue;
+            }
         }
 
         // System instructions: HINT / DMB / MRS keep epoch; anything else bumps epoch & resets syms.
@@ -303,93 +770,14 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
             continue;
         }
 
-        const r0: u5 = @truncate(insn & 0x1f);
-        const r5: u5 = @truncate((insn >> 5) & 0x1f);
-        const r16: u5 = @truncate((insn >> 16) & 0x1f);
-        const op0 = (insn >> 25) & 0xf;
-
-        // 64-bit ADD/SUB Xd, Xn, #imm12 (S=0): exact symbolic propagation!
-        if ((insn & 0xbf80_0000) == 0x9100_0000) {
-            const sh = (insn >> 22) & 3;
-            if (sh <= 1) {
-                const is_sub = (insn & 0x4000_0000) != 0;
-                const imm12: i64 = @intCast((insn >> 10) & 0xfff);
-                const delta: i64 = if (sh == 1) (imm12 << 12) else imm12;
-                const signed_d = if (is_sub) -delta else delta;
-                const src = syms[r5];
-                if (inSymRange(src.off + signed_d)) {
-                    syms[r0] = .{ .root = src.root, .off = src.off + signed_d };
-                } else {
-                    syms[r0] = .{ .root = next_root, .off = 0 };
-                    next_root +%= 1;
-                }
-                i += 1;
-                continue;
-            }
-        }
-        // 64-bit MOV Xd, Xm (ORR Xd, XZR, Xm, lsl #0): exact symbolic copy!
-        if ((insn & 0xffe0_ffe0) == 0xaa00_03e0) {
-            if (r0 != 31) {
-                if (r16 != 31) {
-                    syms[r0] = syms[r16];
-                } else {
-                    syms[r0] = .{ .root = next_root, .off = 0 };
-                    next_root +%= 1;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        // Pure FP/SIMD data-processing ops (non-GPR-writing) leave all GPR syms untouched!
-        if ((op0 & 0x7) == 0x7) {
-            const may_touch_gpr =
-                ((insn & 0x5f20_fc00) == 0x1e20_0000) or
-                ((insn & 0x7f20_0000) == 0x1e00_0000) or
-                ((insn & 0x9f20_8400) == 0x0e00_0400);
-            if (may_touch_gpr and r0 != 31) {
-                syms[r0] = .{ .root = next_root, .off = 0 };
-                next_root +%= 1;
-            }
-            i += 1;
-            continue;
-        }
-        // Conservative GPR invalidation for all other ALU/load-store/atomic instructions.
-        const is_ls = (op0 & 0x5) == 0x4;
-        if (is_ls) {
-            // Non-coalesced load/store (reg-off, literal, LD1..4, atomic, exclusive)
-            if (r0 != 31) {
-                syms[r0] = .{ .root = next_root, .off = 0 };
-                next_root +%= 1;
-            }
-            // Pre/post/LD1..4/atomic may modify rn/r10/r16
-            if ((insn & 0x3b20_0c00) != 0x3820_0800 and (insn & 0x3b00_0000) != 0x1800_0000) {
-                syms[r5] = .{ .root = next_root, .off = 0 };
-                next_root +%= 1;
-                const r10: u5 = @truncate((insn >> 10) & 0x1f);
-                if (r10 != 31) {
-                    syms[r10] = .{ .root = next_root, .off = 0 };
-                    next_root +%= 1;
-                }
-                if (r16 != 31) {
-                    syms[r16] = .{ .root = next_root, .off = 0 };
-                    next_root +%= 1;
-                }
-            }
-        } else {
-            const writes_sp = ((insn & 0x3f80_0000) == 0x1100_0000) or
-                ((insn & 0x3f20_0000) == 0x0b20_0000) or
-                ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3);
-            if (r0 != 31 or writes_sp) {
-                syms[r0] = .{ .root = next_root, .off = 0 };
-                next_root +%= 1;
-            }
-        }
+        stepSymNonMem(&syms, &next_root, e.pc, insn);
         i += 1;
     }
 
-    if (mem_count < 2) return false;
+    if (mem_count < 2) return .{ .active = any_rg, .rg_uncond = rg_uncond };
 
-    // Form clusters greedily: allow same-RW or W->R sharing (unified SoftTLB: W => R!).
+    // Form intra-block clusters greedily: allow same-RW or W->R sharing (unified SoftTLB: W => R!),
+    // plus exact same-address reg-offset R->W promotion (`ldrh [x6, x1]` + `strh [x6, x1]`)!
     var clusters: [max_clusters]Cluster = @splat(.{});
     var n_cl: usize = 0;
 
@@ -399,9 +787,25 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
         var matched: ?usize = null;
         for (0..n_cl) |ci| {
             const c = &clusters[ci];
-            if (c.epoch != nd.epoch or c.seg != nd.seg or c.root != nd.root) continue;
-            // Same RW, or W->R (never R->W so a read never causes a spurious write fault!).
+            if (c.epoch != nd.epoch or c.seg != nd.seg or c.is_const != nd.is_const or c.is_reg != nd.is_reg) continue;
+            if (nd.is_reg) {
+                if (c.root != nd.root or c.rm_root != nd.rm_root or c.reg_meta != nd.reg_meta) continue;
+                if (nd.is_write) c.is_write = true;
+                c.max_end = @max(c.max_end, @as(i64, nd.size));
+                c.last_k = @intCast(k);
+                c.count += 1;
+                matched = ci;
+                break;
+            }
             if (!c.is_write and nd.is_write) continue;
+            if (nd.is_const) {
+                if ((nd.const_addr >> 12) != c.const_page) continue;
+                c.last_k = @intCast(k);
+                c.count += 1;
+                matched = ci;
+                break;
+            }
+            if (c.root != nd.root) continue;
             const lo = @min(c.min_off, nd.eff_off);
             const hi = @max(c.max_end, nd.eff_off + @as(i64, nd.size));
             if (hi - lo > max_cluster_span) continue;
@@ -421,9 +825,14 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
                 .epoch = nd.epoch,
                 .seg = nd.seg,
                 .is_write = nd.is_write,
+                .is_const = nd.is_const,
+                .is_reg = nd.is_reg,
                 .root = nd.root,
+                .rm_root = nd.rm_root,
+                .reg_meta = nd.reg_meta,
+                .const_page = nd.const_addr >> 12,
                 .min_off = nd.eff_off,
-                .max_end = nd.eff_off + @as(i64, nd.size),
+                .max_end = if (nd.is_reg) @as(i64, nd.size) else (nd.eff_off + @as(i64, nd.size)),
                 .first_k = @intCast(k),
                 .last_k = @intCast(k),
                 .count = 1,
@@ -432,7 +841,7 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
         }
     }
 
-    // Linear-scan allocate up to 4 cache locals (`l_hoist_ptr0..3`).
+    // Linear-scan allocate up to 4 intra-block cache locals (`l_hoist_ptr0..3`).
     var slot_until: [compiler.max_hoists]i16 = @splat(-1);
     var any_assigned = false;
     for (0..n_cl) |ci| {
@@ -447,34 +856,43 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry) bool {
             }
         }
     }
-    if (!any_assigned) return false;
+    if (!any_assigned) return .{ .active = any_rg, .rg_uncond = rg_uncond };
 
     for (0..n) |k| {
-        ctx.mem_plan[k] = .{};
         const nd = &nodes[k];
         if (nd.cluster == 0xff) continue;
         const c = &clusters[nd.cluster];
         if (c.slot == 0xff) continue;
-        ctx.mem_plan[k] = .{
-            .mode = if (k == c.first_k) .head else .use,
-            .slot = @intCast(c.slot),
-            .is_write = c.is_write,
-            .head_rn = nd.rn,
-            .head_off = c.min_off - nd.sym_off,
-            .head_span = @intCast(c.max_end - c.min_off),
-            .delta = @intCast(nd.eff_off - c.min_off),
-        };
+        if (c.is_reg) {
+            ctx.mem_plan[k] = .{
+                .mode = if (k == c.first_k) .reg_head else .use,
+                .slot = @intCast(c.slot),
+                .is_write = c.is_write,
+                .head_span = @intCast(c.max_end),
+                .delta = 0,
+            };
+        } else {
+            ctx.mem_plan[k] = .{
+                .mode = if (k == c.first_k) .head else .use,
+                .slot = @intCast(c.slot),
+                .is_write = c.is_write,
+                .is_const = c.is_const,
+                .head_rn = nd.rn,
+                .head_off = if (c.is_const) @bitCast(c.const_page << 12) else (c.min_off - nd.sym_off),
+                .head_span = if (c.is_const) 1 else @intCast(c.max_end - c.min_off),
+                .delta = if (c.is_const) @intCast(nd.const_addr & 0xfff) else @intCast(nd.eff_off - c.min_off),
+            };
+        }
     }
-    return true;
+    return .{ .active = true, .rg_uncond = rg_uncond };
 }
 
 const CachedPtr = struct {
-    slot: u8,
+    ptr_loc: u32,
     off: u32,
 };
 
-/// Resolve an intra-block coalesced host pointer (emitting the `.head` TLB probe
-/// into `l_hoist_ptr0 + slot` on the first op of a cluster).
+/// Resolve an intra-block coalesced or Shape C region-hoisted host pointer!
 fn resolveCoalescedPtr(ctx: *EmitCtx, pc: u64) ?CachedPtr {
     if (!ctx.mem_plan_active or ctx.cur_blk_idx >= compiler.max_block_insns) return null;
     const p = ctx.mem_plan[ctx.cur_blk_idx];
@@ -482,19 +900,124 @@ fn resolveCoalescedPtr(ctx: *EmitCtx, pc: u64) ?CachedPtr {
         .normal => return null,
         .head => {
             const b = &ctx.buf;
-            ctx.getXOrSp(p.head_rn);
-            if (p.head_off != 0) {
-                b.i64Const(p.head_off);
-                b.i64Add();
+            if (p.is_const) {
+                b.u64Const(@bitCast(p.head_off));
+            } else {
+                ctx.getXOrSp(p.head_rn);
+                if (p.head_off != 0) {
+                    b.i64Const(p.head_off);
+                    b.i64Add();
+                }
             }
             b.localSet(EmitCtx.l_va);
-            emitEnsureTlbAndHptr(ctx, pc, p.is_write, p.head_span);
-            b.localGet(EmitCtx.l_hptr);
-            b.localSet(EmitCtx.l_hoist_ptr0 + @as(u32, p.slot));
-            return .{ .slot = p.slot, .off = p.delta };
+            const ptr_loc = EmitCtx.l_hoist_ptr0 + @as(u32, p.slot);
+            if (!ctx.useInlineSlowMem(pc)) {
+                emitTlbProbeMiss(ctx, p.is_write, p.head_span);
+                b.if_(.void);
+                ctx.emitTlbMissExit(pc, p.is_write, true);
+                b.end();
+                emitComputeHptrOnStack(ctx, p.is_write);
+                b.localSet(ptr_loc);
+            } else {
+                emitEnsureTlbAndHptr(ctx, pc, p.is_write, p.head_span);
+                b.localGet(EmitCtx.l_hptr);
+                b.localSet(ptr_loc);
+            }
+            return .{ .ptr_loc = ptr_loc, .off = p.delta };
         },
-        .use => return .{ .slot = p.slot, .off = p.delta },
+        .use => return .{ .ptr_loc = EmitCtx.l_hoist_ptr0 + @as(u32, p.slot), .off = p.delta },
+        .rg_hoist_head => {
+            const b = &ctx.buf;
+            const h = ctx.rg_hoists[p.slot];
+            const bit: i32 = @as(i32, 1) << p.slot;
+            const ptr_loc = EmitCtx.l_rg_ptr0 + @as(u32, p.slot);
+            b.localGet(EmitCtx.l_hoist_mask);
+            b.i32Const(bit);
+            b.i32And();
+            b.i32Eqz();
+            b.if_(.void);
+            if (h.is_const) {
+                b.u64Const(@bitCast(h.min_off));
+            } else {
+                ctx.getXOrSp(h.rn);
+                if (h.min_off != 0) {
+                    b.i64Const(h.min_off);
+                    b.i64Add();
+                }
+            }
+            b.localSet(EmitCtx.l_va);
+            if (!ctx.useInlineSlowMem(pc)) {
+                emitTlbProbeMiss(ctx, h.is_write, h.span);
+                b.if_(.void);
+                ctx.emitTlbMissExit(pc, h.is_write, true);
+                b.end();
+                emitComputeHptrOnStack(ctx, h.is_write);
+                b.localSet(ptr_loc);
+            } else {
+                emitEnsureTlbAndHptr(ctx, pc, h.is_write, h.span);
+                b.localGet(EmitCtx.l_hptr);
+                b.localSet(ptr_loc);
+            }
+            b.localGet(EmitCtx.l_hoist_mask);
+            b.i32Const(bit);
+            b.i32Or();
+            b.localSet(EmitCtx.l_hoist_mask);
+            b.end();
+            return .{ .ptr_loc = ptr_loc, .off = p.delta };
+        },
+        .rg_hoist_use => return .{ .ptr_loc = EmitCtx.l_rg_ptr0 + @as(u32, p.slot), .off = p.delta },
+        .reg_head => return null,
     }
+}
+
+/// Emit direct-to-GPR scalar load (writing straight into `ctx.x_loc[rt_reg]` without `l_t64_0` copy!).
+inline fn emitScalarLoadToReg(
+    ctx: *EmitCtx,
+    pc: u64,
+    size_log2: u2,
+    signed: bool,
+    sx64: bool,
+    ptr_loc: ?u32,
+    hoist_off: u32,
+    rt_reg: u5,
+) void {
+    const dst_loc: u32 = if (rt_reg != 31 and ctx.x_loc[rt_reg] != 0xffff_ffff) ctx.x_loc[rt_reg] else EmitCtx.l_t64_0;
+    emitScalarLoad(ctx, pc, size_log2, signed, sx64, ptr_loc, hoist_off, dst_loc);
+}
+
+/// Emit direct-from-GPR scalar store (pushing `ctx.getX(rt_reg)` directly onto Wasm stack without `l_t64_0` copy!).
+fn emitScalarStoreReg(
+    ctx: *EmitCtx,
+    pc: u64,
+    size_log2: u2,
+    ptr_loc: ?u32,
+    hoist_off: u32,
+    rt_reg: u5,
+) void {
+    const b = &ctx.buf;
+    const bytes: u32 = @as(u32, 1) << size_log2;
+
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
+        ctx.getX(rt_reg);
+        emitDirectStoreOp(b, size_log2, hoist_off);
+        return;
+    }
+
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, true, bytes);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, true, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, true);
+        ctx.getX(rt_reg);
+        emitDirectStoreOp(b, size_log2, 0);
+        return;
+    }
+
+    ctx.getX(rt_reg);
+    b.localSet(EmitCtx.l_t64_0);
+    emitScalarStore(ctx, pc, size_log2, null, 0, EmitCtx.l_t64_0);
 }
 
 /// Emit SP 16-byte alignment check when `ctx.sa_enabled` and `rn == 31` (deduplicated!).
@@ -511,17 +1034,17 @@ fn emitSpAlignCheck(ctx: *EmitCtx, pc: u64, rn: u5) void {
     ctx.sp_aligned_known = true;
 }
 
-/// Emit unified SoftTLB lookup for `l_va` (already set!) for `bytes` width.
-/// Leaves `1` on stack if fast-path hit (`l_tlbe` points to entry), or `0` on miss/page-crossing.
+/// Emit split SoftTLB lookup for `l_va` (already set!) for `bytes` width.
+/// Leaves `1` on stack if fast-path HIT (`l_tlbe` points to entry), or `0` on miss.
 pub fn emitTlbProbe(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
     emitTlbProbeEl(ctx, is_write, bytes, ctx.el);
 }
 
-pub fn emitTlbProbeEl(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2) void {
+fn emitTlbProbeCore(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2, invert_to_miss: bool) void {
     const b = &ctx.buf;
+    const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
 
-    // Compact 32-bit index into unified `tlb` (off_tlb < 512 fits in ARM64 imm12!):
-    // l_tlbe = jit + (((i32(va) >> 8) & (tlb_mask << 4)))
+    // l_tlbe = jit + ((i32(va) >> 8) & (tlb_mask << 4))
     b.localGet(EmitCtx.p_jit);
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
@@ -532,40 +1055,47 @@ pub fn emitTlbProbeEl(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2) v
     b.i32Add();
     b.localTee(EmitCtx.l_tlbe);
 
-    // Unified tag check:
-    //   entry.tag layout: [54:53]=el, [52:1]=vpn, [0]=ro_or_code (0=RW, 1=RO/code)
-    //   WRITE requires bit 0 == 0 (no mask); READ masks bit 0 with `i64.const -2` (2B LEB!).
-    b.i64Load(3, off_tlb);
-    if (!is_write) {
-        b.i64Const(-2);
-        b.i64And();
-    }
+    // Zero-mask EL0 tag check: entry.tag == (el << 52) | ((va + bytes - 1) >> 12)
+    b.i64Load(3, tlb_off);
     b.localGet(EmitCtx.l_va);
     if (bytes > 1) {
         b.u64Const(bytes - 1);
         b.i64Add();
     }
-    b.i64Const(11);
+    b.i64Const(12);
     b.i64ShrU();
-    b.i64Const(-2);
-    b.i64And();
     if (probe_el != 0) {
-        b.u64Const(@as(u64, probe_el) << 53);
+        b.u64Const(@as(u64, probe_el) << 52);
         b.i64Or();
     }
-    b.i64Eq();
+    if (invert_to_miss) b.i64Ne() else b.i64Eq();
+}
+
+pub fn emitTlbProbeEl(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2) void {
+    emitTlbProbeCore(ctx, is_write, bytes, probe_el, false);
+}
+
+/// Leaves `1` on stack on MISS/page-crossing (directly uses `i64.ne`, zero `i32.eqz`!).
+inline fn emitTlbProbeMiss(ctx: *EmitCtx, is_write: bool, bytes: u32) void {
+    emitTlbProbeCore(ctx, is_write, bytes, ctx.el, true);
+}
+
+/// Push `hptr = i32(va) + entry.delta` directly onto the Wasm stack!
+inline fn emitComputeHptrOnStack(ctx: *EmitCtx, is_write: bool) void {
+    const b = &ctx.buf;
+    const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, tlb_off + 8);
+    b.i32Add();
 }
 
 /// After `emitTlbProbe` returned true (or `helperFillTlb` returned 1), compute
 /// `l_hptr = i32(va) + entry.delta` (exact on Wasm32!).
-inline fn emitComputeHptr(ctx: *EmitCtx, _: bool) void {
-    const b = &ctx.buf;
-    b.localGet(EmitCtx.l_va);
-    b.i32WrapI64();
-    b.localGet(EmitCtx.l_tlbe);
-    b.i32Load(2, off_tlb + 8);
-    b.i32Add();
-    b.localSet(EmitCtx.l_hptr);
+inline fn emitComputeHptr(ctx: *EmitCtx, is_write: bool) void {
+    emitComputeHptrOnStack(ctx, is_write);
+    ctx.buf.localSet(EmitCtx.l_hptr);
 }
 
 /// Ensure `l_va .. l_va + bytes - 1` is mapped in SoftTLB (`is_write`) and compute `l_hptr`.
@@ -576,6 +1106,14 @@ fn emitEnsureTlbAndHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) void
 
 fn emitEnsureTlbAndHptrEl(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32, force_el0: bool) void {
     const b = &ctx.buf;
+    if (!force_el0 and !ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, is_write, bytes);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, is_write, false);
+        b.end();
+        emitComputeHptr(ctx, is_write);
+        return;
+    }
     const probe_el: u2 = if (force_el0) 0 else ctx.el;
     emitTlbProbeEl(ctx, is_write, bytes, probe_el);
     b.i32Eqz();
@@ -618,16 +1156,27 @@ fn emitScalarLoad(
     size_log2: u2,
     signed: bool,
     sx64: bool,
-    hoist_slot: ?u8,
+    ptr_loc: ?u32,
     hoist_off: u32,
     dst_local: u32,
 ) void {
     const b = &ctx.buf;
     const bytes: u32 = @as(u32, 1) << size_log2;
 
-    if (hoist_slot) |hs| {
-        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
         emitDirectLoadOp(b, size_log2, signed, sx64, hoist_off);
+        b.localSet(dst_local);
+        return;
+    }
+
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, false, bytes);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, false, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, false);
+        emitDirectLoadOp(b, size_log2, signed, sx64, 0);
         b.localSet(dst_local);
         return;
     }
@@ -653,13 +1202,13 @@ fn emitScalarLoad(
         b.u64Const(0xffff_ffff);
         b.i64And();
     }
-    b.localSet(dst_local);
+    b.localSet(EmitCtx.l_t64_0);
     b.localGet(EmitCtx.p_jit);
     b.i32Load(2, off_faulted);
     b.if_(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
-    b.localGet(dst_local);
+    b.localGet(EmitCtx.l_t64_0);
     b.end();
     b.localSet(dst_local);
 }
@@ -690,17 +1239,28 @@ fn emitScalarStore(
     ctx: *EmitCtx,
     pc: u64,
     size_log2: u2,
-    hoist_slot: ?u8,
+    ptr_loc: ?u32,
     hoist_off: u32,
     val_local: u32,
 ) void {
     const b = &ctx.buf;
     const bytes: u32 = @as(u32, 1) << size_log2;
 
-    if (hoist_slot) |hs| {
-        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
         b.localGet(val_local);
         emitDirectStoreOp(b, size_log2, hoist_off);
+        return;
+    }
+
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, true, bytes);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, true, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, true);
+        b.localGet(val_local);
+        emitDirectStoreOp(b, size_log2, 0);
         return;
     }
 
@@ -738,11 +1298,21 @@ fn emitDirectStoreOp(b: *W.Buf, size_log2: u2, offset: u32) void {
 }
 
 /// Emit 128-bit SIMD load from `l_va` into `v_loc[vt]`.
-fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, hoist_slot: ?u8, hoist_off: u32) void {
+fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) void {
     const b = &ctx.buf;
-    if (hoist_slot) |hs| {
-        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
         b.v128Load(0, hoist_off);
+        ctx.setV(vt);
+        return;
+    }
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, false, 16);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, false, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, false);
+        b.v128Load(0, 0);
         ctx.setV(vt);
         return;
     }
@@ -776,23 +1346,33 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, hoist_slot: ?u8, hoist_off: u32) 
 }
 
 /// Emit scalar FP load (S=4B / D=8B) directly into `v_loc[vt]` via `v128.load{32,64}_zero`!
-fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, hoist_slot: ?u8, hoist_off: u32) void {
+fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, hoist_off: u32) void {
     const b = &ctx.buf;
     if (size <= 1) {
-        emitScalarLoad(ctx, pc, size, false, false, hoist_slot, hoist_off, EmitCtx.l_t64_0);
+        emitScalarLoad(ctx, pc, size, false, false, ptr_loc, hoist_off, EmitCtx.l_t64_0);
         b.v128Const(0, 0);
         b.localGet(EmitCtx.l_t64_0);
         b.i64x2ReplaceLane(0);
         ctx.setV(vt);
         return;
     }
-    if (hoist_slot) |hs| {
-        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
         if (size == 2) b.v128Load32Zero(0, hoist_off) else b.v128Load64Zero(0, hoist_off);
         ctx.setV(vt);
         return;
     }
     const bytes: u32 = @as(u32, 1) << size;
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, false, bytes);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, false, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, false);
+        if (size == 2) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
+        ctx.setV(vt);
+        return;
+    }
     emitTlbProbe(ctx, false, bytes);
     b.if_(.void);
     emitComputeHptr(ctx, false);
@@ -824,15 +1404,25 @@ fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, hoist_slot: ?u8, 
 }
 
 /// Emit scalar FP store (B/H/S/D) directly from `v_loc[vt]` via `v128.store{8,16,32,64}_lane`!
-fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, hoist_slot: ?u8, hoist_off: u32) void {
+fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, hoist_off: u32) void {
     const b = &ctx.buf;
-    if (hoist_slot) |hs| {
-        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
         ctx.getV(vt);
         b.v128StoreLane(size, 0, hoist_off, 0);
         return;
     }
     const bytes: u32 = @as(u32, 1) << size;
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, true, bytes);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, true, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, true);
+        ctx.getV(vt);
+        b.v128StoreLane(size, 0, 0, 0);
+        return;
+    }
     emitTlbProbe(ctx, true, bytes);
     b.if_(.void);
     emitComputeHptr(ctx, true);
@@ -859,12 +1449,22 @@ fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, hoist_slot: ?u8,
 }
 
 /// Emit 128-bit SIMD store from `v_loc[vt]` to `l_va`.
-fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, hoist_slot: ?u8, hoist_off: u32) void {
+fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) void {
     const b = &ctx.buf;
-    if (hoist_slot) |hs| {
-        b.localGet(EmitCtx.l_hoist_ptr0 + hs);
+    if (ptr_loc) |pl| {
+        b.localGet(pl);
         ctx.getV(vt);
         b.v128Store(0, hoist_off);
+        return;
+    }
+    if (!ctx.useInlineSlowMem(pc)) {
+        emitTlbProbeMiss(ctx, true, 16);
+        b.if_(.void);
+        ctx.emitTlbMissExit(pc, true, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, true);
+        ctx.getV(vt);
+        b.v128Store(0, 0);
         return;
     }
     emitTlbProbe(ctx, true, 16);
@@ -1056,7 +1656,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             emitSpAlignCheck(ctx, pc, rn);
 
             const hoist: ?CachedPtr = if (ctx.findHoisted(rn, !is_load, byte_off, @as(u32, 1) << shift)) |h|
-                .{ .slot = h.slot, .off = h.off }
+                .{ .ptr_loc = EmitCtx.l_hoist_ptr0 + h.slot, .off = h.off }
             else
                 resolveCoalescedPtr(ctx, pc);
             if (hoist == null) {
@@ -1069,16 +1669,16 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             }
             if (is_128) {
                 if (is_load) {
-                    emitLoad128(ctx, pc, rt_reg, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0);
+                    emitLoad128(ctx, pc, rt_reg, if (hoist) |h| h.ptr_loc else null, if (hoist) |h| h.off else 0);
                 } else {
-                    emitStore128(ctx, pc, rt_reg, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0);
+                    emitStore128(ctx, pc, rt_reg, if (hoist) |h| h.ptr_loc else null, if (hoist) |h| h.off else 0);
                 }
                 return true;
             }
             if (is_load) {
-                emitLoadVecScalar(ctx, pc, size, rt_reg, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0);
+                emitLoadVecScalar(ctx, pc, size, rt_reg, if (hoist) |h| h.ptr_loc else null, if (hoist) |h| h.off else 0);
             } else {
-                emitStoreVecScalar(ctx, pc, size, rt_reg, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0);
+                emitStoreVecScalar(ctx, pc, size, rt_reg, if (hoist) |h| h.ptr_loc else null, if (hoist) |h| h.off else 0);
             }
             return true;
         }
@@ -1095,7 +1695,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         emitSpAlignCheck(ctx, pc, rn);
 
         const hoist: ?CachedPtr = if (ctx.findHoisted(rn, !is_load, byte_off, @as(u32, 1) << size)) |h|
-            .{ .slot = h.slot, .off = h.off }
+            .{ .ptr_loc = EmitCtx.l_hoist_ptr0 + h.slot, .off = h.off }
         else
             resolveCoalescedPtr(ctx, pc);
         if (hoist == null) {
@@ -1108,15 +1708,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
 
         if (is_load) {
-            emitScalarLoad(ctx, pc, size, signed, sx64, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0, EmitCtx.l_t64_0);
-            if (rt_reg != 31) {
-                b.localGet(EmitCtx.l_t64_0);
-                ctx.setX(rt_reg);
-            }
+            emitScalarLoadToReg(ctx, pc, size, signed, sx64, if (hoist) |h| h.ptr_loc else null, if (hoist) |h| h.off else 0, rt_reg);
         } else {
-            ctx.getX(rt_reg);
-            b.localSet(EmitCtx.l_t64_0);
-            emitScalarStore(ctx, pc, size, if (hoist) |h| h.slot else null, if (hoist) |h| h.off else 0, EmitCtx.l_t64_0);
+            emitScalarStoreReg(ctx, pc, size, if (hoist) |h| h.ptr_loc else null, if (hoist) |h| h.off else 0, rt_reg);
         }
         return true;
     }
@@ -1151,11 +1745,11 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 b.localSet(EmitCtx.l_va);
             }
             if (is_128) {
-                if (is_load) emitLoad128(ctx, pc, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0) else emitStore128(ctx, pc, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0);
+                if (is_load) emitLoad128(ctx, pc, rt_reg, if (coal) |c| c.ptr_loc else null, if (coal) |c| c.off else 0) else emitStore128(ctx, pc, rt_reg, if (coal) |c| c.ptr_loc else null, if (coal) |c| c.off else 0);
             } else if (is_load) {
-                emitLoadVecScalar(ctx, pc, size, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0);
+                emitLoadVecScalar(ctx, pc, size, rt_reg, if (coal) |c| c.ptr_loc else null, if (coal) |c| c.off else 0);
             } else {
-                emitStoreVecScalar(ctx, pc, size, rt_reg, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0);
+                emitStoreVecScalar(ctx, pc, size, rt_reg, if (coal) |c| c.ptr_loc else null, if (coal) |c| c.off else 0);
             }
             if (mode == 1 or mode == 3) {
                 ctx.getXOrSp(rn);
@@ -1190,15 +1784,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
 
         if (is_load) {
-            emitScalarLoad(ctx, pc, size, signed, sx64, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0, EmitCtx.l_t64_0);
-            if (rt_reg != 31) {
-                b.localGet(EmitCtx.l_t64_0);
-                ctx.setX(rt_reg);
-            }
+            emitScalarLoadToReg(ctx, pc, size, signed, sx64, if (coal) |c| c.ptr_loc else null, if (coal) |c| c.off else 0, rt_reg);
         } else {
-            ctx.getX(rt_reg);
-            b.localSet(EmitCtx.l_t64_0);
-            emitScalarStore(ctx, pc, size, if (coal) |c| c.slot else null, if (coal) |c| c.off else 0, EmitCtx.l_t64_0);
+            emitScalarStoreReg(ctx, pc, size, if (coal) |c| c.ptr_loc else null, if (coal) |c| c.off else 0, rt_reg);
         }
         if (mode == 1 or mode == 3) {
             ctx.getXOrSp(rn);
@@ -1229,27 +1817,70 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const shift: u3 = if (s_bit) (if (is_128) @as(u3, 4) else @as(u3, size)) else 0;
         emitSpAlignCheck(ctx, pc, rn);
 
-        ctx.getXOrSp(rn);
-        if (rm == 31) {
-            // offset is 0
-        } else {
-            ctx.getX(rm);
-            switch (option) {
-                2 => { // UXTW
-                    b.u64Const(0xffff_ffff);
-                    b.i64And();
-                },
-                3, 7 => {}, // LSL / SXTX
-                6 => b.i64Extend32S(), // SXTW
-                else => unreachable,
+        // Check intra-block same-address reg-offset coalescing (e.g. `ldrh [x6, x1]` + `strh [x6, x1]`)!
+        var reg_coal_ptr: ?u32 = null;
+        if (!is_vec and ctx.mem_plan_active and ctx.cur_blk_idx < compiler.max_block_insns) {
+            const p = ctx.mem_plan[ctx.cur_blk_idx];
+            if (p.mode == .use) {
+                reg_coal_ptr = EmitCtx.l_hoist_ptr0 + @as(u32, p.slot);
+            } else if (p.mode == .reg_head) {
+                ctx.getXOrSp(rn);
+                ctx.getX(rm);
+                switch (option) {
+                    2 => {
+                        b.u64Const(0xffff_ffff);
+                        b.i64And();
+                    },
+                    3, 7 => {},
+                    6 => b.i64Extend32S(),
+                    else => unreachable,
+                }
+                if (shift != 0) {
+                    b.i64Const(shift);
+                    b.i64Shl();
+                }
+                b.i64Add();
+                b.localSet(EmitCtx.l_va);
+                const ptr_loc = EmitCtx.l_hoist_ptr0 + @as(u32, p.slot);
+                if (!ctx.useInlineSlowMem(pc)) {
+                    emitTlbProbeMiss(ctx, p.is_write, p.head_span);
+                    b.if_(.void);
+                    ctx.emitTlbMissExit(pc, p.is_write, true);
+                    b.end();
+                    emitComputeHptrOnStack(ctx, p.is_write);
+                    b.localSet(ptr_loc);
+                } else {
+                    emitEnsureTlbAndHptr(ctx, pc, p.is_write, p.head_span);
+                    b.localGet(EmitCtx.l_hptr);
+                    b.localSet(ptr_loc);
+                }
+                reg_coal_ptr = ptr_loc;
             }
-            if (shift != 0) {
-                b.i64Const(shift);
-                b.i64Shl();
-            }
-            b.i64Add();
         }
-        b.localSet(EmitCtx.l_va);
+
+        if (reg_coal_ptr == null) {
+            ctx.getXOrSp(rn);
+            if (rm == 31) {
+                // offset is 0
+            } else {
+                ctx.getX(rm);
+                switch (option) {
+                    2 => { // UXTW
+                        b.u64Const(0xffff_ffff);
+                        b.i64And();
+                    },
+                    3, 7 => {}, // LSL / SXTX
+                    6 => b.i64Extend32S(), // SXTW
+                    else => unreachable,
+                }
+                if (shift != 0) {
+                    b.i64Const(shift);
+                    b.i64Shl();
+                }
+                b.i64Add();
+            }
+            b.localSet(EmitCtx.l_va);
+        }
 
         if (is_vec) {
             const is_load = (opc & 1) != 0;
@@ -1267,15 +1898,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const signed = (opc >= 2);
         const sx64 = (opc == 2);
         if (is_load) {
-            emitScalarLoad(ctx, pc, size, signed, sx64, null, 0, EmitCtx.l_t64_0);
-            if (rt_reg != 31) {
-                b.localGet(EmitCtx.l_t64_0);
-                ctx.setX(rt_reg);
-            }
+            emitScalarLoadToReg(ctx, pc, size, signed, sx64, reg_coal_ptr, 0, rt_reg);
         } else {
-            ctx.getX(rt_reg);
-            b.localSet(EmitCtx.l_t64_0);
-            emitScalarStore(ctx, pc, size, null, 0, EmitCtx.l_t64_0);
+            emitScalarStoreReg(ctx, pc, size, reg_coal_ptr, 0, rt_reg);
         }
         return true;
     }
@@ -1300,11 +1925,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 emitLoad128(ctx, pc, rt_reg, null, 0);
             } else {
                 const sz: u2 = if (opc == 0) 2 else 3;
-                emitScalarLoad(ctx, pc, sz, false, false, null, 0, EmitCtx.l_t64_0);
-                b.v128Const(0, 0);
-                b.localGet(EmitCtx.l_t64_0);
-                b.i64x2ReplaceLane(0);
-                ctx.setV(rt_reg);
+                emitLoadVecScalar(ctx, pc, sz, rt_reg, null, 0);
             }
             return true;
         }
@@ -1341,7 +1962,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             emitSpAlignCheck(ctx, pc, rn);
 
             if (resolveCoalescedPtr(ctx, pc)) |coal| {
-                const ptr_loc = EmitCtx.l_hoist_ptr0 + coal.slot;
+                const ptr_loc = coal.ptr_loc;
                 if (opc == 2) {
                     if (is_load) {
                         b.localGet(ptr_loc);
@@ -1392,7 +2013,47 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             }
             b.localSet(EmitCtx.l_va);
 
-            if (opc == 2) {
+            if (!ctx.useInlineSlowMem(pc)) {
+                emitTlbProbeMiss(ctx, !is_load, total_bytes);
+                b.if_(.void);
+                ctx.emitTlbMissExit(pc, !is_load, false);
+                b.end();
+                emitComputeHptr(ctx, !is_load);
+                if (opc == 2) {
+                    if (is_load) {
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 0);
+                        ctx.setV(rt1);
+                        b.localGet(EmitCtx.l_hptr);
+                        b.v128Load(0, 16);
+                        ctx.setV(rt2);
+                    } else {
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(rt1);
+                        b.v128Store(0, 0);
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(rt2);
+                        b.v128Store(0, 16);
+                    }
+                } else {
+                    const sz: u2 = if (opc == 0) 2 else 3;
+                    if (is_load) {
+                        b.localGet(EmitCtx.l_hptr);
+                        if (opc == 0) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
+                        ctx.setV(rt1);
+                        b.localGet(EmitCtx.l_hptr);
+                        if (opc == 0) b.v128Load32Zero(0, elem_bytes) else b.v128Load64Zero(0, elem_bytes);
+                        ctx.setV(rt2);
+                    } else {
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(rt1);
+                        b.v128StoreLane(sz, 0, 0, 0);
+                        b.localGet(EmitCtx.l_hptr);
+                        ctx.getV(rt2);
+                        b.v128StoreLane(sz, 0, elem_bytes, 0);
+                    }
+                }
+            } else if (opc == 2) {
                 // LDP/STP Q (32 bytes total!) with SoftTLB fill + page-crossing LDP Q support!
                 emitTlbProbe(ctx, !is_load, 32);
                 b.if_(.void);
@@ -1673,7 +2334,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         emitSpAlignCheck(ctx, pc, rn);
 
         if (resolveCoalescedPtr(ctx, pc)) |coal| {
-            const ptr_loc = EmitCtx.l_hoist_ptr0 + coal.slot;
+            const ptr_loc = coal.ptr_loc;
             if (is_load) {
                 b.localGet(ptr_loc);
                 emitDirectLoadOp(b, sz, signed, true, coal.off);
@@ -1715,6 +2376,44 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i64Add();
         }
         b.localSet(EmitCtx.l_va);
+
+        if (!ctx.useInlineSlowMem(pc)) {
+            emitTlbProbeMiss(ctx, !is_load, total_bytes);
+            b.if_(.void);
+            ctx.emitTlbMissExit(pc, !is_load, false);
+            b.end();
+            emitComputeHptr(ctx, !is_load);
+            if (is_load) {
+                b.localGet(EmitCtx.l_hptr);
+                emitDirectLoadOp(b, sz, signed, true, 0);
+                b.localSet(EmitCtx.l_t64_0);
+                b.localGet(EmitCtx.l_hptr);
+                emitDirectLoadOp(b, sz, signed, true, elem_bytes);
+                b.localSet(EmitCtx.l_t64_1);
+                if (rt1 != 31) {
+                    b.localGet(EmitCtx.l_t64_0);
+                    ctx.setX(rt1);
+                }
+                if (rt2 != 31) {
+                    b.localGet(EmitCtx.l_t64_1);
+                    ctx.setX(rt2);
+                }
+            } else {
+                b.localGet(EmitCtx.l_hptr);
+                ctx.getX(rt1);
+                emitDirectStoreOp(b, sz, 0);
+                b.localGet(EmitCtx.l_hptr);
+                ctx.getX(rt2);
+                emitDirectStoreOp(b, sz, elem_bytes);
+            }
+            if (mode == 1 or mode == 3) {
+                ctx.getXOrSp(rn);
+                b.i64Const(byte_off);
+                b.i64Add();
+                ctx.setXOrSp(rn);
+            }
+            return true;
+        }
 
         emitTlbProbe(ctx, !is_load, total_bytes);
         b.if_(.void);

@@ -14687,7 +14687,7 @@ pub const Cpu = struct {
                 fe.state.tlb_done = self.decoded_epoch;
             }
             if (comptime wasm_jit.enabled) {
-                if (self.wasm_jit) |wj| wj.invalidateCode();
+                if (self.wasm_jit) |wj| wj.invalidateCodePage(pa_page);
             }
             if (comptime arm64_jit.enabled) {
                 if (self.arm64_jit) |aj| aj.invalidateCode();
@@ -14705,7 +14705,7 @@ pub const Cpu = struct {
                 fe.state.tlb_done = self.decoded_epoch;
             }
             if (comptime wasm_jit.enabled) {
-                if (self.wasm_jit) |wj| wj.invalidateCode();
+                if (self.wasm_jit) |wj| wj.invalidateCodePage(pa_page);
             }
             if (comptime arm64_jit.enabled) {
                 if (self.arm64_jit) |aj| aj.invalidateCode();
