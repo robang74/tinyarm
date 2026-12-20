@@ -6,12 +6,13 @@
 //! slab + big-page freelist over `@wasmMemoryGrow(0, ...)` protected by an
 //! atomic spinlock, so concurrent allocations from SMP Web Workers are safe.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Alignment = std.mem.Alignment;
 const math = std.math;
 
 const page_size: usize = 64 * 1024;
-const huge_threshold: usize = 1024 * 1024;
+const huge_threshold: usize = 256 * 1024;
 const max_usize = math.maxInt(usize);
 const bigpage_count = max_usize / page_size;
 const min_class = math.log2(math.ceilPowerOfTwoAssert(usize, 1 + @sizeOf(usize)));
@@ -28,7 +29,7 @@ const State = struct {
     next_addrs: [size_class_count]usize = @splat(0),
     frees: [size_class_count]usize = @splat(0),
     big_frees: [big_size_class_count]usize = @splat(0),
-    huge_frees: [16]HugeFree = @splat(.{}),
+    huge_frees: [32]HugeFree = @splat(.{}),
 };
 
 inline fn isHuge(len: usize, alignment: Alignment) bool {
@@ -55,10 +56,12 @@ const vtable: Allocator.VTable = .{
 };
 
 inline fn lockState() void {
+    if (comptime builtin.single_threaded) return;
     while (!state.lock.tryLock()) std.atomic.spinLoopHint();
 }
 
 inline fn unlockState() void {
+    if (comptime builtin.single_threaded) return;
     state.lock.unlock();
 }
 
@@ -69,10 +72,12 @@ fn slotSizeAndClass(len: usize, alignment: Alignment) ?struct { slot_size: usize
     return .{ .slot_size = slot_size, .class = class };
 }
 
-fn allocBigPages(pow2_pages: usize) ?usize {
-    const page_index = @wasmMemoryGrow(0, pow2_pages);
-    if (page_index == -1) return null;
-    return @as(usize, @intCast(page_index)) * page_size;
+fn allocBigPages(pages: usize) ?usize {
+    if (pages == 0) return null;
+    const page_index = @wasmMemoryGrow(0, pages);
+    if (page_index < 0) return null;
+    const idx: usize = @intCast(page_index);
+    return math.mul(usize, idx, page_size) catch null;
 }
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
@@ -106,10 +111,10 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
             const next = state.next_addrs[info.class];
             if ((next % page_size) == 0) {
                 const base = allocBigPages(1) orelse return null;
-                state.next_addrs[info.class] = base + info.slot_size;
+                state.next_addrs[info.class] = base +% info.slot_size;
                 break :blk base;
             }
-            state.next_addrs[info.class] = next + info.slot_size;
+            state.next_addrs[info.class] = next +% info.slot_size;
             break :blk next;
         };
         return @ptrFromInt(addr);

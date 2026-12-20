@@ -3735,7 +3735,7 @@ pub fn compileRegion(
     }
 
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
-    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 512, 57344, 1, @intCast(cl_info.nc));
+    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 512, 65536, 1, @intCast(cl_info.nc));
 
     for (0..cl_info.nc) |c| {
         const k: usize = cl_info.cl_size[c];

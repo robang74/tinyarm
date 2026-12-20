@@ -239,9 +239,9 @@ async function boot(message) {
       throw new Error('SharedArrayBuffer unavailable: serve TinyARM with COOP/COEP headers for Web SMP/JIT');
     }
     const reqMaxPages = Number.isFinite(message.maxMemoryPages)
-      ? Math.max(512, Math.min(57344, message.maxMemoryPages | 0))
-      : 57344;
-    for (const cap of [reqMaxPages, 32768, 16384, 8192]) {
+      ? Math.max(512, Math.min(65536, message.maxMemoryPages | 0))
+      : 65536;
+    for (const cap of [reqMaxPages, 61440, 57344, 32768, 16384, 8192]) {
       try {
         memory = new WebAssembly.Memory({initial: 512, maximum: cap, shared: true});
         break;

@@ -1884,7 +1884,7 @@ pub const Cpu = struct {
     };
 
     pub fn init(kernel_addr: u64, fdt_addr: u64) Cpu {
-        const default_alloc = if (comptime smp.is_wasm_smp) wasm_allocator.allocator else std.heap.page_allocator;
+        const default_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
         return initWithAllocator(default_alloc, kernel_addr, fdt_addr) catch @panic("failed to allocate AArch64 decoded cache");
     }
 
@@ -2166,7 +2166,7 @@ pub const Cpu = struct {
                 // mode so cold/JIT=0 execution never falls back to the 1024-entry `page_caches`
                 // and atomic per-store `checkStoreCodePage`!
                 if (self.wasm_jit == null and !cpu_profile_options.runtime_profile_enabled and mem.profile == null) {
-                    const fallback_alloc = if (comptime smp.is_wasm_smp) wasm_allocator.allocator else std.heap.page_allocator;
+                    const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
                     const created = try wasm_jit.WasmJit.create(self.decoded_cache_allocator orelse fallback_alloc, self.jit_threshold, self.jit_enabled);
                     created.stats_enabled = self.jit_stats_enabled;
                     created.profile_enabled = self.jit_profile_enabled;
@@ -2260,7 +2260,7 @@ pub const Cpu = struct {
             if (fast_eligible and !aot_profile_enabled and (!self.aot_enabled or aot_blocks.len == 0)) {
                 const fe = self.fast_engine orelse blk: {
                     const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
-                    const fallback_alloc = if (comptime smp.is_wasm_smp) wasm_allocator.allocator else std.heap.page_allocator;
+                    const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
                     const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse fallback_alloc, shared_pool);
                     self.fast_engine = created;
                     break :blk created;
@@ -2306,7 +2306,7 @@ pub const Cpu = struct {
             if (prefer_fast and !self.power_down and !self.wfi_wait and !self.irq_window and steps < max_steps) {
                 const fe = self.fast_engine orelse blk: {
                     const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
-                    const fallback_alloc = if (comptime smp.is_wasm_smp) wasm_allocator.allocator else std.heap.page_allocator;
+                    const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
                     const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse fallback_alloc, shared_pool);
                     self.fast_engine = created;
                     break :blk created;

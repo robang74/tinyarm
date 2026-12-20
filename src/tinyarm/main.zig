@@ -236,7 +236,7 @@ fn mainDefault(init: std.process.Init) !u8 {
     return run(init);
 }
 
-fn mainWasmSmp(minimal: std.process.Init.Minimal) !u8 {
+fn mainWasm(minimal: std.process.Init.Minimal) !u8 {
     const gpa = wasm_allocator.allocator;
     var arena_allocator = std.heap.ArenaAllocator.init(gpa);
     defer arena_allocator.deinit();
@@ -252,23 +252,28 @@ fn mainWasmSmp(minimal: std.process.Init.Minimal) !u8 {
 
     const preopens = try std.process.Preopens.init(arena_allocator.allocator());
 
-    return run(.{
+    const init: std.process.Init = .{
         .minimal = minimal,
         .arena = &arena_allocator,
         .gpa = gpa,
         .io = threaded.io(),
         .environ_map = &environ_map,
         .preopens = preopens,
-    });
+    };
+    if (snapshot_state) |state| {
+        try state.resumeFromSnapshot(init);
+        return 0;
+    }
+    return run(init);
 }
 
-pub const debug = if (smp.is_wasm_smp) struct {
+pub const debug = if (builtin.target.cpu.arch.isWasm()) struct {
     pub fn getDebugInfoAllocator() std.mem.Allocator {
         return wasm_allocator.allocator;
     }
 } else struct {};
 
-pub const main = if (smp.is_wasm_smp) mainWasmSmp else mainDefault;
+pub const main = if (builtin.target.cpu.arch.isWasm()) mainWasm else mainDefault;
 
 fn wizerInitialize() callconv(.c) void {
     snapshotInitialize() catch |err| std.debug.panic("wizer.initialize failed: {t}", .{err});
@@ -282,7 +287,7 @@ comptime {
 
 fn snapshotInitialize() !void {
     if (snapshot_state != null) return;
-    const allocator = if (comptime smp.is_wasm_smp) wasm_allocator.allocator else std.heap.wasm_allocator;
+    const allocator = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
     snapshot_threaded = std.Io.Threaded.init(allocator, .{});
     const io = snapshot_threaded.io();
     const state = try SnapshotState.create(allocator, io);
