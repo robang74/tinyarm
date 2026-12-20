@@ -1863,6 +1863,7 @@ pub const Cpu = struct {
     smp_ic_targets: u64 = 0,
     /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
     smp_timer_levels: u2 = 0,
+    smp_timer_check_insn: u64 = 0,
     smp_wfe_count: u32 = 0,
     /// WFI passes that found a timer due but no interrupt (see the run loop).
     wfi_due_checks: u8 = 0,
@@ -17574,10 +17575,13 @@ pub const Cpu = struct {
     }
 
     /// Between chunks: TLB requests, code other cores changed, machine stop,
-    /// power-off.
+    /// power-off. Zero atomic RMWs on the common clean path!
     fn smpService(self: *Cpu, hooks: ?StepHooks) !void {
         const shared = self.smpShared().?;
-        _ = shared.per_cpu[self.cpu_index].poll_flags.fetchAnd(~smp.poll_stop, .seq_cst);
+        const per = &shared.per_cpu[self.cpu_index];
+        if ((per.poll_flags.load(.monotonic) & smp.poll_stop) != 0) {
+            _ = per.poll_flags.fetchAnd(~smp.poll_stop, .seq_cst);
+        }
         self.smpServiceTlb();
         self.smpSyncDecodedEpoch();
         // The page another core may since have decoded code from.
@@ -17600,8 +17604,10 @@ pub const Cpu = struct {
     pub fn smpServiceTlb(self: *Cpu) void {
         const shared = self.smpShared().?;
         const per = &shared.per_cpu[self.cpu_index];
-        _ = per.poll_flags.fetchAnd(~smp.poll_tlb, .seq_cst);
-        const request = per.tlb_request.load(.seq_cst);
+        if ((per.poll_flags.load(.acquire) & smp.poll_tlb) != 0) {
+            _ = per.poll_flags.fetchAnd(~smp.poll_tlb, .seq_cst);
+        }
+        const request = per.tlb_request.load(.acquire);
         if (request == self.smp_tlb_done) return;
         // The pages queued for this core since the last service; a full
         // flush when one is missing (overwritten, or not yet written by a
@@ -17633,8 +17639,10 @@ pub const Cpu = struct {
     pub fn smpSyncDecodedEpoch(self: *Cpu) void {
         const shared = self.smpShared().?;
         const per = &shared.per_cpu[self.cpu_index];
-        _ = per.poll_flags.fetchAnd(~smp.poll_code, .seq_cst);
-        const epoch = shared.decoded_epoch.load(.seq_cst);
+        if ((per.poll_flags.load(.acquire) & smp.poll_code) != 0) {
+            _ = per.poll_flags.fetchAnd(~smp.poll_code, .seq_cst);
+        }
+        const epoch = shared.decoded_epoch.load(.acquire);
         if (epoch != self.decoded_epoch) {
             const prev_epoch = self.decoded_epoch;
             self.decoded_epoch = epoch;
@@ -17697,7 +17705,16 @@ pub const Cpu = struct {
     }
 
     fn smpTryTakeIrq(self: *Cpu, shared: *smp.Shared) bool {
-        self.smpRefreshTimers(shared);
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            // Throttle WASI `clock_time_get` bridge calls to every ~262K insns (~80 us
+            // at 3 BIPS, >10x finer than Linux's 1 ms tick; immediate while timer pending).
+            if (self.smp_timer_levels != 0 or (self.insn_counter -% self.smp_timer_check_insn) >= 262_144) {
+                self.smp_timer_check_insn = self.insn_counter;
+                self.smpRefreshTimers(shared);
+            }
+        } else {
+            self.smpRefreshTimers(shared);
+        }
         if (self.vbar_el1 == 0 or (self.daif & 0x80) != 0) return false;
         if (shared.gic.signal[self.cpu_index].load(.monotonic) >= self.icc_pmr_el1) return false;
         const vector_offset: u64 = if (self.current_el == 0) 0x480 else 0x280;
@@ -17715,8 +17732,14 @@ pub const Cpu = struct {
 
     /// The generic timers drive this core's PPIs; the GIC only hears changes.
     pub fn smpRefreshTimers(self: *Cpu, shared: *smp.Shared) void {
-        const levels: u2 = @as(u2, @intFromBool(self.timerDue(self.cntp_ctl_el0, self.cntp_cval_el0))) |
-            (@as(u2, @intFromBool(self.timerDue(self.cntv_ctl_el0, self.cntv_cval_el0))) << 1);
+        const p_en = (self.cntp_ctl_el0 & 0x3) == 0x1;
+        const v_en = (self.cntv_ctl_el0 & 0x3) == 0x1;
+        var levels: u2 = 0;
+        if (p_en or v_en) {
+            const now = self.genericTimerCounter();
+            if (p_en and now >= self.cntp_cval_el0) levels |= 1;
+            if (v_en and now >= self.cntv_cval_el0) levels |= 2;
+        }
         const changed = levels ^ self.smp_timer_levels;
         if (changed == 0) return;
         self.smp_timer_levels = levels;

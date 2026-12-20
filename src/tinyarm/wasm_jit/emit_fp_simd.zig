@@ -1665,10 +1665,12 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             return true;
         }
 
-        // ---- Vector FP Three-Same (FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMIN/FMAX/FCMP/FADDP)
+        // ---- Vector FP Three-Same (FADD/FSUB/FMUL/FDIV/FMLA/FMLS/FMIN/FMAX/FCMP/FACG/FADDP)
         const sz_hi = (size >> 1) & 1;
         const is_f64 = (size & 1) != 0;
-        if (is_f64 and !q) return false;
+        // Guard instead of early `return false` so integer `.4H` (`size=1, q=0`) ops
+        // handled in later sections (e.g. SQDMULH / SQRDMULH .4H) are never shadowed!
+        if (!is_f64 or q) {
 
         // FADD (u=0, sz_hi=0, op=26), FSUB (u=0, sz_hi=1, op=26), FMUL (u=1, sz_hi=0, op=27), FDIV (u=1, sz_hi=0, op=31)
         if ((!u and opcode == 0b11010) or
@@ -1768,6 +1770,23 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             return true;
         }
 
+        // FACGE (u=1, sz_hi=0, op=29), FACGT (u=1, sz_hi=1, op=29): |a| >= |b| / |a| > |b|
+        if (u and opcode == 0b11101) {
+            if (!ctx.fpcr_rn) return false;
+            getVFp(ctx, rn, is_f64);
+            b.simdOp(if (is_f64) 0xec else 0xe0); // f64x2.abs / f32x4.abs
+            getVFp(ctx, rm, is_f64);
+            b.simdOp(if (is_f64) 0xec else 0xe0); // f64x2.abs / f32x4.abs
+            const cmp_op: u32 = if (sz_hi == 0)
+                (if (is_f64) 0x4c else 0x46) // ge
+            else
+                (if (is_f64) 0x4a else 0x44); // gt
+            b.simdOp(cmp_op);
+            clearUpperIfNotQ(b, q);
+            ctx.setV(rd);
+            return true;
+        }
+
         // FABD (u=1, sz_hi=1, op=26): |a - b|
         if (u and sz_hi == 1 and opcode == 0b11010) {
             if (!ctx.fpcr_rn) return false;
@@ -1812,6 +1831,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             commitVecFpResult(ctx, pc, insn, rd, is_f64, q);
             return true;
         }
+        }
     }
 
     // =========================================================================
@@ -1829,6 +1849,73 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (opcode == 0b00101 and size == 0) {
             ctx.getV(rn);
             b.simdOp(if (u) 0x4d else 0x62); // v128.not / i8x16.popcnt
+            clearUpperIfNotQ(b, q);
+            ctx.setV(rd);
+            return true;
+        }
+
+        // RBIT (u=1, size=1, op=5): reverse bits in each byte via 16-byte nibble swizzle LUT!
+        if (u and size == 1 and opcode == 0b00101) {
+            ctx.getV(rn);
+            b.localSet(ctx.v_tmp0);
+            b.v128Const(0x0e06_0a02_0c04_0800, 0x0f07_0b03_0d05_0901);
+            b.localTee(ctx.v_tmp1);
+            b.localGet(ctx.v_tmp0);
+            b.v128Const(0x0f0f_0f0f_0f0f_0f0f, 0x0f0f_0f0f_0f0f_0f0f);
+            b.simdOp(0x4e); // v128.and
+            b.simdOp(0x0e); // i8x16.swizzle
+            b.i32Const(4);
+            b.simdOp(0x6b); // i8x16.shl
+            b.localGet(ctx.v_tmp1);
+            b.localGet(ctx.v_tmp0);
+            b.i32Const(4);
+            b.simdOp(0x6d); // i8x16.shr_u
+            b.simdOp(0x0e); // i8x16.swizzle
+            b.simdOp(0x50); // v128.or
+            clearUpperIfNotQ(b, q);
+            ctx.setV(rd);
+            return true;
+        }
+
+        // SQABS (u=0, op=7) / SQNEG (u=1, op=7)
+        if (opcode == 0b00111) {
+            if (size == 3 and !q) return false;
+            switch (size) {
+                0, 1 => {
+                    const sub_sat_s: u32 = if (size == 0) 0x72 else 0x92;
+                    const max_s: u32 = if (size == 0) 0x78 else 0x98;
+                    if (u) {
+                        b.v128Const(0, 0);
+                        ctx.getV(rn);
+                        b.simdOp(sub_sat_s);
+                    } else {
+                        ctx.getV(rn);
+                        b.localTee(ctx.v_tmp0);
+                        b.v128Const(0, 0);
+                        b.localGet(ctx.v_tmp0);
+                        b.simdOp(sub_sat_s);
+                        b.simdOp(max_s);
+                    }
+                },
+                2 => {
+                    ctx.getV(rn);
+                    b.localTee(ctx.v_tmp0);
+                    b.simdOp(if (u) 0xa1 else 0xa0); // i32x4.neg / i32x4.abs
+                    b.localGet(ctx.v_tmp0);
+                    b.v128Const(0x8000_0000_8000_0000, 0x8000_0000_8000_0000);
+                    b.simdOp(0x37); // i32x4.eq (-1 where INT32_MIN)
+                    b.simdOp(0xae); // i32x4.add (0x80000000 + -1 = 0x7fffffff)
+                },
+                3 => {
+                    ctx.getV(rn);
+                    b.localTee(ctx.v_tmp0);
+                    b.simdOp(if (u) 0xc1 else 0xc0); // i64x2.neg / i64x2.abs
+                    b.localGet(ctx.v_tmp0);
+                    b.v128Const(0x8000_0000_0000_0000, 0x8000_0000_0000_0000);
+                    b.simdOp(0xd6); // i64x2.eq (-1 where INT64_MIN)
+                    b.simdOp(0xce); // i64x2.add
+                },
+            }
             clearUpperIfNotQ(b, q);
             ctx.setV(rd);
             return true;
@@ -2609,6 +2696,106 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const rd: u5 = @truncate(insn & 0x1f);
         const immhb: u7 = (@as(u7, immh) << 3) | immb;
         const size: u2 = if ((immh & 8) != 0) 3 else if ((immh & 4) != 0) 2 else if ((immh & 2) != 0) 1 else 0;
+
+        // Fixed-point SCVTF/UCVTF (op=28) & FCVTZS/FCVTZU (op=31) with `#fbits` (Vector .2S/.4S/.2D + Scalar S/D)
+        if ((opcode == 0b11100 or opcode == 0b11111) and (size == 2 or size == 3)) {
+            if (!ctx.fpcr_rn) return false;
+            if (!is_scalar and size == 3 and !q) return false;
+            const fbits: u8 = if (size == 2) @as(u8, 64) - immhb else @as(u8, 128) - immhb;
+            const is_f2i = (opcode == 0b11111);
+            if (!is_f2i) {
+                if (size == 2) {
+                    const scale32: u32 = (@as(u32, 127) - fbits) << 23;
+                    if (is_scalar) {
+                        b.v128Const(0, 0);
+                        ctx.getV(rn);
+                        b.i32x4ExtractLane(0);
+                        if (u) b.f32ConvertI32U() else b.f32ConvertI32S();
+                        b.f32Const(@bitCast(scale32));
+                        b.f32Mul();
+                        b.f32x4ReplaceLane(0);
+                        ctx.setV(rd);
+                    } else {
+                        const s64: u64 = (@as(u64, scale32) << 32) | scale32;
+                        ctx.getV(rn);
+                        b.simdOp(if (u) 0xfb else 0xfa);
+                        b.v128Const(s64, s64);
+                        b.simdOp(0xe6);
+                        clearUpperIfNotQ(b, q);
+                        ctx.setV(rd);
+                    }
+                } else {
+                    const scale64: u64 = (@as(u64, 1023) - fbits) << 52;
+                    ctx.getV(rn);
+                    b.localSet(ctx.v_tmp0);
+                    b.v128Const(0, 0);
+                    b.localGet(ctx.v_tmp0);
+                    b.i64x2ExtractLane(0);
+                    if (u) b.f64ConvertI64U() else b.f64ConvertI64S();
+                    b.f64Const(@bitCast(scale64));
+                    b.f64Mul();
+                    b.f64x2ReplaceLane(0);
+                    if (!is_scalar) {
+                        b.localGet(ctx.v_tmp0);
+                        b.i64x2ExtractLane(1);
+                        if (u) b.f64ConvertI64U() else b.f64ConvertI64S();
+                        b.f64Const(@bitCast(scale64));
+                        b.f64Mul();
+                        b.f64x2ReplaceLane(1);
+                    }
+                    ctx.setV(rd);
+                }
+            } else {
+                if (size == 2) {
+                    const scale32: u32 = (@as(u32, 127) + fbits) << 23;
+                    if (is_scalar) {
+                        b.v128Const(0, 0);
+                        getSFp(ctx, rn);
+                        b.f32Const(@bitCast(scale32));
+                        b.f32Mul();
+                        if (u) b.i32TruncSatF32U() else b.i32TruncSatF32S();
+                        b.i32x4ReplaceLane(0);
+                        ctx.setV(rd);
+                    } else {
+                        const s64: u64 = (@as(u64, scale32) << 32) | scale32;
+                        getVFp(ctx, rn, false);
+                        b.v128Const(s64, s64);
+                        b.simdOp(0xe6);
+                        b.simdOp(if (u) 0xf9 else 0xf8);
+                        clearUpperIfNotQ(b, q);
+                        ctx.setV(rd);
+                    }
+                } else {
+                    const scale64: u64 = (@as(u64, 1023) + fbits) << 52;
+                    if (is_scalar) {
+                        b.v128Const(0, 0);
+                        getDFp(ctx, rn);
+                        b.f64Const(@bitCast(scale64));
+                        b.f64Mul();
+                        if (u) b.i64TruncSatF64U() else b.i64TruncSatF64S();
+                        b.i64x2ReplaceLane(0);
+                        ctx.setV(rd);
+                    } else {
+                        getVFp(ctx, rn, true);
+                        b.v128Const(scale64, scale64);
+                        b.simdOp(0xf2);
+                        b.localSet(ctx.v_tmp0);
+                        b.v128Const(0, 0);
+                        b.localGet(ctx.v_tmp0);
+                        b.f64x2ExtractLane(0);
+                        if (u) b.i64TruncSatF64U() else b.i64TruncSatF64S();
+                        b.i64x2ReplaceLane(0);
+                        b.localGet(ctx.v_tmp0);
+                        b.f64x2ExtractLane(1);
+                        if (u) b.i64TruncSatF64U() else b.i64TruncSatF64S();
+                        b.i64x2ReplaceLane(1);
+                        ctx.setV(rd);
+                    }
+                }
+            }
+            return true;
+        }
+
         if (is_scalar and size != 3) return false;
         const esize: u7 = @as(u7, 8) << size;
 
@@ -3280,6 +3467,174 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
     }
 
+    // ---- Scalar AdvSIMD FACGE / FACGT Sd/Dd, Sn/Dn, Sm/Dm -------------------
+    if ((insn & 0xff20_fc00) == 0x7e20_ec00) {
+        if (!ctx.fpcr_rn) return false;
+        const sz_hi: u1 = @truncate((insn >> 23) & 1);
+        const is_f64 = ((insn >> 22) & 1) != 0;
+        const rm: u5 = @truncate((insn >> 16) & 0x1f);
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rd: u5 = @truncate(insn & 0x1f);
+        b.v128Const(0, 0);
+        if (!is_f64) {
+            b.i32Const(0);
+            getSFp(ctx, rn);
+            b.f32Abs();
+            getSFp(ctx, rm);
+            b.f32Abs();
+            if (sz_hi == 0) b.f32Ge() else b.f32Gt();
+            b.i32Sub();
+            b.i32x4ReplaceLane(0);
+        } else {
+            b.i32Const(0);
+            getDFp(ctx, rn);
+            b.f64Abs();
+            getDFp(ctx, rm);
+            b.f64Abs();
+            if (sz_hi == 0) b.f64Ge() else b.f64Gt();
+            b.i32Sub();
+            b.i64ExtendI32S();
+            b.i64x2ReplaceLane(0);
+        }
+        ctx.setV(rd);
+        return true;
+    }
+
+    // ---- Scalar AdvSIMD SQABS / SQNEG (B/H/S/D) & SQXTN / UQXTN / SQXTUN ----
+    if ((insn & 0xdf3e_0c00) == 0x5e20_0800) {
+        const u = ((insn >> 29) & 1) != 0;
+        const size: u2 = @truncate((insn >> 22) & 3);
+        const opcode: u5 = @truncate((insn >> 12) & 0x1f);
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rd: u5 = @truncate(insn & 0x1f);
+
+        if (opcode == 0b00111) {
+            switch (size) {
+                0, 1 => {
+                    const sub_sat_s: u32 = if (size == 0) 0x72 else 0x92;
+                    const max_s: u32 = if (size == 0) 0x78 else 0x98;
+                    if (u) {
+                        b.v128Const(0, 0);
+                        ctx.getV(rn);
+                        b.simdOp(sub_sat_s);
+                    } else {
+                        ctx.getV(rn);
+                        b.localTee(ctx.v_tmp0);
+                        b.v128Const(0, 0);
+                        b.localGet(ctx.v_tmp0);
+                        b.simdOp(sub_sat_s);
+                        b.simdOp(max_s);
+                    }
+                    b.v128Const(if (size == 0) 0xff else 0xffff, 0);
+                    b.simdOp(0x4e);
+                },
+                2 => {
+                    ctx.getV(rn);
+                    b.localTee(ctx.v_tmp0);
+                    b.simdOp(if (u) 0xa1 else 0xa0);
+                    b.localGet(ctx.v_tmp0);
+                    b.v128Const(0x8000_0000_8000_0000, 0x8000_0000_8000_0000);
+                    b.simdOp(0x37);
+                    b.simdOp(0xae);
+                    b.v128Const(0xffff_ffff, 0);
+                    b.simdOp(0x4e);
+                },
+                3 => {
+                    ctx.getV(rn);
+                    b.localTee(ctx.v_tmp0);
+                    b.simdOp(if (u) 0xc1 else 0xc0);
+                    b.localGet(ctx.v_tmp0);
+                    b.v128Const(0x8000_0000_0000_0000, 0x8000_0000_0000_0000);
+                    b.simdOp(0xd6);
+                    b.simdOp(0xce);
+                    clearUpperIfNotQ(b, false);
+                },
+            }
+            ctx.setV(rd);
+            return true;
+        }
+
+        if (size <= 2 and (opcode == 0b10100 or (u and opcode == 0b10010))) {
+            const is_unsigned_src = u and (opcode == 0b10100);
+            const is_unsigned_dst = u;
+            if (size <= 1) {
+                ctx.getV(rn);
+                if (is_unsigned_src) {
+                    if (size == 0) {
+                        b.v128Const(0x00ff_00ff_00ff_00ff, 0x00ff_00ff_00ff_00ff);
+                        b.simdOp(0x97);
+                    } else {
+                        b.v128Const(0x0000_ffff_0000_ffff, 0x0000_ffff_0000_ffff);
+                        b.simdOp(0xb7);
+                    }
+                }
+                b.v128Const(0, 0);
+                const narrow_op: u32 = if (size == 0)
+                    (if (is_unsigned_dst) 0x66 else 0x65)
+                else
+                    (if (is_unsigned_dst) 0x86 else 0x85);
+                b.simdOp(narrow_op);
+                b.v128Const(if (size == 0) 0xff else 0xffff, 0);
+                b.simdOp(0x4e);
+                ctx.setV(rd);
+                return true;
+            } else {
+                ctx.getV(rn);
+                b.i64x2ExtractLane(0);
+                b.localSet(EmitCtx.l_t64_0);
+                b.v128Const(0, 0);
+                if (is_unsigned_src) {
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.u64Const(0xffff_ffff);
+                    b.i64GtU();
+                    b.if_(.i32);
+                    b.u32Const(0xffff_ffff);
+                    b.else_();
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i32WrapI64();
+                    b.end();
+                } else if (is_unsigned_dst) {
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i64Const(0);
+                    b.i64LtS();
+                    b.if_(.i32);
+                    b.i32Const(0);
+                    b.else_();
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.u64Const(0xffff_ffff);
+                    b.i64GtS();
+                    b.if_(.i32);
+                    b.u32Const(0xffff_ffff);
+                    b.else_();
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i32WrapI64();
+                    b.end();
+                    b.end();
+                } else {
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i64Const(-0x8000_0000);
+                    b.i64LtS();
+                    b.if_(.i32);
+                    b.u32Const(0x8000_0000);
+                    b.else_();
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i64Const(0x7fff_ffff);
+                    b.i64GtS();
+                    b.if_(.i32);
+                    b.u32Const(0x7fff_ffff);
+                    b.else_();
+                    b.localGet(EmitCtx.l_t64_0);
+                    b.i32WrapI64();
+                    b.end();
+                    b.end();
+                }
+                b.i32x4ReplaceLane(0);
+                ctx.setV(rd);
+                return true;
+            }
+        }
+    }
+
     // ---- Scalar FADDP Sd, Vn.2S (0x7e30_d800) / Dd, Vn.2D (0x7e70_d800) -----
     if ((insn & 0xffbf_fc00) == 0x7e30_d800) {
         if (!ctx.fpcr_rn) return false;
@@ -3683,6 +4038,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 b.localSet(ctx.v_tmp1);
                 emitXtime(b, ctx.v_tmp1);
                 b.localSet(ctx.v_tmp1);
+                b.localGet(ctx.v_tmp0);
                 emitXtime(b, ctx.v_tmp1);
                 b.simdOp(0x51); // x ^ xtime(xtime(x ^ r2))
                 b.localSet(ctx.v_tmp0); // x = y

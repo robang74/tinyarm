@@ -130,8 +130,9 @@ pub const HostQos = enum {
 /// State of one emulated core that the other cores read. Fields the owner alone writes are plain;
 /// the atomics are read by other cores.
 /// Pages a core keeps queued for TLBIs by VA from other cores; more between
-/// two services make it flush everything.
-pub const tlb_page_slots = 64;
+/// two services make it flush everything. 512 covers 2 MiB munmap batches
+/// without triggering full 32K TLB + xfer flushes on peer cores!
+pub const tlb_page_slots = 512;
 const full_flush_page = std.math.maxInt(u64);
 
 pub const poll_stop: u32 = 1 << 0;

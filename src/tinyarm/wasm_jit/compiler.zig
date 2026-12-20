@@ -2494,15 +2494,6 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     ctx.emitFallbackStep(pc, insn);
 }
 
-/// Emit SMP poll check on loop back-edges: reads the preloaded cache-line-isolated
-/// per-CPU `poll_flags` word (`l_t32_3`) via a single plain L1D `i32.load` (zero
-/// counter, zero branch, zero acquire barrier!). Full atomic sync runs in `runChunk`.
-fn emitSmpBackedgeCheck(ctx: *EmitCtx) void {
-    const b = &ctx.buf;
-    b.localGet(EmitCtx.l_t32_3);
-    b.i32Load(2, 0);
-}
-
 /// Emit the single shared epilogue + inter-module `return_call_indirect` Xfer chain!
 fn emitEpilogue(ctx: *EmitCtx) void {
     const b = &ctx.buf;
@@ -2661,6 +2652,24 @@ fn emitCondFor(ctx: *EmitCtx, kind: TermKind, cond: u4, reg: u5, bit_pos: u6, is
 /// Emit terminator condition test (pushes i32 0/1 for branch_cond/cbz/cbnz/tbz/tbnz).
 fn emitTermCond(ctx: *EmitCtx, blk: *const Block) void {
     emitCondFor(ctx, blk.term, blk.cond, blk.reg, blk.bit_pos, blk.is64);
+}
+
+/// Emit inverted terminator condition test (pushes i32 1 when NOT taken, zero extra `i32.eqz`!).
+fn emitTermCondInverted(ctx: *EmitCtx, blk: *const Block) void {
+    switch (blk.term) {
+        .branch_cond => {
+            if (blk.cond >= 14) {
+                ctx.buf.i32Const(0);
+            } else {
+                emitCondFor(ctx, .branch_cond, blk.cond ^ 1, blk.reg, blk.bit_pos, blk.is64);
+            }
+        },
+        .cbz => emitCondFor(ctx, .cbnz, blk.cond, blk.reg, blk.bit_pos, blk.is64),
+        .cbnz => emitCondFor(ctx, .cbz, blk.cond, blk.reg, blk.bit_pos, blk.is64),
+        .tbz => emitCondFor(ctx, .tbnz, blk.cond, blk.reg, blk.bit_pos, blk.is64),
+        .tbnz => emitCondFor(ctx, .tbz, blk.cond, blk.reg, blk.bit_pos, blk.is64),
+        else => ctx.buf.i32Const(0),
+    }
 }
 
 fn insnWritesFlags(insn: u32) bool {
@@ -4201,11 +4210,6 @@ fn emitClusterFunc(
 
     // Load touched guest state for THIS cluster into minimal Wasm locals.
     ctx.emitReloadAll(kills.x, kills.nzcv);
-    if (ctx.smp_active) {
-        b.localGet(EmitCtx.p_jit);
-        b.i32Load(2, off_jit_smp_poll_ptr);
-        b.localSet(EmitCtx.l_t32_3);
-    }
 
     // Outermost shared `$exit` block: every fault, SMP sync, and external exit
     // branches here via `b.br(b.nest - ctx.exit_base)` -> ONE spill epilogue!
@@ -4707,30 +4711,27 @@ fn emitClusterNatural(
             const fall_is_out = blk.fall_bb < 0 or cl_info.cl_of[@intCast(blk.fall_bb)] != cur_cluster;
 
             if (is_cond_term and taken_is_hdr and fall_is_out and (use_defer or cfl.head_dead[0] or ctx.flag_state == .materialized)) {
-                // Case L1: e.g. `cmp w0, w7; b.ne loop_hdr` -> ONE `br_if $L` at loop bottom!
+                // Case L1: split latch — predicted-not-taken exit `if (!cond)` + pure `budget > 0; br_if $L`
+                // (eliminates `cset`, `i32.and`, `l_t32_0`, and per-iteration `poll_flags` memory load!).
                 const saved_fl = ctx.saveFlags();
+                emitTermCondInverted(ctx, blk);
+                b.if_(.void);
+                _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, false);
+                emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
+                b.end();
+                ctx.restoreFlags(saved_fl);
                 if (use_defer) {
                     b.i32Const(1);
                     b.localSet(EmitCtx.l_fl_pending);
                 }
-                emitTermCond(ctx, blk);
-                b.localTee(EmitCtx.l_t32_0);
                 b.localGet(EmitCtx.p_budget);
                 b.i32Const(0);
                 b.i32GtS();
-                b.i32And();
-                if (ctx.smp_active) {
-                    emitSmpBackedgeCheck(ctx);
-                    b.i32Eqz();
-                    b.i32And();
-                }
                 b.brIf(b.nest - loop_nest);
                 b.end(); // $L
                 closed_loop_in_latch = true;
 
-                // Cold loop exit (outside `$L` -> V8 TurboFan keeps `$L` a clean single-latch loop!)
-                b.localGet(EmitCtx.l_t32_0);
-                b.if_(.void);
+                // Cold budget/SMP safepoint exit outside `$L`
                 _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, true);
                 ctx.emitEnsureFlagsMaterializedCold();
                 b.u64Const(blk.taken_pc);
@@ -4738,11 +4739,6 @@ fn emitClusterNatural(
                 b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
                 b.localSet(EmitCtx.l_exit_reason);
                 b.br(b.nest - ctx.exit_base);
-                b.else_();
-                ctx.restoreFlags(saved_fl);
-                _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, false);
-                emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
-                b.end();
                 continue;
             } else if (is_cond_term and fall_is_hdr and taken_is_out) {
                 // Case L2: e.g. `cbz x2, exit; fall -> loop_hdr` -> ONE `br_if $L` at loop bottom!
@@ -4763,11 +4759,6 @@ fn emitClusterNatural(
                 b.localGet(EmitCtx.p_budget);
                 b.i32Const(0);
                 b.i32GtS();
-                if (ctx.smp_active) {
-                    emitSmpBackedgeCheck(ctx);
-                    b.i32Eqz();
-                    b.i32And();
-                }
                 b.brIf(b.nest - loop_nest);
                 b.end(); // $L
                 closed_loop_in_latch = true;
@@ -4791,11 +4782,6 @@ fn emitClusterNatural(
                 b.localGet(EmitCtx.p_budget);
                 b.i32Const(0);
                 b.i32GtS();
-                if (ctx.smp_active) {
-                    emitSmpBackedgeCheck(ctx);
-                    b.i32Eqz();
-                    b.i32And();
-                }
                 b.brIf(b.nest - loop_nest);
                 b.end(); // $L
                 closed_loop_in_latch = true;
@@ -4879,12 +4865,6 @@ fn emitMemCopySelfLoopFastPath(
         b.i32Const(16);
         b.i32LtS();
         b.i32Or();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Const(0);
-            b.i32Ne();
-            b.i32Or();
-        }
         b.brIf(b.nest - fb_nest);
 
         // l_t64_2 = x_idx - 1; l_t64_0 = src_hi = x_src + (x_idx - 1); l_t64_1 = dst_hi = x_dst + (x_idx - 1)
@@ -5042,16 +5022,10 @@ fn emitMemCopySelfLoopFastPath(
         emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
         b.end();
 
-        // If budget <= 0 (or SMP event): clean budget/smp exit at blk.pc
+        // If budget <= 0: clean budget/smp exit at blk.pc
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32LeS();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Const(0);
-            b.i32Ne();
-            b.i32Or();
-        }
         b.if_(.void);
         b.u64Const(blk.pc);
         b.localSet(EmitCtx.l_npc);
@@ -5120,12 +5094,6 @@ fn emitMemCopySelfLoopFastPath(
         b.i32Const(20);
         b.i32LtS();
         b.i32Or();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Const(0);
-            b.i32Ne();
-            b.i32Or();
-        }
         b.brIf(b.nest - fb_nest);
 
         // l_t64_0 = rem = x_end - x_idx
@@ -5281,16 +5249,10 @@ fn emitMemCopySelfLoopFastPath(
         emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
         b.end();
 
-        // If budget <= 0 or SMP event: materialize exact CMP(lhs, rhs) flags and exit!
+        // If budget <= 0: materialize exact CMP(lhs, rhs) flags and exit!
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32LeS();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Const(0);
-            b.i32Ne();
-            b.i32Or();
-        }
         b.if_(.void);
         ctx.getX(if (end_is_lhs) r_end else r_idx);
         b.localSet(EmitCtx.l_fl_a);
@@ -5346,6 +5308,12 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
         b.localSet(EmitCtx.l_fl_pending);
     }
 
+    var fall_nest: u32 = 0;
+    if (blk.term != .branch_uncond) {
+        b.block(.void); // $fall
+        fall_nest = b.nest;
+    }
+
     b.loop(.void); // $L
     const loop_nest = b.nest;
     ctx.flag_state = .materialized;
@@ -5360,12 +5328,6 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
 
     emitBlockBody(ctx, blk, entries);
 
-    // Budget decrement
-    b.localGet(EmitCtx.p_budget);
-    b.i32Const(@intCast(blk.exec_len));
-    b.i32Sub();
-    b.localSet(EmitCtx.p_budget);
-
     const use_defer_backedge = defer_plan.use_deferred and
         ctx.flag_state == defer_plan.state and
         ctx.flag_imm == defer_plan.imm;
@@ -5378,13 +5340,11 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
             ctx.emitEnsureFlagsMaterializedCold();
         }
         b.localGet(EmitCtx.p_budget);
+        b.i32Const(@intCast(blk.exec_len));
+        b.i32Sub();
+        b.localTee(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Eqz();
-            b.i32And();
-        }
         b.brIf(b.nest - loop_nest);
         ctx.emitEnsureFlagsMaterializedCold();
         b.u64Const(blk.taken_pc);
@@ -5392,49 +5352,50 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
         b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
         b.localSet(EmitCtx.l_exit_reason);
         b.br(b.nest - ctx.exit_base);
+        b.end(); // $L
     } else {
-        // Canonical single-latch conditional self-loop: combine `taken && budget > 0`
-        // into ONE `br_if $L` at the bottom of the loop and push the cold exit outside `$L`!
+        // Split single-latch conditional self-loop:
+        //   1. `cbz`/`b.eq $fall` (ZERO `cset`, ZERO `i32.and`, ZERO `l_t32_0`!)
+        //   2. `subs wBudget, wBudget, #N; b.gt $L` (ZERO per-iteration `poll_flags` memory load!)
+        const saved_fl = ctx.saveFlags();
+        emitTermCondInverted(ctx, blk);
+        b.brIf(b.nest - fall_nest);
+
         if (use_defer_backedge) {
             b.i32Const(1);
             b.localSet(EmitCtx.l_fl_pending);
         } else if (ctx.flag_state != .materialized and bodyMayNeedFlagsOrExit(body, ctx.hoists_active)) {
             ctx.emitEnsureFlagsMaterializedCold();
         }
-        emitTermCond(ctx, blk);
-        b.localTee(EmitCtx.l_t32_0);
         b.localGet(EmitCtx.p_budget);
+        b.i32Const(@intCast(blk.exec_len));
+        b.i32Sub();
+        b.localTee(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
-        b.i32And();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Eqz();
-            b.i32And();
-        }
         b.brIf(b.nest - loop_nest);
-    }
-    b.end(); // $L
 
-    if (blk.term != .branch_uncond) {
-        // Cold loop exit (outside `$L` -> V8 TurboFan keeps `$L` a clean single-latch loop!)
-        b.localGet(EmitCtx.l_t32_0);
-        b.if_(.void);
-        // Budget or SMP event hit while staying at loop header
+        // Cold budget/SMP safepoint exit
         ctx.emitEnsureFlagsMaterializedCold();
         b.u64Const(blk.taken_pc);
         b.localSet(EmitCtx.l_npc);
         b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
         b.localSet(EmitCtx.l_exit_reason);
         b.br(b.nest - ctx.exit_base);
-        b.else_();
-        // Not taken -> transfer to fall_bb cluster via direct `return_call` or exit via Xfer!
+        b.end(); // $L
+        b.end(); // $fall
+
+        // Fallthrough (executed once on loop exit)
+        ctx.restoreFlags(saved_fl);
+        b.localGet(EmitCtx.p_budget);
+        b.i32Const(@intCast(blk.exec_len));
+        b.i32Sub();
+        b.localSet(EmitCtx.p_budget);
         if (blk.fall_bb >= 0 and cl_info.multi and cl_info.cl_of[@intCast(blk.fall_bb)] != cur_cluster) {
             emitClusterTransfer(ctx, @intCast(blk.fall_bb), blk.fall_pc, cl_info);
         } else {
             emitExternalExit(ctx, blk.fall_pc);
         }
-        b.end();
     }
     ctx.deferred_loop_state = .materialized;
     ctx.deferred_loop_imm = null;
@@ -5520,11 +5481,6 @@ fn emitInternalEdge(
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Eqz();
-            b.i32And();
-        }
         b.if_(.void);
         if (!cfl.head_dead[target_pos]) {
             ctx.emitEnsureFlagsMaterializedCold();
@@ -5581,11 +5537,6 @@ fn emitIndirectTargetIf(
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
-        if (ctx.smp_active) {
-            emitSmpBackedgeCheck(ctx);
-            b.i32Eqz();
-            b.i32And();
-        }
         b.if_(.void);
         b.i32Const(@intCast(target_pos));
         b.localSet(EmitCtx.l_bb);

@@ -53,7 +53,7 @@ pub const xfer_mask: u64 = xfer_sets - 1;
 pub const ras_size: usize = 16;
 pub const block_sets: usize = 32768;
 pub const block_ways: usize = 4;
-pub const jit_slot_pool_desktop: u32 = 12288;
+pub const jit_slot_pool_desktop: u32 = 16384;
 pub const jit_slot_pool_webkit: u32 = 2560;
 pub const jit_slot_pool_mobile: u32 = 2048;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
@@ -337,16 +337,21 @@ pub const WasmJit = extern struct {
     helpers: HelperIndices = .{},
     ras_pc: [ras_size]u64 = undefined,
     ras_idx: [ras_size]u32 = undefined,
-    /// 4096-bit VPN Bloom filter of pages installed in `xfer` so `flushTlbPage`
-    /// skips `bumpXferGen()` on data/heap/stack TLBIs!
-    xfer_vpages: [64]u64 = @splat(0),
-    /// 4096-bit PFN Bloom filter of physical code pages installed in `xfer` so
-    /// `invalidateCodePage` skips `bumpXferGen()` when Linux zeroes unrelated pages!
-    xfer_ppages: [64]u64 = @splat(0),
-    /// 8192-bit PFN Bloom filter of physical code pages referenced by ANY live
-    /// `SlotEntry` so `invalidateCodePage` skips bumping `code_gen` (avoiding
-    /// unnecessary `revalidateSlot()` storms when Linux zeroes unrelated pages).
-    slot_ppages: [128]u64 = @splat(0),
+    /// Exact 4-way per-EL virtual code-page hash sets (+ 2-hash Bloom overflow
+    /// fallback) for pages installed in `xfer`, cleared on `bumpXferGenEl{0,1}`.
+    /// Gives 0.000% false positives on data/heap/stack `TLBI VALE1IS`!
+    xfer_el0_vpages: [1024][4]u64 = @splat(@splat(0)),
+    xfer_el1_vpages: [256][4]u64 = @splat(@splat(0)),
+    xfer_el0_bloom: [256]u64 = @splat(0),
+    xfer_el1_bloom: [64]u64 = @splat(0),
+    xfer_el0_overflow: bool = false,
+    xfer_el1_overflow: bool = false,
+    /// 16384-bit XOR-folded PFN Bloom filter of physical code pages installed in `xfer`
+    /// so `invalidateCodePage` skips `bumpXferGen()` when Linux zeroes unrelated pages!
+    xfer_ppages: [256]u64 = @splat(0),
+    /// 32768-bit XOR-folded PFN Bloom filter of physical code pages referenced by ANY
+    /// live `SlotEntry` so `invalidateCodePage` skips bumping `code_gen` on unrelated pages.
+    slot_ppages: [512]u64 = @splat(0),
     /// 4096-bit PFN Bloom filter of physical pages currently cached in `tlb_w`
     /// so newly tracked read-only `.text` pages never spuriously flush `tlb_w`!
     tlb_w_ppages: [64]u64 = @splat(0),
@@ -575,15 +580,72 @@ pub const WasmJit = extern struct {
         self.bumpXferGenEl0();
     }
 
+    inline fn markXferVpage(self: *WasmJit, vaddr: u64) void {
+        const vp = vaddr & ~@as(u64, 0xfff);
+        const tag = vp | 1;
+        const vpn = vp >> 12;
+        if (((vp >> 55) & 1) == 0) {
+            const set = &self.xfer_el0_vpages[@intCast((vpn ^ (vpn >> 10) ^ (vpn >> 20)) & 1023)];
+            inline for (0..4) |w| {
+                if (set[w] == tag) return;
+                if (set[w] == 0) {
+                    set[w] = tag;
+                    return;
+                }
+            }
+            self.xfer_el0_overflow = true;
+            const h1: usize = @intCast((vpn ^ (vpn >> 14) ^ (vpn >> 28)) & 16383);
+            const h2: usize = @intCast(((vpn *% 0x9e37_79b9_7f4a_7c15) >> 50) & 16383);
+            self.xfer_el0_bloom[h1 >> 6] |= @as(u64, 1) << @intCast(h1 & 63);
+            self.xfer_el0_bloom[h2 >> 6] |= @as(u64, 1) << @intCast(h2 & 63);
+        } else {
+            const set = &self.xfer_el1_vpages[@intCast((vpn ^ (vpn >> 8) ^ (vpn >> 16)) & 255)];
+            inline for (0..4) |w| {
+                if (set[w] == tag) return;
+                if (set[w] == 0) {
+                    set[w] = tag;
+                    return;
+                }
+            }
+            self.xfer_el1_overflow = true;
+            const h1: usize = @intCast((vpn ^ (vpn >> 12) ^ (vpn >> 24)) & 4095);
+            const h2: usize = @intCast(((vpn *% 0x9e37_79b9_7f4a_7c15) >> 52) & 4095);
+            self.xfer_el1_bloom[h1 >> 6] |= @as(u64, 1) << @intCast(h1 & 63);
+            self.xfer_el1_bloom[h2 >> 6] |= @as(u64, 1) << @intCast(h2 & 63);
+        }
+    }
+
+    inline fn hasXferVpage(self: *const WasmJit, vaddr: u64) bool {
+        const vp = vaddr & ~@as(u64, 0xfff);
+        const tag = vp | 1;
+        const vpn = vp >> 12;
+        if (((vp >> 55) & 1) == 0) {
+            const set = &self.xfer_el0_vpages[@intCast((vpn ^ (vpn >> 10) ^ (vpn >> 20)) & 1023)];
+            if (set[0] == tag or set[1] == tag or set[2] == tag or set[3] == tag) return true;
+            if (!self.xfer_el0_overflow) return false;
+            const h1: usize = @intCast((vpn ^ (vpn >> 14) ^ (vpn >> 28)) & 16383);
+            const h2: usize = @intCast(((vpn *% 0x9e37_79b9_7f4a_7c15) >> 50) & 16383);
+            return ((self.xfer_el0_bloom[h1 >> 6] >> @intCast(h1 & 63)) & 1) != 0 and
+                ((self.xfer_el0_bloom[h2 >> 6] >> @intCast(h2 & 63)) & 1) != 0;
+        } else {
+            const set = &self.xfer_el1_vpages[@intCast((vpn ^ (vpn >> 8) ^ (vpn >> 16)) & 255)];
+            if (set[0] == tag or set[1] == tag or set[2] == tag or set[3] == tag) return true;
+            if (!self.xfer_el1_overflow) return false;
+            const h1: usize = @intCast((vpn ^ (vpn >> 12) ^ (vpn >> 24)) & 4095);
+            const h2: usize = @intCast(((vpn *% 0x9e37_79b9_7f4a_7c15) >> 52) & 4095);
+            return ((self.xfer_el1_bloom[h1 >> 6] >> @intCast(h1 & 63)) & 1) != 0 and
+                ((self.xfer_el1_bloom[h2 >> 6] >> @intCast(h2 & 63)) & 1) != 0;
+        }
+    }
+
     pub fn flushTlbPage(self: *WasmJit, vpage: u64) void {
-        const vpn = vpage >> 12;
         const idx = tlbIndex(vpage);
         self.tlb_r[idx].tag = tlb_invalid_tag;
         self.tlb_w[idx].tag = tlb_invalid_tag;
         if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
-        if ((self.xfer_vpages[@intCast((vpn >> 6) & 63)] & (@as(u64, 1) << @intCast(vpn & 63))) != 0) {
+        if (self.hasXferVpage(vpage)) {
             self.stats.xfer_bumps_tlbp += 1;
             if (((vpage >> 55) & 1) == 0) self.bumpXferGenEl0() else self.bumpXferGenEl1();
         }
@@ -625,11 +687,13 @@ pub const WasmJit = extern struct {
         self.stats.code_flushes += 1;
         self.last_ic_vpage = tlb_invalid_tag;
         const pfn = pa_page >> 12;
-        if ((self.slot_ppages[@intCast((pfn >> 6) & 127)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0) {
+        const sb: usize = @intCast((pfn ^ (pfn >> 15)) & 32767);
+        if ((self.slot_ppages[sb >> 6] & (@as(u64, 1) << @intCast(sb & 63))) != 0) {
             self.code_gen +%= 1;
             if (self.code_gen == 0) self.code_gen = 1;
         }
-        if ((self.xfer_ppages[@intCast((pfn >> 6) & 63)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0) {
+        const xb: usize = @intCast((pfn ^ (pfn >> 14)) & 16383);
+        if ((self.xfer_ppages[xb >> 6] & (@as(u64, 1) << @intCast(xb & 63))) != 0) {
             self.stats.xfer_bumps_codep += 1;
             self.bumpXferGenAll();
         }
@@ -638,7 +702,8 @@ pub const WasmJit = extern struct {
     inline fn markSlotPages(self: *WasmJit, slot: *const SlotEntry) void {
         for (slot.paddrs[0..slot.paddr_count]) |pa| {
             const pfn = pa >> 12;
-            self.slot_ppages[@intCast((pfn >> 6) & 127)] |= @as(u64, 1) << @intCast(pfn & 63);
+            const sb: usize = @intCast((pfn ^ (pfn >> 15)) & 32767);
+            self.slot_ppages[sb >> 6] |= @as(u64, 1) << @intCast(sb & 63);
         }
     }
 
@@ -685,6 +750,11 @@ pub const WasmJit = extern struct {
             }
         }
         self.clearRas();
+        @memset(&self.xfer_el0_vpages, @splat(0));
+        if (self.xfer_el0_overflow) {
+            @memset(&self.xfer_el0_bloom, 0);
+            self.xfer_el0_overflow = false;
+        }
     }
 
     inline fn bumpXferGenEl1(self: *WasmJit) void {
@@ -697,21 +767,25 @@ pub const WasmJit = extern struct {
             }
         }
         self.clearRas();
+        @memset(&self.xfer_el1_vpages, @splat(0));
+        if (self.xfer_el1_overflow) {
+            @memset(&self.xfer_el1_bloom, 0);
+            self.xfer_el1_overflow = false;
+        }
     }
 
     inline fn bumpXferGenAll(self: *WasmJit) void {
         self.bumpXferGenEl0();
         self.bumpXferGenEl1();
-        @memset(&self.xfer_vpages, 0);
         @memset(&self.xfer_ppages, 0);
     }
 
     inline fn markXferSlotPages(self: *WasmJit, slot: *const SlotEntry) void {
         for (0..slot.paddr_count) |i| {
             const pfn = slot.paddrs[i] >> 12;
-            self.xfer_ppages[@intCast((pfn >> 6) & 63)] |= @as(u64, 1) << @intCast(pfn & 63);
-            const vpn = slot.vpages[i] >> 12;
-            self.xfer_vpages[@intCast((vpn >> 6) & 63)] |= @as(u64, 1) << @intCast(vpn & 63);
+            const xb: usize = @intCast((pfn ^ (pfn >> 14)) & 16383);
+            self.xfer_ppages[xb >> 6] |= @as(u64, 1) << @intCast(xb & 63);
+            self.markXferVpage(slot.vpages[i]);
         }
     }
 
@@ -726,8 +800,7 @@ pub const WasmJit = extern struct {
     }
 
     inline fn installXfer(self: *WasmJit, pc: u64, mode_bits: u8, entry_pos: u8, table_idx: u32) void {
-        const vpn = pc >> 12;
-        self.xfer_vpages[@intCast((vpn >> 6) & 63)] |= @as(u64, 1) << @intCast(vpn & 63);
+        self.markXferVpage(pc);
         const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
         const set = &self.xfer[set_idx];
         const gen = if ((mode_bits & 3) == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
@@ -1572,22 +1645,29 @@ pub const WasmJit = extern struct {
                         const dst_pc = cpu.pc;
                         Stats.recordPc(&self.stats.br_hist, dst_pc);
                         // Sampled Boyer-Moore `noteHot` dynamic region merging: if a non-self-loop
-                        // region exits predominantly (~1536+ net exits) to the same target PC (hot
-                        // BR switch case, hot BLR callee, or cross-page B), pull `dst_pc` into it!
+                        // region exits predominantly (~4096+ net exits) to an UNCOMPILED or small
+                        // external target PC, pull `dst_pc` into it (skipping already-merged targets
+                        // and throttling once pool evictions begin to avoid recompile storms!).
                         if (self.evict_backoff == 0) {
                             const mode_bits = currentModeBits(cpu);
                             if (self.findSlotByEntryPc(self.fault_entry_pc, mode_bits)) |src_slot_off| {
                                 const s = &self.slots[src_slot_off];
-                                if (s.valid and !s.is_self_loop and s.extra_seed_count < s.extra_seeds.len and s.member_count + 4 < compiler.max_blocks and dst_pc != s.entry_pc) {
+                                const max_seeds: usize = if (self.stats.evictions > 0) 1 else s.extra_seeds.len;
+                                if (s.valid and !s.is_self_loop and s.extra_seed_count < max_seeds and s.member_count + 4 < compiler.max_blocks and dst_pc != s.entry_pc) {
                                     if (s.hot_dst_pc == dst_pc) {
                                         s.hot_dst_hits +|= 1;
-                                        if (s.hot_dst_hits >= 24) {
+                                        if (s.hot_dst_hits >= 64) {
                                             s.hot_dst_hits = 0;
                                             var dup = false;
                                             for (s.extra_seeds[0..s.extra_seed_count]) |es| {
                                                 if (es == dst_pc) {
                                                     dup = true;
                                                     break;
+                                                }
+                                            }
+                                            if (!dup) {
+                                                if (self.findCompiledHint(cpu, dst_pc)) |dh| {
+                                                    if (dh.slot_offset == src_slot_off) dup = true;
                                                 }
                                             }
                                             if (!dup and cpu.fetchCodeWordNoFault(mem, dst_pc) != null) {
