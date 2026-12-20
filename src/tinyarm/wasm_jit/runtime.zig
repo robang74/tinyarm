@@ -138,14 +138,21 @@ pub const SlotEntry = extern struct {
     cache_epoch: u64 = 0,
     decoded_epoch: u64 = 0,
     code_gen: u64 = 0,
-    straddle_pcs: [8]u64 = @splat(0),
+    straddle_pcs: [24]u64 = @splat(0),
     extra_seeds: [4]u64 = @splat(0),
     hot_dst_pc: u64 = tlb_invalid_tag,
+    prof_insns: u64 = 0,
+    prof_time_ns: u64 = 0,
+    prof_entries: u64 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
     vpages: [compiler.max_code_pages]u64 = @splat(0),
     table_idx: u32 = 0,
     slot_gen: u32 = 0,
     marked_xfer_gen: u32 = 0,
+    prof_meta: u32 = 0,
+    prof_tlb_exits: u32 = 0,
+    prof_br_exits: u32 = 0,
+    prof_wasm_len: u16 = 0,
     faults: u16 = 0,
     straddles: u16 = 0,
     hot_dst_hits: u16 = 0,
@@ -1186,6 +1193,8 @@ pub const WasmJit = extern struct {
             .no_coalesce = false,
             .inline_slow_mem = false,
             .is_self_loop = compile_res.is_self_loop,
+            .prof_meta = compile_res.prof_meta,
+            .prof_wasm_len = @intCast(@min(compile_res.wasm_len, 65535)),
             .faults = 0,
             .straddles = 0,
             .hot_dst_hits = 0,
@@ -1418,6 +1427,8 @@ pub const WasmJit = extern struct {
         slot.paddr_count = compile_res.paddr_count;
         slot.paddrs = compile_res.paddrs;
         slot.vpages = compile_res.vpages;
+        slot.prof_meta = compile_res.prof_meta;
+        slot.prof_wasm_len = @intCast(@min(compile_res.wasm_len, 65535));
         slot.member_count = 0;
         self.markSlotPages(slot);
 
@@ -1477,18 +1488,28 @@ pub const WasmJit = extern struct {
                 const func: RegionFn = @ptrFromInt(target.table_idx);
                 const t_j0 = if (do_sample) nowNs() else 0;
                 const left = func(cpu, mem, self, arg_budget);
-                if (do_sample) self.stats.t_jit_ns += (nowNs() -| t_j0) * 256;
+                const dt_j_ns: u64 = if (do_sample) (nowNs() -| t_j0) * 256 else 0;
+                if (do_sample) self.stats.t_jit_ns += dt_j_ns;
                 const ran: u64 = @intCast(@max(rem - left, 0));
                 if (ran > 0) {
                     cpu.insn_counter +%= ran;
                     executed += ran;
                     self.stats.jit_insns += ran;
                     if (entry_el == 0) self.stats.el0_jit_insns += ran else self.stats.el1_jit_insns += ran;
+                    if (self.profile_enabled) {
+                        const s = &self.slots[target.slot_offset];
+                        s.prof_insns += ran;
+                        s.prof_time_ns += dt_j_ns;
+                        s.prof_entries += 1;
+                    }
                 }
                 if (self.exit_reason >= ExitReason.tlb_miss_r and self.exit_reason <= ExitReason.tlb_miss_coal_w) {
                     const t_tf0 = if (do_sample) nowNs() else 0;
                     defer if (do_sample) { self.stats.t_tlb_flt_ns += (nowNs() -| t_tf0) * 256; };
                     self.stats.exits_tlb_miss += 1;
+                    if (self.profile_enabled) {
+                        self.slots[target.slot_offset].prof_tlb_exits +|= 1;
+                    }
                     const fault_pc = self.exit_pc;
                     const miss_va = self.exit_va;
                     const is_coal = (self.exit_reason >= ExitReason.tlb_miss_coal_r);
@@ -1513,14 +1534,18 @@ pub const WasmJit = extern struct {
                                 const is_vec_ls = is_ls and (((f_word >> 26) & 1) != 0);
                                 const is_pair_ls = is_ls and ((f_word & 0x3a00_0000) == 0x2800_0000);
                                 const is_scalar_single = is_ls and !is_vec_ls and !is_pair_ls;
+                                const is_scalar_pair = is_pair_ls and !is_vec_ls;
+                                const is_vec_q_single = is_vec_ls and !is_pair_ls and ((f_word >> 30) & 3) == 0 and ((f_word >> 23) & 1) != 0;
+                                const is_vec_q_pair = is_pair_ls and is_vec_ls and ((f_word >> 30) & 3) == 2;
+                                const is_leaf_straddle = is_scalar_single or is_scalar_pair or is_vec_q_single or is_vec_q_pair;
                                 if (is_coal and !s.no_coalesce) {
                                     s.faults +|= 1;
                                     if (s.faults >= 16) {
-                                        // If a coalesced single scalar access straddled a page boundary,
+                                        // If a coalesced leaf-straddlable access straddled a page boundary,
                                         // promote ONLY `fault_pc` to `straddle_pcs` first so the rest of
                                         // the slot stays coalesced while `fault_pc` uses leaf straddling!
                                         var promoted_pc = false;
-                                        if (was_cached and is_scalar_single and s.straddle_pc_count < s.straddle_pcs.len) {
+                                        if (was_cached and is_leaf_straddle and s.straddle_pc_count < s.straddle_pcs.len) {
                                             var already = false;
                                             for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
                                                 if (spc == fault_pc) {
@@ -1543,13 +1568,12 @@ pub const WasmJit = extern struct {
                                         }
                                     }
                                 } else if (was_cached and !is_coal and !s.inline_slow_mem) {
-                                    // Record hot page-straddling single scalar read/write PCs in `s.straddle_pcs`:
-                                    // - Single scalar LDR/STR/LDUR/STUR emit 100% pure-leaf inline 2-page straddle
-                                    //   paths (zero `call_indirect`, safe for ANY `ran` including `zstd`!).
-                                    // - Never add LDP/STP here (pair ops don't use leaf straddle).
-                                    if (is_scalar_single or (is_vec_ls and ran < 2048)) {
+                                    // Record hot page-straddling scalar LDR/STR and vector LDR/STR/LDP/STP Q PCs
+                                    // in `s.straddle_pcs` (all emit 100% pure-leaf inline 2-page straddle paths
+                                    // with zero `call_indirect`, safe for ANY `ran` including `zstd` & glibc `memcpy`!).
+                                    if (is_leaf_straddle or (is_vec_ls and ran < 2048)) {
                                         s.straddles +|= 1;
-                                        if (s.straddles >= 24) {
+                                        if (s.straddles >= 32) {
                                             var already = false;
                                             for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
                                                 if (spc == fault_pc) {
@@ -1562,7 +1586,7 @@ pub const WasmJit = extern struct {
                                                 s.straddle_pc_count += 1;
                                                 self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
                                                 self.syncSmpPointers(cpu);
-                                            } else if (is_vec_ls and !already) {
+                                            } else if (is_vec_ls and !is_leaf_straddle and !already) {
                                                 self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, true);
                                                 self.syncSmpPointers(cpu);
                                             } else {
@@ -1641,6 +1665,9 @@ pub const WasmJit = extern struct {
                     Stats.recordPc(&self.stats.budget_hist, cpu.pc);
                 } else {
                     self.stats.exits_branch += 1;
+                    if (self.profile_enabled) {
+                        self.slots[target.slot_offset].prof_br_exits +|= 1;
+                    }
                     if ((self.stats.exits_branch & 63) == 0) {
                         const dst_pc = cpu.pc;
                         Stats.recordPc(&self.stats.br_hist, dst_pc);
@@ -1868,6 +1895,67 @@ pub const WasmJit = extern struct {
             brp += 1;
         }
         if (brp > 0) try writer.writeByte('\n');
+        if (self.profile_enabled) {
+            const TopItem = struct {
+                slot_idx: u16,
+                time_ns: u64,
+                insns: u64,
+            };
+            var top: [20]TopItem = undefined;
+            var top_n: usize = 0;
+            var tot_slot_ns: u64 = 0;
+            for (self.slots[0..self.slot_count], 0..) |*s, si| {
+                if (!s.valid or s.prof_insns == 0) continue;
+                tot_slot_ns += s.prof_time_ns;
+                const cand = TopItem{ .slot_idx = @intCast(si), .time_ns = s.prof_time_ns, .insns = s.prof_insns };
+                if (top_n < top.len) {
+                    top[top_n] = cand;
+                    top_n += 1;
+                } else {
+                    var min_i: usize = 0;
+                    for (1..top_n) |ti| {
+                        if (top[ti].time_ns < top[min_i].time_ns or
+                            (top[ti].time_ns == top[min_i].time_ns and top[ti].insns < top[min_i].insns))
+                        {
+                            min_i = ti;
+                        }
+                    }
+                    if (cand.time_ns > top[min_i].time_ns or
+                        (cand.time_ns == top[min_i].time_ns and cand.insns > top[min_i].insns))
+                    {
+                        top[min_i] = cand;
+                    }
+                }
+            }
+            std.mem.sort(TopItem, top[0..top_n], {}, struct {
+                fn gt(_: void, a: TopItem, b: TopItem) bool {
+                    if (a.time_ns != b.time_ns) return a.time_ns > b.time_ns;
+                    return a.insns > b.insns;
+                }
+            }.gt);
+            const sh_names = [_][]const u8{ "self", "nat", "brtbl", "br+in" };
+            var cum_ns: u64 = 0;
+            for (top[0..top_n], 0..) |it, hp| {
+                const s = &self.slots[it.slot_idx];
+                cum_ns += s.prof_time_ns;
+                const sh = sh_names[s.prof_meta & 3];
+                const xr = (s.prof_meta >> 2) & 0x3f;
+                const rg = (s.prof_meta >> 8) & 0xf;
+                const blks = (s.prof_meta >> 12) & 0x3f;
+                const icnt = (s.prof_meta >> 18) & 0x3ff;
+                const fl: u16 = @as(u16, @intFromBool(s.no_coalesce)) |
+                    (@as(u16, @intFromBool(s.inline_slow_mem)) << 1) |
+                    (@as(u16, s.straddle_pc_count) << 4);
+                const t_ms = @as(f64, @floatFromInt(s.prof_time_ns)) / 1e6;
+                const spct = if (tot_slot_ns > 0) @as(f64, @floatFromInt(s.prof_time_ns)) * 100.0 / @as(f64, @floatFromInt(tot_slot_ns)) else 0.0;
+                const cpct = if (tot_slot_ns > 0) @as(f64, @floatFromInt(cum_ns)) * 100.0 / @as(f64, @floatFromInt(tot_slot_ns)) else 0.0;
+                const mips = if (s.prof_time_ns > 0) @as(f64, @floatFromInt(s.prof_insns)) * 1000.0 / @as(f64, @floatFromInt(s.prof_time_ns)) else 0.0;
+                try writer.print(
+                    "  hot[{d:2}]: pc=0x{x} {d:.0}ms({d:.1}%/{d:.1}%) {d}M({d:.0}MIPS) ent={d} tlb={d} br={d} {s} b={d} i={d} x={d} rg={d} w={d}B fl=0x{x}\n",
+                    .{ hp, s.entry_pc, t_ms, spct, cpct, s.prof_insns / 1_000_000, mips, s.prof_entries, s.prof_tlb_exits, s.prof_br_exits, sh, blks, icnt, xr, rg, s.prof_wasm_len, fl },
+                );
+            }
+        }
     }
 };
 

@@ -61,6 +61,7 @@ const off_jit_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_jit_xfer_gen_el0: u32 = @offsetOf(rt.WasmJit, "xfer_gen_el0");
 const off_jit_xfer_gen_el1: u32 = @offsetOf(rt.WasmJit, "xfer_gen_el1");
 const off_jit_xfer: u32 = @offsetOf(rt.WasmJit, "xfer");
+const off_jit_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
 const off_jit_smp_epoch_ptr: u32 = @offsetOf(rt.WasmJit, "smp_epoch_ptr");
 const off_jit_smp_tlb_req_ptr: u32 = @offsetOf(rt.WasmJit, "smp_tlb_req_ptr");
 const off_jit_smp_irq_sig_ptr: u32 = @offsetOf(rt.WasmJit, "smp_irq_sig_ptr");
@@ -97,6 +98,7 @@ pub const CompileResult = struct {
     entry_pcs: [max_blocks]u64,
     entry_pos: [max_blocks]u8,
     is_self_loop: bool = false,
+    prof_meta: u32 = 0,
 };
 
 const TermKind = enum(u8) {
@@ -227,6 +229,7 @@ pub const EmitCtx = struct {
     fpcr_rn: bool = true,
     fpcr_fz: bool = false,
     has_simd: bool,
+    has_shared_mem: bool = false,
     has_tail_call: bool,
     has_relaxed_fma: bool,
     has_wide_mul: bool,
@@ -1576,10 +1579,10 @@ fn scanUsageCluster(
                             (@as(u32, 1) << @as(u5, @truncate(r5 +% 2))) |
                             (@as(u32, 1) << @as(u5, @truncate(r5 +% 3)));
                     }
-                    // SHA256H / SHA256H2 inline pure-leaf locals (13 trailing i32 locals)
+                    // SHA1C/P/M & SHA256H/H2 inline pure-leaf locals (13 trailing i32 locals)
                     if ((insn & 0xff20_8c00) == 0x5e00_0000) {
                         const sha_op: u3 = @truncate((insn >> 12) & 0x7);
-                        if (sha_op == 4 or sha_op == 5) needs_sha256 = true;
+                        if (sha_op <= 2 or sha_op == 4 or sha_op == 5) needs_sha256 = true;
                     }
                     // PMULL / PMULL2 .1Q inline Karatsuba locals (15 trailing i64 locals)
                     if ((insn & 0xbfe0_fc00) == 0x0ee0_e000) {
@@ -2863,21 +2866,46 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
     }
     ctx.dead_flags_mask = dead_fl;
     var i: usize = 0;
+    var prev_word: u32 = 0;
+    var same_run: u32 = 0;
     while (i < body_len) {
         const e = body_slice[i];
         switch (e.kind) {
             .normal => {
                 ctx.cur_blk_idx = @intCast(i);
+                if (e.word == prev_word) {
+                    same_run += 1;
+                } else {
+                    prev_word = e.word;
+                    same_run = 1;
+                }
                 emitInsn(ctx, e.pc, e.word);
+                // Prevent host JIT constant-folding of synthetic CPU frequency/latency
+                // calibration loops (e.g. 100 consecutive identical `adds w0, w0, #1`)
+                // which would otherwise report >150 GHz and overflow 16-bit MHz fields.
+                if (same_run >= 8 and (same_run & 1) == 0 and ctx.has_shared_mem and (e.word & 0x1f80_0000) == 0x1100_0000) {
+                    const rd: u5 = @truncate(e.word & 0x1f);
+                    const rn: u5 = @truncate((e.word >> 5) & 0x1f);
+                    if (rd == rn and rd < 31) {
+                        b.localGet(EmitCtx.p_jit);
+                        ctx.getX(rd);
+                        b.i64Store(3, off_jit_temp_v128);
+                        b.localGet(EmitCtx.p_jit);
+                        b.i64AtomicLoad(3, off_jit_temp_v128);
+                        ctx.setX(rd);
+                    }
+                }
                 updateSpAlignedState(ctx, e.word);
                 i += 1;
             },
             .set_lr => {
+                same_run = 0;
                 b.u64Const(e.pc);
                 ctx.setX(30);
                 i += 1;
             },
             .skip_if => {
+                same_run = 0;
                 const t = decodeTerm(e.pc, e.word, ctx.el, ctx.uci_enabled, ctx.smp_active);
                 const skip_n: usize = e.extra;
                 const saved_fl = ctx.saveFlags();
@@ -3594,15 +3622,14 @@ pub fn compileRegion(
     }
 
     // 2c. Compute reducible single-header natural loop layout (`Shape C-Natural`)
-    //     for tight multi-block cyclic clusters (`2..6` blocks) whose ONLY back-edge
-    //     target is `pos == 0`! Capped at `k <= 6` and `peel <= 3` to avoid duplicate
-    //     compiles or peel bloat on large outer loops like GCC `cc1plus`!
+    //     for multi-block cyclic clusters (`2..16` blocks) whose ONLY back-edge
+    //     target is `pos == 0`! Eliminates `br_table` on LZMA/Zstd/LZ4 inner loops.
     var cl_layouts: [max_blocks]ClusterLayout = @splat(.{});
     const has_indirect_dispatch = has_internal_bl or ind_info.has_br or ind_info.has_ret_target or ind_info.has_blr_target;
     for (0..cl_info.nc) |c| {
         if (has_indirect_dispatch) continue;
         const k: usize = cl_info.cl_size[c];
-        if (k < 2 or k > 6) continue;
+        if (k < 2 or k > 16) continue;
         var back_mask: u32 = 0;
         for (0..k) |pos| {
             const gbi = cl_order[c][pos];
@@ -3644,7 +3671,7 @@ pub fn compileRegion(
             cl_layouts[c] = .{ .natural = true, .peel_pos = 0 };
         } else if (@popCount(non0) == 1) {
             const p: usize = @ctz(non0);
-            if (k - p <= 3) {
+            if (k - p <= 6) {
                 cl_layouts[c] = .{ .natural = true, .peel_pos = @intCast(p) };
             }
         }
@@ -3705,6 +3732,88 @@ pub fn compileRegion(
         }
     }
 
+    // 2e. Detect disjoint single-header nested natural inner loops `[H .. E]` inside
+    //     general Shape C `br_table` clusters (e.g., LZ4/Zstd/LZMA 2-6 block inner hash
+    //     loops embedded inside 32-block functions!). Inner back-edges jump directly to
+    //     `loop $L_H` with ZERO `br_table` and give V8 TurboFan true loop-depth-2 priority
+    //     for x86_64 register allocation!
+    var cl_inner: [max_blocks]InnerLoopInfo = @splat(.{});
+    for (0..cl_info.nc) |c| {
+        if (cl_layouts[c].natural or ind_info.has_br) continue;
+        const k: usize = cl_info.cl_size[c];
+        if (k < 2) continue;
+        var h: usize = 0;
+        while (h < k) {
+            var max_e: ?usize = null;
+            for (h..k) |p| {
+                const sblk = &blocks[cl_order[c][p]];
+                if (sblk.taken_bb >= 0) {
+                    const tg: usize = @intCast(sblk.taken_bb);
+                    if (cl_info.cl_of[tg] == c and cl_info.pos_of[tg] == h) max_e = p;
+                }
+                if (sblk.fall_bb >= 0) {
+                    const fg: usize = @intCast(sblk.fall_bb);
+                    if (cl_info.cl_of[fg] == c and cl_info.pos_of[fg] == h) max_e = p;
+                }
+            }
+            if (max_e) |e_pos| {
+                var ok = (e_pos - h) <= 12;
+                if (ok and e_pos > h) {
+                    for (h + 1 .. e_pos + 1) |p| {
+                        const gbi = cl_order[c][p];
+                        if (gbi == 0 or !single_pred_fwd[gbi] or ind_info.is_call_ret[gbi] or ind_info.is_seed_entry[gbi]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok and e_pos > h) {
+                    outer_chk: for (0..num_blocks) |src_bi| {
+                        const src_in = (cl_info.cl_of[src_bi] == c and cl_info.pos_of[src_bi] >= h and cl_info.pos_of[src_bi] <= e_pos);
+                        if (src_in) continue;
+                        const sblk = &blocks[src_bi];
+                        inline for (.{ sblk.taken_bb, sblk.fall_bb }) |tbb| {
+                            if (tbb >= 0) {
+                                const tg: usize = @intCast(tbb);
+                                if (cl_info.cl_of[tg] == c) {
+                                    const tpos = cl_info.pos_of[tg];
+                                    if (tpos > h and tpos <= e_pos) {
+                                        ok = false;
+                                        break :outer_chk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ok and e_pos > h) {
+                    inner_chk: for (h .. e_pos + 1) |p| {
+                        const sblk = &blocks[cl_order[c][p]];
+                        inline for (.{ sblk.taken_bb, sblk.fall_bb }) |tbb| {
+                            if (tbb >= 0) {
+                                const tg: usize = @intCast(tbb);
+                                if (cl_info.cl_of[tg] == c) {
+                                    const tpos = cl_info.pos_of[tg];
+                                    if (tpos > h and tpos <= p) {
+                                        ok = false;
+                                        break :inner_chk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    cl_inner[c].end_of[h] = @intCast(e_pos);
+                    for (h + 1 .. e_pos + 1) |p| cl_inner[c].is_body[p] = true;
+                    h = e_pos + 1;
+                    continue;
+                }
+            }
+            h += 1;
+        }
+    }
+
     // 3. Emit Wasm module (1 function if single cluster, `cl_info.nc` functions with
     //    direct `return_call` (`0x12`) between SCC clusters otherwise)!
     const mode_bits: u8 = @as(u8, el) |
@@ -3724,6 +3833,7 @@ pub fn compileRegion(
         .fpcr_rn = fpcr_rn,
         .fpcr_fz = fpcr_fz,
         .has_simd = (jit.caps & rt.cap_simd128) != 0,
+        .has_shared_mem = (jit.caps & rt.cap_shared_mem) != 0,
         .has_tail_call = has_tail_call,
         .has_relaxed_fma = (jit.caps & rt.cap_relaxed_fma) != 0,
         .has_wide_mul = (jit.caps & rt.cap_wide_mul) != 0,
@@ -3748,7 +3858,7 @@ pub fn compileRegion(
 
     for (0..cl_info.nc) |c| {
         const k: usize = cl_info.cl_size[c];
-        emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
+        emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &cl_inner[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
     }
 
     ctx.buf.finishMultiModule(code_sec_pos);
@@ -3767,13 +3877,26 @@ pub fn compileRegion(
         const allow_entry = if (lay.natural)
             (pos == 0 or (lay.peel_pos > 0 and pos == lay.peel_pos))
         else
-            !single_pred_fwd[bi];
+            !single_pred_fwd[bi] and !cl_inner[c].is_body[pos];
         if (allow_entry) {
             entry_pcs[entry_count] = blocks[bi].pc;
             entry_pos[entry_count] = cl_base[c] + pos;
             entry_count += 1;
         }
     }
+    var has_inner_loop0 = false;
+    for (0..cl_info.cl_size[0]) |p| {
+        if (cl_inner[0].end_of[p] != 0xff) {
+            has_inner_loop0 = true;
+            break;
+        }
+    }
+    const shape_code: u32 = if (is_standalone_self_loop) 0 else if (cl_layouts[0].natural) 1 else if (has_inner_loop0) 3 else 2;
+    const xregs_used: u32 = @popCount(ctx.x_read_mask | ctx.x_write_mask);
+    const rg_used: u32 = @min(@as(u32, ctx.rg_hoist_count), 15);
+    const blks_clamped: u32 = @min(@as(u32, @intCast(num_blocks)), 63);
+    const insns_clamped: u32 = @min(@as(u32, @intCast(num_insns)), 1023);
+    const prof_meta: u32 = shape_code | (xregs_used << 2) | (rg_used << 8) | (blks_clamped << 12) | (insns_clamped << 18);
     return .{
         .wasm_len = ctx.buf.len,
         .block_count = @intCast(num_blocks),
@@ -3786,6 +3909,7 @@ pub fn compileRegion(
         .entry_pcs = entry_pcs,
         .entry_pos = entry_pos,
         .is_self_loop = is_standalone_self_loop,
+        .prof_meta = prof_meta,
     };
 }
 
@@ -4019,6 +4143,11 @@ const ClusterLayout = struct {
     peel_pos: u8 = 0,
 };
 
+const InnerLoopInfo = struct {
+    end_of: [max_blocks]u8 = @splat(0xff),
+    is_body: [max_blocks]bool = @splat(false),
+};
+
 const ClusterFlagInfo = struct {
     head_dead: [max_blocks]bool = @splat(false),
     single_pred_fwd: [max_blocks]bool = @splat(false),
@@ -4101,6 +4230,7 @@ fn emitClusterFunc(
     entries: []const InsnEntry,
     cl_info: *const ClusterInfo,
     layout: ClusterLayout,
+    inner_info: *const InnerLoopInfo,
     global_single_pred_fwd: *const [max_blocks]bool,
     loop_single_pred_fwd: *const [max_blocks]bool,
     ind_info: *const IndirectInfo,
@@ -4321,18 +4451,44 @@ fn emitClusterFunc(
         const dispatch_nest = b.nest;
 
         var bb_nest: [max_blocks]u32 = @splat(0);
-        for (0..k) |i| {
-            b.block(.void);
-            bb_nest[k - 1 - i] = b.nest;
+        var oi: usize = k;
+        while (oi > 0) {
+            oi -= 1;
+            if (!inner_info.is_body[oi]) {
+                b.block(.void);
+                bb_nest[oi] = b.nest;
+            }
         }
 
-        var targets: [max_blocks]u32 = undefined;
-        for (0..k) |i| targets[i] = @intCast(i);
+        var targets: [max_blocks]u32 = @splat(0);
+        for (0..k) |i| {
+            if (!inner_info.is_body[i]) {
+                targets[i] = b.nest - bb_nest[i];
+            }
+        }
         b.localGet(EmitCtx.l_bb);
         b.brTable(targets[0..k], 0);
 
+        var cur_inner_nest: u32 = 0;
+        var cur_inner_h: usize = 0;
+        var cur_inner_e: usize = 0;
         for (0..k) |pos| {
-            b.end(); // close $b_pos -> land here for local block `pos`!
+            if (!inner_info.is_body[pos]) {
+                b.end(); // close outer `$b_pos` -> land here for outer block `pos`!
+            }
+            if (inner_info.end_of[pos] != 0xff) {
+                b.loop(.void);
+                cur_inner_nest = b.nest;
+                cur_inner_h = pos;
+                cur_inner_e = inner_info.end_of[pos];
+                var pi: usize = cur_inner_e;
+                while (pi > pos) : (pi -= 1) {
+                    b.block(.void);
+                    bb_nest[pi] = b.nest;
+                }
+            } else if (inner_info.is_body[pos]) {
+                b.end(); // close inner `$in_pos` -> land here for inner loop body block `pos`!
+            }
             const gbi = cl_blocks[pos];
             const blk = &all_blocks[gbi];
 
@@ -4351,7 +4507,12 @@ fn emitClusterFunc(
             b.i32Sub();
             b.localSet(EmitCtx.p_budget);
 
-            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, dispatch_nest, &bb_nest, &cfl, ind_info, false);
+            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, dispatch_nest, &bb_nest, &cfl, ind_info, false, cur_inner_h, cur_inner_nest);
+
+            if (cur_inner_nest != 0 and pos == cur_inner_e) {
+                b.end(); // close inner `loop $L_H`!
+                cur_inner_nest = 0;
+            }
         }
 
         b.end(); // $dispatch
@@ -4569,7 +4730,7 @@ fn emitClusterNatural(
             b.localSet(EmitCtx.p_budget);
 
             // Note: `peel_done_nest` is the target for back-edge `pos == 0` -> breaks out into `loop $L`!
-            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, peel_done_nest, &peel_nest, &peel_cfl, ind_info, true);
+            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, peel_done_nest, &peel_nest, &peel_cfl, ind_info, true, 0, 0);
         }
 
         b.end(); // $peel_done
@@ -4796,7 +4957,7 @@ fn emitClusterNatural(
             }
         }
 
-        emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, loop_nest, &bb_nest, &cfl, ind_info, true);
+        emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, loop_nest, &bb_nest, &cfl, ind_info, true, 0, 0);
     }
 
     if (!closed_loop_in_latch) {
@@ -5462,6 +5623,8 @@ fn emitInternalEdge(
     bb_nest: *const [max_blocks]u32,
     cfl: *ClusterFlagInfo,
     natural_no_bb: bool,
+    inner_loop_h: usize,
+    inner_loop_nest: u32,
 ) void {
     const b = &ctx.buf;
     if (target_bb < 0) {
@@ -5478,6 +5641,7 @@ fn emitInternalEdge(
     const is_backedge = target_pos <= cur_pos;
 
     if (is_backedge) {
+        const direct_inner = (inner_loop_nest != 0 and target_pos == inner_loop_h);
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
@@ -5485,11 +5649,15 @@ fn emitInternalEdge(
         if (!cfl.head_dead[target_pos]) {
             ctx.emitEnsureFlagsMaterializedCold();
         }
-        if (!natural_no_bb) {
-            b.i32Const(@intCast(target_pos));
-            b.localSet(EmitCtx.l_bb);
+        if (direct_inner) {
+            b.br(b.nest - inner_loop_nest);
+        } else {
+            if (!natural_no_bb) {
+                b.i32Const(@intCast(target_pos));
+                b.localSet(EmitCtx.l_bb);
+            }
+            b.br(b.nest - dispatch_nest);
         }
-        b.br(b.nest - dispatch_nest);
         b.else_();
         // Cold exit to runChunk ALWAYS materializes exact architectural NZCV!
         ctx.emitEnsureFlagsMaterializedCold();
@@ -5564,15 +5732,17 @@ fn emitBlockTerminatorMulti(
     cfl: *ClusterFlagInfo,
     ind_info: *const IndirectInfo,
     natural_no_bb: bool,
+    inner_loop_h: usize,
+    inner_loop_nest: u32,
 ) void {
     const b = &ctx.buf;
     switch (blk.term) {
-        .fallthrough => emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb),
-        .branch_uncond => emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb),
+        .fallthrough => emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest),
+        .branch_uncond => emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest),
         .branch_link => {
             b.u64Const(blk.fall_pc);
             ctx.setX(30);
-            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
         },
         .branch_cond, .cbz, .cbnz, .tbz, .tbnz => {
             const saved_fl = ctx.saveFlags();
@@ -5581,13 +5751,13 @@ fn emitBlockTerminatorMulti(
             if (!edgeIsHeadDead(blk.taken_bb, cl_info, cur_cluster, cfl)) {
                 _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, true);
             }
-            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
             b.else_();
             ctx.restoreFlags(saved_fl);
             if (!edgeIsHeadDead(blk.fall_bb, cl_info, cur_cluster, cfl)) {
                 _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, false);
             }
-            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
             b.end();
             ctx.flag_state = .materialized;
             ctx.flag_imm = null;
@@ -5644,7 +5814,7 @@ fn emitBlockTerminatorMulti(
         .exit_step => {
             const term_e = entries[blk.insn_start + blk.insn_len - 1];
             ctx.emitFallbackStep(term_e.pc, term_e.word);
-            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
         },
     }
 }

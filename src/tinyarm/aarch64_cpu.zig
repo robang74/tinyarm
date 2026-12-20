@@ -16196,7 +16196,13 @@ pub const Cpu = struct {
         const elapsed_ns: u128 = @intCast(elapsed_ns_signed);
         const elapsed_ticks = (elapsed_ns * boot.arch_timer_freq) / std.time.ns_per_s;
         const capped_elapsed: u64 = @intCast(@min(elapsed_ticks, std.math.maxInt(u64)));
-        return self.timer_start_insn +| capped_elapsed;
+        const raw_ticks = self.timer_start_insn +| capped_elapsed;
+        if (self.smpShared()) |shared| {
+            const prev = shared.timer_max_ticks.load(.monotonic);
+            if (raw_ticks <= prev) return prev;
+            return @max(raw_ticks, shared.timer_max_ticks.fetchMax(raw_ticks, .monotonic));
+        }
+        return raw_ticks;
     }
 
     inline fn fetchCodeWord(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u32 {

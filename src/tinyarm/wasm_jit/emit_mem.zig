@@ -42,6 +42,7 @@ const MemOpDesc = struct {
 const max_sym_off: i64 = 0x1000_0000;
 const max_cluster_span: i64 = 128;
 const max_cluster_span_sp: i64 = 256;
+const max_cluster_span_rg: i64 = 128;
 const max_clusters: usize = 16;
 
 fn inSymRange(v: i64) bool {
@@ -430,7 +431,7 @@ pub fn findClusterRgHoists(
                             if (!c.is_const and c.rn == rn_root and (c.is_write or !m.is_write or cl_pos == 0)) {
                                 const lo = @min(c.min_off, eff);
                                 const hi = @max(c.max_end, eff + @as(i64, m.size));
-                                if (hi - lo <= max_cluster_span) {
+                                if (hi - lo <= max_cluster_span_rg) {
                                     c.min_off = lo;
                                     c.max_end = hi;
                                     if (m.is_write) c.is_write = true;
@@ -844,8 +845,10 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
         var matched: ?usize = null;
         for (0..n_cl) |ci| {
             const c = &clusters[ci];
-            if (c.epoch != nd.epoch or c.seg != nd.seg or c.is_const != nd.is_const or c.is_reg != nd.is_reg) continue;
+            if (c.epoch != nd.epoch or c.is_const != nd.is_const or c.is_reg != nd.is_reg) continue;
+            const need_rw_upgrade = (!c.is_write and nd.is_write);
             if (nd.is_reg) {
+                if (c.seg != nd.seg) continue;
                 if (c.root != nd.root or c.rm_root != nd.rm_root or c.reg_meta != nd.reg_meta) continue;
                 if (nd.is_write) c.is_write = true;
                 c.max_end = @max(c.max_end, @as(i64, nd.size));
@@ -854,23 +857,30 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
                 matched = ci;
                 break;
             }
+            if (need_rw_upgrade and nd.seg != c.seg) continue;
             if (nd.is_const) {
-                if (!c.is_write and nd.is_write) continue;
                 if ((nd.const_addr >> 12) != c.const_page) continue;
+                if (need_rw_upgrade) c.is_write = true;
                 c.last_k = @intCast(k);
                 c.count += 1;
                 matched = ci;
                 break;
             }
             if (c.root != nd.root) continue;
-            // Allow R->W upgrade and 256B span ONLY on SP (guaranteed writable stack!);
-            // keep general pointers at 128B without R->W upgrade to avoid read-only page faults!
-            if (!c.is_write and nd.is_write and nd.rn != 31) continue;
+            // Allow same-segment R->W upgrade (unconditional write on same base!) and SP R->W upgrade;
+            // across conditional `skip_if` segments (`nd.seg != c.seg`), ONLY reuse an already-covered
+            // range (`inside`) without widening the page-straddle window or upgrading R->W!
             const lo = @min(c.min_off, nd.eff_off);
             const hi = @max(c.max_end, nd.eff_off + @as(i64, nd.size));
+            const span = hi - lo;
             const span_limit: i64 = if (nd.rn == 31) max_cluster_span_sp else max_cluster_span;
-            if (hi - lo > span_limit) continue;
-            if (nd.is_write) c.is_write = true;
+            if (nd.seg == c.seg) {
+                if (span > span_limit) continue;
+            } else {
+                const inside = (nd.eff_off >= c.min_off and nd.eff_off + @as(i64, nd.size) <= c.max_end);
+                if (!inside) continue;
+            }
+            if (need_rw_upgrade) c.is_write = true;
             c.min_off = lo;
             c.max_end = hi;
             c.last_k = @intCast(k);
@@ -1673,6 +1683,336 @@ fn emitDirectStoreOp(b: *W.Buf, size_log2: u2, offset: u32) void {
     }
 }
 
+/// 100% pure-leaf, SMP-race-free 8B/16B scalar pair load/store (`LDP`/`STP`/`LDPSW`)
+/// with inline 2-page SoftTLB straddle handling via Wasm `memory.copy` + `jit.temp_v128`!
+/// Eliminates interpreter exits & `no_coalesce` fallback on unaligned heap structs (e.g. Fibonacci heaps).
+fn emitScalarPairLeafStraddle(
+    ctx: *EmitCtx,
+    pc: u64,
+    is_write: bool,
+    sz: u2,
+    signed: bool,
+    rt1: u5,
+    rt2: u5,
+) void {
+    const b = &ctx.buf;
+    const elem_bytes: u32 = @as(u32, 1) << sz;
+    const bytes: u32 = elem_bytes * 2;
+    const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
+
+    emitTlbProbe(ctx, is_write, bytes);
+    b.if_(.void);
+    emitComputeHptr(ctx, is_write);
+    if (is_write) {
+        b.localGet(EmitCtx.l_hptr);
+        ctx.getX(rt1);
+        emitDirectStoreOp(b, sz, 0);
+        b.localGet(EmitCtx.l_hptr);
+        ctx.getX(rt2);
+        emitDirectStoreOp(b, sz, elem_bytes);
+    } else {
+        b.localGet(EmitCtx.l_hptr);
+        emitDirectLoadOp(b, sz, signed, true, 0);
+        b.localSet(EmitCtx.l_t64_0);
+        b.localGet(EmitCtx.l_hptr);
+        emitDirectLoadOp(b, sz, signed, true, elem_bytes);
+        b.localSet(EmitCtx.l_t64_1);
+        if (rt1 != 31) {
+            b.localGet(EmitCtx.l_t64_0);
+            ctx.setX(rt1);
+        }
+        if (rt2 != 31) {
+            b.localGet(EmitCtx.l_t64_1);
+            ctx.setX(rt2);
+        }
+    }
+    b.else_();
+    // Save l_va in l_t64_3; check if this is a true non-wrapping 4 KiB page crossing.
+    b.localGet(EmitCtx.l_va);
+    b.localSet(EmitCtx.l_t64_3);
+
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.localTee(EmitCtx.l_t32_1); // off = va & 0xfff
+    b.u32Const(4096 - bytes);
+    b.i32GtU();
+    b.localGet(EmitCtx.l_va);
+    b.u64Const(bytes - 1);
+    b.i64Add();
+    b.localTee(EmitCtx.l_t64_2); // va2 = va + bytes - 1
+    b.localGet(EmitCtx.l_va);
+    b.i64GeU();
+    b.i32And();
+    b.i32Eqz();
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+
+    // Probe page 1 (bytes=1) -> host_page_1 in l_hptr.
+    emitTlbProbeMiss(ctx, is_write, 1);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, tlb_off + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_hptr); // host_page_1
+
+    // Probe page 2 (va2 in l_va, bytes=1) -> host_page_2 in l_t32_2.
+    b.localGet(EmitCtx.l_t64_2);
+    b.localSet(EmitCtx.l_va);
+    emitTlbProbeMiss(ctx, is_write, 1);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, tlb_off + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_t32_2); // host_page_2
+
+    // Restore l_va in case caller uses it.
+    b.localGet(EmitCtx.l_t64_3);
+    b.localSet(EmitCtx.l_va);
+
+    // n1 = 4096 - off -> l_t32_3; ptr1 = host_page_1 + off -> l_hptr; tmp = p_jit + off_temp_v128 -> l_tlbe
+    b.localGet(EmitCtx.l_hptr);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Add();
+    b.localSet(EmitCtx.l_hptr);
+
+    b.i32Const(4096);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Sub();
+    b.localTee(EmitCtx.l_t32_3); // n1
+    b.u32Const(bytes);
+    b.localGet(EmitCtx.l_t32_3);
+    b.i32Sub();
+    b.localSet(EmitCtx.l_t32_1); // n2 = bytes - n1
+    b.drop();
+
+    b.localGet(EmitCtx.p_jit);
+    b.u32Const(off_temp_v128);
+    b.i32Add();
+    b.localSet(EmitCtx.l_tlbe); // tmp_ptr
+
+    if (is_write) {
+        b.localGet(EmitCtx.p_jit);
+        ctx.getX(rt1);
+        emitDirectStoreOp(b, sz, off_temp_v128);
+        b.localGet(EmitCtx.p_jit);
+        ctx.getX(rt2);
+        emitDirectStoreOp(b, sz, off_temp_v128 + elem_bytes);
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.memoryCopy();
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Add();
+        b.localGet(EmitCtx.l_t32_1);
+        b.memoryCopy();
+    } else {
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t32_3);
+        b.memoryCopy();
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Add();
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_t32_1);
+        b.memoryCopy();
+        b.localGet(EmitCtx.p_jit);
+        emitDirectLoadOp(b, sz, signed, true, off_temp_v128);
+        b.localSet(EmitCtx.l_t64_0);
+        b.localGet(EmitCtx.p_jit);
+        emitDirectLoadOp(b, sz, signed, true, off_temp_v128 + elem_bytes);
+        b.localSet(EmitCtx.l_t64_1);
+        if (rt1 != 31) {
+            b.localGet(EmitCtx.l_t64_0);
+            ctx.setX(rt1);
+        }
+        if (rt2 != 31) {
+            b.localGet(EmitCtx.l_t64_1);
+            ctx.setX(rt2);
+        }
+    }
+    b.end();
+}
+
+/// 100% pure-leaf, SMP-race-free 16B/32B vector load/store (`LDR Q`/`STR Q`/`LDP Q`/`STP Q`)
+/// with inline 2-page SoftTLB straddle handling via Wasm `memory.copy` + `jit.temp_v128`!
+/// Eliminates interpreter exits & `call_indirect` on unaligned glibc `memcpy` (`STP Q`/`LDP Q`).
+fn emitVecLeafStraddle(
+    ctx: *EmitCtx,
+    pc: u64,
+    is_write: bool,
+    is_pair: bool,
+    rt1: u5,
+    rt2: u5,
+) void {
+    const b = &ctx.buf;
+    const bytes: u32 = if (is_pair) 32 else 16;
+    const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
+
+    emitTlbProbe(ctx, is_write, bytes);
+    b.if_(.void);
+    emitComputeHptr(ctx, is_write);
+    if (is_write) {
+        b.localGet(EmitCtx.l_hptr);
+        ctx.getV(rt1);
+        b.v128Store(0, 0);
+        if (is_pair) {
+            b.localGet(EmitCtx.l_hptr);
+            ctx.getV(rt2);
+            b.v128Store(0, 16);
+        }
+    } else {
+        b.localGet(EmitCtx.l_hptr);
+        b.v128Load(0, 0);
+        ctx.setV(rt1);
+        if (is_pair) {
+            b.localGet(EmitCtx.l_hptr);
+            b.v128Load(0, 16);
+            ctx.setV(rt2);
+        }
+    }
+    b.else_();
+    // Save l_va in l_t64_3; check if this is a true non-wrapping 4 KiB page crossing.
+    b.localGet(EmitCtx.l_va);
+    b.localSet(EmitCtx.l_t64_3);
+
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.localTee(EmitCtx.l_t32_1); // off = va & 0xfff
+    b.u32Const(4096 - bytes);
+    b.i32GtU();
+    b.localGet(EmitCtx.l_va);
+    b.u64Const(bytes - 1);
+    b.i64Add();
+    b.localTee(EmitCtx.l_t64_2); // va2 = va + bytes - 1
+    b.localGet(EmitCtx.l_va);
+    b.i64GeU();
+    b.i32And();
+    b.i32Eqz();
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+
+    // Probe page 1 (bytes=1) -> host_page_1 in l_hptr.
+    emitTlbProbeMiss(ctx, is_write, 1);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, tlb_off + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_hptr); // host_page_1
+
+    // Probe page 2 (va2 in l_va, bytes=1) -> host_page_2 in l_t32_2.
+    b.localGet(EmitCtx.l_t64_2);
+    b.localSet(EmitCtx.l_va);
+    emitTlbProbeMiss(ctx, is_write, 1);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, tlb_off + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_t32_2); // host_page_2
+
+    // Restore l_va in case caller uses it for writeback.
+    b.localGet(EmitCtx.l_t64_3);
+    b.localSet(EmitCtx.l_va);
+
+    // n1 = 4096 - off -> l_t32_3; ptr1 = host_page_1 + off -> l_hptr; tmp = p_jit + off_temp_v128 -> l_tlbe
+    b.localGet(EmitCtx.l_hptr);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Add();
+    b.localSet(EmitCtx.l_hptr);
+
+    b.i32Const(4096);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Sub();
+    b.localTee(EmitCtx.l_t32_3); // n1
+    b.u32Const(bytes);
+    b.localGet(EmitCtx.l_t32_3);
+    b.i32Sub();
+    b.localSet(EmitCtx.l_t32_1); // n2 = bytes - n1
+    b.drop();
+
+    b.localGet(EmitCtx.p_jit);
+    b.u32Const(off_temp_v128);
+    b.i32Add();
+    b.localSet(EmitCtx.l_tlbe); // tmp_ptr
+
+    if (is_write) {
+        b.localGet(EmitCtx.p_jit);
+        ctx.getV(rt1);
+        b.v128Store(4, off_temp_v128);
+        if (is_pair) {
+            b.localGet(EmitCtx.p_jit);
+            ctx.getV(rt2);
+            b.v128Store(4, off_temp_v128 + 16);
+        }
+        // memory.copy(ptr1, tmp, n1)
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.memoryCopy();
+        // memory.copy(host_page_2, tmp + n1, n2)
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Add();
+        b.localGet(EmitCtx.l_t32_1);
+        b.memoryCopy();
+    } else {
+        // memory.copy(tmp, ptr1, n1)
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t32_3);
+        b.memoryCopy();
+        // memory.copy(tmp + n1, host_page_2, n2)
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Add();
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_t32_1);
+        b.memoryCopy();
+        b.localGet(EmitCtx.p_jit);
+        b.v128Load(4, off_temp_v128);
+        ctx.setV(rt1);
+        if (is_pair) {
+            b.localGet(EmitCtx.p_jit);
+            b.v128Load(4, off_temp_v128 + 16);
+            ctx.setV(rt2);
+        }
+    }
+    b.end();
+}
+
 /// Emit 128-bit SIMD load from `l_va` into `v_loc[vt]`.
 fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) void {
     const b = &ctx.buf;
@@ -1682,7 +2022,11 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) vo
         ctx.setV(vt);
         return;
     }
-    if (!ctx.useInlineSlowMem(pc)) {
+    if (!ctx.inline_slow_mem) {
+        if (ctx.isStraddlePc(pc)) {
+            emitVecLeafStraddle(ctx, pc, false, false, vt, 0);
+            return;
+        }
         emitTlbProbeMiss(ctx, false, 16);
         b.if_(.void);
         ctx.emitTlbMissExit(pc, false, false);
@@ -1833,7 +2177,11 @@ fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) v
         b.v128Store(0, hoist_off);
         return;
     }
-    if (!ctx.useInlineSlowMem(pc)) {
+    if (!ctx.inline_slow_mem) {
+        if (ctx.isStraddlePc(pc)) {
+            emitVecLeafStraddle(ctx, pc, true, false, vt, 0);
+            return;
+        }
         emitTlbProbeMiss(ctx, true, 16);
         b.if_(.void);
         ctx.emitTlbMissExit(pc, true, false);
@@ -2383,7 +2731,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             }
             b.localSet(EmitCtx.l_va);
 
-            if (!ctx.useInlineSlowMem(pc)) {
+            if (opc == 2 and !ctx.inline_slow_mem and ctx.isStraddlePc(pc)) {
+                emitVecLeafStraddle(ctx, pc, !is_load, true, rt1, rt2);
+            } else if (!ctx.useInlineSlowMem(pc)) {
                 emitTlbProbeMiss(ctx, !is_load, total_bytes);
                 b.if_(.void);
                 ctx.emitTlbMissExit(pc, !is_load, false);
@@ -2746,6 +3096,17 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i64Add();
         }
         b.localSet(EmitCtx.l_va);
+
+        if (!ctx.inline_slow_mem and ctx.isStraddlePc(pc)) {
+            emitScalarPairLeafStraddle(ctx, pc, !is_load, sz, signed, rt1, rt2);
+            if (mode == 1 or mode == 3) {
+                ctx.getXOrSp(rn);
+                b.i64Const(byte_off);
+                b.i64Add();
+                ctx.setXOrSp(rn);
+            }
+            return true;
+        }
 
         if (!ctx.useInlineSlowMem(pc)) {
             emitTlbProbeMiss(ctx, !is_load, total_bytes);
