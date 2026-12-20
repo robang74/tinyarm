@@ -195,7 +195,8 @@ fn commitScalarF32(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5) void {
     b.if_(.void);
     setSFromLocal(ctx, vd, ctx.f32_loc0);
     b.else_();
-    ctx.emitFallbackStep(pc, insn);
+    _ = insn;
+    ctx.emitStepOneExit(pc);
     b.end();
     ctx.restoreFlags(saved_fl);
 }
@@ -237,7 +238,8 @@ fn commitScalarF64(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5) void {
     b.if_(.void);
     setDFromLocal(ctx, vd, ctx.f64_loc0);
     b.else_();
-    ctx.emitFallbackStep(pc, insn);
+    _ = insn;
+    ctx.emitStepOneExit(pc);
     b.end();
     ctx.restoreFlags(saved_fl);
 }
@@ -288,7 +290,8 @@ fn commitVecFpResult(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5, is_f64: bool, q:
     b.localGet(ctx.v_tmp0);
     ctx.setV(vd);
     b.else_();
-    ctx.emitFallbackStep(pc, insn);
+    _ = insn;
+    ctx.emitStepOneExit(pc);
     b.end();
     ctx.restoreFlags(saved_fl);
 }
@@ -464,6 +467,58 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             }
         }
         ctx.setX(rd);
+        return true;
+    }
+
+    // ---- FJCVTZS Wd, Dn (FEAT_JSCVT, 0x1e7e_0000) — 100% pure-leaf inline! --
+    // Fast path handles all finite magnitudes < 2^63 natively via i64.trunc_f64_s
+    // (used heavily by V8 / Node.js ToInt32!); NaN/Inf/|x|>=2^63 hand back via step_one.
+    if ((insn & 0xffff_fc00) == 0x1e7e_0000) {
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rd: u5 = @truncate(insn & 0x1f);
+        ctx.getV(rn);
+        b.i64x2ExtractLane(0);
+        b.localTee(EmitCtx.l_t64_0); // input bits
+        b.u64Const(0x7fff_ffff_ffff_ffff);
+        b.i64And();
+        b.u64Const(@bitCast(@as(f64, 0x1p63)));
+        b.i64LtU();
+        b.i32Eqz();
+        b.if_(.void);
+        ctx.emitStepOneExit(pc);
+        b.end();
+
+        b.localGet(EmitCtx.l_t64_0);
+        b.f64ReinterpretI64();
+        b.localTee(ctx.f64_loc0);
+        b.i64TruncF64S();
+        b.localTee(EmitCtx.l_t64_1); // integer i64
+        b.i32WrapI64();
+        b.i64ExtendI32U();
+        ctx.setX(rd);
+
+        // exact = (f64(int) == input) && (sext32(int) == int) && (input_bits != -0.0)
+        b.localGet(EmitCtx.l_t64_1);
+        b.f64ConvertI64S();
+        b.localGet(ctx.f64_loc0);
+        b.f64Eq();
+        b.localGet(EmitCtx.l_t64_1);
+        b.i32WrapI64();
+        b.i64ExtendI32S();
+        b.localGet(EmitCtx.l_t64_1);
+        b.i64Eq();
+        b.i32And();
+        b.localGet(EmitCtx.l_t64_0);
+        b.u64Const(0x8000_0000_0000_0000);
+        b.i64Ne();
+        b.i32And();
+        b.i32Const(30);
+        b.i32Shl();
+        b.localSet(EmitCtx.l_nzcv);
+        ctx.flag_state = .materialized;
+        ctx.flag_imm = null;
+        ctx.deferred_loop_state = .materialized;
+        ctx.flags_dirty = true;
         return true;
     }
 
@@ -3659,7 +3714,89 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
     }
 
-    // ---- Crypto SHA1/SHA256 fast helper (spills ONLY 1..3 touched V-regs!) --
+    // ---- Crypto PMULL / PMULL2 Vd.1Q, Vn.1D, Vm.1D (0x0ee0_e000 / 0x4ee0_e000)
+    // 100% pure-leaf Karatsuba 64x64->128 carry-less multiply (ZERO call_indirect)!
+    if ((insn & 0xbfe0_fc00) == 0x0ee0_e000 and ctx.pmull_i64_base != 0xffff_ffff) {
+        const rd: u5 = @truncate(insn & 0x1f);
+        const rn: u5 = @truncate((insn >> 5) & 0x1f);
+        const rm: u5 = @truncate((insn >> 16) & 0x1f);
+        const lane: u8 = if (((insn >> 30) & 1) != 0) 1 else 0;
+        const lt = ctx.pmull_i64_base; // 8 scratch i64s: lt + 0..7
+        const lu = ctx.pmull_i64_base + 8; // 7 i64s: a0, a1, b0, b1, L, H, M
+        const nf: u32 = 0xffff_ffff;
+        const clmul32 = struct {
+            fn run(buf: *W.Buf, scratch: u32, xa: u32, xb: u32, ya: u32, yb: u32) void {
+                const m0: u64 = 0x1111_1111;
+                inline for (0..2) |s| {
+                    inline for (0..4) |i| {
+                        buf.localGet(if (s == 0) xa else ya);
+                        const bx = if (s == 0) xb else yb;
+                        if (bx != 0xffff_ffff) {
+                            buf.localGet(bx);
+                            buf.i64Xor();
+                        }
+                        buf.u64Const(m0 << @intCast(i));
+                        buf.i64And();
+                        buf.localSet(scratch + @as(u32, @intCast(4 * s + i)));
+                    }
+                }
+                const mk: u64 = 0x1111_1111_1111_1111;
+                inline for (0..4) |k| {
+                    inline for (0..4) |i| {
+                        buf.localGet(scratch + @as(u32, @intCast(i)));
+                        buf.localGet(scratch + 4 + @as(u32, @intCast((k + 4 - i) % 4)));
+                        buf.i64Mul();
+                        if (i > 0) buf.i64Xor();
+                    }
+                    buf.u64Const(mk << @intCast(k));
+                    buf.i64And();
+                    if (k > 0) buf.i64Or();
+                }
+            }
+        }.run;
+
+        // Extract 32-bit halves a0, a1, b0, b1 into lu+0..3
+        inline for (0..2) |s| {
+            ctx.getV(if (s == 0) rn else rm);
+            b.i64x2ExtractLane(lane);
+            b.localTee(lu + 4);
+            b.u64Const(0xffff_ffff);
+            b.i64And();
+            b.localSet(lu + 2 * @as(u32, @intCast(s)));
+            b.localGet(lu + 4);
+            b.i64Const(32);
+            b.i64ShrU();
+            b.localSet(lu + 2 * @as(u32, @intCast(s)) + 1);
+        }
+        clmul32(b, lt, lu, nf, lu + 2, nf);
+        b.localSet(lu + 4); // L
+        clmul32(b, lt, lu + 1, nf, lu + 3, nf);
+        b.localSet(lu + 5); // H
+        clmul32(b, lt, lu, lu + 1, lu + 2, lu + 3);
+        b.localGet(lu + 4);
+        b.i64Xor();
+        b.localGet(lu + 5);
+        b.i64Xor();
+        b.localSet(lu + 6); // M = mid ^ L ^ H
+        // Result lo = L ^ (M << 32), hi = H ^ (M >> 32)
+        b.localGet(lu + 4);
+        b.localGet(lu + 6);
+        b.i64Const(32);
+        b.i64Shl();
+        b.i64Xor();
+        b.simdOp(0x12); // i64x2.splat
+        b.localGet(lu + 5);
+        b.localGet(lu + 6);
+        b.i64Const(32);
+        b.i64ShrU();
+        b.i64Xor();
+        b.i64x2ReplaceLane(1);
+        ctx.setV(rd);
+        return true;
+    }
+
+    // ---- Crypto SHA256 (100% PURE INLINE LEAF WASM — ZERO call_indirect!) ---
+    // Eliminates 64 call_indirects + 192 v128 spills per 64B SHA-256 block!
     {
         const sha_op: u3 = @truncate((insn >> 12) & 0x7);
         const is_sha3 = (insn & 0xff20_8c00) == 0x5e00_0000 and sha_op <= 6;
@@ -3668,6 +3805,172 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const rd: u5 = @truncate(insn & 0x1f);
             const rn: u5 = @truncate((insn >> 5) & 0x1f);
             const rm: u5 = @truncate((insn >> 16) & 0x1f);
+
+            const emitSigmaVec32 = struct {
+                fn run(buf: *W.Buf, loc: u32, comptime r0: i32, comptime r1: i32, comptime sh: i32) void {
+                    // rotr32(loc, r0) ^ rotr32(loc, r1) ^ (loc >>u sh)
+                    buf.localGet(loc);
+                    buf.i32Const(r0);
+                    buf.simdOp(0xad); // i32x4.shr_u
+                    buf.localGet(loc);
+                    buf.i32Const(32 - r0);
+                    buf.simdOp(0xab); // i32x4.shl
+                    buf.simdOp(0x50); // v128.or
+
+                    buf.localGet(loc);
+                    buf.i32Const(r1);
+                    buf.simdOp(0xad);
+                    buf.localGet(loc);
+                    buf.i32Const(32 - r1);
+                    buf.simdOp(0xab);
+                    buf.simdOp(0x50);
+                    buf.simdOp(0x51); // v128.xor
+
+                    buf.localGet(loc);
+                    buf.i32Const(sh);
+                    buf.simdOp(0xad);
+                    buf.simdOp(0x51);
+                }
+            }.run;
+
+            // SHA256SU0 Vd.4S, Vn.4S: d + sigma0(n<31:0> : d<127:32>)
+            if (is_sha2 and sha_op == 2) {
+                ctx.getV(rd);
+                ctx.getV(rn);
+                b.i8x16Shuffle(.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
+                b.localSet(ctx.v_tmp0);
+                ctx.getV(rd);
+                emitSigmaVec32(b, ctx.v_tmp0, 7, 18, 3);
+                b.simdOp(0xae); // i32x4.add
+                ctx.setV(rd);
+                return true;
+            }
+
+            // SHA256SU1 Vd.4S, Vn.4S, Vm.4S
+            if (is_sha3 and sha_op == 6) {
+                ctx.getV(rd);
+                ctx.getV(rn);
+                ctx.getV(rm);
+                b.i8x16Shuffle(.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
+                b.simdOp(0xae); // a = d + (m[0] : n[1..3])
+                b.localSet(ctx.v_tmp0);
+                ctx.getV(rm);
+                ctx.getV(rm);
+                b.i8x16Shuffle(.{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 });
+                b.localSet(ctx.v_tmp1);
+                b.localGet(ctx.v_tmp0);
+                emitSigmaVec32(b, ctx.v_tmp1, 17, 19, 10);
+                b.simdOp(0xae); // lo_res (words 0..1 exact)
+                b.localTee(ctx.v_tmp1); // keep lo_res on stack!
+                b.localGet(ctx.v_tmp1);
+                b.localGet(ctx.v_tmp1);
+                b.i8x16Shuffle(.{ 0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7 });
+                b.localSet(ctx.v_tmp1);
+                b.localGet(ctx.v_tmp0);
+                emitSigmaVec32(b, ctx.v_tmp1, 17, 19, 10);
+                b.simdOp(0xae); // hi_res (words 2..3 exact)
+                b.i8x16Shuffle(.{ 0, 1, 2, 3, 4, 5, 6, 7, 24, 25, 26, 27, 28, 29, 30, 31 });
+                ctx.setV(rd);
+                return true;
+            }
+
+            // SHA256H / SHA256H2 Qd, Qn, Vm.4S (4 unrolled scalar i32 rounds, 0 calls, 0 spills!)
+            if (is_sha3 and (sha_op == 4 or sha_op == 5) and ctx.sha256_i32_base != 0xffff_ffff) {
+                const h1 = (sha_op == 4);
+                const base = ctx.sha256_i32_base;
+                var x = [4]u32{ base, base + 1, base + 2, base + 3 };
+                var y = [4]u32{ base + 4, base + 5, base + 6, base + 7 };
+                const w = [4]u32{ base + 8, base + 9, base + 10, base + 11 };
+                const t = base + 12;
+                inline for (0..4) |i| {
+                    ctx.getV(if (h1) rd else rn);
+                    b.i32x4ExtractLane(@intCast(i));
+                    b.localSet(x[i]);
+                }
+                inline for (0..4) |i| {
+                    ctx.getV(if (h1) rn else rd);
+                    b.i32x4ExtractLane(@intCast(i));
+                    b.localSet(y[i]);
+                }
+                inline for (0..4) |i| {
+                    ctx.getV(rm);
+                    b.i32x4ExtractLane(@intCast(i));
+                    b.localSet(w[i]);
+                }
+                inline for (0..4) |r| {
+                    // t1 = y[3] + Sigma1(y[0]) + Ch(y[0], y[1], y[2]) + w[r]
+                    b.localGet(y[3]);
+                    b.localGet(y[0]);
+                    b.i32Const(6);
+                    b.i32Rotr();
+                    b.localGet(y[0]);
+                    b.i32Const(11);
+                    b.i32Rotr();
+                    b.i32Xor();
+                    b.localGet(y[0]);
+                    b.i32Const(25);
+                    b.i32Rotr();
+                    b.i32Xor();
+                    b.i32Add();
+                    b.localGet(y[1]);
+                    b.localGet(y[2]);
+                    b.i32Xor();
+                    b.localGet(y[0]);
+                    b.i32And();
+                    b.localGet(y[2]);
+                    b.i32Xor();
+                    b.i32Add();
+                    b.localGet(w[r]);
+                    b.i32Add();
+                    b.localTee(t);
+                    // x[3] += t1
+                    b.localGet(x[3]);
+                    b.i32Add();
+                    b.localSet(x[3]);
+                    // y[3] = t1 + Sigma0(x[0]) + Maj(x[0], x[1], x[2])
+                    b.localGet(t);
+                    b.localGet(x[0]);
+                    b.i32Const(2);
+                    b.i32Rotr();
+                    b.localGet(x[0]);
+                    b.i32Const(13);
+                    b.i32Rotr();
+                    b.i32Xor();
+                    b.localGet(x[0]);
+                    b.i32Const(22);
+                    b.i32Rotr();
+                    b.i32Xor();
+                    b.i32Add();
+                    b.localGet(x[0]);
+                    b.localGet(x[1]);
+                    b.i32And();
+                    b.localGet(x[0]);
+                    b.localGet(x[1]);
+                    b.i32Or();
+                    b.localGet(x[2]);
+                    b.i32And();
+                    b.i32Or();
+                    b.i32Add();
+                    b.localSet(y[3]);
+                    const nx = [4]u32{ y[3], x[0], x[1], x[2] };
+                    const ny = [4]u32{ x[3], y[0], y[1], y[2] };
+                    x = nx;
+                    y = ny;
+                }
+                const out = if (h1) x else y;
+                b.localGet(out[0]);
+                b.simdOp(0x11); // i32x4.splat
+                b.localGet(out[1]);
+                b.i32x4ReplaceLane(1);
+                b.localGet(out[2]);
+                b.i32x4ReplaceLane(2);
+                b.localGet(out[3]);
+                b.i32x4ReplaceLane(3);
+                ctx.setV(rd);
+                return true;
+            }
+
+            // SHA1 fallback helper (spills ONLY 1..3 touched V-regs)
             const reads_rd = is_sha3 or (is_sha2 and sha_op >= 1);
             b.localGet(EmitCtx.p_cpu);
             ctx.getV(rn);

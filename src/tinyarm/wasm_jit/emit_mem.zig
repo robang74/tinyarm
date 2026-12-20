@@ -41,6 +41,7 @@ const MemOpDesc = struct {
 
 const max_sym_off: i64 = 0x1000_0000;
 const max_cluster_span: i64 = 128;
+const max_cluster_span_sp: i64 = 256;
 const max_clusters: usize = 16;
 
 fn inSymRange(v: i64) bool {
@@ -347,9 +348,37 @@ pub fn findClusterRgHoists(
         while (i < body.len) {
             const e = body[i];
             if (e.kind == .skip_if) {
-                for (0..32) |r| {
-                    syms[r] = .{ .root = next_root, .off = 0 };
-                    next_root +%= 1;
+                // Only clobber registers actually written by the 1..6 instructions inside `skip_if`,
+                // preserving SP & unmodified struct base pointers across short `if`-skips!
+                const skip_end = @min(i + 1 + e.extra, body.len);
+                for (body[i + 1 .. skip_end]) |se| {
+                    if (decodeCoalescableMemOp(se.word, ctx.has_simd)) |sm| {
+                        if (sm.wb_off != 0) {
+                            syms[sm.rn] = .{ .root = next_root, .off = 0 };
+                            next_root +%= 1;
+                        }
+                        if (!sm.is_write and !sm.is_vec) {
+                            if (sm.rt1 != 31) {
+                                syms[sm.rt1] = .{ .root = next_root, .off = 0 };
+                                next_root +%= 1;
+                            }
+                            if (sm.is_pair and sm.rt2 != 31) {
+                                syms[sm.rt2] = .{ .root = next_root, .off = 0 };
+                                next_root +%= 1;
+                            }
+                        }
+                    } else {
+                        var tmp_syms = syms;
+                        stepSymNonMem(&tmp_syms, &next_root, se.pc, se.word);
+                        for (0..32) |r| {
+                            if (tmp_syms[r].root != syms[r].root or tmp_syms[r].off != syms[r].off or
+                                tmp_syms[r].is_const != syms[r].is_const or tmp_syms[r].const_val != syms[r].const_val)
+                            {
+                                syms[r] = .{ .root = next_root, .off = 0 };
+                                next_root +%= 1;
+                            }
+                        }
+                    }
                 }
                 i += 1 + e.extra;
                 continue;
@@ -586,9 +615,35 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
         const e = body[i];
         if (e.kind == .skip_if) {
             seg +|= 1;
-            for (0..32) |r| {
-                syms[r] = .{ .root = next_root, .off = 0 };
-                next_root +%= 1;
+            const skip_end = @min(i + 1 + e.extra, n);
+            for (body[i + 1 .. skip_end]) |se| {
+                if (decodeCoalescableMemOp(se.word, ctx.has_simd)) |sm| {
+                    if (sm.wb_off != 0) {
+                        syms[sm.rn] = .{ .root = next_root, .off = 0 };
+                        next_root +%= 1;
+                    }
+                    if (!sm.is_write and !sm.is_vec) {
+                        if (sm.rt1 != 31) {
+                            syms[sm.rt1] = .{ .root = next_root, .off = 0 };
+                            next_root +%= 1;
+                        }
+                        if (sm.is_pair and sm.rt2 != 31) {
+                            syms[sm.rt2] = .{ .root = next_root, .off = 0 };
+                            next_root +%= 1;
+                        }
+                    }
+                } else {
+                    var tmp_syms = syms;
+                    stepSymNonMem(&tmp_syms, &next_root, se.pc, se.word);
+                    for (0..32) |r| {
+                        if (tmp_syms[r].root != syms[r].root or tmp_syms[r].off != syms[r].off or
+                            tmp_syms[r].is_const != syms[r].is_const or tmp_syms[r].const_val != syms[r].const_val)
+                        {
+                            syms[r] = .{ .root = next_root, .off = 0 };
+                            next_root +%= 1;
+                        }
+                    }
+                }
             }
             i += 1 + e.extra;
             continue;
@@ -604,8 +659,8 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
         if (decodeCoalescableMemOp(insn, ctx.has_simd)) |m| {
             const sv = syms[m.rn];
             var claimed_rg = false;
-            // 1. Check Shape C region-hoisted loop bases first!
-            if (ctx.rg_hoist_count > 0) {
+            // 1. Check Shape C region-hoisted loop bases first (skip flagged straddle PCs)!
+            if (ctx.rg_hoist_count > 0 and !ctx.isStraddlePc(e.pc)) {
                 if (sv.is_const) {
                     const addr = sv.const_val +% @as(u64, @bitCast(m.acc_off));
                     if ((addr & 0xfff) + m.size <= 4096) {
@@ -654,7 +709,9 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
                 }
             }
             // 2. Otherwise record for intra-block coalescing (symbolic or const page)!
-            if (!claimed_rg and ctx.allow_coalesce) {
+            // Exclude individual PCs flagged in `ctx.straddle_pcs` so only straddling PCs
+            // opt out of coalescing while all other accesses in the region stay coalesced!
+            if (!claimed_rg and ctx.allow_coalesce and !ctx.isStraddlePc(e.pc)) {
                 if (sv.is_const) {
                     const addr = sv.const_val +% @as(u64, @bitCast(m.acc_off));
                     if ((addr & 0xfff) + m.size <= 4096) {
@@ -714,7 +771,7 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
         }
 
         // Same-address GPR reg-offset load/store coalescing (e.g. `ldrh [x6, x1]` + `strh [x6, x1]`!)
-        if (ctx.allow_coalesce) {
+        if (ctx.allow_coalesce and !ctx.isStraddlePc(e.pc)) {
             if (decodeRegOffMemOp(insn)) |rmo| {
                 const sv_n = syms[rmo.rn];
                 const sv_m = syms[rmo.rm];
@@ -797,8 +854,8 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
                 matched = ci;
                 break;
             }
-            if (!c.is_write and nd.is_write) continue;
             if (nd.is_const) {
+                if (!c.is_write and nd.is_write) continue;
                 if ((nd.const_addr >> 12) != c.const_page) continue;
                 c.last_k = @intCast(k);
                 c.count += 1;
@@ -806,9 +863,14 @@ pub fn planBlockMem(ctx: *EmitCtx, body: []const compiler.InsnEntry, dom_rg_mask
                 break;
             }
             if (c.root != nd.root) continue;
+            // Allow R->W upgrade and 256B span ONLY on SP (guaranteed writable stack!);
+            // keep general pointers at 128B without R->W upgrade to avoid read-only page faults!
+            if (!c.is_write and nd.is_write and nd.rn != 31) continue;
             const lo = @min(c.min_off, nd.eff_off);
             const hi = @max(c.max_end, nd.eff_off + @as(i64, nd.size));
-            if (hi - lo > max_cluster_span) continue;
+            const span_limit: i64 = if (nd.rn == 31) max_cluster_span_sp else max_cluster_span;
+            if (hi - lo > span_limit) continue;
+            if (nd.is_write) c.is_write = true;
             c.min_off = lo;
             c.max_end = hi;
             c.last_k = @intCast(k);
@@ -1004,7 +1066,11 @@ fn emitScalarStoreReg(
         return;
     }
 
-    if (!ctx.useInlineSlowMem(pc)) {
+    if (!ctx.inline_slow_mem) {
+        if (size_log2 >= 1 and ctx.isStraddlePc(pc)) {
+            emitScalarStoreLeafStraddle(ctx, pc, size_log2, rt_reg);
+            return;
+        }
         emitTlbProbeMiss(ctx, true, bytes);
         b.if_(.void);
         ctx.emitTlbMissExit(pc, true, false);
@@ -1018,6 +1084,153 @@ fn emitScalarStoreReg(
     ctx.getX(rt_reg);
     b.localSet(EmitCtx.l_t64_0);
     emitScalarStore(ctx, pc, size_log2, null, 0, EmitCtx.l_t64_0);
+}
+
+/// 100% pure-leaf, SMP-race-free scalar store with inline 2-page SoftTLB straddle
+/// handling (ZERO `call_indirect`, keeping `zstd` `ZSTD_wildcopy` / `MEM_write64`
+/// loops 100% leaf with zero Wasm exits across 4 KiB page boundaries!).
+fn emitScalarStoreLeafStraddle(
+    ctx: *EmitCtx,
+    pc: u64,
+    size_log2: u2,
+    rt_reg: u5,
+) void {
+    const b = &ctx.buf;
+    const bytes: u32 = @as(u32, 1) << size_log2;
+
+    emitTlbProbe(ctx, true, bytes);
+    b.if_(.void);
+    emitComputeHptrOnStack(ctx, true);
+    ctx.getX(rt_reg);
+    emitDirectStoreOp(b, size_log2, 0);
+    b.else_();
+    // Save l_va in l_t64_3; check if this is a true non-wrapping page crossing.
+    b.localGet(EmitCtx.l_va);
+    b.localSet(EmitCtx.l_t64_3);
+
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.localTee(EmitCtx.l_t32_1); // off = va & 0xfff
+    b.u32Const(4096 - bytes);
+    b.i32GtU();
+    b.localGet(EmitCtx.l_va);
+    b.u64Const(bytes - 1);
+    b.i64Add();
+    b.localTee(EmitCtx.l_t64_2); // va2 = va + bytes - 1
+    b.localGet(EmitCtx.l_va);
+    b.i64GeU();
+    b.i32And();
+    b.i32Eqz();
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, true, false);
+    b.end();
+
+    // Probe page 1 in tlb_w (bytes=1) -> host_page_1 in l_hptr.
+    emitTlbProbeMiss(ctx, true, 1);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, true, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, off_tlb_w + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_hptr); // host_page_1
+
+    // Probe page 2 in tlb_w (va2 in l_va, bytes=1) -> host_page_2 in l_t32_2.
+    b.localGet(EmitCtx.l_t64_2);
+    b.localSet(EmitCtx.l_va);
+    emitTlbProbeMiss(ctx, true, 1);
+    b.if_(.void);
+    // Leaves l_va = va2 so runChunk fills page 2 into tlb_w!
+    ctx.emitTlbMissExit(pc, true, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, off_tlb_w + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_t32_2); // host_page_2
+
+    // Restore original l_va in case caller uses it for writeback.
+    b.localGet(EmitCtx.l_t64_3);
+    b.localSet(EmitCtx.l_va);
+
+    // Store exact bytes into page 1 tail and page 2 head (zero out-of-range RMW!).
+    ctx.getX(rt_reg);
+    b.localSet(EmitCtx.l_t64_0);
+    if (size_log2 == 1) {
+        // 2-byte straddle: off == 4095 always
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Store8(4095);
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Const(8);
+        b.i64ShrU();
+        b.i64Store8(0);
+    } else {
+        // 4- or 8-byte straddle: write n1 = 4096 - off bytes at p1+off, then n2 = bytes - n1 at p2+0.
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t32_1);
+        b.i32Add();
+        b.localSet(EmitCtx.l_hptr); // ptr1 = host_page_1 + off
+
+        b.i32Const(4096);
+        b.localGet(EmitCtx.l_t32_1);
+        b.i32Sub();
+        b.localTee(EmitCtx.l_t32_3); // n1 = 4096 - off (1..bytes-1)
+        b.u32Const(bytes);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Sub();
+        b.localSet(EmitCtx.l_t32_1); // n2 = bytes - n1 (1..bytes-1)
+        b.drop();
+
+        b.loop(.void);
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Store8(0);
+        b.localGet(EmitCtx.l_hptr);
+        b.i32Const(1);
+        b.i32Add();
+        b.localSet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Const(8);
+        b.i64ShrU();
+        b.localSet(EmitCtx.l_t64_0);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Const(1);
+        b.i32Sub();
+        b.localTee(EmitCtx.l_t32_3);
+        b.brIf(0);
+        b.end();
+
+        b.loop(.void);
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Store8(0);
+        b.localGet(EmitCtx.l_t32_2);
+        b.i32Const(1);
+        b.i32Add();
+        b.localSet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Const(8);
+        b.i64ShrU();
+        b.localSet(EmitCtx.l_t64_0);
+        b.localGet(EmitCtx.l_t32_1);
+        b.i32Const(1);
+        b.i32Sub();
+        b.localTee(EmitCtx.l_t32_1);
+        b.brIf(0);
+        b.end();
+    }
+    b.end();
 }
 
 /// Emit SP 16-byte alignment check when `ctx.sa_enabled` and `rn == 31` (deduplicated!).
@@ -1045,6 +1258,7 @@ fn emitTlbProbeCore(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2, inv
     const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
 
     // l_tlbe = jit + ((i32(va) >> 8) & (tlb_mask << 4))
+    // Direct-mapped 32K SoftTLB (128 MiB span): 9 Wasm ops total (saves 5 ops/probe vs XOR-fold!).
     b.localGet(EmitCtx.p_jit);
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
@@ -1106,7 +1320,7 @@ fn emitEnsureTlbAndHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) void
 
 fn emitEnsureTlbAndHptrEl(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32, force_el0: bool) void {
     const b = &ctx.buf;
-    if (!force_el0 and !ctx.useInlineSlowMem(pc)) {
+    if (!force_el0 and !ctx.inline_slow_mem) {
         emitTlbProbeMiss(ctx, is_write, bytes);
         b.if_(.void);
         ctx.emitTlbMissExit(pc, is_write, false);
@@ -1170,7 +1384,11 @@ fn emitScalarLoad(
         return;
     }
 
-    if (!ctx.useInlineSlowMem(pc)) {
+    if (!ctx.inline_slow_mem) {
+        if (size_log2 >= 1 and ctx.isStraddlePc(pc)) {
+            emitScalarLoadLeafStraddle(ctx, pc, size_log2, signed, sx64, dst_local);
+            return;
+        }
         emitTlbProbeMiss(ctx, false, bytes);
         b.if_(.void);
         ctx.emitTlbMissExit(pc, false, false);
@@ -1209,6 +1427,164 @@ fn emitScalarLoad(
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.localGet(EmitCtx.l_t64_0);
+    b.end();
+    b.localSet(dst_local);
+}
+
+/// 100% pure-leaf scalar load with inline 2-page SoftTLB straddle handling
+/// (ZERO `call_indirect`, preserving V8/JSC leaf-function register allocation
+/// on unaligned scanner loops like `zstd` and `sqlite`!).
+fn emitScalarLoadLeafStraddle(
+    ctx: *EmitCtx,
+    pc: u64,
+    size_log2: u2,
+    signed: bool,
+    sx64: bool,
+    dst_local: u32,
+) void {
+    const b = &ctx.buf;
+    const bytes: u32 = @as(u32, 1) << size_log2;
+
+    emitTlbProbe(ctx, false, bytes);
+    b.if_(.i64);
+    emitComputeHptrOnStack(ctx, false);
+    emitDirectLoadOp(b, size_log2, signed, sx64, 0);
+    b.else_();
+    // Save l_va in l_t64_3; check if this is a true non-wrapping page crossing.
+    b.localGet(EmitCtx.l_va);
+    b.localSet(EmitCtx.l_t64_3);
+
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.localTee(EmitCtx.l_t32_1); // off = va & 0xfff
+    b.u32Const(4096 - bytes);
+    b.i32GtU();
+    b.localGet(EmitCtx.l_va);
+    b.u64Const(bytes - 1);
+    b.i64Add();
+    b.localTee(EmitCtx.l_t64_2); // va2 = va + bytes - 1
+    b.localGet(EmitCtx.l_va);
+    b.i64GeU();
+    b.i32And();
+    b.i32Eqz();
+    b.if_(.void);
+    // Not a crossing (or wraps 2^64): normal TLB miss exit on page 1.
+    ctx.emitTlbMissExit(pc, false, false);
+    b.end();
+
+    // Probe page 1 (bytes=1) -> host_page_1 in l_hptr.
+    emitTlbProbeMiss(ctx, false, 1);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, false, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, off_tlb_r + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_hptr); // host_page_1
+
+    // Probe page 2 (va2 in l_va, bytes=1) -> host_page_2 in l_t32_2.
+    b.localGet(EmitCtx.l_t64_2);
+    b.localSet(EmitCtx.l_va);
+    emitTlbProbeMiss(ctx, false, 1);
+    b.if_(.void);
+    // Leaves l_va = va2 so runChunk fills page 2 into tlb_r!
+    ctx.emitTlbMissExit(pc, false, false);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.u32Const(0xffff_f000);
+    b.i32And();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, off_tlb_r + 8);
+    b.i32Add();
+    b.localSet(EmitCtx.l_t32_2); // host_page_2
+
+    // Restore original l_va in case caller uses it for writeback.
+    b.localGet(EmitCtx.l_t64_3);
+    b.localSet(EmitCtx.l_va);
+
+    // Combine tail of page 1 (l_hptr) + head of page 2 (l_t32_2), off in l_t32_1.
+    switch (size_log2) {
+        3 => {
+            // w1 = i64.load(p1 + 4088) >>u ((off - 4088) * 8)
+            b.localGet(EmitCtx.l_hptr);
+            b.i64Load(0, 4088);
+            b.localGet(EmitCtx.l_t32_1);
+            b.i32Const(4088);
+            b.i32Sub();
+            b.i32Const(3);
+            b.i32Shl();
+            b.i64ExtendI32U();
+            b.i64ShrU();
+            // w2 = i64.load(p2 + 0) << ((4096 - off) * 8)
+            b.localGet(EmitCtx.l_t32_2);
+            b.i64Load(0, 0);
+            b.i32Const(4096);
+            b.localGet(EmitCtx.l_t32_1);
+            b.i32Sub();
+            b.i32Const(3);
+            b.i32Shl();
+            b.i64ExtendI32U();
+            b.i64Shl();
+            b.i64Or();
+        },
+        2 => {
+            // w1 = i32.load(p1 + 4092) >>u ((off - 4092) * 8)
+            b.localGet(EmitCtx.l_hptr);
+            b.i32Load(0, 4092);
+            b.localGet(EmitCtx.l_t32_1);
+            b.i32Const(4092);
+            b.i32Sub();
+            b.i32Const(3);
+            b.i32Shl();
+            b.i32ShrU();
+            // w2 = i32.load(p2 + 0) << ((4096 - off) * 8)
+            b.localGet(EmitCtx.l_t32_2);
+            b.i32Load(0, 0);
+            b.i32Const(4096);
+            b.localGet(EmitCtx.l_t32_1);
+            b.i32Sub();
+            b.i32Const(3);
+            b.i32Shl();
+            b.i32Shl();
+            b.i32Or();
+            if (signed) {
+                b.i64ExtendI32S();
+            } else {
+                b.i64ExtendI32U();
+            }
+        },
+        1 => {
+            // off == 4095 always for 2-byte straddle
+            b.localGet(EmitCtx.l_hptr);
+            b.i32Load8U(4095);
+            b.localGet(EmitCtx.l_t32_2);
+            b.i32Load8U(0);
+            b.i32Const(8);
+            b.i32Shl();
+            b.i32Or();
+            if (signed) {
+                b.i32Const(16);
+                b.i32Shl();
+                b.i32Const(16);
+                b.i32ShrS();
+                b.i64ExtendI32S();
+                if (!sx64) {
+                    b.u64Const(0xffff_ffff);
+                    b.i64And();
+                }
+            } else {
+                b.i64ExtendI32U();
+            }
+        },
+        0 => unreachable,
+    }
     b.end();
     b.localSet(dst_local);
 }
@@ -1517,6 +1893,13 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const rt_reg: u5 = @truncate(insn & 0x1f);
         ctx.getX(rt_reg);
         b.localSet(EmitCtx.l_va);
+        if (!ctx.inline_slow_mem) {
+            emitTlbProbeMiss(ctx, false, 1);
+            b.if_(.void);
+            ctx.emitTlbMissExit(pc, false, false);
+            b.end();
+            return true;
+        }
         emitTlbProbe(ctx, false, 1);
         b.i32Eqz();
         b.if_(.void);
@@ -1562,33 +1945,20 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         return true;
     }
     if ((insn & 0xffff_ffe0) == 0xd50b_7420) {
-        // DC ZVA, Xt (64-byte zero)
+        // DC ZVA, Xt (64-byte zero) — 100% pure leaf (ZERO `call_indirect`)!
         const rt_reg: u5 = @truncate(insn & 0x1f);
         ctx.getX(rt_reg);
         b.u64Const(~@as(u64, 63));
         b.i64And();
         b.localSet(EmitCtx.l_va);
-        emitTlbProbe(ctx, true, 64);
+        emitTlbProbeMiss(ctx, true, 64);
         b.if_(.void);
-        emitComputeHptr(ctx, true);
-        b.localGet(EmitCtx.l_hptr);
+        ctx.emitTlbMissExit(pc, true, false);
+        b.end();
+        emitComputeHptrOnStack(ctx, true);
         b.i32Const(0);
         b.i32Const(64);
         b.memoryFill();
-        b.else_();
-        b.localGet(EmitCtx.p_jit);
-        b.u64Const(pc);
-        b.i64Store(3, off_exit_pc);
-        b.localGet(EmitCtx.p_cpu);
-        b.localGet(EmitCtx.p_mem);
-        b.localGet(EmitCtx.p_jit);
-        b.localGet(EmitCtx.l_va);
-        b.u32Const(ctx.helpers.dc_zva_slow);
-        b.callIndirect(W.TypeIdx.dc_zva);
-        b.if_(.void);
-        ctx.emitFaultExit(pc);
-        b.end();
-        b.end();
         return true;
     }
 

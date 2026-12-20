@@ -32,6 +32,12 @@ const hostwake = @import("hostwake.zig");
 const atomic64 = @import("atomic64.zig");
 
 pub const max_cpus = gicv3.max_cpus;
+pub const code_inv_ring_size: usize = 64;
+
+pub const CodeInvEntry = struct {
+    epoch: atomic64.Value = .init(0),
+    pa_page: atomic64.Value = .init(0),
+};
 
 /// Multi-core machines run on host threads (native OS threads, or Web Workers
 /// sharing linear memory when built as multi-threaded wasm32).
@@ -233,6 +239,11 @@ pub const Shared = struct {
     /// both are updated so no reader can sync an epoch and still hit stale code.
     decoded_epoch_alloc: atomic64.Value align(std.atomic.cache_line) = .init(1),
     decoded_epoch: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    /// Lock-free ring of recently invalidated physical code pages indexed by
+    /// `new_epoch & (code_inv_ring_size - 1)` (`maxInt(u64)` = full flush).
+    /// Lets `smpSyncDecodedEpoch` filter unrelated page zeroes via per-core
+    /// Bloom filters instead of wiping `xfer` and invalidating all decoded blocks.
+    code_inv_ring: [code_inv_ring_size]CodeInvEntry = @splat(.{}),
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,

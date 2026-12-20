@@ -246,12 +246,16 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             2 => b.i64Xor(),
         }
         if (set_flags) {
-            b.localTee(EmitCtx.l_fl_r);
-            ctx.flag_state = if (is64) .logic64 else .logic32;
-            ctx.flag_imm = null;
-            ctx.deferred_loop_state = .materialized;
-            ctx.flags_dirty = true;
-            ctx.setX(rd);
+            if (ctx.isCurrentInsnFlagsDead()) {
+                ctx.setX(rd);
+            } else {
+                b.localTee(EmitCtx.l_fl_r);
+                ctx.flag_state = if (is64) .logic64 else .logic32;
+                ctx.flag_imm = null;
+                ctx.deferred_loop_state = .materialized;
+                ctx.flags_dirty = true;
+                ctx.setX(rd);
+            }
         } else {
             ctx.setXOrSp(rd);
         }
@@ -734,7 +738,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.localSet(EmitCtx.l_t64_0);
         emitExtendedReg(ctx, is64, rm, option, imm3);
         b.localSet(EmitCtx.l_t64_1);
-        finishAddSub(ctx, is64, is_sub, set_flags, rd, !set_flags);
+        const emit_flags = set_flags and !ctx.isCurrentInsnFlagsDead();
+        finishAddSub(ctx, is64, is_sub, emit_flags, rd, !set_flags);
         return true;
     }
 
@@ -747,13 +752,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
 
-        ctx.materializeFlags();
-        // carry_in = (l_nzcv >> 29) & 1 in l_t64_2
-        b.localGet(EmitCtx.l_nzcv);
-        b.i32Const(29);
-        b.i32ShrU();
-        b.i32Const(1);
-        b.i32And();
+        // Read carry_in directly via lazy emitCondTest(CS) — ZERO 30-op materialization!
+        ctx.emitCondTest(2);
         b.i64ExtendI32U();
         b.localSet(EmitCtx.l_t64_2);
 
@@ -891,8 +891,11 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // ---- Conditional Compare: CCMP / CCMN (register & immediate) ------------
+    // 100% branchless & lazy: saves outer condition in `l_fl_cc`, evaluates A +- B
+    // unconditionally into lazy flag locals, and folds `B.cond`/`CSEL` via `select`/`and`!
     if ((insn & 0x1fe0_0410) == 0x1a40_0000) {
         if ((insn & 0x2000_0000) == 0) return false; // S must be 1
+        if (ctx.isCurrentInsnFlagsDead()) return true;
         const is64 = (insn & 0x8000_0000) != 0;
         const is_ccmp = (insn & 0x4000_0000) != 0;
         const is_imm = ((insn >> 11) & 1) != 0;
@@ -902,41 +905,50 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const nzcv_imm: u4 = @truncate(insn & 0xf);
 
         ctx.emitCondTest(cond);
-        b.if_(.void);
-        if (is64) ctx.getX(rn) else {
-            ctx.getW(rn);
-            b.i64ExtendI32U();
-        }
-        b.localSet(EmitCtx.l_fl_a);
+        b.localSet(EmitCtx.l_fl_cc);
         if (is_imm) {
-            b.u64Const(rm_or_imm);
-        } else {
-            if (is64) ctx.getX(rm_or_imm) else {
-                ctx.getW(rm_or_imm);
+            if (is64) {
+                ctx.getX(rn);
+                if (rm_or_imm != 0) {
+                    b.u64Const(rm_or_imm);
+                    if (is_ccmp) b.i64Sub() else b.i64Add();
+                }
+            } else {
+                ctx.getW(rn);
+                if (rm_or_imm != 0) {
+                    b.u32Const(rm_or_imm);
+                    if (is_ccmp) b.i32Sub() else b.i32Add();
+                }
                 b.i64ExtendI32U();
             }
-        }
-        b.localSet(EmitCtx.l_fl_b);
-        if (is64) {
-            b.localGet(EmitCtx.l_fl_a);
-            b.localGet(EmitCtx.l_fl_b);
-            if (is_ccmp) b.i64Sub() else b.i64Add();
+            b.localSet(EmitCtx.l_fl_r);
+            ctx.flag_imm = @as(u64, rm_or_imm);
         } else {
-            b.localGet(EmitCtx.l_fl_a);
-            b.i32WrapI64();
-            b.localGet(EmitCtx.l_fl_b);
-            b.i32WrapI64();
-            if (is_ccmp) b.i32Sub() else b.i32Add();
-            b.i64ExtendI32U();
+            if (is64) {
+                ctx.getX(rn);
+                b.localTee(EmitCtx.l_fl_a);
+                ctx.getX(rm_or_imm);
+                b.localTee(EmitCtx.l_fl_b);
+                if (is_ccmp) b.i64Sub() else b.i64Add();
+            } else {
+                ctx.getW(rn);
+                b.localTee(EmitCtx.l_t32_0);
+                b.i64ExtendI32U();
+                b.localSet(EmitCtx.l_fl_a);
+                ctx.getW(rm_or_imm);
+                b.localTee(EmitCtx.l_t32_1);
+                b.i64ExtendI32U();
+                b.localSet(EmitCtx.l_fl_b);
+                b.localGet(EmitCtx.l_t32_0);
+                b.localGet(EmitCtx.l_t32_1);
+                if (is_ccmp) b.i32Sub() else b.i32Add();
+                b.i64ExtendI32U();
+            }
+            b.localSet(EmitCtx.l_fl_r);
+            ctx.flag_imm = null;
         }
-        b.localSet(EmitCtx.l_fl_r);
-        ctx.emitMaterializeExplicit(if (is_ccmp) (if (is64) .sub64 else .sub32) else (if (is64) .add64 else .add32), null);
-        b.else_();
-        b.u32Const(@as(u32, nzcv_imm) << 28);
-        b.localSet(EmitCtx.l_nzcv);
-        b.end();
-        ctx.flag_state = .materialized;
-        ctx.flag_imm = null;
+        ctx.flag_state = if (is_ccmp) (if (is64) .ccmp_sub64 else .ccmp_sub32) else (if (is64) .ccmp_add64 else .ccmp_add32);
+        ctx.ccmp_def = nzcv_imm;
         ctx.deferred_loop_state = .materialized;
         ctx.flags_dirty = true;
         return true;
@@ -1183,48 +1195,76 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                         b.i32Load(2, tbl);
                         b.i32Xor();
                     },
-                    3 => { // 8 bytes: two 4-byte slicing-by-4 parallel steps!
+                    3 => { // 8 bytes: single-stage slicing-by-8 (8 parallel independent loads!)
                         ctx.getX(rm);
                         b.localTee(EmitCtx.l_t64_0);
                         b.i32WrapI64();
                         ctx.getW(rn);
                         b.i32Xor();
-                        inline for (0..2) |half| {
-                            if (half == 1) {
-                                b.localGet(EmitCtx.l_t64_0);
-                                b.i64Const(32);
-                                b.i64ShrU();
-                                b.i32WrapI64();
-                                b.i32Xor();
-                            }
-                            b.localTee(EmitCtx.l_t32_0);
-                            b.i32Const(2);
-                            b.i32Shl();
-                            b.i32Const(0x3fc);
-                            b.i32And();
-                            b.i32Load(2, tbl + 3072);
-                            b.localGet(EmitCtx.l_t32_0);
-                            b.i32Const(6);
-                            b.i32ShrU();
-                            b.i32Const(0x3fc);
-                            b.i32And();
-                            b.i32Load(2, tbl + 2048);
-                            b.i32Xor();
-                            b.localGet(EmitCtx.l_t32_0);
-                            b.i32Const(14);
-                            b.i32ShrU();
-                            b.i32Const(0x3fc);
-                            b.i32And();
-                            b.i32Load(2, tbl + 1024);
-                            b.i32Xor();
-                            b.localGet(EmitCtx.l_t32_0);
-                            b.i32Const(22);
-                            b.i32ShrU();
-                            b.i32Const(0x3fc);
-                            b.i32And();
-                            b.i32Load(2, tbl);
-                            b.i32Xor();
-                        }
+                        b.localSet(EmitCtx.l_t32_0);
+                        b.localGet(EmitCtx.l_t64_0);
+                        b.i64Const(32);
+                        b.i64ShrU();
+                        b.i32WrapI64();
+                        b.localSet(EmitCtx.l_t32_1);
+
+                        // Low 4 bytes (T7..T4)
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(2);
+                        b.i32Shl();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 7168);
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(6);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 6144);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(14);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 5120);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_0);
+                        b.i32Const(22);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 4096);
+                        b.i32Xor();
+                        // High 4 bytes (T3..T0) — completely independent of low 4!
+                        b.localGet(EmitCtx.l_t32_1);
+                        b.i32Const(2);
+                        b.i32Shl();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 3072);
+                        b.localGet(EmitCtx.l_t32_1);
+                        b.i32Const(6);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 2048);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_1);
+                        b.i32Const(14);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl + 1024);
+                        b.i32Xor();
+                        b.localGet(EmitCtx.l_t32_1);
+                        b.i32Const(22);
+                        b.i32ShrU();
+                        b.i32Const(0x3fc);
+                        b.i32And();
+                        b.i32Load(2, tbl);
+                        b.i32Xor();
+                        b.i32Xor();
                     },
                 }
                 b.i64ExtendI32U();

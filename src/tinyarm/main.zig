@@ -454,6 +454,8 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
     cpu.jit_enabled = options.jit;
+    cpu.jit_stats_enabled = try containsUnemptyEnv(init, "TINYARM_JIT_STATS");
+    cpu.jit_profile_enabled = try containsUnemptyEnv(init, "TINYARM_JIT_PROFILE");
     if (try optionalEnvAlloc(allocator, init, "TINYARM_JIT_THRESHOLD")) |thr_str| {
         defer allocator.free(thr_str);
         if (std.fmt.parseInt(u32, thr_str, 10)) |v| {

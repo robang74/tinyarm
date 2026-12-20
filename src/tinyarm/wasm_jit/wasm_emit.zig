@@ -360,6 +360,7 @@ pub const Buf = struct {
     // ---- Conversions & reinterprets -----------------------------------------
 
     pub inline fn i32WrapI64(self: *Buf) void { self.byte(0xa7); }
+    pub inline fn i64TruncF64S(self: *Buf) void { self.byte(0xb0); }
     pub inline fn i64ExtendI32S(self: *Buf) void { self.byte(0xac); }
     pub inline fn i64ExtendI32U(self: *Buf) void { self.byte(0xad); }
     pub inline fn f32ConvertI32S(self: *Buf) void { self.byte(0xb2); }
@@ -594,6 +595,21 @@ pub const Buf = struct {
         n_f64_locals: u32,
         n_v128_locals: u32,
     ) usize {
+        return self.beginFuncBodyWithExtra(n_i32_locals, n_i64_locals, n_f32_locals, n_f64_locals, n_v128_locals, 0, 0);
+    }
+
+    /// Open a function body inside the Code section, declaring local groups in
+    /// order: i32, i64, f32, f64, v128, optional trailing extra i32, optional trailing extra i64.
+    pub fn beginFuncBodyWithExtra(
+        self: *Buf,
+        n_i32_locals: u32,
+        n_i64_locals: u32,
+        n_f32_locals: u32,
+        n_f64_locals: u32,
+        n_v128_locals: u32,
+        n_extra_i32: u32,
+        n_extra_i64: u32,
+    ) usize {
         self.nest = 0;
         const body_len_pos = self.len;
         self.bytes(&.{ 0x80, 0x80, 0x80, 0x80, 0x00 });
@@ -604,6 +620,8 @@ pub const Buf = struct {
         if (n_f32_locals > 0) groups += 1;
         if (n_f64_locals > 0) groups += 1;
         if (n_v128_locals > 0) groups += 1;
+        if (n_extra_i32 > 0) groups += 1;
+        if (n_extra_i64 > 0) groups += 1;
         self.u32Leb(groups);
         if (n_i32_locals > 0) {
             self.u32Leb(n_i32_locals);
@@ -624,6 +642,14 @@ pub const Buf = struct {
         if (n_v128_locals > 0) {
             self.u32Leb(n_v128_locals);
             self.byte(@intFromEnum(ValType.v128));
+        }
+        if (n_extra_i32 > 0) {
+            self.u32Leb(n_extra_i32);
+            self.byte(@intFromEnum(ValType.i32));
+        }
+        if (n_extra_i64 > 0) {
+            self.u32Leb(n_extra_i64);
+            self.byte(@intFromEnum(ValType.i64));
         }
         return body_len_pos;
     }
