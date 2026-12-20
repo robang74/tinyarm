@@ -604,6 +604,7 @@ pub const Shared = struct {
         // Seq-cst loads after the store above: whoever changes these and
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
+            !self.pause_requested.load(.seq_cst) and
             self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1 and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
         if (nothing_pending) {

@@ -1221,8 +1221,22 @@ pub const Runtime = struct {
         var parts = std.mem.splitScalar(u8, line, '|');
         const prefix = parts.next() orelse return;
         const kind = parts.next() orelse return;
-        const channel_text = parts.next() orelse return;
         if (!std.mem.eql(u8, prefix, "MTMUX1")) return;
+
+        // Live snapshot request: `S|<stop:0|1>|<path>` pauses SMP cores at the
+        // next safe point, writes a snapshot, and emits `MTMUX1|S|<status>`.
+        if (std.mem.eql(u8, kind, "S")) {
+            const stop_text = parts.next() orelse return;
+            const path = parts.next() orelse return;
+            if (path.len == 0) return;
+            const stop = std.mem.eql(u8, stop_text, "1");
+            embed.requestSnapshot(path, stop, muxSnapshotDone, self) catch {
+                self.emitMuxSnapshotDone(-1);
+            };
+            return;
+        }
+
+        const channel_text = parts.next() orelse return;
         const channel = std.fmt.parseInt(usize, channel_text, 10) catch return;
         const port = embed.portOfChannel(channel);
         if (channel >= max_console_channels and port == null) return;
@@ -1251,6 +1265,17 @@ pub const Runtime = struct {
         // Resize frames are accepted for protocol compatibility. TinyARM does
         // not currently resize virtio-console devices at runtime.
         if (std.mem.eql(u8, kind, "R")) return;
+    }
+
+    fn muxSnapshotDone(ctx: ?*anyopaque, status: c_int) callconv(.c) void {
+        const self: *Runtime = @ptrCast(@alignCast(ctx orelse return));
+        self.emitMuxSnapshotDone(status);
+    }
+
+    fn emitMuxSnapshotDone(self: *Runtime, status: c_int) void {
+        var buf: [64]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "\x1eMTMUX1|S|{d}\n", .{status}) catch return;
+        std.Io.File.stdout().writeStreamingAll(self.io, line) catch {};
     }
 
     fn decodeMuxHex(self: *Runtime, hex: []const u8) ![]u8 {

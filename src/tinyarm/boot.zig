@@ -108,6 +108,16 @@ pub const Layout = struct {
 const guest_ram_allocator = if (@import("builtin").target.cpu.arch.isWasm()) @import("wasm_allocator.zig").allocator else std.heap.page_allocator;
 const guest_ram_starts_zeroed = !@import("builtin").target.cpu.arch.isWasm();
 
+pub fn allocGuestRam(ram_len: usize) ![]u8 {
+    const ram = try guest_ram_allocator.alloc(u8, ram_len);
+    if (!guest_ram_starts_zeroed) @memset(ram, 0);
+    return ram;
+}
+
+pub fn freeGuestRam(ram: []u8) void {
+    guest_ram_allocator.free(ram);
+}
+
 pub const LoadedImage = struct {
     ram: []u8,
     low_ram: []u8,
