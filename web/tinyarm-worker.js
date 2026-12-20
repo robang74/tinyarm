@@ -295,6 +295,10 @@ async function boot(message) {
   } finally {
     if (jitStats && jitHost) {
       postBytes('stderr', textEncoder.encode(jitHost.summary() + '\n'));
+      // Allow secondary CPU workers to post their jitHost.summary() before termination.
+      if (cpuWorkers.length > 0) {
+        await new Promise(r => setTimeout(r, 20));
+      }
     }
     cleanupCpuWorkers(mailbox);
   }

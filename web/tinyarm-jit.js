@@ -15,19 +15,27 @@
   const CAP_WIDE_MUL = 1 << 4;
   const CAP_SHARED_MEM = 1 << 5;
   const CAP_MOBILE_WEBKIT = 1 << 6;
+  const CAP_WEBKIT_DESKTOP = 1 << 7;
 
   // Compile-cost feedback thresholds (microseconds per KiB of Wasm emitted).
   const COST_SLOW_US_PER_KIB = 68;
   const COST_NORMAL_US_PER_KIB = 54;
   const COST_MIN_COMPILES = 64;
 
-  // Periodic GC nudge in synchronous Web Workers: FinalizationRegistry callbacks
-  // cannot run while Wasm executes synchronously, so nudge once every N frees
-  // with a single untouched, immediately-detached ArrayBuffer to prompt V8/JSC
-  // native module reclamation without stalling or refusing compiles.
+  // Periodic GC nudge in synchronous Web Workers: FinalizationRegistry
+  // callbacks cannot run while `instance.start()` executes synchronously, so
+  // nudge once every N frees with an untouched, immediately-detached
+  // ArrayBuffer to cross the engine's external-memory GC threshold without
+  // stalling or falsely refusing compiles.
+  // - WebKit/JSC waits for ~4-6 GiB of external allocation (proportional to
+  //   Wasm linear memory) before reclaiming freed modules: 128 MiB every 16
+  //   frees supplies 4 GiB per 512 frees (~0.6 ms total) so ExecutableAllocator
+  //   reclaims freed modules synchronously and never overflows into LLInt.
+  // - V8/SpiderMonkey: 64 MiB every 512 frees suffices with zero stall.
   const FREED_PER_NUDGE = 512;
-  const FREED_PER_NUDGE_WEBKIT = 256;
+  const FREED_PER_NUDGE_WEBKIT = 16;
   const NUDGE_BYTES = 64 << 20;
+  const NUDGE_BYTES_WEBKIT = 128 << 20;
 
   function canValidate(bytes) {
     try {
@@ -37,12 +45,18 @@
     }
   }
 
-  // Match all Safari/WebKit browsers, including iPadOS 13+ desktop-mode Safari
-  // (whose UA reports `Macintosh; Intel Mac OS X` without `Mobile/`), so JSC's
-  // fixed ExecutableAllocator pool is never exhausted by large compiler runs.
   function isWebKit() {
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
     return /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|CriOS\/|Edg\/|Firefox\/|FxiOS\//.test(ua);
+  }
+
+  // Phone-class mobile WebKit (iPhone Safari / WKWebView with `Mobile/` in UA).
+  // Desktop Safari and iPadOS desktop-mode Safari (`Macintosh; Intel Mac OS X`)
+  // have full desktop compile speeds (~20 us/KiB on M4) and receive
+  // CAP_WEBKIT_DESKTOP instead of CAP_MOBILE_WEBKIT.
+  function isMobileWebKit() {
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    return isWebKit() && /Mobile\//.test(ua);
   }
 
   function detachNudges() {
@@ -129,7 +143,11 @@
     if (canValidate(PROBE_TAIL_CALL)) bits |= CAP_TAIL_CALL;
     if (simd && detectFusedFma()) bits |= CAP_RELAXED_FMA;
     if (canValidate(PROBE_WIDE_MUL)) bits |= CAP_WIDE_MUL;
-    if (isWebKit()) bits |= CAP_MOBILE_WEBKIT;
+    if (isMobileWebKit()) {
+      bits |= CAP_MOBILE_WEBKIT;
+    } else if (isWebKit()) {
+      bits |= CAP_WEBKIT_DESKTOP;
+    }
     cachedFeatureBits = bits;
     return bits;
   }
@@ -164,10 +182,11 @@
       this.maxRetained = 0;
       this.gcNudges = 0;
       this.refusedCount = 0;
-      this.mobileWebKit = isWebKit();
-      this.freedPerNudge = this.mobileWebKit ? FREED_PER_NUDGE_WEBKIT : FREED_PER_NUDGE;
+      this.webkit = isWebKit();
+      this.mobileWebKit = isMobileWebKit();
+      this.freedPerNudge = this.webkit ? FREED_PER_NUDGE_WEBKIT : FREED_PER_NUDGE;
       this.detachNudges = detachNudges();
-      this.nudgeBytes = NUDGE_BYTES;
+      this.nudgeBytes = this.webkit ? NUDGE_BYTES_WEBKIT : NUDGE_BYTES;
       this.freedSinceNudge = 0;
       this.slowCompiles = false;
       this.occupiedSlots = new Set();
