@@ -164,7 +164,7 @@ function cleanupCpuWorkers(mailbox) {
   }
 }
 
-async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats) {
+async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, baseTimeOrigin) {
   const mailboxSab = new SharedArrayBuffer(64 * 16);
   const mailbox = new Int32Array(mailboxSab);
   if (smpCount <= 1) {
@@ -197,7 +197,7 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitS
           mailboxSab,
           jitEnabled,
           jitStats,
-          bootTimeOriginMs: performance.timeOrigin,
+          baseTimeOrigin,
         });
       }),
     );
@@ -270,7 +270,10 @@ async function boot(message) {
     if (smpCount > 1) {
       postStatus('spawning', `starting ${smpCount} Web Worker CPU cores`);
     }
-    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats);
+    const baseTimeOrigin = typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)
+      ? performance.timeOrigin
+      : null;
+    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, baseTimeOrigin);
     mailbox = spawned.mailbox;
 
     if (typeof TinyArmJitHost === 'function') {

@@ -68,7 +68,8 @@ const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 6
 inline fn codeWriteSlot(paddr: u64) usize {
     return @intCast((paddr >> page_shift) & (decoded_code_write_slots - 1));
 }
-const decoded_vpage_bits: usize = if (cpu_profile_options.decode_cache_enabled) 1 << 20 else 64;
+const decoded_vpage_sets: usize = if (cpu_profile_options.decode_cache_enabled) 4096 else 1;
+const decoded_vpage_bloom_words: usize = if (cpu_profile_options.decode_cache_enabled) 2048 else 1;
 const decoded_ppage_bits: usize = if (cpu_profile_options.decode_cache_enabled) 32768 else 64;
 const decoded_block_max_insns = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena) 48 else if (wasm_superblocks) 24 else 16;
 /// Physical pages tracked for "holds decoded code": everything below
@@ -1589,10 +1590,12 @@ pub const DecodedCacheStorage = struct {
     code_write_epoch: [decoded_code_write_slots]u64 = @splat(0),
     /// Links of the blocks inside AOT regions, which have no DecodedBlock.
     aot_links: [aot_block_count]BlockLinks = @splat(.{}),
-    /// Virtual pages blocks were decoded from, by hash (decodedVpageBit): a
-    /// TLBI for a page whose bit is clear leaves the decoded blocks valid.
-    /// Never cleared but by reset, so a set bit only costs revalidation.
-    code_vpage_bits: [decoded_vpage_bits / 64]u64 = @splat(0),
+    /// Exact 4-way user virtual code-page hash set (+ 2-hash multiplicative Bloom
+    /// overflow fallback): a `TLBI VALE1IS` on a heap/stack/mmap page never aliases
+    /// a 4 GiB-aligned code page, eliminating spurious `user_cache_epoch` bumps!
+    code_vpages: [decoded_vpage_sets][4]u64 = @splat(@splat(0)),
+    code_vpage_bloom: [decoded_vpage_bloom_words]u64 = @splat(0),
+    code_vpage_overflow: bool = false,
     /// Per-core physical pages decoded into `blocks`, by hash (decodedPpageBit):
     /// lets `invalidateDecodedPage` / `smpSyncDecodedEpoch` skip bumping
     /// `block_generation` when unrelated physical pages are zeroed/reused.
@@ -1609,7 +1612,9 @@ pub const DecodedCacheStorage = struct {
         @memset(&self.aot_links, .{});
         @memset(&self.replacement, 0);
         @memset(&self.code_write_epoch, 0);
-        @memset(&self.code_vpage_bits, 0);
+        @memset(&self.code_vpages, @splat(0));
+        @memset(&self.code_vpage_bloom, 0);
+        self.code_vpage_overflow = false;
         @memset(&self.code_ppage_bits, 0);
         if (comptime wasm_op_arena) {
             self.ops_cursor = wasm_op_arena_size * 2;
@@ -2835,10 +2840,13 @@ pub const Cpu = struct {
                             steps;
                         if (st <= charge) {
                             cur_block.jit_st = wasm_jit.jit_st_trigger;
-                            if (self_loop) {
-                                if (out_action) |act| act.* = .compile_now;
-                                out_last_block.* = cur_block;
-                                return @as(u64, total_steps);
+                            if (self_loop or is_boosted) {
+                                if (out_action) |act| {
+                                    wj.pending_compile_pc = cur_pc;
+                                    act.* = .compile_now;
+                                    out_last_block.* = cur_block;
+                                    return @as(u64, total_steps);
+                                }
                             }
                         } else {
                             cur_block.jit_st = st - charge;
@@ -3068,10 +3076,13 @@ pub const Cpu = struct {
                             steps;
                         if (st <= charge) {
                             cur_block.jit_st = wasm_jit.jit_st_trigger;
-                            if (self_loop) {
-                                if (out_action) |act| act.* = .compile_now;
-                                out_last_block.* = cur_block;
-                                return @as(u64, total_steps);
+                            if (self_loop or is_boosted) {
+                                if (out_action) |act| {
+                                    wj.pending_compile_pc = cur_pc;
+                                    act.* = .compile_now;
+                                    out_last_block.* = cur_block;
+                                    return @as(u64, total_steps);
+                                }
                             }
                         } else {
                             cur_block.jit_st = st - charge;
@@ -5885,7 +5896,8 @@ pub const Cpu = struct {
         if (comptime wasm_jit.enabled) {
             if (self.wasm_jit) |wj| {
                 if (prev_tag == pc and prev_paddr == new_paddr and prev_jit_gen == wj.block_gen and
-                    prev_jit_st != wasm_jit.jit_st_compiled and prev_jit_st != wasm_jit.jit_st_never and prev_jit_st <= wj.cur_threshold)
+                    prev_jit_st != wasm_jit.jit_st_compiled and prev_jit_st != wasm_jit.jit_st_never and
+                    (prev_jit_st <= wj.cur_threshold or prev_jit_st == wasm_jit.jit_st_trigger))
                 {
                     block.jit_gen = prev_jit_gen;
                     block.jit_st = prev_jit_st;
@@ -10195,7 +10207,7 @@ pub const Cpu = struct {
     fn hasPendingIrq(self: *Cpu, mem: *memory.MachineMemory) bool {
         if (self.smpShared()) |shared| {
             self.smpRefreshTimers(shared);
-            return shared.gic.signal[self.cpu_index].load(.seq_cst) < self.icc_pmr_el1;
+            return shared.gic.signal[self.cpu_index].val.load(.seq_cst) < self.icc_pmr_el1;
         }
         const bus = mem.devices orelse return false;
         self.refreshTimerInterrupts(bus);
@@ -16249,7 +16261,13 @@ pub const Cpu = struct {
         const elapsed_ns: u128 = @intCast(elapsed_ns_signed);
         const elapsed_ticks = (elapsed_ns * boot.arch_timer_freq) / std.time.ns_per_s;
         const capped_elapsed: u64 = @intCast(@min(elapsed_ticks, std.math.maxInt(u64)));
-        return self.timer_start_insn +| capped_elapsed;
+        const raw_ticks = self.timer_start_insn +| capped_elapsed;
+        if (self.smpShared()) |shared| {
+            const prev = shared.timer_max_ticks.load(.monotonic);
+            if (raw_ticks <= prev) return prev;
+            return @max(raw_ticks, shared.timer_max_ticks.fetchMax(raw_ticks, .monotonic));
+        }
+        return raw_ticks;
     }
 
     inline fn fetchCodeWord(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u32 {
@@ -17107,10 +17125,11 @@ pub const Cpu = struct {
     /// have come from that page.
     fn flushTlbUserPage(self: *Cpu, va: u64) void {
         const va_bits: u64 = 0x00ff_ffff_ffff_ffff;
-        inline for (.{ &self.tlb_read, &self.tlb_write, &self.tlb_execute }) |tlb| {
-            for (tlb) |*entry| {
-                if (entry.tag != tlb_invalid_tag and ((entry.tag ^ va) & va_bits & ~entry.mask) == 0) entry.tag = tlb_invalid_tag;
-            }
+        // All callers guarantee `VA[55] == 0` and `!self.user_block_cached`, so every
+        // cached user entry is a 4 KiB page sitting at its direct-mapped slot.
+        const tlb_idx: usize = @intCast((va >> page_shift) & (tlb_size - 1));
+        inline for (.{ &self.tlb_read[tlb_idx], &self.tlb_write[tlb_idx], &self.tlb_execute[tlb_idx] }) |entry| {
+            if (entry.tag != tlb_invalid_tag and ((entry.tag ^ va) & va_bits & ~entry.mask) == 0) entry.tag = tlb_invalid_tag;
         }
         // The page caches are indexed by VA[21:12] alone (tags and ELs share
         // the slot), and the fast slots and the code cache hold any page.
@@ -17122,7 +17141,7 @@ pub const Cpu = struct {
             for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
         }
         self.code_cache[slot].tag = tlb_invalid_tag;
-        if (self.code_cache_vtag != tlb_invalid_tag and ((self.code_cache_vtag >> 55) & 1) == 0) {
+        if (self.code_cache_vtag != tlb_invalid_tag and ((self.code_cache_vtag ^ va) & va_bits) == 0) {
             self.invalidateCodeCache();
         }
         if (self.fast_engine) |fe| fe.flushTlbUserPage(va);
@@ -17146,19 +17165,44 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn decodedVpageBit(va: u64) usize {
+    pub inline fn markDecodedVpage(self: *Cpu, va: u64) void {
+        if (((va >> 55) & 1) != 0) return; // `decodedVpageMarked` is user-only (`flushTlbUserPage`).
         const vpage = (va & 0x00ff_ffff_ffff_ffff) >> page_shift;
-        return @intCast((vpage ^ (vpage >> 20) ^ (vpage >> 40)) & (decoded_vpage_bits - 1));
-    }
-
-    inline fn markDecodedVpage(self: *Cpu, va: u64) void {
-        const bit = decodedVpageBit(va);
-        self.decoded_cache.code_vpage_bits[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+        const key = vpage | (@as(u64, 1) << 63);
+        const h1 = vpage *% 0x9e37_79b9_7f4a_7c15;
+        const set_idx: usize = if (comptime decoded_vpage_sets > 1) @intCast(h1 >> 52) else 0;
+        const set = &self.decoded_cache.code_vpages[set_idx];
+        inline for (0..4) |w| {
+            if (set[w] == key) return;
+            if (set[w] == 0) {
+                set[w] = key;
+                return;
+            }
+        }
+        const mask: usize = (decoded_vpage_bloom_words * 64) - 1;
+        const b1: usize = @intCast((h1 >> 35) & mask);
+        const b2: usize = @intCast(((vpage *% 0xbf58_476d_1ce4_e5b9) >> 35) & mask);
+        self.decoded_cache.code_vpage_bloom[b1 >> 6] |= @as(u64, 1) << @intCast(b1 & 63);
+        self.decoded_cache.code_vpage_bloom[b2 >> 6] |= @as(u64, 1) << @intCast(b2 & 63);
+        self.decoded_cache.code_vpage_overflow = true;
     }
 
     inline fn decodedVpageMarked(self: *const Cpu, va: u64) bool {
-        const bit = decodedVpageBit(va);
-        return self.decoded_cache.code_vpage_bits[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+        const vpage = (va & 0x00ff_ffff_ffff_ffff) >> page_shift;
+        const key = vpage | (@as(u64, 1) << 63);
+        const h1 = vpage *% 0x9e37_79b9_7f4a_7c15;
+        const set_idx: usize = if (comptime decoded_vpage_sets > 1) @intCast(h1 >> 52) else 0;
+        const set = &self.decoded_cache.code_vpages[set_idx];
+        inline for (0..4) |w| {
+            if (set[w] == key) return true;
+            if (set[w] == 0) return false;
+        }
+        if (!self.decoded_cache.code_vpage_overflow) return false;
+        const mask: usize = (decoded_vpage_bloom_words * 64) - 1;
+        const b1: usize = @intCast((h1 >> 35) & mask);
+        const b2: usize = @intCast(((vpage *% 0xbf58_476d_1ce4_e5b9) >> 35) & mask);
+        return (self.decoded_cache.code_vpage_bloom[b1 >> 6] & (@as(u64, 1) << @intCast(b1 & 63))) != 0 and
+            (self.decoded_cache.code_vpage_bloom[b2 >> 6] & (@as(u64, 1) << @intCast(b2 & 63))) != 0;
     }
 
     inline fn decodedPpageBit(pa: u64) usize {
@@ -17779,7 +17823,7 @@ pub const Cpu = struct {
             self.smpRefreshTimers(shared);
         }
         if (self.vbar_el1 == 0 or (self.daif & 0x80) != 0) return false;
-        if (shared.gic.signal[self.cpu_index].load(.monotonic) >= self.icc_pmr_el1) return false;
+        if (shared.gic.signal[self.cpu_index].val.load(.monotonic) >= self.icc_pmr_el1) return false;
         const vector_offset: u64 = if (self.current_el == 0) 0x480 else 0x280;
         self.elr_el1 = self.pc;
         self.spsr_el1 = self.currentPstate();
@@ -18071,7 +18115,7 @@ pub const Cpu = struct {
     /// Whether the interrupt controller signals an IRQ to this core now
     /// (timer levels as of the last refresh).
     pub fn irqPendingNow(self: *const Cpu) bool {
-        if (self.smpShared()) |shared| return shared.gic.signal[self.cpu_index].load(.monotonic) < self.icc_pmr_el1;
+        if (self.smpShared()) |shared| return shared.gic.signal[self.cpu_index].val.load(.monotonic) < self.icc_pmr_el1;
         const bus = self.irq_bus orelse return false;
         return self.icc_pmr_el1 > @as(u64, gic_default_irq_priority) and bus.hasPendingGicIrq();
     }

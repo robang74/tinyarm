@@ -1801,7 +1801,7 @@ pub const FastEngine = struct {
         if (cpu.smpShared()) |shared| {
             s.tlb_req_ptr = &shared.decoded_epoch.raw;
             s.tlb_done = cpu.decoded_epoch;
-            s.irq_sig_ptr = &shared.gic.signal[cpu.cpu_index].raw;
+            s.irq_sig_ptr = &shared.gic.signal[cpu.cpu_index].val.raw;
         } else {
             s.tlb_req_ptr = null;
             s.tlb_done = cpu.decoded_epoch;
@@ -2403,7 +2403,7 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
         }
         // Check GICv3 / timer IRQ
         cpu.smpRefreshTimers(shared);
-        if (shared.gic.signal[cpu.cpu_index].load(.acquire) < cpu.icc_pmr_el1 and (state.daif & 0x80) == 0) {
+        if (shared.gic.signal[cpu.cpu_index].val.load(.acquire) < cpu.icc_pmr_el1 and (state.daif & 0x80) == 0) {
             return 0;
         }
     } else if (mem.devices) |bus| {
