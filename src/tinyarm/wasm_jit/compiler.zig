@@ -36,6 +36,7 @@ const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
 const off_cpu_daif: u32 = @offsetOf(aarch64_cpu.Cpu, "daif");
 const off_cpu_dit: u32 = @offsetOf(aarch64_cpu.Cpu, "dit");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
+const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
 const off_cpu_elr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "elr_el1");
 const off_cpu_spsr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "spsr_el1");
 const off_cpu_esr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "esr_el1");
@@ -2472,7 +2473,19 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     if ((insn & 0xffff_ffe0) == 0xd53b_00e0) { // MRS Xt, DCZID_EL0
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd != 31) {
-            b.u64Const(4);
+            if (ctx.el == 0) {
+                // DZP (bit 4) = !SCTLR_EL1.DZE (bit 14).
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_sctlr);
+                b.u64Const(10);
+                b.i64ShrU();
+                b.u64Const(0x10);
+                b.i64And();
+                b.u64Const(0x14);
+                b.i64Xor();
+            } else {
+                b.u64Const(4);
+            }
             ctx.setX(rd);
         }
         return;
@@ -3264,7 +3277,7 @@ pub fn compileRegion(
                 }
                 // Record uncompiled nearby BL callees for Stage 2 expansion (1-hop from main caller)!
                 if (stage == 0 and bl_seed_count < bl_seeds.len and absDiff(taken_pc, entry_pc) <= 65536 and
-                    !jit.hasCompiledPc(cpu, taken_pc) and !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc))
+                    !jit.hasCompiledPc(cpu, mem, taken_pc) and !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc))
                 {
                     bl_seeds[bl_seed_count] = taken_pc;
                     bl_seed_count += 1;
