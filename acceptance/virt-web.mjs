@@ -158,6 +158,6 @@ const seen = {state: 1, displays: 1, width: 64, height: 32, stride: 288, frame: 
 check('the framebuffer, seen from the page', JSON.stringify(picture) === JSON.stringify(seen), picture);
 check('power-off ends the VM', guest.status === 0, guest.status);
 check('the stop byte ends the VM', stopped.status === 78 && !stopped.text[0].includes('answer='), stopped.status);
-check('a hot page of code is followed when it is remapped', remap.text[0] === 'before=186a0 after=30d40\n', remap.text[0]);
+check('hot pages of code and data are followed when they are remapped', remap.text[0] === ' before=186a0 after=30d40 before=186a0 after=30d40\n', remap.text[0]);
 console.log(failed.length ? `TINYARM_VIRT_WEB_FAIL: ${failed.join(', ')}` : 'TINYARM_VIRT_WEB_OK');
 process.exit(failed.length ? 1 : 0);

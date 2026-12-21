@@ -1,8 +1,11 @@
 // Calls a page of code until the JIT has compiled it, maps another page at its
 // address (as a kernel does: break, TLBI VAE1, make), and calls it again. One
-// page returns 1 and the other 2, so the sums say which code ran.
+// page returns 1 and the other 2, so the sums say which code ran. Then the same
+// for a page of data that the code reads through a tagged pointer.
 #define CALLS  100000
 #define X_VA   0x40100000
+#define D_VA   0x40101000
+#define TAG    0x5a00000000000000
 #define L1     0x40200000
 #define L2_LO  0x40201000
 #define L2_HI  0x40202000
@@ -43,12 +46,13 @@ _start:
   b.ne 1b
   ldr x19, =L3_HI + ((X_VA >> 12) & 511) * 8
   ldr x0, =returns_1 + NORMAL
-  str x0, [x19]
+  ldr x1, =holds_1 + NORMAL
+  stp x0, x1, [x19]
   dsb sy
 
   ldr x0, =0x00ff           // attribute 0 normal write-back, 1 device
   msr mair_el1, x0
-  ldr x0, =(25 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 23 | 2 << 32)
+  ldr x0, =(25 | 1 << 8 | 1 << 10 | 3 << 12 | 1 << 23 | 2 << 32 | 1 << 37)
   msr tcr_el1, x0
   ldr x0, =L1
   msr ttbr0_el1, x0
@@ -62,21 +66,26 @@ _start:
   msr sctlr_el1, x0
   isb
 
+  ldr x23, =X_VA
   bl call
   adr x0, before
   bl report
-
-  str xzr, [x19]
-  dsb ish
-  ldr x1, =X_VA >> 12
-  tlbi vae1, x1
-  dsb ish
-  isb
   ldr x0, =returns_2 + NORMAL
-  str x0, [x19]
-  dsb ish
-  isb
+  ldr x1, =X_VA >> 12
+  bl map
+  bl call
+  adr x0, after
+  bl report
 
+  add x19, x19, #8
+  adr x23, reads
+  ldr x24, =D_VA + TAG
+  bl call
+  adr x0, before
+  bl report
+  ldr x0, =holds_2 + NORMAL
+  ldr x1, =D_VA >> 12
+  bl map
   bl call
   adr x0, after
   bl report
@@ -86,12 +95,22 @@ _start:
   hvc #0
   b .
 
+map:                        // the page of x1 (its number) with x0, whose entry is at x19
+  str xzr, [x19]
+  dsb ish
+  tlbi vae1, x1
+  dsb ish
+  isb
+  str x0, [x19]
+  dsb ish
+  isb
+  ret
+
 .balign 4096
-call:                       // x21: the sum of CALLS results
+call:                       // x21: the sum of CALLS results of the code at x23
   mov x20, x30
   mov x21, #0
   ldr x22, =CALLS
-  ldr x23, =X_VA
 1:
   mov x2, #50
   blr x23
@@ -99,6 +118,11 @@ call:                       // x21: the sum of CALLS results
   subs x22, x22, #1
   b.ne 1b
   ret x20
+
+reads:
+  mov x0, #0
+  ldr x0, [x24]
+  ret
 
 report:                     // the text at x0 and x21 in five hex digits
   mov x20, x30
@@ -124,7 +148,7 @@ puts:                       // x1: the UART after it
 2:
   ret
 
-before:  .asciz "before="
+before:  .asciz " before="
 after:   .asciz " after="
 newline: .asciz "\n"
 digits:  .ascii "0123456789abcdef"
@@ -143,4 +167,8 @@ returns_2:
   b.ne 1b
   mov x0, #2
   ret
+.balign 4096
+holds_1: .quad 1
+.balign 4096
+holds_2: .quad 2
 .balign 4096

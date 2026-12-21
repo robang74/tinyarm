@@ -3,7 +3,7 @@
 # checks what it reports and what the host finds in its RAM and on its disk:
 # images and words in RAM, four cores, both UARTs, the RTC, the virtio
 # transports, entropy, disks, a framebuffer, power-off (docs/VIRT.md). A second
-# guest (remap.S) changes a page of code that the JIT has compiled.
+# guest (remap.S) changes pages of code and data that the JIT has in use.
 # With the web build in zig-out/web and node, runs both guests on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
@@ -103,7 +103,7 @@ check('the framebuffer, seen by another process', pixels == expected and frame =
 check('power-off ends the VM', status == 0)
 remap = subprocess.run([binary, *flags, '-config', path('remap-config')], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
 calls = b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', remap.stdout)).decode()
-check('a hot page of code is followed when it is remapped', calls == 'before=186a0 after=30d40\n')
+check('hot pages of code and data are followed when they are remapped', calls == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
 print('TINYARM_VIRT_OK' if not failed else 'TINYARM_VIRT_FAIL: ' + ', '.join(failed))
 sys.exit(bool(failed))
 PY
