@@ -183,6 +183,7 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitS
           mailboxSab,
           jitEnabled,
           jitStats,
+          bootTimeOriginMs: performance.timeOrigin,
         });
       }),
     );
