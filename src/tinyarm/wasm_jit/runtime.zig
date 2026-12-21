@@ -650,17 +650,21 @@ pub const WasmJit = extern struct {
         }
     }
 
-    pub fn flushTlbPage(self: *WasmJit, vpage: u64) void {
+    /// `el1_user_code`: EL1 may have run code from user addresses. Transfers
+    /// to it are EL1's, but its pages are not in EL1's page set.
+    pub fn flushTlbPage(self: *WasmJit, vpage: u64, el1_user_code: bool) void {
         const idx = tlbIndex(vpage);
         self.tlb_r[idx].tag = tlb_invalid_tag;
         self.tlb_w[idx].tag = tlb_invalid_tag;
         if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
+        const user_half = ((vpage >> 55) & 1) == 0;
         if (self.hasXferVpage(vpage)) {
             self.stats.xfer_bumps_tlbp += 1;
-            if (((vpage >> 55) & 1) == 0) self.bumpXferGenEl0() else self.bumpXferGenEl1();
+            if (user_half) self.bumpXferGenEl0() else self.bumpXferGenEl1();
         }
+        if (user_half and el1_user_code) self.bumpXferGenEl1();
     }
 
     /// Clear ONLY `tlb_w` when a new code page is tracked, preserving all `tlb_r`!
@@ -1112,6 +1116,9 @@ pub const WasmJit = extern struct {
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
         const pa_page = cpu.codePhysicalPage(mem, pc);
+        // The region holds for the translations of this epoch. Another core's
+        // TLBI can end it while the host compiles.
+        const translation_epoch = cpu.translationEpoch(el);
         const t_zig0 = if (self.profile_enabled) nowNs() else 0;
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, false, &.{}, &.{}) orelse {
             if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
@@ -1209,7 +1216,7 @@ pub const WasmJit = extern struct {
             .table_idx = table_idx,
             .slot_gen = self.next_slot_gen,
             .marked_xfer_gen = 0,
-            .cache_epoch = if (el == 0) cpu.user_cache_epoch else cpu.cache_epoch,
+            .cache_epoch = translation_epoch,
             .decoded_epoch = cpu.decoded_epoch,
             .code_gen = self.code_gen,
             .mode_bits = mode_bits,
@@ -1229,6 +1236,12 @@ pub const WasmJit = extern struct {
             .paddrs = compile_res.paddrs,
             .vpages = compile_res.vpages,
         };
+        if (!self.keepsMapping(cpu, mem, slot)) {
+            host_api.tinyarm_jit_free(table_idx);
+            slot.valid = false;
+            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
+            return null;
+        }
         self.markSlotPages(slot);
 
         // Register ALL enterable member PCs of this region against `slot_off`!
@@ -1239,6 +1252,16 @@ pub const WasmJit = extern struct {
         self.stats.compile_blocks += compile_res.block_count;
         self.stats.compile_insns += compile_res.insn_count;
         return .{ .table_idx = table_idx, .slot_offset = slot_off, .entry_pos = primary_pos };
+    }
+
+    /// Whether a slot just compiled still matches the page tables, which may
+    /// have changed since its epoch; brings it up to the current epoch if so.
+    fn keepsMapping(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot: *SlotEntry) bool {
+        const el: u2 = @truncate(slot.mode_bits & 3);
+        if (slot.cache_epoch == cpu.translationEpoch(el)) return true;
+        if (revalidateSlot(self, cpu, mem, slot) != .current) return false;
+        slot.cache_epoch = cpu.translationEpoch(el);
+        return true;
     }
 
     fn registerSlotMembers(
@@ -1373,6 +1396,7 @@ pub const WasmJit = extern struct {
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
+        const translation_epoch = cpu.translationEpoch(el);
         const compile_res = compiler.compileRegion(
             self,
             cpu,
@@ -1443,7 +1467,7 @@ pub const WasmJit = extern struct {
         if (self.next_slot_gen == 0) self.next_slot_gen = 1;
         slot.slot_gen = self.next_slot_gen;
         slot.marked_xfer_gen = 0;
-        slot.cache_epoch = if (el == 0) cpu.user_cache_epoch else cpu.cache_epoch;
+        slot.cache_epoch = translation_epoch;
         slot.decoded_epoch = cpu.decoded_epoch;
         slot.code_gen = self.code_gen;
         slot.no_coalesce = !allow_coalesce;
@@ -1457,6 +1481,11 @@ pub const WasmJit = extern struct {
         slot.paddrs = compile_res.paddrs;
         slot.vpages = compile_res.vpages;
         slot.member_count = 0;
+        if (!self.keepsMapping(cpu, mem, slot)) {
+            self.freeSlot(cpu, slot_off);
+            self.bumpXferGenAll();
+            return;
+        }
         self.markSlotPages(slot);
 
         _ = self.registerSlotMembers(cpu, slot_off, mode_bits, slot.table_idx, &compile_res);

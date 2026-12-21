@@ -17127,7 +17127,7 @@ pub const Cpu = struct {
         }
         if (self.fast_engine) |fe| fe.flushTlbUserPage(va);
         if (comptime wasm_jit.enabled) {
-            if (self.wasm_jit) |wj| wj.flushTlbPage(va);
+            if (self.wasm_jit) |wj| wj.flushTlbPage(va, self.el1_user_code_decoded);
         }
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.flushTlbPage(va);
@@ -23700,6 +23700,37 @@ test "aarch64 dczid_el0 says when el0 may not use dc zva" {
     var kernel = Cpu.init(boot.ram_base_addr, 0);
     defer kernel.deinit();
     try std.testing.expectEqual(@as(u64, 4), kernel.readSysReg(sys_dczid_el0));
+
+    // Compiled code asks SCTLR_EL1 too.
+    const loops = 2000;
+    const program = [_]u32{
+        0xd280_0000 | loops << 5 | 1, // movz x1, #loops
+        0xd53b_00e0, // loop: mrs x0, dczid_el0
+        0x8b00_0042, // add x2, x2, x0
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ffa1, // b.ne loop
+        0x1400_0000, // b .
+    };
+    for (program, 0..) |word, index| writeInsn(fixture.ram, boot.ram_base_addr + index * 4, word);
+    for ([_]struct { sctlr: u64, dczid: u64 }{
+        .{ .sctlr = sctlr_dze, .dczid = 4 },
+        .{ .sctlr = sctlr_dze | sctlr_uct | sctlr_uci, .dczid = 4 },
+        .{ .sctlr = 0, .dczid = 0x14 },
+    }) |case| {
+        var cpu = Cpu.init(boot.ram_base_addr, 0);
+        defer cpu.deinit();
+        cpu.aot_enabled = false;
+        cpu.jit_enabled = true;
+        cpu.current_el = 0;
+        cpu.sctlr_el1 = case.sctlr;
+        cpu.cpacr_el1 = 3 << 20;
+        try cpu.runFor(&fixture.mem, 1 + loops * 4 + 10);
+        try std.testing.expectEqual(loops * case.dczid, cpu.regs[2]);
+        if (comptime arm64_jit.enabled) {
+            const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+            if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+        }
+    }
 }
 
 test "aarch64 fpcr and fpsr trap with the rest of the fp state" {
@@ -24353,17 +24384,20 @@ test "aarch64 decoded blocks survive TLB flushes but not remapping" {
     try std.testing.expectEqual(@as(u64, 2), cpu.regs[0]);
 }
 
-/// Two address spaces for the tests below: page tables at
-/// `l1[0]` and `l1[1]` that map VA 0 to different code and VA 0x1000 to
-/// different data.
+/// Two address spaces for the tests below: page tables at `l1[0]` and `l1[1]`
+/// that map different data at VA 0x2000, and a loop across two pages of code
+/// at VA 0 of which one is the same page in both and the other differs.
 const TwoSpaces = struct {
-    const code = [2]u64{ 0x5000, 0x6000 };
+    const shared_code: u64 = 0x4000;
+    const own_code = [2]u64{ 0x5000, 0x6000 };
     const data = [2]u64{ 0x7000, 0x8000 };
     const l1 = [2]u64{ 0x9000, 0xc000 };
     const loops = 200;
-    const steps = 3 + loops * 5 + 50;
+    const steps = 3 + loops * 6 + 50;
+    /// The program's first six words end the first page.
+    const entry = 0x1000 - 6 * 4;
 
-    fn map(mem: *memory.MachineMemory) !void {
+    fn map(mem: *memory.MachineMemory, differs: enum { first, second }) !void {
         const table = pte_valid | pte_table;
         const page = pte_valid | pte_table | pte_af | pte_ap_unprivileged;
         for (0..2) |space| {
@@ -24371,21 +24405,27 @@ const TwoSpaces = struct {
             const l3 = l1[space] + 0x2000;
             try mem.writeInt(u64, l1[space], l2 | table);
             try mem.writeInt(u64, l2, l3 | table);
-            try mem.writeInt(u64, l3, code[space] | page | pte_ap_read_only);
-            try mem.writeInt(u64, l3 + 8, data[space] | page);
+            const pages: [2]u64 = if (differs == .first) .{ own_code[space], shared_code } else .{ shared_code, own_code[space] };
+            for (pages, 0..) |code, index| try mem.writeInt(u64, l3 + index * 8, code | page | pte_ap_read_only);
+            try mem.writeInt(u64, l3 + 16, data[space] | page);
+            const nop = 0xd503_201f;
             const add: u32 = 0x9100_0000 | @as(u32, @intCast(space + 1)) << 10;
             const program = [_]u32{
                 0xd280_0000 | loops << 5 | 1, // movz x1, #loops
                 0xd280_0000, // movz x0, #0
-                0xd282_0003, // movz x3, #0x1000
+                0xd284_0003, // movz x3, #0x2000
                 0xf940_0062, // loop: ldr x2, [x3]
                 0x8b02_0000, // add x0, x0, x2
-                add, // add x0, x0, #space + 1
+                if (differs == .first) add else nop, // add x0, x0, #space + 1
+                if (differs == .first) nop else add,
                 0xf100_0421, // subs x1, x1, #1
-                0x54ff_ff81, // b.ne loop
+                0x54ff_ff61, // b.ne loop
                 0x1400_0000, // b .
             };
-            for (program, 0..) |word, index| try mem.writeInt(u32, code[space] + index * 4, word);
+            for (program, 0..) |word, index| {
+                const addr = entry + index * 4;
+                try mem.writeInt(u32, pages[addr / 0x1000] + addr % 0x1000, word);
+            }
             try mem.writeInt(u64, data[space], (space + 1) * 10);
         }
     }
@@ -24403,9 +24443,10 @@ test "aarch64 same-address code of two address spaces across ttbr0 writes" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
     defer std.testing.allocator.free(fixture.ram);
-    try TwoSpaces.map(&fixture.mem);
     const Engine = enum { interpreter, threaded, jit };
-    for ([_]Engine{ .interpreter, .threaded, .jit }) |engine| {
+    for ([_]Engine{ .interpreter, .threaded, .jit, .interpreter, .threaded, .jit }, 0..) |engine, run| {
+        // A block that crosses a page must be checked for both.
+        if (run % 3 == 0) try TwoSpaces.map(&fixture.mem, if (run == 0) .first else .second);
         for ([_]u2{ 0, 1 }) |el| {
             var cpu = Cpu.init(0, 0);
             defer cpu.deinit();
@@ -24421,7 +24462,7 @@ test "aarch64 same-address code of two address spaces across ttbr0 writes" {
                 cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[space] | (@as(u64, space) + 1) << 48);
                 cpu.current_el = el;
                 cpu.refreshBlockValidity();
-                cpu.pc = 0;
+                cpu.pc = TwoSpaces.entry;
                 try cpu.runFor(&fixture.mem, TwoSpaces.steps);
                 if (cpu.regs[0] != TwoSpaces.result(space)) {
                     std.debug.print("{t} at el{d}, round {d}: x0 = {d}, expected {d}\n", .{ engine, el, round, cpu.regs[0], TwoSpaces.result(space) });
@@ -24478,8 +24519,8 @@ test "aarch64 el1 code at user addresses is followed after a tlb flush" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
     defer std.testing.allocator.free(fixture.ram);
-    try TwoSpaces.map(&fixture.mem);
-    var cpu = Cpu.init(0, 0);
+    try TwoSpaces.map(&fixture.mem, .first);
+    var cpu = Cpu.init(TwoSpaces.entry, 0);
     defer cpu.deinit();
     cpu.aot_enabled = false;
     cpu.tcr_el1 = 25;
@@ -24497,13 +24538,13 @@ test "aarch64 el1 code at user addresses is followed after a tlb flush" {
     try std.testing.expectEqual(kernel_epoch, cpu.cache_epoch);
 
     cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[0]);
-    cpu.pc = 0;
+    cpu.pc = TwoSpaces.entry;
     try cpu.runFor(&fixture.mem, TwoSpaces.steps);
     try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
     try std.testing.expect(cpu.el1_user_code_decoded);
 
     cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
-    cpu.pc = 0;
+    cpu.pc = TwoSpaces.entry;
     try cpu.runFor(&fixture.mem, TwoSpaces.steps);
     try std.testing.expectEqual(TwoSpaces.result(1), cpu.regs[0]);
 }
