@@ -219,6 +219,8 @@ pub const Runtime = struct {
     block_scratch: std.ArrayList(u8) = .empty,
     mux_scratch: std.ArrayList(u8) = .empty,
     stdin_mux_scratch: std.ArrayList(u8) = .empty,
+    /// When the hooks last read host stdin (host nanoseconds).
+    stdin_read_ns: ?i96 = null,
     /// A console or port transmit request's bytes (reused, not allocated
     /// per request).
     tx_scratch: std.ArrayList(u8) = .empty,
@@ -398,7 +400,7 @@ pub const Runtime = struct {
         try self.pollReadyQueues(mem);
         try self.pollNetwork(mem);
         try self.servicePorts(mem);
-        try self.serviceConsoleInput(mem);
+        try self.serviceConsoleInput(mem, self.stdinDue(cpu));
         if (self.acceptanceComplete()) {
             cpu.power_down = true;
             return;
@@ -427,7 +429,7 @@ pub const Runtime = struct {
             cpu.power_down = true;
             return;
         }
-        try self.serviceConsoleInput(mem);
+        try self.serviceConsoleInput(mem, self.stdinDue(cpu));
         if (self.acceptanceComplete()) {
             cpu.power_down = true;
             return;
@@ -1150,7 +1152,17 @@ pub const Runtime = struct {
         return total;
     }
 
-    fn serviceConsoleInput(self: *Runtime, mem: *memory.MachineMemory) !void {
+    /// Asking the host for input is a system call, which can take longer than
+    /// the guest code between two hooks: a busy core asks once a millisecond.
+    /// An idle one asks each time, as input is what may have woken it.
+    fn stdinDue(self: *Runtime, cpu: *const aarch64_cpu.Cpu) bool {
+        const now = cpu.timer_last_ns;
+        if (!cpu.wfi_wait) if (self.stdin_read_ns) |last| if (now - last < std.time.ns_per_ms) return false;
+        self.stdin_read_ns = now;
+        return true;
+    }
+
+    fn serviceConsoleInput(self: *Runtime, mem: *memory.MachineMemory, stdin_due: bool) !void {
         if (!self.console.init_start) return;
         const bus = mem.devices orelse return;
 
@@ -1171,7 +1183,7 @@ pub const Runtime = struct {
             return;
         }
 
-        if (!self.uartBacklogged(mem)) try self.pollHostStdinMux();
+        if (stdin_due and !self.uartBacklogged(mem)) try self.pollHostStdinMux();
         for (0..max_console_channels) |channel| {
             try self.servicePendingConsoleInput(mem, bus, channel);
             var sink: EmbedInputSink = .{ .runtime = self, .mem = mem, .bus = bus, .channel = channel };
@@ -2046,6 +2058,29 @@ test "UART output is passed on a line at a time" {
     Sink.len = 0;
     bus.uartOutputTaken(0);
     try std.testing.expect(pending.* & line != 0);
+}
+
+test "a busy core reads stdin once a millisecond, an idle one each time" {
+    var runtime = Runtime{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .blocks = &.{},
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+    var cpu = aarch64_cpu.Cpu.init(0, 0);
+    defer cpu.deinit();
+    cpu.timer_last_ns = 5;
+    try std.testing.expect(runtime.stdinDue(&cpu));
+    try std.testing.expect(!runtime.stdinDue(&cpu));
+    cpu.wfi_wait = true;
+    cpu.timer_last_ns += 10;
+    try std.testing.expect(runtime.stdinDue(&cpu));
+    cpu.wfi_wait = false;
+    cpu.timer_last_ns += std.time.ns_per_ms - 1;
+    try std.testing.expect(!runtime.stdinDue(&cpu));
+    cpu.timer_last_ns += 1;
+    try std.testing.expect(runtime.stdinDue(&cpu));
 }
 
 test "stdin waits while a UART has a backlog" {
