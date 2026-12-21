@@ -259,7 +259,9 @@ pub const Shared = struct {
         mem: *memory.MachineMemory,
         bus: *devices.DeviceBus,
     ) !*Shared {
-        if (cpu_count < 2 or cpu_count > max_cpus) return error.InvalidCpuCount;
+        // One core is a machine with a GICv3 too (the `virt` machine always has
+        // it; the Linux one uses its GICv2 then and needs none of this).
+        if (cpu_count < 1 or cpu_count > max_cpus) return error.InvalidCpuCount;
         if (builtin.single_threaded) return error.SmpNeedsThreads;
         const self = try allocator.create(Shared);
         errdefer allocator.destroy(self);
@@ -605,6 +607,7 @@ pub const Shared = struct {
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
             self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1 and
+            (cpu.cpu_index != 0 or !self.bus.host_work.load(.seq_cst)) and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
         if (nothing_pending) {
             // The boot core waits through its hooks, which also end the wait

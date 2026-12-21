@@ -31,8 +31,15 @@ const virtio_blk_s_ok = 0;
 const virtio_blk_s_ioerr = 1;
 const virtio_blk_s_unsupp = 2;
 const virtio_net_header_size = 12;
+/// Most random bytes one virtio-rng request gets (the used length says how
+/// many; drivers ask again).
+const entropy_request_max = 64 * 1024;
 const config = @import("config.zig");
 const max_console_channels = config.max_console_devices;
+/// How long the runtime holds an unfinished line of UART output, and how much
+/// of one.
+const uart_line_wait_ns = 2 * std.time.ns_per_ms;
+const uart_line_max = 1024;
 const mux_record_separator = 0x1e;
 const max_stdin_mux_frame_bytes = 64 * 1024;
 const max_pending_console_input_bytes = 256 * 1024;
@@ -75,6 +82,13 @@ const BlockBackend = struct {
             return true;
         }
         return try self.file.?.readPositionalAll(io, dest, offset) == dest.len;
+    }
+
+    /// Guest writes are in the host's file already; this puts them on its disk.
+    fn flush(self: *BlockBackend, io: std.Io) !void {
+        if (!self.writable) return;
+        const file = self.file orelse return;
+        try file.sync(io);
     }
 
     /// Gives the whole host file system blocks inside the range back to the
@@ -346,6 +360,13 @@ pub const Runtime = struct {
         }
     }
 
+    /// The `virt` machine: its consoles are UARTs, with no init on the other end
+    /// to shake hands with, so bytes pass from the start.
+    pub fn openConsoles(self: *Runtime) void {
+        self.console.init_start = true;
+        self.console.init_done = true;
+    }
+
     /// -mount: the host root share (wasi0) serves the host's files, for
     /// init to bind the mounted paths from. Otherwise it is empty.
     pub fn shareHostRoot(self: *Runtime) void {
@@ -367,6 +388,7 @@ pub const Runtime = struct {
         if (self.checkStopRequest(cpu)) return;
         cpu.updateTimer(self.io);
         try self.drainHtifConsole(mem);
+        try self.serviceUartOutput(mem, cpu.timer_last_ns);
         try self.drainNotifications(mem);
         try self.pollReadyQueues(mem);
         try self.pollNetwork(mem);
@@ -414,6 +436,14 @@ pub const Runtime = struct {
         _ = cpu;
         const self: *Runtime = @ptrCast(@alignCast(context));
         if (embed.stopRequested() or embed.snapshotRequested()) return;
+        var wait_ns = max_ns;
+        if (mem.devices) |bus| {
+            if (bus.host_work.load(.seq_cst)) return;
+            // An unfinished line waits for the rest of it, not for a timer.
+            for (bus.uarts()) |uart| {
+                if (uart.output_len > 0) wait_ns = @min(wait_ns, uart_line_wait_ns);
+            }
+        }
         var fds: [3]std.posix.pollfd = undefined;
         var count: usize = 1; // fds[0]: the wake pipe
         if (hostwake.supported) {
@@ -433,7 +463,7 @@ pub const Runtime = struct {
                 }
             }
         }
-        hostwake.wait(max_ns, fds[0..count]);
+        hostwake.wait(wait_ns, fds[0..count]);
     }
 
     /// Whether the guest posted network receive buffers.
@@ -459,6 +489,29 @@ pub const Runtime = struct {
         }
         try self.writeConsoleFrame(0, bytes);
         bus.htif.clearConsole();
+    }
+
+    /// Passes on what the guest wrote to its UARTs (channels 0 and 1): whole
+    /// lines at once, the start of one after a short wait for its end, so
+    /// output written a byte at a time does not become a frame per byte.
+    /// `now_ns` null: the machine has stopped, nothing is held.
+    pub fn serviceUartOutput(self: *Runtime, mem: *memory.MachineMemory, now_ns: ?i96) !void {
+        const bus = mem.devices orelse return;
+        const uarts = bus.uarts();
+        if (uarts.len == 0) return;
+        bus.host_work.store(false, .seq_cst);
+        for (uarts, 0..) |*uart, channel| {
+            const output = uart.pendingOutput();
+            if (output.len == 0) continue;
+            // Channel 1 carries signals, not text: never held.
+            if (channel == 0 and output[output.len - 1] != '\n' and output.len < uart_line_max) if (now_ns) |now| {
+                const seen_ns = uart.output_seen_ns orelse now;
+                uart.output_seen_ns = seen_ns;
+                if (now - seen_ns < uart_line_wait_ns) continue;
+            };
+            try self.writeConsoleFrame(channel, output);
+            uart.clearOutput();
+        }
     }
 
     pub fn drainNotifications(self: *Runtime, mem: *memory.MachineMemory) !void {
@@ -513,6 +566,7 @@ pub const Runtime = struct {
                 .block => try self.serviceBlock(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
                 .net => if (!try self.serviceNetworkTx(mem, bus, dev, queue, desc_index, stats)) break,
                 .console => try self.serviceConsoleOutput(mem, bus, notify.virtio_index, dev, queue, desc_index, stats),
+                .rng => try self.serviceEntropy(mem, bus, dev, queue, desc_index, stats),
                 .ports => try self.servicePortTransmit(mem, bus, dev, notify.queue_index, queue, desc_index, stats),
                 .@"9p" => {
                     if (cpu_profile_options.runtime_profile_enabled) {
@@ -535,6 +589,27 @@ pub const Runtime = struct {
                 },
             }
         }
+    }
+
+    /// virtio-rng: fills the guest's buffer with the host's random bytes.
+    fn serviceEntropy(
+        self: *Runtime,
+        mem: *memory.MachineMemory,
+        bus: *devices.DeviceBus,
+        dev: *devices.VirtioDevice,
+        queue: *devices.VirtioDevice.Queue,
+        desc_index: u16,
+        stats: virtq.ChainStats,
+    ) !void {
+        const len: usize = @min(stats.write_size, entropy_request_max);
+        try self.tx_scratch.resize(self.allocator, len);
+        const bytes = self.tx_scratch.items;
+        // No answer is better than a predictable one: a failure stops the VM.
+        try self.io.randomSecure(bytes);
+        try virtq.copyToChain(mem, queue, desc_index, 0, bytes);
+        std.crypto.secureZero(u8, bytes);
+        try virtq.consume(mem, queue, desc_index, @intCast(len));
+        bus.raiseVirtioUsedBufferInterrupt(dev);
     }
 
     fn serviceNetworkTx(
@@ -670,7 +745,10 @@ pub const Runtime = struct {
                 const ok = try self.writeChainToBlock(mem, queue, desc_index, &self.blocks[block_index], sector, data_len);
                 try completeBlockStatus(mem, queue, desc_index, if (ok) virtio_blk_s_ok else virtio_blk_s_ioerr, 1);
             },
-            virtio_blk_t_flush => try completeBlockStatus(mem, queue, desc_index, virtio_blk_s_ok, 1),
+            virtio_blk_t_flush => {
+                const status: u8 = if (self.blocks[block_index].flush(self.io)) |_| virtio_blk_s_ok else |_| virtio_blk_s_ioerr;
+                try completeBlockStatus(mem, queue, desc_index, status, 1);
+            },
             virtio_blk_t_discard, virtio_blk_t_write_zeroes => {
                 const status = try self.serviceBlockDiscard(mem, queue, desc_index, &self.blocks[block_index], req_type, stats);
                 try completeBlockStatus(mem, queue, desc_index, status, 1);
@@ -1110,6 +1188,7 @@ pub const Runtime = struct {
 
     fn writeConsoleInput(self: *Runtime, mem: *memory.MachineMemory, bus: *devices.DeviceBus, channel: usize, source: []const u8) !usize {
         if (source.len == 0) return 0;
+        if (channel < bus.uarts().len) return bus.uartInput(channel, source);
         const virtio_index = consoleVirtioIndexForChannel(bus, channel) orelse return 0;
         const dev = &bus.virtio[virtio_index];
         const queue = &dev.queues[0];
@@ -1802,6 +1881,121 @@ test "virtio runtime services block write requests" {
     try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try mem.readInt(u8, base + 0x520, .read));
     try std.testing.expectEqual(@as(u16, 1), dev.queues[0].last_avail_idx);
     try std.testing.expect(dev.int_status != 0);
+}
+
+test "virtio runtime serves entropy" {
+    const allocator = std.testing.allocator;
+    const base = boot.ram_base_addr;
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = &.{},
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+    var bus = try devices.DeviceBus.initVirt(allocator, std.testing.io, 1, &.{.{ .slot = 7, .kind = .rng }});
+    defer bus.deinit(allocator);
+    var low: [16]u8 = @splat(0);
+    var ram: [4096]u8 = @splat(0);
+    var mem = memory.MachineMemory{ .low_ram = &low, .ram = &ram, .devices = &bus };
+    const dev = &bus.virtio[0];
+    dev.queues[0] = .{ .ready = 1, .num = 4, .desc_addr = base, .avail_addr = base + 0x100, .used_addr = base + 0x200 };
+    const queue = dev.queues[0];
+    // One request over two buffers, with a byte after each.
+    try writeDesc(&mem, queue, 0, .{ .addr = base + 0x300, .len = 48, .flags = virtq.desc_f_next | virtq.desc_f_write, .next = 1 });
+    try writeDesc(&mem, queue, 1, .{ .addr = base + 0x400, .len = 32, .flags = virtq.desc_f_write, .next = 0 });
+    try mem.writeInt(u16, queue.avail_addr + 2, 1);
+    try mem.writeInt(u16, queue.avail_addr + 4, 0);
+    bus.pushPendingNotify(.{ .virtio_index = 0, .queue_index = 0 });
+    try runtime.drainNotifications(&mem);
+
+    try std.testing.expectEqual(@as(u16, 1), try mem.readInt(u16, queue.used_addr + 2, .read));
+    try std.testing.expectEqual(@as(u32, 80), try mem.readInt(u32, queue.used_addr + 8, .read));
+    // 16 zero bytes in a row do not happen (2^-128).
+    for ([_]u64{ 0x300, 0x310, 0x320, 0x400, 0x410 }) |offset| {
+        try std.testing.expect(!std.mem.allEqual(u8, ram[offset..][0..16], 0));
+    }
+    try std.testing.expect(std.mem.allEqual(u8, ram[0x330..0x400], 0));
+    try std.testing.expect(std.mem.allEqual(u8, ram[0x420..], 0));
+    // Nothing of it stays behind in the host's buffer.
+    try std.testing.expect(std.mem.allEqual(u8, runtime.tx_scratch.items, 0));
+    try std.testing.expect(dev.int_status != 0);
+}
+
+test "UART output is passed on a line at a time" {
+    const allocator = std.testing.allocator;
+    const Sink = struct {
+        var text: [64]u8 = undefined;
+        var len: usize = 0;
+        fn take(_: ?*anyopaque, channel: c_int, data: [*]const u8, count: usize) callconv(.c) void {
+            text[len] = '0' + @as(u8, @intCast(channel));
+            @memcpy(text[len + 1 ..][0..count], data[0..count]);
+            len += count + 1;
+        }
+        fn seen() []const u8 {
+            defer len = 0;
+            return text[0..len];
+        }
+    };
+    embed.setOutput(Sink.take, null);
+    defer embed.setOutput(null, null);
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = &.{},
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+    runtime.openConsoles();
+    var bus = try devices.DeviceBus.initVirt(allocator, std.testing.io, 2, &.{});
+    defer bus.deinit(allocator);
+    var low: [16]u8 = @splat(0);
+    var ram: [16]u8 = @splat(0);
+    var mem = memory.MachineMemory{ .low_ram = &low, .ram = &ram, .devices = &bus };
+    const virt = @import("virt.zig");
+    const Guest = struct {
+        fn print(b: *devices.DeviceBus, uart: u64, bytes: []const u8) void {
+            for (bytes) |byte| _ = b.write(uart, byte, .u32);
+        }
+    };
+
+    Guest.print(&bus, virt.uart0_base, "hel");
+    try runtime.serviceUartOutput(&mem, 1000);
+    try std.testing.expectEqualStrings("", Sink.seen());
+    try std.testing.expect(!bus.host_work.load(.seq_cst));
+    Guest.print(&bus, virt.uart0_base, "lo\n");
+    try runtime.serviceUartOutput(&mem, 1001);
+    try std.testing.expectEqualStrings("0hello\n", Sink.seen());
+    // A prompt has no line end: it is held for a moment only.
+    Guest.print(&bus, virt.uart0_base, "$ ");
+    try runtime.serviceUartOutput(&mem, 2000);
+    try runtime.serviceUartOutput(&mem, 2000 + uart_line_wait_ns - 1);
+    try std.testing.expectEqualStrings("", Sink.seen());
+    try runtime.serviceUartOutput(&mem, 2000 + uart_line_wait_ns);
+    try std.testing.expectEqualStrings("0$ ", Sink.seen());
+    // The second UART carries signals: never held.
+    Guest.print(&bus, virt.uart1_base, "!");
+    try runtime.serviceUartOutput(&mem, 0);
+    try std.testing.expectEqualStrings("1!", Sink.seen());
+    // Nor is anything once the machine has stopped.
+    Guest.print(&bus, virt.uart0_base, "bye");
+    try runtime.serviceUartOutput(&mem, null);
+    try std.testing.expectEqualStrings("0bye", Sink.seen());
+    // Input goes to the UART of its channel.
+    try std.testing.expectEqual(@as(usize, 2), try runtime.writeConsoleInput(&mem, &bus, 1, "ok"));
+    try std.testing.expectEqual(@as(?u64, 'o'), bus.read(virt.uart1_base, .u32));
+}
+
+test "a flush of a read-only or memory disk has nothing to do" {
+    var bytes: [sector_size]u8 = @splat(0);
+    var in_memory: BlockBackend = .{ .data = &bytes, .size = bytes.len, .writable = true };
+    try in_memory.flush(std.testing.io);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
+    var on_disk: BlockBackend = .{ .file = file, .size = 0, .writable = true };
+    defer on_disk.close(std.testing.io);
+    try on_disk.flush(std.testing.io);
 }
 
 test "console init marker filter spans writes" {

@@ -186,6 +186,47 @@ pub fn loadRawImages(
     };
 }
 
+/// The `virt` machine's memory at power-on: RAM, zeroed or in `ram_file`, with
+/// the config's images and words in it. `images` are paths next to the
+/// config's (resolved by the caller), read straight into RAM.
+pub fn loadVirtImages(
+    allocator: std.mem.Allocator,
+    ram_size: u64,
+    entry: u64,
+    ram_file: ?std.posix.fd_t,
+    context: anytype,
+    comptime loadAll: fn (@TypeOf(context), ram: []u8) anyerror!void,
+) !LoadedImage {
+    if (ram_size == 0 or ram_size % devram_page_size != 0) return error.InvalidRamSize;
+    const ram_len = std.math.cast(usize, ram_size) orelse return error.RamTooLarge;
+    if (entry < ram_base_addr or entry - ram_base_addr >= ram_size or entry % 4 != 0) return error.InvalidEntry;
+
+    const ram: []u8 = if (ram_file) |fd| blk: {
+        if (comptime @import("builtin").target.os.tag == .wasi) return error.RamFileUnsupported;
+        break :blk try std.posix.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    } else try allocGuestRam(ram_len);
+    const low_ram = try allocator.alloc(u8, 0);
+    const image: LoadedImage = .{
+        .ram = ram,
+        .low_ram = low_ram,
+        .layout = .{
+            .ram_size = ram_size,
+            .kernel_offset = entry - ram_base_addr,
+            .kernel_addr = entry,
+            .kernel_size = 0,
+            .initrd_offset = 0,
+            .initrd_addr = 0,
+            .initrd_size = 0,
+            .fdt_addr = 0,
+            .virtio_count = 0,
+        },
+        .ram_mapped = ram_file != null,
+    };
+    errdefer image.deinit(allocator);
+    try loadAll(context, ram);
+    return image;
+}
+
 fn alignForward(value: u64, alignment: u64) u64 {
     return (value + alignment - 1) & ~(alignment - 1);
 }

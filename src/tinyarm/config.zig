@@ -19,6 +19,66 @@ pub const port_channel_base = 64;
 /// Longest port name the guest is told (PORT_NAME).
 pub const max_port_name = 64;
 pub const config_version = 1;
+/// `images`, `words`, `displays` and `uarts` of the `virt` machine.
+pub const max_images = 16;
+pub const max_words = 256;
+pub const max_displays = 2;
+pub const max_uarts = 2;
+/// virtio-mmio transports of the `virt` machine, as on QEMU's.
+pub const virt_virtio_slots = 32;
+
+/// `machine` in the config.
+pub const Machine = enum {
+    /// Boots an arm64 Linux Image: initrd, command line, device tree, virtio
+    /// consoles and 9p shares.
+    aarch64,
+    /// QEMU `virt`'s memory map with a GICv3, for guests that bring their own
+    /// loader (seL4 systems, bare-metal images): `images` and `words` are
+    /// placed in RAM as given and the boot core enters `entry` at EL1 with the
+    /// MMU off. No device tree; PL011 consoles, virtio devices in the slots
+    /// the config names.
+    virt,
+};
+
+/// A file loaded into guest RAM at a guest-physical address (`images`).
+pub const Image = struct {
+    file: []const u8,
+    addr: u64,
+};
+
+/// A 32-bit little-endian word stored in guest RAM before the boot, after the
+/// images (`words`).
+pub const Word = struct {
+    addr: u64,
+    value: u32,
+};
+
+/// A framebuffer the guest keeps in its RAM (`displays`). TinyARM does not
+/// draw it: hosts read the pixels in place (machine_info.zig).
+pub const Display = struct {
+    addr: u64,
+    width: u32,
+    height: u32,
+    /// Bytes per row; 0: tightly packed.
+    stride: u32 = 0,
+    /// DRM fourcc of the pixels, e.g. XR24 (0xXXRRGGBB little-endian).
+    format: u32 = fourcc("XR24"),
+    /// Guest-physical address of a word the guest changes when it has drawn
+    /// a frame; 0: none, compare the pixels.
+    frame_addr: u64 = 0,
+
+    pub fn rowBytes(self: Display) u64 {
+        return if (self.stride != 0) self.stride else @as(u64, self.width) * 4;
+    }
+
+    pub fn size(self: Display) u64 {
+        return self.rowBytes() * self.height;
+    }
+};
+
+pub fn fourcc(text: *const [4]u8) u32 {
+    return std.mem.readInt(u32, text, .little);
+}
 
 pub const Drive = struct {
     file: []const u8,
@@ -27,6 +87,8 @@ pub const Drive = struct {
     /// drive0 (the root filesystem) is read-only and further drives are
     /// writable data disks.
     readonly: ?bool = null,
+    /// The virtio-mmio transport on the `virt` machine; null: the first free.
+    slot: ?u8 = null,
 
     pub fn isReadOnly(self: Drive, index: usize) bool {
         return self.readonly orelse (index == 0);
@@ -41,10 +103,15 @@ pub const Drive = struct {
 pub const Eth = struct {
     driver: []const u8,
     ifname: ?[]const u8 = null,
+    /// The NIC's address, "52:54:00:12:34:56"; null: network.default_mac.
+    mac: ?[]const u8 = null,
+    /// The virtio-mmio transport on the `virt` machine; null: the first free.
+    slot: ?u8 = null,
 
     pub fn deinit(self: Eth, allocator: std.mem.Allocator) void {
         allocator.free(self.driver);
         if (self.ifname) |ifname| allocator.free(ifname);
+        if (self.mac) |mac| allocator.free(mac);
     }
 };
 
@@ -110,6 +177,21 @@ pub const Config = struct {
     /// Where the `fsN` entries are in the source. They are host policy, not
     /// part of the machine, so a snapshot's pack identity leaves them out.
     share_spans: [max_fs_devices]?Span = @splat(null),
+    /// Cores of the machine; -smp overrides it.
+    cpus: u32 = 1,
+    /// The `virt` machine: what is in RAM at power-on and where it starts.
+    images: []Image = &.{},
+    words: []Word = &.{},
+    entry: ?u64 = null,
+    /// PL011 UARTs: 0x0900_0000 (console channel 0), 0x0904_0000 (channel 1).
+    uarts: u8 = 1,
+    /// Transport of a virtio entropy device; null: none.
+    rng_slot: ?u8 = null,
+    displays: []Display = &.{},
+
+    pub fn machineKind(self: Config) ?Machine {
+        return std.meta.stringToEnum(Machine, self.machine);
+    }
 
     pub fn parse(allocator: std.mem.Allocator, cfg_filename: []const u8, source: []const u8) !Config {
         var parser = Parser{
@@ -130,6 +212,10 @@ pub const Config = struct {
         allocator.free(self.drives);
         for (self.eths) |eth| eth.deinit(allocator);
         allocator.free(self.eths);
+        for (self.images) |image| allocator.free(image.file);
+        allocator.free(self.images);
+        allocator.free(self.words);
+        allocator.free(self.displays);
     }
 
     /// Feeds the source to `hasher`, minus the `fsN` entries.
@@ -218,7 +304,18 @@ const Parser = struct {
         var eths: std.ArrayList(Eth) = .empty;
         var shares: [max_fs_devices]Share = @splat(.{});
         var share_spans: [max_fs_devices]?Span = @splat(null);
+        var images: std.ArrayList(Image) = .empty;
+        var words: std.ArrayList(Word) = .empty;
+        var displays: std.ArrayList(Display) = .empty;
+        var entry: ?u64 = null;
+        var uarts: u8 = 1;
+        var cpus: u32 = 1;
+        var rng_slot: ?u8 = null;
         errdefer {
+            for (images.items) |image| self.allocator.free(image.file);
+            images.deinit(self.allocator);
+            words.deinit(self.allocator);
+            displays.deinit(self.allocator);
             if (machine) |value| self.allocator.free(value);
             bios.deinit(self.allocator);
             kernel.deinit(self.allocator);
@@ -284,6 +381,42 @@ const Parser = struct {
                 ports = @intCast(count);
             } else if (std.mem.eql(u8, key, "rtc_local_time")) {
                 _ = try self.parseBool();
+            } else if (std.mem.eql(u8, key, "entry")) {
+                entry = try self.parseInteger();
+            } else if (std.mem.eql(u8, key, "cpus")) {
+                cpus = try self.parseU32();
+                if (cpus == 0) return error.InvalidCoreCount;
+            } else if (std.mem.eql(u8, key, "uarts")) {
+                const count = try self.parseInteger();
+                if (count > max_uarts) return error.TooManyUarts;
+                uarts = @intCast(count);
+            } else if (std.mem.eql(u8, key, "rng")) {
+                rng_slot = try self.parseRng();
+            } else if (std.mem.eql(u8, key, "images")) {
+                try self.expectByte('[');
+                while (!self.consumeByte(']')) {
+                    if (images.items.len == max_images) return error.TooManyImages;
+                    const image = try self.parseImage();
+                    images.append(self.allocator, image) catch |err| {
+                        self.allocator.free(image.file);
+                        return err;
+                    };
+                    try self.endArrayItem();
+                }
+            } else if (std.mem.eql(u8, key, "words")) {
+                try self.expectByte('[');
+                while (!self.consumeByte(']')) {
+                    if (words.items.len == max_words) return error.TooManyWords;
+                    try words.append(self.allocator, try self.parseWord());
+                    try self.endArrayItem();
+                }
+            } else if (std.mem.eql(u8, key, "displays")) {
+                try self.expectByte('[');
+                while (!self.consumeByte(']')) {
+                    if (displays.items.len == max_displays) return error.TooManyDisplays;
+                    try displays.append(self.allocator, try self.parseDisplay());
+                    try self.endArrayItem();
+                }
             } else {
                 try self.skipValue();
             }
@@ -310,6 +443,18 @@ const Parser = struct {
             self.allocator.free(owned_drives);
         }
         const owned_eths = try eths.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_eths) |eth| eth.deinit(self.allocator);
+            self.allocator.free(owned_eths);
+        }
+        const owned_images = try images.toOwnedSlice(self.allocator);
+        errdefer {
+            for (owned_images) |image| self.allocator.free(image.file);
+            self.allocator.free(owned_images);
+        }
+        const owned_words = try words.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_words);
+        const owned_displays = try displays.toOwnedSlice(self.allocator);
         return .{
             .cfg_filename = cfg_filename_copy,
             .machine = machine.?,
@@ -325,7 +470,131 @@ const Parser = struct {
             .ports = ports,
             .shares = shares,
             .share_spans = share_spans,
+            .images = owned_images,
+            .words = owned_words,
+            .entry = entry,
+            .cpus = cpus,
+            .uarts = uarts,
+            .rng_slot = rng_slot,
+            .displays = owned_displays,
         };
+    }
+
+    /// After an array item: a comma, or the end of the array (left for the
+    /// caller's loop).
+    fn endArrayItem(self: *Parser) !void {
+        if (self.consumeByte(',')) return;
+        if (self.peekByte() != ']') return error.ExpectedCommaOrArrayEnd;
+    }
+
+    /// After an object member: whether another may follow.
+    fn endMember(self: *Parser) !void {
+        if (self.consumeByte(',')) return;
+        if (self.peekByte() != '}') return error.ExpectedCommaOrObjectEnd;
+    }
+
+    fn parseU32(self: *Parser) !u32 {
+        return std.math.cast(u32, try self.parseInteger()) orelse error.IntegerTooLarge;
+    }
+
+    fn parseSlot(self: *Parser) !u8 {
+        const slot = try self.parseInteger();
+        if (slot >= virt_virtio_slots) return error.InvalidVirtioSlot;
+        return @intCast(slot);
+    }
+
+    /// `rng: { slot: N }`.
+    fn parseRng(self: *Parser) !u8 {
+        var slot: ?u8 = null;
+        try self.expectByte('{');
+        while (!self.consumeByte('}')) {
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "slot")) slot = try self.parseSlot() else try self.skipValue();
+            try self.endMember();
+        }
+        return slot orelse error.MissingVirtioSlot;
+    }
+
+    /// `{ file: "kernel.bin", addr: 0x48000000 }`.
+    fn parseImage(self: *Parser) !Image {
+        var file: ?[]const u8 = null;
+        errdefer if (file) |value| self.allocator.free(value);
+        var addr: ?u64 = null;
+        try self.expectByte('{');
+        while (!self.consumeByte('}')) {
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "file")) {
+                if (file) |old| self.allocator.free(old);
+                file = null;
+                file = try self.parseString();
+            } else if (std.mem.eql(u8, key, "addr")) {
+                addr = try self.parseInteger();
+            } else {
+                try self.skipValue();
+            }
+            try self.endMember();
+        }
+        const load_addr = addr orelse return error.MissingImageAddress;
+        return .{ .file = file orelse return error.MissingImageFile, .addr = load_addr };
+    }
+
+    /// `{ addr: 0x49000000, value: 1 }`.
+    fn parseWord(self: *Parser) !Word {
+        var addr: ?u64 = null;
+        var value: ?u32 = null;
+        try self.expectByte('{');
+        while (!self.consumeByte('}')) {
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "addr")) {
+                addr = try self.parseInteger();
+            } else if (std.mem.eql(u8, key, "value")) {
+                value = try self.parseU32();
+            } else {
+                try self.skipValue();
+            }
+            try self.endMember();
+        }
+        return .{ .addr = addr orelse return error.MissingWordAddress, .value = value orelse return error.MissingWordValue };
+    }
+
+    fn parseDisplay(self: *Parser) !Display {
+        var addr: ?u64 = null;
+        var display: Display = .{ .addr = 0, .width = 0, .height = 0 };
+        try self.expectByte('{');
+        while (!self.consumeByte('}')) {
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "addr")) {
+                addr = try self.parseInteger();
+            } else if (std.mem.eql(u8, key, "width")) {
+                display.width = try self.parseU32();
+            } else if (std.mem.eql(u8, key, "height")) {
+                display.height = try self.parseU32();
+            } else if (std.mem.eql(u8, key, "stride")) {
+                display.stride = try self.parseU32();
+            } else if (std.mem.eql(u8, key, "format")) {
+                const name = try self.parseString();
+                defer self.allocator.free(name);
+                if (name.len != 4) return error.InvalidDisplayFormat;
+                display.format = fourcc(name[0..4]);
+            } else if (std.mem.eql(u8, key, "frame_addr")) {
+                display.frame_addr = try self.parseInteger();
+            } else {
+                try self.skipValue();
+            }
+            try self.endMember();
+        }
+        display.addr = addr orelse return error.MissingDisplayAddress;
+        if (display.width == 0 or display.height == 0) return error.MissingDisplaySize;
+        if (display.rowBytes() < @as(u64, display.width) * 4) return error.InvalidDisplayStride;
+        return display;
     }
 
     fn parseShare(self: *Parser) !Share {
@@ -368,6 +637,7 @@ const Parser = struct {
         var file: ?[]const u8 = null;
         var device: ?[]const u8 = null;
         var readonly: ?bool = null;
+        var slot: ?u8 = null;
         errdefer {
             if (file) |value| self.allocator.free(value);
             if (device) |value| self.allocator.free(value);
@@ -389,6 +659,8 @@ const Parser = struct {
                 device = try self.parseString();
             } else if (std.mem.eql(u8, key, "readonly")) {
                 readonly = try self.parseBool();
+            } else if (std.mem.eql(u8, key, "slot")) {
+                slot = try self.parseSlot();
             } else {
                 try self.skipValue();
             }
@@ -403,15 +675,19 @@ const Parser = struct {
             .file = file orelse return error.MissingDriveFile,
             .device = device,
             .readonly = readonly,
+            .slot = slot,
         };
     }
 
     fn parseEth(self: *Parser) !Eth {
         var driver: ?[]const u8 = null;
         var ifname: ?[]const u8 = null;
+        var mac: ?[]const u8 = null;
+        var slot: ?u8 = null;
         errdefer {
             if (driver) |value| self.allocator.free(value);
             if (ifname) |value| self.allocator.free(value);
+            if (mac) |value| self.allocator.free(value);
         }
 
         try self.expectByte('{');
@@ -428,6 +704,12 @@ const Parser = struct {
             } else if (std.mem.eql(u8, key, "ifname")) {
                 if (ifname) |old| self.allocator.free(old);
                 ifname = try self.parseString();
+            } else if (std.mem.eql(u8, key, "mac")) {
+                if (mac) |old| self.allocator.free(old);
+                mac = null;
+                mac = try self.parseString();
+            } else if (std.mem.eql(u8, key, "slot")) {
+                slot = try self.parseSlot();
             } else {
                 try self.skipValue();
             }
@@ -441,6 +723,8 @@ const Parser = struct {
         return .{
             .driver = driver orelse return error.MissingNetworkDriver,
             .ifname = ifname,
+            .mac = mac,
+            .slot = slot,
         };
     }
 
@@ -681,6 +965,98 @@ test "consoles and ports" {
     try std.testing.expectError(error.TooManyPorts, Config.parse(allocator, "c",
         \\{ version: 1, machine: "aarch64", memory_size: 64, ports: 65 }
     ));
+}
+
+test "the virt machine" {
+    const allocator = std.testing.allocator;
+    var cfg = try Config.parse(allocator, "c",
+        \\{ version: 1, machine: "virt", memory_size: 1024, cpus: 4,
+        \\  entry: 0x48000000, uarts: 2, rng: { slot: 30 },
+        \\  images: [
+        \\    { file: "kernel.bin", addr: 0x48000000 },
+        \\    { addr: 0x4a000000, file: "initfs.cpio" },
+        \\  ],
+        \\  words: [{ addr: 0x4900003c, value: 0x44424c31 }],
+        \\  displays: [{ addr: 0x79450000, width: 720, height: 1600, stride: 2944,
+        \\               format: "AB24", frame_addr: 0x798b500c }],
+        \\  drive0: { file: "data.img", readonly: false, slot: 31 },
+        \\  eth0: { driver: "wsproxy", mac: "52:54:00:12:34:56", slot: 29 } }
+    );
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(Machine.virt, cfg.machineKind().?);
+    try std.testing.expectEqual(@as(u32, 4), cfg.cpus);
+    try std.testing.expectEqual(@as(?u64, 0x4800_0000), cfg.entry);
+    try std.testing.expectEqual(@as(u8, 2), cfg.uarts);
+    try std.testing.expectEqual(@as(?u8, 30), cfg.rng_slot);
+    try std.testing.expectEqual(@as(usize, 2), cfg.images.len);
+    try std.testing.expectEqualStrings("initfs.cpio", cfg.images[1].file);
+    try std.testing.expectEqual(@as(u64, 0x4a00_0000), cfg.images[1].addr);
+    try std.testing.expectEqualSlices(Word, &.{.{ .addr = 0x4900_003c, .value = 0x4442_4c31 }}, cfg.words);
+    try std.testing.expectEqualSlices(Display, &.{.{
+        .addr = 0x7945_0000,
+        .width = 720,
+        .height = 1600,
+        .stride = 2944,
+        .format = fourcc("AB24"),
+        .frame_addr = 0x798b_500c,
+    }}, cfg.displays);
+    try std.testing.expectEqual(@as(u64, 2944 * 1600), cfg.displays[0].size());
+    try std.testing.expectEqual(@as(?u8, 31), cfg.drives[0].slot);
+    try std.testing.expect(!cfg.drives[0].isReadOnly(0));
+    try std.testing.expectEqualStrings("52:54:00:12:34:56", cfg.eths[0].mac.?);
+    try std.testing.expectEqual(@as(?u8, 29), cfg.eths[0].slot);
+}
+
+test "virt defaults leave the other machine as it was" {
+    const allocator = std.testing.allocator;
+    var cfg = try Config.parse(allocator, "c",
+        \\{ version: 1, machine: "aarch64", memory_size: 64, drive0: { file: "a" }, eth0: { driver: "wsproxy" } }
+    );
+    defer cfg.deinit(allocator);
+    try std.testing.expectEqual(Machine.aarch64, cfg.machineKind().?);
+    try std.testing.expectEqual(@as(u32, 1), cfg.cpus);
+    try std.testing.expectEqual(@as(?u64, null), cfg.entry);
+    try std.testing.expectEqual(@as(u8, 1), cfg.uarts);
+    try std.testing.expectEqual(@as(?u8, null), cfg.rng_slot);
+    try std.testing.expectEqual(@as(usize, 0), cfg.images.len + cfg.words.len + cfg.displays.len);
+    try std.testing.expectEqual(@as(?u8, null), cfg.drives[0].slot);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.eths[0].mac);
+}
+
+test "mistakes in a virt config are errors" {
+    // The allocator also checks that a failed parse frees what it had.
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { []const u8, anyerror }{
+        .{ "images: [{ file: \"a\" }]", error.MissingImageAddress },
+        .{ "images: [{ addr: 1 }]", error.MissingImageFile },
+        .{ "images: [{ file: \"a\", addr: 1 } { file: \"b\", addr: 2 }]", error.ExpectedCommaOrArrayEnd },
+        .{ "images: [{ file: \"a\", addr: 1 }], words: [{ value: 1 }]", error.MissingWordAddress },
+        .{ "words: [{ addr: 1 }]", error.MissingWordValue },
+        .{ "words: [{ addr: 1, value: 0x100000000 }]", error.IntegerTooLarge },
+        .{ "words: [{ addr: 1 value: 2 }]", error.ExpectedCommaOrObjectEnd },
+        .{ "displays: [{ width: 8, height: 8 }]", error.MissingDisplayAddress },
+        .{ "displays: [{ addr: 0x40000000, width: 8 }]", error.MissingDisplaySize },
+        .{ "displays: [{ addr: 0x40000000, width: 8, height: 8, stride: 31 }]", error.InvalidDisplayStride },
+        .{ "displays: [{ addr: 0x40000000, width: 8, height: 8, format: \"RGB\" }]", error.InvalidDisplayFormat },
+        .{ "drive0: { file: \"a\", slot: 32 }", error.InvalidVirtioSlot },
+        .{ "rng: {}", error.MissingVirtioSlot },
+        .{ "uarts: 3", error.TooManyUarts },
+        .{ "cpus: 0", error.InvalidCoreCount },
+    };
+    for (cases) |case| {
+        const text, const expected = case;
+        const source = try std.fmt.allocPrint(allocator, "{{ version: 1, machine: \"virt\", memory_size: 64, {s} }}", .{text});
+        defer allocator.free(source);
+        if (Config.parse(allocator, "c", source)) |parsed| {
+            var cfg = parsed;
+            cfg.deinit(allocator);
+            std.debug.print("accepted: {s}\n", .{text});
+            return error.TestUnexpectedResult;
+        } else |err| if (err != expected) {
+            std.debug.print("{s}: {t}, expected {t}\n", .{ text, err, expected });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test resolvePath {

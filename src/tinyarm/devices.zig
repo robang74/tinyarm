@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const config = @import("config.zig");
 const gicv3 = @import("gicv3.zig");
+const virt = @import("virt.zig");
 
 pub const mip_ssip: u32 = 1 << 1;
 pub const mip_msip: u32 = 1 << 3;
@@ -19,6 +20,8 @@ pub const VirtioKind = enum {
     net,
     block,
     @"9p",
+    /// Entropy source: the guest's buffers are filled with random bytes.
+    rng,
 };
 
 pub const NetDeviceSpec = struct {
@@ -124,6 +127,17 @@ pub const VirtioDevice = struct {
         std.mem.writeInt(u64, dev.config_space[0..8], sectors, .little);
         return dev;
     }
+
+    pub fn rng(irq_num: u32) VirtioDevice {
+        var dev = VirtioDevice.init(.rng, irq_num, 4);
+        dev.queue_count = 1;
+        return dev;
+    }
+
+    /// virtio-blk feature bits: a read-only disk, and a write cache the guest
+    /// flushes (VIRTIO_BLK_T_FLUSH reaches the host file's fsync).
+    pub const blk_f_ro = 5;
+    pub const blk_f_flush = 9;
 
     /// virtio-blk feature bits and limits for discard and write-zeroes.
     pub const blk_f_discard = 13;
@@ -764,6 +778,65 @@ pub const DeviceBus = struct {
     smp_io: ?std.Io = null,
     device_mutex: std.Io.Mutex = .init,
     notify_kick: ?gicv3.Kick = null,
+    /// The `virt` machine (virt.zig): its UARTs and clock, and the virtio
+    /// device in each transport. Null: the Linux machine's layout below.
+    virt_devices: ?*VirtDevices = null,
+    /// A device has work for the runtime that is not a virtqueue notify
+    /// (output in a UART). Cleared when the runtime looks.
+    host_work: std.atomic.Value(bool) = .init(false),
+
+    pub const VirtDevices = struct {
+        io: std.Io,
+        uarts: [config.max_uarts]virt.Pl011 = @splat(.{}),
+        uart_count: u8,
+        rtc: virt.Pl031 = .{},
+        /// Index into `virtio` of the device in each transport.
+        slots: [virt.virtio_slots]?u8 = @splat(null),
+
+        fn hostSeconds(self: *const VirtDevices) u32 {
+            const seconds = std.Io.Timestamp.now(self.io, .real).toSeconds();
+            return @truncate(@as(u64, @bitCast(seconds)));
+        }
+    };
+
+    /// One virtio device of the `virt` machine.
+    pub const VirtSpec = struct {
+        slot: ?u8,
+        kind: union(enum) {
+            block: struct { size: u64, writable: bool },
+            net: NetDeviceSpec,
+            rng,
+        },
+    };
+
+    /// The devices of the `virt` machine. `virtio` is in the order of `specs`.
+    pub fn initVirt(allocator: std.mem.Allocator, io: std.Io, uart_count: u8, specs: []const VirtSpec) !DeviceBus {
+        std.debug.assert(uart_count <= config.max_uarts);
+        if (specs.len > virt.virtio_slots) return error.TooManyVirtioDevices;
+        var requests: [virt.virtio_slots]?u8 = undefined;
+        var assigned: [virt.virtio_slots]u8 = undefined;
+        for (specs, 0..) |spec, index| requests[index] = spec.slot;
+        try virt.assignSlots(requests[0..specs.len], assigned[0..specs.len]);
+
+        const virtio = try allocator.alloc(VirtioDevice, specs.len);
+        errdefer allocator.free(virtio);
+        const machine = try allocator.create(VirtDevices);
+        machine.* = .{ .io = io, .uart_count = uart_count };
+        for (specs, virtio, assigned[0..specs.len], 0..) |spec, *dev, slot, index| {
+            const irq = virt.virtio_irq + slot;
+            dev.* = switch (spec.kind) {
+                .block => |block| blk: {
+                    var disk = VirtioDevice.block(irq, block.size);
+                    disk.device_features |= if (block.writable) 1 << VirtioDevice.blk_f_flush else 1 << VirtioDevice.blk_f_ro;
+                    break :blk disk;
+                },
+                .net => |net| VirtioDevice.net(irq, net.mac),
+                .rng => VirtioDevice.rng(irq),
+            };
+            machine.slots[slot] = @intCast(index);
+        }
+        return .{ .virtio = virtio, .virt_devices = machine };
+    }
 
     /// The console devices: `count` single-port consoles (hvc0..), then the
     /// multiport console when `ports` > 0 (boot.RuntimeDevices, the config).
@@ -811,6 +884,95 @@ pub const DeviceBus = struct {
 
     pub fn deinit(self: *DeviceBus, allocator: std.mem.Allocator) void {
         allocator.free(self.virtio);
+        if (self.virt_devices) |machine| allocator.destroy(machine);
+    }
+
+    /// The UARTs of the `virt` machine, console channels 0 and up.
+    pub fn uarts(self: *const DeviceBus) []virt.Pl011 {
+        const machine = self.virt_devices orelse return &.{};
+        return machine.uarts[0..machine.uart_count];
+    }
+
+    /// Queues host input for UART `index` and raises its interrupt; returns how
+    /// many bytes fit.
+    pub fn uartInput(self: *DeviceBus, index: usize, bytes: []const u8) usize {
+        const uart = &self.uarts()[index];
+        const count = uart.pushInput(bytes);
+        uart.input_refused = count < bytes.len;
+        self.syncUartIrq(index);
+        return count;
+    }
+
+    fn syncUartIrq(self: *DeviceBus, index: usize) void {
+        self.setSpi(virt.uart_irqs[index], self.uarts()[index].interruptLevel());
+    }
+
+    /// Sets the line of shared peripheral interrupt `spi` (INTID 32 + spi).
+    fn setSpi(self: *DeviceBus, spi: u32, level: bool) void {
+        if (self.gic3) |gic| return gic.setSpiLevel(32 + spi, level);
+        self.gic.setIrq(32 + spi, level);
+    }
+
+    fn virtDevice(addr: u64, base: u64) ?u64 {
+        if (addr < base or addr >= base + virt.device_size) return null;
+        return addr - base;
+    }
+
+    fn readVirt(self: *DeviceBus, machine: *VirtDevices, addr: u64, size: AccessSize) ?u64 {
+        // PrimeCell registers are 32 bits wide; narrower reads get their part.
+        const shift: u5 = @intCast((addr & 3) * 8);
+        for ([_]u64{ virt.uart0_base, virt.uart1_base }, 0..) |base, index| {
+            const offset = virtDevice(addr, base) orelse continue;
+            if (index >= machine.uart_count) return null;
+            const uart = &machine.uarts[index];
+            const value = uart.read(offset & ~@as(u64, 3));
+            if (offset < 4) {
+                self.syncUartIrq(index);
+                // The host has more input than fitted: fetch it before this runs out.
+                if (uart.input_refused and uart.input_len <= virt.Pl011.input_size / 2) self.host_work.store(true, .seq_cst);
+            }
+            return (value >> shift) & maskForAccess(size);
+        }
+        if (virtDevice(addr, virt.rtc_base)) |offset| {
+            return (machine.rtc.read(offset & ~@as(u64, 3), machine.hostSeconds()) >> shift) & maskForAccess(size);
+        }
+        const transport = virtTransport(addr) orelse return null;
+        if (machine.slots[transport.slot]) |index| return self.virtio[index].read(transport.offset, size);
+        // An empty transport identifies itself with device ID 0, as on QEMU.
+        if (size != .u32) return 0;
+        return switch (transport.offset) {
+            0x000 => 0x7472_6976,
+            0x004 => 2,
+            else => 0,
+        };
+    }
+
+    fn writeVirt(self: *DeviceBus, machine: *VirtDevices, addr: u64, value: u64, size: AccessSize) ?u32 {
+        for ([_]u64{ virt.uart0_base, virt.uart1_base }, 0..) |base, index| {
+            const offset = virtDevice(addr, base) orelse continue;
+            if (index >= machine.uart_count) return null;
+            if (offset & 3 != 0) return 0;
+            const uart = &machine.uarts[index];
+            const was_empty = uart.output_len == 0;
+            uart.write(offset, @truncate(value & maskForAccess(size)));
+            if (was_empty and uart.output_len != 0) self.host_work.store(true, .seq_cst);
+            self.syncUartIrq(index);
+            return 0;
+        }
+        if (virtDevice(addr, virt.rtc_base)) |offset| {
+            if (offset & 3 == 0) machine.rtc.write(offset, @truncate(value), machine.hostSeconds());
+            return 0;
+        }
+        const transport = virtTransport(addr) orelse return null;
+        const index = machine.slots[transport.slot] orelse return 0;
+        self.writeVirtio(index, transport.offset, value, size);
+        return 0;
+    }
+
+    fn virtTransport(addr: u64) ?struct { slot: usize, offset: u64 } {
+        if (addr < virt.virtio_base or addr >= virt.virtio_base + virt.virtio_slots * virt.virtio_stride) return null;
+        const delta = addr - virt.virtio_base;
+        return .{ .slot = @intCast(delta / virt.virtio_stride), .offset = delta % virt.virtio_stride };
     }
 
     pub fn attachSmp(self: *DeviceBus, gic: *gicv3.Gic3, io: std.Io, notify_kick: gicv3.Kick) void {
@@ -837,8 +999,11 @@ pub const DeviceBus = struct {
         if (self.gic3) |gic| {
             if (gic.claims(addr)) return gic.read(addr, size);
             self.lockDevices();
-            defer self.unlockDevices();
-            return self.readDevice(addr, size);
+            const value = self.readDevice(addr, size);
+            const wanted = self.host_work.load(.monotonic);
+            self.unlockDevices();
+            if (wanted) if (self.notify_kick) |kick| kick.func(kick.context, 0);
+            return value;
         }
         return self.readDevice(addr, size);
     }
@@ -851,7 +1016,7 @@ pub const DeviceBus = struct {
             }
             self.lockDevices();
             const result = self.writeDevice(addr, value, size);
-            const notified = self.pending_notify_len != 0;
+            const notified = self.pending_notify_len != 0 or self.host_work.load(.monotonic);
             self.unlockDevices();
             if (notified) if (self.notify_kick) |kick| kick.func(kick.context, 0);
             return result;
@@ -860,6 +1025,7 @@ pub const DeviceBus = struct {
     }
 
     fn readDevice(self: *DeviceBus, addr: u64, size: AccessSize) ?u64 {
+        if (self.virt_devices) |machine| return self.readVirt(machine, addr, size);
         if (addr >= boot.default_htif_base_addr and addr < boot.default_htif_base_addr + 16) {
             return self.htif.read(addr - boot.default_htif_base_addr, size);
         }
@@ -882,6 +1048,7 @@ pub const DeviceBus = struct {
     }
 
     fn writeDevice(self: *DeviceBus, addr: u64, value: u64, size: AccessSize) ?u32 {
+        if (self.virt_devices) |machine| return self.writeVirt(machine, addr, value, size);
         if (addr >= boot.default_htif_base_addr and addr < boot.default_htif_base_addr + 16) {
             self.htif.write(addr - boot.default_htif_base_addr, value, size);
             return 0;
@@ -902,17 +1069,21 @@ pub const DeviceBus = struct {
             return 0;
         }
         if (self.virtioIndex(addr)) |entry| {
-            const queue_index = self.virtio[entry.index].write(entry.offset, value, size, &self.plic);
-            self.syncVirtioGicIrq(&self.virtio[entry.index]);
-            if (queue_index) |ready_queue| {
-                self.pushPendingNotify(.{
-                    .virtio_index = entry.index,
-                    .queue_index = ready_queue,
-                });
-            }
+            self.writeVirtio(entry.index, entry.offset, value, size);
             return 0;
         }
         return null;
+    }
+
+    fn writeVirtio(self: *DeviceBus, index: usize, offset: u64, value: u64, size: AccessSize) void {
+        const queue_index = self.virtio[index].write(offset, value, size, &self.plic);
+        self.syncVirtioGicIrq(&self.virtio[index]);
+        if (queue_index) |ready_queue| {
+            self.pushPendingNotify(.{
+                .virtio_index = index,
+                .queue_index = ready_queue,
+            });
+        }
     }
 
     pub fn pendingMip(self: DeviceBus) u32 {
@@ -963,8 +1134,7 @@ pub const DeviceBus = struct {
     }
 
     fn syncVirtioGicIrq(self: *DeviceBus, dev: *VirtioDevice) void {
-        if (self.gic3) |gic| return gic.setSpiLevel(32 + dev.irq_num, dev.int_status != 0);
-        self.gic.setIrq(32 + dev.irq_num, dev.int_status != 0);
+        self.setSpi(dev.irq_num, dev.int_status != 0);
     }
 
     pub fn takePendingNotify(self: *DeviceBus) ?VirtioNotify {
@@ -1154,6 +1324,100 @@ test "every virtio device of a full bus has a gic interrupt line" {
         _ = bus.write(boot.gic_cpu_base_addr + 0x010, intid, .u32);
         _ = bus.write(boot.virtio_base_addr + index * boot.virtio_size + 0x064, 1, .u32);
     }
+}
+
+test "the virt machine's transports" {
+    const allocator = std.testing.allocator;
+    var bus = try DeviceBus.initVirt(allocator, std.testing.io, 1, &.{
+        .{ .slot = 31, .kind = .{ .block = .{ .size = 4096, .writable = true } } },
+        .{ .slot = null, .kind = .{ .block = .{ .size = 8192, .writable = false } } },
+        .{ .slot = 29, .kind = .{ .net = .{ .mac = .{ 0x52, 0x54, 0, 1, 2, 3 } } } },
+        .{ .slot = 30, .kind = .rng },
+    });
+    defer bus.deinit(allocator);
+    // Device ID per transport: block 2, net 1, entropy 4, none 0.
+    for (0..virt.virtio_slots) |slot| {
+        const base = virt.virtio_base + slot * virt.virtio_stride;
+        try std.testing.expectEqual(@as(?u64, 0x7472_6976), bus.read(base, .u32));
+        try std.testing.expectEqual(@as(?u64, 2), bus.read(base + 0x004, .u32));
+        const id: u64 = switch (slot) {
+            0, 31 => 2,
+            29 => 1,
+            30 => 4,
+            else => 0,
+        };
+        try std.testing.expectEqual(@as(?u64, id), bus.read(base + 0x008, .u32));
+    }
+    const last = virt.virtio_base + 31 * virt.virtio_stride;
+    try std.testing.expectEqual(virt.virtio_irq + 31, bus.virtio[0].irq_num);
+    try std.testing.expectEqual(@as(?u64, 8), bus.read(last + 0x100, .u64));
+    try std.testing.expectEqual(@as(?u64, 0x52), bus.read(virt.virtio_base + 29 * virt.virtio_stride + 0x100, .u8));
+    // A writable disk has a cache to flush, a read-only one says so.
+    const ro: u64 = 1 << VirtioDevice.blk_f_ro;
+    const flush: u64 = 1 << VirtioDevice.blk_f_flush;
+    try std.testing.expectEqual(flush, bus.read(last + 0x010, .u32).? & (ro | flush));
+    try std.testing.expectEqual(ro, bus.read(virt.virtio_base + 0x010, .u32).? & (ro | flush));
+    // A notify names the device, not the transport; an empty one drops it.
+    _ = bus.write(last + 0x050, 0, .u32);
+    try std.testing.expectEqual(@as(usize, 0), bus.takePendingNotify().?.virtio_index);
+    try std.testing.expectEqual(@as(?u32, 0), bus.write(virt.virtio_base + 5 * virt.virtio_stride + 0x050, 0, .u32));
+    try std.testing.expectEqual(@as(?VirtioNotify, null), bus.takePendingNotify());
+    // Its interrupt arrives as SPI 16 + slot.
+    bus.raiseVirtioUsedBufferInterrupt(&bus.virtio[0]);
+    const intid = 32 + virt.virtio_irq + 31;
+    try std.testing.expect(bus.gic.pending[intid / 32] & @as(u32, 1) << (intid % 32) != 0);
+    // Past the last transport, and where the Linux machine has its devices.
+    try std.testing.expectEqual(@as(?u64, null), bus.read(virt.virtio_base + 32 * virt.virtio_stride, .u32));
+    try std.testing.expectEqual(@as(?u64, null), bus.read(boot.default_htif_base_addr, .u32));
+    // The second UART is there only when the config asks for it.
+    try std.testing.expectEqual(@as(?u64, null), bus.read(virt.uart1_base + 0x018, .u32));
+
+    try std.testing.expectError(error.VirtioSlotTaken, DeviceBus.initVirt(allocator, std.testing.io, 1, &.{
+        .{ .slot = 3, .kind = .rng },
+        .{ .slot = 3, .kind = .rng },
+    }));
+}
+
+test "the virt machine's UARTs raise their interrupts and wake the runtime" {
+    const allocator = std.testing.allocator;
+    var bus = try DeviceBus.initVirt(allocator, std.testing.io, 2, &.{});
+    defer bus.deinit(allocator);
+    const Line = struct {
+        fn raised(b: *const DeviceBus, uart: usize) bool {
+            const intid = 32 + virt.uart_irqs[uart];
+            return b.gic.pending[intid / 32] & @as(u32, 1) << @intCast(intid % 32) != 0;
+        }
+    };
+    // Input interrupts once the guest unmasks them, until it has read it all.
+    try std.testing.expectEqual(@as(usize, 2), bus.uartInput(1, "ab"));
+    try std.testing.expect(!Line.raised(&bus, 1));
+    _ = bus.write(virt.uart1_base + 0x038, 1 << 4, .u32); // UARTIMSC.RXIM
+    try std.testing.expect(Line.raised(&bus, 1));
+    try std.testing.expect(!Line.raised(&bus, 0));
+    try std.testing.expectEqual(@as(?u64, 'a'), bus.read(virt.uart1_base, .u8));
+    try std.testing.expect(Line.raised(&bus, 1));
+    try std.testing.expectEqual(@as(?u64, 'b'), bus.read(virt.uart1_base, .u32));
+    try std.testing.expect(!Line.raised(&bus, 1));
+
+    // The first byte of output is work for the runtime; more is not news.
+    try std.testing.expect(!bus.host_work.load(.seq_cst));
+    _ = bus.write(virt.uart0_base, 'x', .u8);
+    try std.testing.expect(bus.host_work.swap(false, .seq_cst));
+    _ = bus.write(virt.uart0_base, 'y', .u32);
+    try std.testing.expect(!bus.host_work.load(.seq_cst));
+    try std.testing.expectEqualStrings("xy", bus.uarts()[0].pendingOutput());
+
+    // More input than fits: the runtime is called when half of it is read.
+    const flood: [virt.Pl011.input_size + 1]u8 = @splat('z');
+    try std.testing.expectEqual(virt.Pl011.input_size, bus.uartInput(0, &flood));
+    for (0..virt.Pl011.input_size / 2 - 1) |_| _ = bus.read(virt.uart0_base, .u32);
+    try std.testing.expect(!bus.host_work.load(.seq_cst));
+    _ = bus.read(virt.uart0_base, .u32);
+    try std.testing.expect(bus.host_work.load(.seq_cst));
+
+    // Bytes of the 32-bit identification registers, as a driver may read them.
+    try std.testing.expectEqual(@as(?u64, 0x11), bus.read(virt.uart0_base + 0xfe0, .u8));
+    try std.testing.expectEqual(@as(?u64, 0), bus.read(virt.uart0_base + 0xfe1, .u8));
 }
 
 test "device bus exposes minimal gicv2 registers" {

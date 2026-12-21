@@ -83,7 +83,7 @@ pub fn buildRuntimeConfig(
             if (devices.items.len == config.max_eth_devices) return error.TooManyNetworkDevices;
             try devices.append(allocator, .{
                 .backend = try backendFromConfigDriver(eth),
-                .mac = default_mac,
+                .mac = if (eth.mac) |text| try parseMac(text) else default_mac,
             });
         }
     }
@@ -97,6 +97,9 @@ pub fn buildRuntimeConfig(
 }
 
 fn backendFromConfigDriver(eth: config.Eth) !BackendSpec {
+    // A NIC with nothing at the other end: the guest finds the device, what it
+    // sends goes nowhere.
+    if (std.mem.eql(u8, eth.driver, "none")) return .none;
     if (std.mem.eql(u8, eth.driver, "wsproxy") or std.mem.eql(u8, eth.driver, "layers-net")) {
         return .{ .wsproxy = eth.ifname orelse default_wsproxy_endpoint };
     }
