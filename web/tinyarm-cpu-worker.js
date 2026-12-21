@@ -11,18 +11,28 @@
 
 importScripts('./tinyarm-jit.js');
 
-function makeMinimalWasi(memory, cpuIndex, postLog) {
+function makeMinimalWasi(memory, cpuIndex, postLog, bootTimeOriginMs) {
   const ERRNO_SUCCESS = 0;
   const ERRNO_BADF = 8;
   const ERRNO_INVAL = 28;
   const ERRNO_NOSYS = 52;
   const CLOCKID_REALTIME = 0;
 
+  // Align CLOCKID_MONOTONIC to core 0's performance.timeOrigin: each Web Worker's
+  // performance.now() starts at 0 relative to its own timeOrigin, so secondary workers
+  // spawned after pack download would otherwise lag core 0 by tens of seconds and
+  // freeze secondary CPU CNTVCT_EL0 / Linux RCU timers.
+  const monoOffsetMs =
+    typeof bootTimeOriginMs === 'number' && Number.isFinite(bootTimeOriginMs)
+      ? performance.timeOrigin - bootTimeOriginMs
+      : 0;
+
   function nowNs(clockId) {
     if (clockId === CLOCKID_REALTIME) {
       return BigInt(Date.now()) * 1000000n;
     }
-    return BigInt(Math.round(performance.now() * 1000000));
+    const alignedMs = Math.max(0, monoOffsetMs + performance.now());
+    return BigInt(Math.round(alignedMs * 1000000));
   }
 
   const base = {
@@ -176,7 +186,7 @@ self.onmessage = async (event) => {
   const msg = event.data || {};
   if (msg.type !== 'init') return;
 
-  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats } = msg;
+  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats, bootTimeOriginMs } = msg;
   const mailbox = new Int32Array(mailboxSab);
   const slot = cpuIndex * 4;
 
@@ -191,9 +201,14 @@ self.onmessage = async (event) => {
       ...(jitHost ? jitHost.imports() : {}),
     };
 
-    const wasiImport = makeMinimalWasi(memory, cpuIndex, (stream, bytes) => {
-      postMessage({ type: stream, buffer: bytes.buffer }, [bytes.buffer]);
-    });
+    const wasiImport = makeMinimalWasi(
+      memory,
+      cpuIndex,
+      (stream, bytes) => {
+        postMessage({ type: stream, buffer: bytes.buffer }, [bytes.buffer]);
+      },
+      bootTimeOriginMs,
+    );
 
     const instance = await WebAssembly.instantiate(wasmModule, {
       env: { memory },
