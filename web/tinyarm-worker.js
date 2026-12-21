@@ -113,7 +113,9 @@ self.onmessage = event => {
   });
 };
 
-function parseSmpCount(args) {
+// The machine's core count: -smp, or else what the config says (`cpus`). CPU
+// workers must exist before _start, so it cannot wait for TinyARM to read it.
+function parseSmpCount(args, packFiles) {
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if ((arg === '-smp' || arg === '--smp') && i + 1 < args.length) {
@@ -124,7 +126,19 @@ function parseSmpCount(args) {
       if (Number.isFinite(n) && n >= 1) return Math.min(n, 64);
     }
   }
-  return 1;
+  return configCpus(args, packFiles);
+}
+
+function configCpus(args, packFiles) {
+  const flag = args.findIndex(arg => arg === '-config' || arg === '--config');
+  const path = normalizePackPath(flag >= 0 ? args[flag + 1] || '' : 'pack/config');
+  const entry = packFiles.find(file => file.buffer && normalizePackPath(file.path || '') === path);
+  if (!entry) return 1;
+  const text = new TextDecoder().decode(entry.buffer);
+  // Strings and comments first, so that neither can hold a `cpus:`.
+  const bare = text.replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n]*|\/\*[^]*?\*\//g, match => (match === '"cpus"' ? 'cpus' : ' '));
+  const cpus = /[{,\s]cpus\s*:\s*(0x[0-9a-f]+|\d+)/i.exec(bare);
+  return cpus ? Math.min(Math.max(Number(cpus[1]), 1), 64) : 1;
 }
 
 function cleanupCpuWorkers(mailbox) {
@@ -221,7 +235,7 @@ async function boot(message) {
 
   const args = [message.programName || 'tinyarm', ...(message.args || [])];
   const env = message.env || [];
-  const smpCount = parseSmpCount(args);
+  const smpCount = parseSmpCount(args, message.packFiles || []);
   const jitEnabled = message.jitEnabled !== false && !args.includes('-no-jit') && !args.includes('--no-jit');
   const jitStats = env.some(e => e.startsWith('TINYARM_JIT_STATS=') && e.length > 'TINYARM_JIT_STATS='.length);
 
@@ -625,7 +639,7 @@ function buildRoot(packFiles, httpInodes) {
     if (entry.url && Number.isFinite(entry.size)) {
       addHttpFile(root, path, entry.url, entry.size, httpInodes);
     } else {
-      addFile(root, path, entry.buffer);
+      addFile(root, path, entry.buffer, entry.writable);
     }
   }
   return root;
@@ -653,12 +667,12 @@ function ensureDirectory(root, path) {
   return dir;
 }
 
-function addFile(root, path, buffer) {
+function addFile(root, path, buffer, writable) {
   const parts = path.split('/').filter(Boolean);
   const name = parts.pop();
   if (!name) return;
   const dir = ensureDirectory(root, parts.join('/'));
-  dir.contents.set(name, new File(buffer, {readonly: true}));
+  dir.contents.set(name, new File(buffer, {readonly: !writable}));
 }
 
 function addHttpFile(root, path, url, size, httpInodes) {

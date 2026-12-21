@@ -48,13 +48,16 @@ pub const Info = extern struct {
     /// to it and notifying makes the machine look at its input at once instead
     /// of within 5 ms. 0 elsewhere.
     wake_host: u64 = 0,
+    /// Web build: address of a byte that asks the machine to stop when set to 1,
+    /// as tinyarm_request_stop does (wake it too). 0 elsewhere.
+    stop_host: u64 = 0,
     displays: [config.max_displays]Display = @splat(std.mem.zeroes(Display)),
 };
 
 comptime {
     std.debug.assert(@sizeOf(Display) == 32);
     std.debug.assert(@offsetOf(Info, "ram_addr") == 16);
-    std.debug.assert(@offsetOf(Info, "displays") == 48);
+    std.debug.assert(@offsetOf(Info, "displays") == 56);
 }
 
 var info: Info = .{};
@@ -64,12 +67,13 @@ pub fn get() callconv(.c) *const Info {
 }
 
 /// The machine's RAM is loaded: publish it.
-pub fn publish(ram: []u8, displays: []const config.Display, wake: ?*const u32) void {
+pub fn publish(ram: []u8, displays: []const config.Display, wake: ?*const u32, stop: ?*const u8) void {
     info.display_count = @intCast(displays.len);
     info.ram_addr = boot.ram_base_addr;
     info.ram_size = ram.len;
     info.ram_host = @intFromPtr(ram.ptr);
     info.wake_host = if (wake) |word| @intFromPtr(word) else 0;
+    info.stop_host = if (stop) |byte| @intFromPtr(byte) else 0;
     for (displays, info.displays[0..displays.len]) |display, *out| out.* = .{
         .addr = display.addr,
         .frame_addr = display.frame_addr,
@@ -88,7 +92,7 @@ pub fn withdraw() void {
 
 test "published RAM and displays" {
     var ram: [4096]u8 = undefined;
-    publish(&ram, &.{.{ .addr = boot.ram_base_addr, .width = 8, .height = 4, .frame_addr = boot.ram_base_addr + 128 }}, null);
+    publish(&ram, &.{.{ .addr = boot.ram_base_addr, .width = 8, .height = 4, .frame_addr = boot.ram_base_addr + 128 }}, null, null);
     defer withdraw();
     const seen = get();
     try std.testing.expectEqual(State.running, seen.state);

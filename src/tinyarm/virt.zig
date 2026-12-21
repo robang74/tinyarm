@@ -36,11 +36,16 @@ pub const uart_irqs = [config.max_uarts]u32{ 1, 8 };
 pub const Pl011 = struct {
     /// Bytes the guest may still have to read. Far more than the hardware's
     /// 16 entry FIFO, so a burst of input does not wait for the next hook;
-    /// RXFF reads as on hardware, from 16 bytes up.
+    /// RXFF reads as on hardware, from 16 bytes up, or from one byte while
+    /// the FIFOs are off.
     pub const input_size = 4096;
-    /// Transmitted bytes waiting for the runtime. When full, TXFF holds the
-    /// guest back, as a slow line would.
-    pub const output_size = 16 * 1024;
+    /// TXFF holds the guest back from this many transmitted bytes that wait
+    /// for the runtime, as a slow line would.
+    pub const output_full = 16 * 1024;
+    /// Room for them. Guests written for QEMU, whose UART is never full, may
+    /// not look at TXFF: this is far more than a core can send before the
+    /// runtime looks again. What does not fit is lost.
+    pub const output_size = 1024 * 1024;
     const fifo_size = 16;
 
     const fr_cts: u32 = 1 << 0;
@@ -52,6 +57,7 @@ pub const Pl011 = struct {
     const int_tx: u32 = 1 << 5;
     const int_rt: u32 = 1 << 6;
     const int_mask: u32 = 0x7ff;
+    const lcr_fen: u32 = 1 << 4;
     const id = [8]u8{ 0x11, 0x10, 0x14, 0x00, 0x0d, 0xf0, 0x05, 0xb1 };
 
     input: [input_size]u8 = undefined,
@@ -59,11 +65,14 @@ pub const Pl011 = struct {
     input_len: usize = 0,
     /// The host has more input than fitted.
     input_refused: bool = false,
-    output: [output_size]u8 = undefined,
+    /// `output_size` bytes.
+    output: []u8,
     output_len: usize = 0,
     /// When the runtime first saw an unfinished line (host nanoseconds).
     output_seen_ns: ?i96 = null,
-    /// Transmit interrupt: raised when a byte left the FIFO, until cleared.
+    /// Transmit interrupt: there is room again, until cleared. Drivers answer
+    /// it with half a FIFO of bytes without looking at TXFF, so it is up only
+    /// while the buffer is at most half full, and rises when it drains to that.
     tx_done: bool = false,
     ibrd: u32 = 0,
     fbrd: u32 = 0,
@@ -78,8 +87,8 @@ pub const Pl011 = struct {
             0x000 => self.takeInput(),
             0x018 => fr_cts |
                 (if (self.input_len == 0) fr_rxfe else @as(u32, 0)) |
-                (if (self.input_len >= fifo_size) fr_rxff else @as(u32, 0)) |
-                (if (self.output_len == output_size) fr_txff else @as(u32, 0)) |
+                (if (self.input_len >= @as(usize, if (self.lcr_h & lcr_fen != 0) fifo_size else 1)) fr_rxff else @as(u32, 0)) |
+                (if (self.output_len >= output_full) fr_txff else @as(u32, 0)) |
                 (if (self.output_len == 0) fr_txfe else @as(u32, 0)),
             0x024 => self.ibrd,
             0x028 => self.fbrd,
@@ -98,10 +107,10 @@ pub const Pl011 = struct {
     pub fn write(self: *Pl011, offset: u64, value: u32) void {
         switch (offset) {
             0x000 => {
-                if (self.output_len == output_size) return; // overrun: lost
+                if (self.output_len == self.output.len) return; // overrun: lost
                 self.output[self.output_len] = @truncate(value);
                 self.output_len += 1;
-                self.tx_done = true;
+                self.tx_done = self.output_len <= output_full / 2;
             },
             0x024 => self.ibrd = value & 0xffff,
             0x028 => self.fbrd = value & 0x3f,
@@ -152,6 +161,7 @@ pub const Pl011 = struct {
     }
 
     pub fn clearOutput(self: *Pl011) void {
+        if (self.output_len > output_full / 2) self.tx_done = true;
         self.output_len = 0;
         self.output_seen_ns = null;
     }
@@ -194,6 +204,9 @@ pub const Pl031 = struct {
     }
 };
 
+/// How long the runtime holds an unfinished line of UART output.
+pub const uart_line_wait_ns = 2 * std.time.ns_per_ms;
+
 /// PrimeCell identification registers 0xfe0..0xffc, one byte each.
 fn readId(id: *const [8]u8, offset: u64) u32 {
     if (offset & 3 != 0) return 0;
@@ -222,15 +235,20 @@ pub fn assignSlots(requests: []const ?u8, assigned: []u8) !void {
     }
 }
 
-/// `len` bytes of guest RAM at guest-physical `addr`.
-pub fn ramRange(ram: []u8, addr: u64, len: u64) ![]u8 {
+/// Where `len` bytes at guest-physical `addr` are in `ram_size` bytes of RAM.
+pub fn ramOffset(ram_size: u64, addr: u64, len: u64) !u64 {
     if (addr < boot.ram_base_addr) return error.AddressOutsideRam;
     const offset = addr - boot.ram_base_addr;
-    if (offset > ram.len or len > ram.len - offset) return error.AddressOutsideRam;
-    return ram[@intCast(offset)..][0..@intCast(len)];
+    if (offset > ram_size or len > ram_size - offset) return error.AddressOutsideRam;
+    return offset;
 }
 
-/// Checks what the config places in RAM and stores its words.
+/// `len` bytes of guest RAM at guest-physical `addr`.
+pub fn ramRange(ram: []u8, addr: u64, len: u64) ![]u8 {
+    return ram[@intCast(try ramOffset(ram.len, addr, len))..][0..@intCast(len)];
+}
+
+/// Stores what the config places in RAM.
 pub fn storeWords(ram: []u8, words: []const config.Word) !void {
     for (words) |word| {
         const bytes = try ramRange(ram, word.addr, 4);
@@ -238,19 +256,21 @@ pub fn storeWords(ram: []u8, words: []const config.Word) !void {
     }
 }
 
-pub fn checkDisplays(ram: []u8, displays: []const config.Display) !void {
+pub fn checkDisplays(ram_size: u64, displays: []const config.Display) !void {
     for (displays) |display| {
-        _ = ramRange(ram, display.addr, display.size()) catch return error.DisplayOutsideRam;
+        const size = std.math.mul(u64, display.rowBytes(), display.height) catch return error.DisplayOutsideRam;
+        _ = ramOffset(ram_size, display.addr, size) catch return error.DisplayOutsideRam;
         if (display.addr % 4 != 0 or display.rowBytes() % 4 != 0) return error.DisplayMisaligned;
         if (display.frame_addr != 0) {
-            _ = ramRange(ram, display.frame_addr, 4) catch return error.DisplayOutsideRam;
+            _ = ramOffset(ram_size, display.frame_addr, 4) catch return error.DisplayOutsideRam;
             if (display.frame_addr % 4 != 0) return error.DisplayMisaligned;
         }
     }
 }
 
 test "a UART passes bytes both ways and signals input until it is read" {
-    var uart: Pl011 = .{};
+    var output: [Pl011.output_full]u8 = undefined;
+    var uart: Pl011 = .{ .output = &output };
     try std.testing.expectEqual(@as(u32, 0x11), uart.read(0xfe0));
     try std.testing.expectEqual(@as(u32, 0xb1), uart.read(0xffc));
     try std.testing.expectEqual(Pl011.fr_rxfe | Pl011.fr_txfe | Pl011.fr_cts, uart.read(0x018));
@@ -262,6 +282,14 @@ test "a UART passes bytes both ways and signals input until it is read" {
     uart.write(0x044, Pl011.int_tx);
     try std.testing.expect(!uart.interruptLevel());
     uart.clearOutput();
+    // A driver may answer the transmit interrupt with several bytes unasked,
+    // so a nearly full UART does not raise it, and an emptied one does.
+    for (0..Pl011.output_full / 2 + 1) |_| uart.write(0, 'x');
+    try std.testing.expect(!uart.interruptLevel());
+    uart.write(0x044, Pl011.int_tx);
+    uart.clearOutput();
+    try std.testing.expect(uart.interruptLevel());
+    uart.write(0x044, Pl011.int_tx);
 
     // Input that arrived before the interrupt was unmasked still signals.
     try std.testing.expectEqual(@as(usize, 2), uart.pushInput(&.{ 7, 8 }));
@@ -272,15 +300,23 @@ test "a UART passes bytes both ways and signals input until it is read" {
     uart.write(0x044, Pl011.int_mask);
     try std.testing.expectEqual(@as(u32, 7), uart.read(0));
     try std.testing.expect(uart.interruptLevel());
+    // One byte fills a UART whose FIFOs are off, as they are at reset.
+    try std.testing.expect(uart.read(0x018) & Pl011.fr_rxff != 0);
+    uart.write(0x02c, Pl011.lcr_fen);
+    try std.testing.expect(uart.read(0x018) & Pl011.fr_rxff == 0);
     try std.testing.expectEqual(@as(u32, 8), uart.read(0));
     try std.testing.expect(!uart.interruptLevel());
     try std.testing.expect(uart.read(0x018) & Pl011.fr_rxfe != 0);
 }
 
 test "a full UART holds the guest back and refuses host input" {
-    var uart: Pl011 = .{};
-    for (0..Pl011.output_size) |_| uart.write(0, 'x');
+    var output: [Pl011.output_full + 2]u8 = undefined;
+    var uart: Pl011 = .{ .output = &output };
+    for (0..Pl011.output_full) |_| uart.write(0, 'x');
     try std.testing.expect(uart.read(0x018) & Pl011.fr_txff != 0);
+    // A guest that does not look loses nothing while there is room.
+    for ("abc") |byte| uart.write(0, byte);
+    try std.testing.expectEqualStrings("xab", uart.pendingOutput()[Pl011.output_full - 1 ..]);
     uart.clearOutput();
     try std.testing.expect(uart.read(0x018) & Pl011.fr_txff == 0);
 
@@ -319,6 +355,8 @@ test "words and displays must be in RAM" {
     try std.testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1 }, ram[60..]);
     try std.testing.expectError(error.AddressOutsideRam, storeWords(&ram, &.{.{ .addr = boot.ram_base_addr + 61, .value = 0 }}));
     try std.testing.expectError(error.AddressOutsideRam, storeWords(&ram, &.{.{ .addr = 0x1000, .value = 0 }}));
-    try checkDisplays(&ram, &.{.{ .addr = boot.ram_base_addr, .width = 4, .height = 4 }});
-    try std.testing.expectError(error.DisplayOutsideRam, checkDisplays(&ram, &.{.{ .addr = boot.ram_base_addr, .width = 4, .height = 5 }}));
+    try checkDisplays(ram.len, &.{.{ .addr = boot.ram_base_addr, .width = 4, .height = 4 }});
+    try std.testing.expectError(error.DisplayOutsideRam, checkDisplays(ram.len, &.{.{ .addr = boot.ram_base_addr, .width = 4, .height = 5 }}));
+    // A size past 64 bits, not one that wraps to 0.
+    try std.testing.expectError(error.DisplayOutsideRam, checkDisplays(ram.len, &.{.{ .addr = boot.ram_base_addr, .width = 1 << 31, .height = 1 << 31 }}));
 }

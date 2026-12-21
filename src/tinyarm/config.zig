@@ -67,12 +67,21 @@ pub const Display = struct {
     /// a frame; 0: none, compare the pixels.
     frame_addr: u64 = 0,
 
-    pub fn rowBytes(self: Display) u64 {
-        return if (self.stride != 0) self.stride else @as(u64, self.width) * 4;
+    /// Whether the format is one of the RGB formats with 32 bits per pixel.
+    /// Any other needs a `stride` in the config.
+    fn isRgb32(self: Display) bool {
+        const name: [4]u8 = @bitCast(std.mem.nativeToLittle(u32, self.format));
+        const depth = name[2..];
+        const order = name[0..2];
+        if (!std.mem.eql(u8, depth, "24") and !std.mem.eql(u8, depth, "30")) return false;
+        for ([_][]const u8{ "XR", "AR", "XB", "AB", "RX", "RA", "BX", "BA" }) |known| {
+            if (std.mem.eql(u8, order, known)) return true;
+        }
+        return false;
     }
 
-    pub fn size(self: Display) u64 {
-        return self.rowBytes() * self.height;
+    pub fn rowBytes(self: Display) u64 {
+        return if (self.stride != 0) self.stride else @as(u64, self.width) * 4;
     }
 };
 
@@ -185,7 +194,8 @@ pub const Config = struct {
     entry: ?u64 = null,
     /// PL011 UARTs: 0x0900_0000 (console channel 0), 0x0904_0000 (channel 1).
     uarts: u8 = 1,
-    /// Transport of a virtio entropy device; null: none.
+    /// A virtio entropy device, and its transport (null: the first free).
+    rng: bool = false,
     rng_slot: ?u8 = null,
     displays: []Display = &.{},
 
@@ -310,6 +320,7 @@ const Parser = struct {
         var entry: ?u64 = null;
         var uarts: u8 = 1;
         var cpus: u32 = 1;
+        var rng = false;
         var rng_slot: ?u8 = null;
         errdefer {
             for (images.items) |image| self.allocator.free(image.file);
@@ -391,6 +402,7 @@ const Parser = struct {
                 if (count > max_uarts) return error.TooManyUarts;
                 uarts = @intCast(count);
             } else if (std.mem.eql(u8, key, "rng")) {
+                rng = true;
                 rng_slot = try self.parseRng();
             } else if (std.mem.eql(u8, key, "images")) {
                 try self.expectByte('[');
@@ -434,6 +446,8 @@ const Parser = struct {
         if (machine == null) return error.MissingMachine;
         if (memory_size_mib == null) return error.MissingMemorySize;
 
+        const ram_size = try std.math.mul(u64, memory_size_mib.?, 1024 * 1024);
+
         const cfg_filename_copy = try self.allocator.dupe(u8, cfg_filename);
         errdefer self.allocator.free(cfg_filename_copy);
 
@@ -459,7 +473,7 @@ const Parser = struct {
             .cfg_filename = cfg_filename_copy,
             .machine = machine.?,
             .memory_size_mib = memory_size_mib.?,
-            .ram_size = try std.math.mul(u64, memory_size_mib.?, 1024 * 1024),
+            .ram_size = ram_size,
             .bios = bios,
             .kernel = kernel,
             .initrd = initrd,
@@ -475,6 +489,7 @@ const Parser = struct {
             .entry = entry,
             .cpus = cpus,
             .uarts = uarts,
+            .rng = rng,
             .rng_slot = rng_slot,
             .displays = owned_displays,
         };
@@ -503,8 +518,8 @@ const Parser = struct {
         return @intCast(slot);
     }
 
-    /// `rng: { slot: N }`.
-    fn parseRng(self: *Parser) !u8 {
+    /// `rng: { slot: N }`; `rng: {}` leaves the transport open.
+    fn parseRng(self: *Parser) !?u8 {
         var slot: ?u8 = null;
         try self.expectByte('{');
         while (!self.consumeByte('}')) {
@@ -514,7 +529,7 @@ const Parser = struct {
             if (std.mem.eql(u8, key, "slot")) slot = try self.parseSlot() else try self.skipValue();
             try self.endMember();
         }
-        return slot orelse error.MissingVirtioSlot;
+        return slot;
     }
 
     /// `{ file: "kernel.bin", addr: 0x48000000 }`.
@@ -593,7 +608,10 @@ const Parser = struct {
         }
         display.addr = addr orelse return error.MissingDisplayAddress;
         if (display.width == 0 or display.height == 0) return error.MissingDisplaySize;
-        if (display.rowBytes() < @as(u64, display.width) * 4) return error.InvalidDisplayStride;
+        // Hosts get the row size as 32 bits.
+        const row = display.rowBytes();
+        if (row > std.math.maxInt(u32)) return error.InvalidDisplayStride;
+        if (if (display.isRgb32()) row < @as(u64, display.width) * 4 else display.stride == 0) return error.InvalidDisplayStride;
         return display;
     }
 
@@ -987,6 +1005,7 @@ test "the virt machine" {
     try std.testing.expectEqual(@as(u32, 4), cfg.cpus);
     try std.testing.expectEqual(@as(?u64, 0x4800_0000), cfg.entry);
     try std.testing.expectEqual(@as(u8, 2), cfg.uarts);
+    try std.testing.expect(cfg.rng);
     try std.testing.expectEqual(@as(?u8, 30), cfg.rng_slot);
     try std.testing.expectEqual(@as(usize, 2), cfg.images.len);
     try std.testing.expectEqualStrings("initfs.cpio", cfg.images[1].file);
@@ -1000,7 +1019,7 @@ test "the virt machine" {
         .format = fourcc("AB24"),
         .frame_addr = 0x798b_500c,
     }}, cfg.displays);
-    try std.testing.expectEqual(@as(u64, 2944 * 1600), cfg.displays[0].size());
+    try std.testing.expectEqual(@as(u64, 2944), cfg.displays[0].rowBytes());
     try std.testing.expectEqual(@as(?u8, 31), cfg.drives[0].slot);
     try std.testing.expect(!cfg.drives[0].isReadOnly(0));
     try std.testing.expectEqualStrings("52:54:00:12:34:56", cfg.eths[0].mac.?);
@@ -1017,7 +1036,7 @@ test "virt defaults leave the other machine as it was" {
     try std.testing.expectEqual(@as(u32, 1), cfg.cpus);
     try std.testing.expectEqual(@as(?u64, null), cfg.entry);
     try std.testing.expectEqual(@as(u8, 1), cfg.uarts);
-    try std.testing.expectEqual(@as(?u8, null), cfg.rng_slot);
+    try std.testing.expect(!cfg.rng);
     try std.testing.expectEqual(@as(usize, 0), cfg.images.len + cfg.words.len + cfg.displays.len);
     try std.testing.expectEqual(@as(?u8, null), cfg.drives[0].slot);
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.eths[0].mac);
@@ -1038,8 +1057,11 @@ test "mistakes in a virt config are errors" {
         .{ "displays: [{ addr: 0x40000000, width: 8 }]", error.MissingDisplaySize },
         .{ "displays: [{ addr: 0x40000000, width: 8, height: 8, stride: 31 }]", error.InvalidDisplayStride },
         .{ "displays: [{ addr: 0x40000000, width: 8, height: 8, format: \"RGB\" }]", error.InvalidDisplayFormat },
+        .{ "displays: [{ addr: 0x40000000, width: 8, height: 8, format: \"RG16\" }]", error.InvalidDisplayStride },
         .{ "drive0: { file: \"a\", slot: 32 }", error.InvalidVirtioSlot },
-        .{ "rng: {}", error.MissingVirtioSlot },
+        .{ "rng: { slot: 32 }", error.InvalidVirtioSlot },
+        .{ "displays: [{ addr: 0x40000000, width: 0x40000000, height: 1 }]", error.InvalidDisplayStride },
+        .{ "displays: [{ addr: 0x40000000, width: 8, height: 8 }], memory_size: 0x100000000000", error.Overflow },
         .{ "uarts: 3", error.TooManyUarts },
         .{ "cpus: 0", error.InvalidCoreCount },
     };

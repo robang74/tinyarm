@@ -37,6 +37,9 @@ pub const VirtioDevice = struct {
     pub const default_queue_num = 16;
     pub const net_queue_num = 256;
     pub const ninep_queue_num = 256;
+    /// What QEMU's virtio-mmio reports for every queue, so that a driver with
+    /// a fixed queue size it accepts finds room on the `virt` machine too.
+    pub const virt_queue_num = 1024;
     pub const config_space_size = 256;
 
     pub const Queue = struct {
@@ -60,6 +63,8 @@ pub const VirtioDevice = struct {
     /// Queues this device has; selecting another one reads as unavailable.
     queue_count: u32 = legacy_queue_count,
     queues: [max_queue]Queue = @splat(.{}),
+    /// Largest queue offered, when not the kind's own; 0: that one.
+    queue_num_max: u32 = 0,
     device_id: u32,
     vendor_id: u32 = 0xffff,
     device_features: u32 = 0,
@@ -219,6 +224,10 @@ pub const VirtioDevice = struct {
             },
             else => {},
         }
+        if (self.queue_num_max != 0) for (&self.queues) |*queue| {
+            queue.num = self.queue_num_max;
+            queue.num_max = self.queue_num_max;
+        };
     }
 
     pub fn read(self: *VirtioDevice, offset: u64, size: AccessSize) u64 {
@@ -787,7 +796,7 @@ pub const DeviceBus = struct {
 
     pub const VirtDevices = struct {
         io: std.Io,
-        uarts: [config.max_uarts]virt.Pl011 = @splat(.{}),
+        uarts: [config.max_uarts]virt.Pl011,
         uart_count: u8,
         rtc: virt.Pl031 = .{},
         /// Index into `virtio` of the device in each transport.
@@ -821,7 +830,10 @@ pub const DeviceBus = struct {
         const virtio = try allocator.alloc(VirtioDevice, specs.len);
         errdefer allocator.free(virtio);
         const machine = try allocator.create(VirtDevices);
-        machine.* = .{ .io = io, .uart_count = uart_count };
+        errdefer allocator.destroy(machine);
+        const output = try allocator.alloc([virt.Pl011.output_size]u8, config.max_uarts);
+        machine.* = .{ .io = io, .uart_count = uart_count, .uarts = undefined };
+        for (&machine.uarts, output) |*uart, *bytes| uart.* = .{ .output = bytes };
         for (specs, virtio, assigned[0..specs.len], 0..) |spec, *dev, slot, index| {
             const irq = virt.virtio_irq + slot;
             dev.* = switch (spec.kind) {
@@ -833,6 +845,8 @@ pub const DeviceBus = struct {
                 .net => |net| VirtioDevice.net(irq, net.mac),
                 .rng => VirtioDevice.rng(irq),
             };
+            dev.queue_num_max = VirtioDevice.virt_queue_num;
+            dev.configureQueues();
             machine.slots[slot] = @intCast(index);
         }
         return .{ .virtio = virtio, .virt_devices = machine };
@@ -884,7 +898,10 @@ pub const DeviceBus = struct {
 
     pub fn deinit(self: *DeviceBus, allocator: std.mem.Allocator) void {
         allocator.free(self.virtio);
-        if (self.virt_devices) |machine| allocator.destroy(machine);
+        const machine = self.virt_devices orelse return;
+        const output: *[config.max_uarts][virt.Pl011.output_size]u8 = @ptrCast(machine.uarts[0].output);
+        allocator.free(output[0..]);
+        allocator.destroy(machine);
     }
 
     /// The UARTs of the `virt` machine, console channels 0 and up.
@@ -901,6 +918,13 @@ pub const DeviceBus = struct {
         uart.input_refused = count < bytes.len;
         self.syncUartIrq(index);
         return count;
+    }
+
+    /// Empties UART `index` of what the runtime has passed on; its transmit
+    /// interrupt may have waited for the room.
+    pub fn uartOutputTaken(self: *DeviceBus, index: usize) void {
+        self.uarts()[index].clearOutput();
+        self.syncUartIrq(index);
     }
 
     fn syncUartIrq(self: *DeviceBus, index: usize) void {
@@ -1357,6 +1381,14 @@ test "the virt machine's transports" {
     const flush: u64 = 1 << VirtioDevice.blk_f_flush;
     try std.testing.expectEqual(flush, bus.read(last + 0x010, .u32).? & (ro | flush));
     try std.testing.expectEqual(ro, bus.read(virt.virtio_base + 0x010, .u32).? & (ro | flush));
+    // Every queue takes a driver sized for QEMU, also after a reset.
+    for ([_]u64{ 0, 29, 30, 31 }) |slot| {
+        const base = virt.virtio_base + slot * virt.virtio_stride;
+        for (0..2) |_| {
+            try std.testing.expectEqual(@as(?u64, VirtioDevice.virt_queue_num), bus.read(base + 0x034, .u32));
+            _ = bus.write(base + 0x070, 0, .u32);
+        }
+    }
     // A notify names the device, not the transport; an empty one drops it.
     _ = bus.write(last + 0x050, 0, .u32);
     try std.testing.expectEqual(@as(usize, 0), bus.takePendingNotify().?.virtio_index);

@@ -200,7 +200,7 @@ const SnapshotState = struct {
         defer allocator.free(info_text);
 
         if (options.inspect) {
-            try printInspection(io, self.loaded, self.runtime_devices, options, info_text);
+            try printInspection(self.allocator, io, self.loaded, self.runtime_devices, options, info_text);
             return;
         }
 
@@ -379,7 +379,7 @@ pub fn run(init: std.process.Init) !u8 {
     defer allocator.free(info_text);
 
     if (options.inspect) {
-        try printInspection(io, loaded, runtime_devices, options, info_text);
+        try printInspection(allocator, io, loaded, runtime_devices, options, info_text);
         return 0;
     }
 
@@ -396,6 +396,7 @@ pub fn run(init: std.process.Init) !u8 {
     const boot_cmdline = try loaded.config.getBootCmdline(allocator);
     defer allocator.free(boot_cmdline);
 
+    boot.releaseRetiredRam();
     const image = if (snapshot_file) |*file| try file.loadImage(allocator, io) else if (is_virt) try loadVirtMachine(allocator, io, &loaded, options.ram_file) else try boot.loadRawImages(
         allocator,
         loaded.config.ram_size,
@@ -406,6 +407,7 @@ pub fn run(init: std.process.Init) !u8 {
         runtime_devices,
     );
     defer image.deinit(allocator);
+    try virt.checkDisplays(image.ram.len, loaded.config.displays);
 
     const drive_sizes = try allocator.alloc(u64, loaded.drives.len);
     defer allocator.free(drive_sizes);
@@ -499,7 +501,7 @@ pub fn run(init: std.process.Init) !u8 {
         }
     }
     cpu.updateTimer(io);
-    machine_info.publish(image.ram, loaded.config.displays, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null);
+    machine_info.publish(image.ram, loaded.config.displays, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
     defer machine_info.withdraw();
     var smp_hooks: smp.Shared.HookContext = undefined;
     var smp_preboot_hooks: smp.Shared.HookContext = undefined;
@@ -787,7 +789,6 @@ fn loadVirtMachine(allocator: std.mem.Allocator, io: std.Io, loaded: *const Load
                 if (try source.readPositionalAll(self.io, dest, 0) != dest.len) return error.EndOfStream;
             }
             try virt.storeWords(ram, self.cfg.words);
-            try virt.checkDisplays(ram, self.cfg.displays);
         }
     };
     return boot.loadVirtImages(allocator, cfg.ram_size, cfg.entry.?, if (file) |open_file| open_file.handle else null, Loader{ .allocator = allocator, .io = io, .cfg = cfg }, Loader.loadAll);
@@ -807,7 +808,7 @@ fn virtDeviceBus(allocator: std.mem.Allocator, io: std.Io, loaded: *const Loaded
         const slot = if (index < cfg.eths.len) cfg.eths[index].slot else null;
         try specs.append(allocator, .{ .slot = slot, .kind = .{ .net = net } });
     }
-    if (cfg.rng_slot) |slot| try specs.append(allocator, .{ .slot = slot, .kind = .rng });
+    if (cfg.rng) try specs.append(allocator, .{ .slot = cfg.rng_slot, .kind = .rng });
     return devmod.DeviceBus.initVirt(allocator, io, cfg.uarts, specs.items);
 }
 
@@ -1138,6 +1139,7 @@ fn wasiCwdFdForNetworkMode(cli_net: ?[]const u8) std.Io.Dir.Handle {
 }
 
 fn printInspection(
+    allocator: std.mem.Allocator,
     io: std.Io,
     loaded: LoadedVm,
     runtime_devices: boot.RuntimeDevices,
@@ -1145,7 +1147,7 @@ fn printInspection(
     info_text: []const u8,
 ) !void {
     const cfg = loaded.config;
-    if (loaded.machine == .virt) return printVirtInspection(io, loaded, runtime_devices);
+    if (loaded.machine == .virt) return printVirtInspection(allocator, io, loaded, runtime_devices);
     const layout = try boot.Layout.compute(
         cfg.ram_size,
         if (cfg.bios.data) |bios| bios.len else 0,
@@ -1195,8 +1197,26 @@ fn printInspection(
     try stdout.end();
 }
 
-fn printVirtInspection(io: std.Io, loaded: LoadedVm, runtime_devices: boot.RuntimeDevices) !void {
+/// The errors a start would give for what the config puts in RAM.
+fn checkVirtImages(allocator: std.mem.Allocator, io: std.Io, cfg: *const cfgmod.Config) !void {
+    try boot.checkVirtRam(cfg.ram_size, cfg.entry.?);
+    for (cfg.images) |image| {
+        const path = try cfgmod.resolvePath(allocator, cfg.cfg_filename, image.file);
+        defer allocator.free(path);
+        const size = if (embedded_pack.file(path)) |bytes| bytes.len else blk: {
+            var source = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only, .allow_directory = false });
+            defer source.close(io);
+            break :blk (try source.stat(io)).size;
+        };
+        _ = try virt.ramOffset(cfg.ram_size, image.addr, size);
+    }
+    for (cfg.words) |word| _ = try virt.ramOffset(cfg.ram_size, word.addr, 4);
+    try virt.checkDisplays(cfg.ram_size, cfg.displays);
+}
+
+fn printVirtInspection(allocator: std.mem.Allocator, io: std.Io, loaded: LoadedVm, runtime_devices: boot.RuntimeDevices) !void {
     const cfg = loaded.config;
+    try checkVirtImages(allocator, io, &cfg);
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     try stdout.interface.print("tinyarm_loader_ok\nmachine={s}\nram_size={d}\ncpus={d}\nentry=0x{x}\nuarts={d}\nnet_count={d}\nwords={d}\n", .{

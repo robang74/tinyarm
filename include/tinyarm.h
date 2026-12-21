@@ -144,11 +144,12 @@ size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
  * The pointer is valid for the life of the process. Everything but `state`
  * is set before `state` becomes TINYARM_MACHINE_RUNNING (load it with acquire
  * order), which is before the guest's first instruction; before tinyarm_main
- * returns it becomes TINYARM_MACHINE_NONE and the RAM is freed. Stop reading
- * before you let the VM end: have the thread that draws finish, then call
- * tinyarm_request_stop. The guest writes while you read, so a frame can be
- * torn unless guest and host agree on a protocol (frame_addr is a word for
- * one).
+ * returns it becomes TINYARM_MACHINE_NONE and the RAM's contents are freed.
+ * The guest can end the VM at any moment, also while you draw: the addresses
+ * stay readable, as zeros, until the next tinyarm_main call, so check `state`
+ * again after drawing and finish before you start another VM. The guest writes
+ * while you read, so a frame can be torn unless guest and host agree on a
+ * protocol (frame_addr is a word for one).
  */
 #define TINYARM_MACHINE_NONE 0
 #define TINYARM_MACHINE_RUNNING 1
@@ -171,6 +172,7 @@ typedef struct {
   uint64_t ram_size;
   uint64_t ram_host;  /* host address of the RAM */
   uint64_t wake_host; /* web build only (docs/VIRT.md), else 0 */
+  uint64_t stop_host; /* likewise */
   tinyarm_display displays[2];
 } tinyarm_machine;
 

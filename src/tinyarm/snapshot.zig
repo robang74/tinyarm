@@ -155,6 +155,8 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     var stats: SaveStats = .{};
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     if (!supported) return error.SnapshotUnsupported;
+    // The `virt` machine's UARTs, clock and transports are not in the file.
+    if (machine.devices.virt_devices != null) return error.SnapshotMachineUnsupported;
     var blob: std.Io.Writer.Allocating = .init(allocator);
     defer blob.deinit();
     const w = &blob.writer;

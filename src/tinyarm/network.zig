@@ -76,7 +76,9 @@ pub fn buildRuntimeConfig(
     if (cli_net) |mode_text| {
         const backend = try parseBackendSpec(mode_text);
         if (backend != .none) {
-            try devices.append(allocator, .{ .backend = backend });
+            // -net says what the NIC is connected to, not which one it is.
+            const mac = if (eths.len > 0) eths[0].mac else null;
+            try devices.append(allocator, .{ .backend = backend, .mac = if (mac) |text| try parseMac(text) else default_mac });
         }
     } else {
         for (eths) |eth| {
@@ -880,6 +882,17 @@ test "network runtime config combines config and CLI" {
     try std.testing.expectEqual(@as(usize, 1), runtime.devices.len);
     try std.testing.expect(runtime.devices[0].backend == .wsproxy);
     try std.testing.expectEqualSlices(u8, &.{ 0x02, 0, 0, 0, 0, 2 }, &runtime.devices[0].mac);
+}
+
+test "-net keeps the address the config gives the NIC" {
+    const allocator = std.testing.allocator;
+    const eths = [_]config.Eth{.{ .driver = "none", .mac = "52:54:00:12:34:56" }};
+    const from_config = try buildRuntimeConfig(allocator, &eths, "wsproxy", null);
+    defer from_config.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 0x52, 0x54, 0, 0x12, 0x34, 0x56 }, &from_config.devices[0].mac);
+    const from_cli = try buildRuntimeConfig(allocator, &eths, "wsproxy", "02:00:00:00:00:03");
+    defer from_cli.deinit(allocator);
+    try std.testing.expectEqualSlices(u8, &.{ 0x02, 0, 0, 0, 0, 3 }, &from_cli.devices[0].mac);
 }
 
 test "network runtime config supports WASI socket listenfd" {

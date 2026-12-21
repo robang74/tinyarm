@@ -2,8 +2,10 @@
 # Runs a guest without an OS (virt-guest/guest.zig) on the `virt` machine and
 # checks what it reports and what the host finds in its RAM and on its disk:
 # images and words in RAM, four cores, both UARTs, the RTC, the virtio
-# transports, entropy, a disk, a framebuffer, power-off (docs/VIRT.md).
-# Needs zig and python3, no image pack.
+# transports, entropy, disks, a framebuffer, power-off (docs/VIRT.md). A second
+# guest (remap.S) changes a page of code that the JIT has compiled.
+# With the web build in zig-out/web and node, runs both guests on it too
+# (virt-web.mjs). Needs zig and python3, no image pack.
 #
 #   TINYARM_FLAGS="-no-jit"  more flags for tinyarm
 set -euo pipefail
@@ -21,6 +23,9 @@ trap 'rm -rf "$dir"' EXIT HUP INT TERM
   -femit-bin="$dir/guest.elf" --cache-dir "$dir/cache"
 "$ZIG" objcopy -O binary "$dir/guest.elf" "$dir/guest.bin"
 printf 'hello' > "$dir/hello.bin"
+"$ZIG" cc -target aarch64-freestanding-none -nostdlib -Wl,-T,"$SCRIPT_DIR/virt-guest/guest.ld" \
+  "$SCRIPT_DIR/virt-guest/remap.S" -o "$dir/remap.elf"
+"$ZIG" objcopy -O binary "$dir/remap.elf" "$dir/remap.bin"
 
 python3 - "$dir" "$TINYARM_BIN" ${TINYARM_FLAGS:-} <<'PY'
 import binascii, os, re, struct, subprocess, sys, threading, time
@@ -29,6 +34,8 @@ dir, binary, *flags = sys.argv[1:]
 path = lambda name: os.path.join(dir, name)
 with open(path('disk.img'), 'wb') as disk:
     disk.write(b'DISK' + bytes(1020))
+with open(path('readonly.img'), 'wb') as disk:
+    disk.write(bytes(512))
 with open(path('config'), 'w') as config:
     config.write('''{
     version: 1, machine: "virt", memory_size: 256, cpus: 4, entry: 0x40080000, uarts: 2,
@@ -36,12 +43,19 @@ with open(path('config'), 'w') as config:
     words: [{ addr: 0x49000000, value: 0x1234abcd }],
     displays: [{ addr: 0x4a000000, width: 64, height: 32, stride: 288, frame_addr: 0x4a100000 }],
     drive0: { file: "disk.img", readonly: false, slot: 31 },
+    drive1: { file: "readonly.img", readonly: true, slot: 28 },
     rng: { slot: 30 },
+}''')
+with open(path('remap-config'), 'w') as config:
+    config.write('''{
+    version: 1, machine: "virt", memory_size: 64, entry: 0x40080000,
+    images: [{ file: "remap.bin", addr: 0x40080000 }],
 }''')
 started = time.time()
 vm = subprocess.Popen([binary, *flags, '-config', path('config'), '-ram-file', path('ram')],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 guard = threading.Timer(60, vm.kill)
+guard.daemon = True
 guard.start()
 text = {0: '', 1: ''}
 asked = False
@@ -56,7 +70,7 @@ for line in vm.stdout:
         vm.stdin.flush()
 status = vm.wait()
 guard.cancel()
-print(text[0])
+print(re.sub(r'\.{9,}', lambda dots: f'({len(dots[0])} dots)', text[0]))
 
 failed = []
 def check(name, ok):
@@ -70,12 +84,14 @@ def field(name):
 check('entered at EL1 with the words and images in RAM', 'el=1 word=0x1234abcd image=hello' in text[0])
 check('four cores', field('cores') == '4')
 check('the clock', abs(int(field('time') or 0) - started) < 30)
-check('virtio devices in their transports', field('virtio') == '0' * 30 + '42')
+check('virtio devices in their transports', field('virtio') == '0' * 28 + '2042')
 check('entropy', re.fullmatch(r'64 [0-9a-f]{32}', field('random')) and field('random')[3:] != '0' * 32)
 check('disk reads, writes, flushes and refuses', 'disk=DISK' in text[0] and field('status') == '0001')
+check('a read-only disk refuses writes and goes on', field('readonly') == '10')
 with open(path('disk.img'), 'rb') as disk:
     check('the write is in the file', disk.read()[512:] == (b'guest data ' * 47)[:512])
-check('input reaches the guest', field('answer') == 'yes')
+check('output is not lost when the guest does not look for room', re.search(r'^\.+$', text[0], re.M)[0] == '.' * 60_000)
+check('input wakes the guest', field('answer') == 'yes')
 check('the second UART', text[1] == '!')
 with open(path('ram'), 'rb') as ram:
     ram.seek(0x0a000000)
@@ -85,6 +101,15 @@ with open(path('ram'), 'rb') as ram:
 expected = b''.join(b''.join(struct.pack('<I', x * 4 << 16 | y * 8 << 8 | 0x55) for x in range(64)) + bytes(32) for y in range(32))
 check('the framebuffer, seen by another process', pixels == expected and frame == 1)
 check('power-off ends the VM', status == 0)
+remap = subprocess.run([binary, *flags, '-config', path('remap-config')], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+calls = b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', remap.stdout)).decode()
+check('a hot page of code is followed when it is remapped', calls == 'before=186a0 after=30d40\n')
 print('TINYARM_VIRT_OK' if not failed else 'TINYARM_VIRT_FAIL: ' + ', '.join(failed))
 sys.exit(bool(failed))
 PY
+
+if [ -f "$TINYARM_DIR/zig-out/web/tinyarm.wasm" ] && command -v node >/dev/null; then
+  node "$SCRIPT_DIR/virt-web.mjs" "$dir" "$TINYARM_DIR/zig-out/web" ${TINYARM_FLAGS:-}
+else
+  echo "no web build in zig-out/web (zig build web) or no node: not checked in the web build"
+fi

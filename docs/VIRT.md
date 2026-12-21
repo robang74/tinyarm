@@ -32,8 +32,9 @@ is read to its guest-physical address, then every 32-bit little-endian word of
 `words` is stored. Core 0 starts at `entry` in EL1 with the MMU off, interrupts
 masked and all registers 0. There is no device tree and no firmware; the other
 cores wait for PSCI `CPU_ON` (HVC or SMC), and `SYSTEM_OFF` ends the VM.
-`-smp` overrides `cpus`. Snapshots are not supported. The machine needs threads,
-so the wasm build must be the multi-core one.
+`-smp` overrides `cpus`. Snapshots are not supported (a live request fails and
+the machine goes on). The machine needs threads, so the wasm build must be the
+multi-core one. `-inspect` checks a config and its files without starting it.
 
 ## Devices
 
@@ -54,10 +55,16 @@ lowest free one. Devices:
   `VIRTIO_BLK_F_RO`. As on the other machine, `drive0` is read-only unless it
   says otherwise.
 - `ethN`: virtio-net. `driver: "none"` is a NIC with nothing at the other end.
-- `rng`: virtio-rng, filled from the host's secure random source.
+- `rng`: virtio-rng, filled from the host's secure random source; `rng: {}`
+  leaves the slot open.
+
+Every queue takes up to 1024 entries, as QEMU reports. A write to a read-only
+drive fails with `VIRTIO_BLK_S_IOERR`.
 
 Output on channel 0 is passed on a line at a time, an unfinished line after
-2 ms; output on channel 1 at once. Input and output are the channels of
+2 ms; output on channel 1 at once. A UART reports itself full (`TXFF`) with 16 KiB
+waiting; a guest that does not look, as many written for QEMU, loses bytes only
+beyond 1 MiB. Input and output are the channels of
 `include/tinyarm.h` (MTMUX frames on stdin and stdout without an embedding host).
 
 EL0 may use the timers that the kernel opens in `CNTKCTL_EL1`.
@@ -68,7 +75,8 @@ TinyARM draws nothing and copies nothing. A guest that keeps a framebuffer in
 its RAM is described in `displays`, and the host reads the pixels where they
 are:
 
-- `addr`, `width`, `height`; `stride` in bytes (default: `width` × 4);
+- `addr`, `width`, `height`; `stride` in bytes (default: `width` × 4 for the
+  RGB formats of 32 bits, which others must state);
 - `format`: a DRM fourcc (default `XR24`, `0xXXRRGGBB` little-endian, which is
   WebGPU's `bgra8unorm`);
 - `frame_addr`: a word the guest changes when it has drawn, so that the host
@@ -86,7 +94,9 @@ while the machine runs, like QEMU's `memory-backend-file` with `share=on`:
 tinyarm -config config -ram-file ram
 ```
 
-**Web pages** call the export of the same name on the core 0 instance before
+**Web pages** that use `web/tinyarm-worker.js` pass a file that the config opens
+with `readonly: false` with `writable: true`; what the guest writes is lost with
+the worker. A page's own worker calls the export of the same name on the core 0 instance before
 `_start`. It returns the offset of this struct in the shared memory
 (little-endian):
 
@@ -100,25 +110,29 @@ tinyarm -config config -ram-file ram
 | 24 | `ram_size` u64 | |
 | 32 | `ram_host` u64 | offset of guest RAM in the memory |
 | 40 | `wake_host` u64 | offset of a word to wake the machine with |
-| 48 | `displays` | 32 bytes each: `addr` u64, `frame_addr` u64, `width`, `height`, `stride`, `format` u32 |
+| 48 | `stop_host` u64 | offset of a byte: 1 asks the machine to stop |
+| 56 | `displays` | 32 bytes each: `addr` u64, `frame_addr` u64, `width`, `height`, `stride`, `format` u32 |
 
 ```js
 const view = new DataView(memory.buffer);
 const info = instance.exports.tinyarm_machine_info();
 const u64 = offset => Number(view.getBigUint64(info + offset, true));
 // once Atomics.load(new Int32Array(memory.buffer), (info + 8) / 4) is 1:
-const pixels = u64(32) + u64(48) - u64(16);
-const [width, height, stride] = [64, 68, 72].map(at => view.getUint32(info + at, true));
+const pixels = u64(32) + u64(56) - u64(16);
+const [width, height, stride] = [72, 76, 80].map(at => view.getUint32(info + at, true));
 // per frame; WebGPU does not take shared memory, so the rows are copied once
 copy.set(new Uint8Array(memory.buffer, pixels, stride * height));
 device.queue.writeTexture({ texture }, copy, { bytesPerRow: stride }, [width, height]);
 ```
 
 An idle machine looks at its input every 5 ms. To have it look at once, add 1 to
-the word at `wake_host` with `Atomics.add` and call `Atomics.notify` on it.
+the word at `wake_host` with `Atomics.add` and call `Atomics.notify` on it. To
+end it as `tinyarm_request_stop` does, store 1 in the byte at `stop_host` and
+wake it: `_start` then returns with status 78, which a terminated worker does not.
 
 ## Checks
 
 `make acceptance-virt` runs `acceptance/virt-guest/guest.zig`, a guest without
 an OS that uses everything above but the network, and checks the results from
-the host. It needs no image pack.
+the host, natively and, where node is installed, in the web build. It needs no
+image pack.

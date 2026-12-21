@@ -3,6 +3,8 @@
 //! on the first UART and powers off.
 const std = @import("std");
 
+const gicd = 0x0800_0000;
+const gicr = 0x080a_0000;
 const uart0 = 0x0900_0000;
 const uart1 = 0x0904_0000;
 const rtc = 0x0901_0000;
@@ -16,6 +18,9 @@ const frame_addr = 0x4a10_0000;
 const width = 64;
 const height = 32;
 const stride = 288;
+
+/// More than the UART reports as room, far more than its FIFO.
+const burst = 60_000;
 
 const cores = 4;
 var online: [cores]u32 align(64) = @splat(0);
@@ -55,6 +60,29 @@ fn write(uart: usize, text: []const u8) void {
 fn print(comptime format: []const u8, args: anytype) void {
     var line: [128]u8 = undefined;
     write(uart0, std.fmt.bufPrint(&line, format ++ "\n", args) catch "line too long\n");
+}
+
+/// Lets the first UART's input interrupt (SPI 1) end a WFI. PSTATE.I stays set:
+/// the core wakes and goes on.
+fn wakeOnInput() void {
+    const spi = 32 + 1;
+    reg(u32, gicr + 0x014).* = 0; // GICR_WAKER
+    reg(u32, gicd).* = 1 << 4 | 1 << 1; // ARE, group 1
+    reg(u32, gicd + 0x084).* |= 1 << (spi - 32); // IGROUPR1
+    reg(u8, gicd + 0x400 + spi).* = 0x80;
+    reg(u64, gicd + 0x6000 + spi * 8).* = 0; // IROUTER: core 0
+    reg(u32, gicd + 0x104).* = 1 << (spi - 32); // ISENABLER1
+    asm volatile (
+        \\msr icc_sre_el1, %[one]
+        \\isb
+        \\msr icc_pmr_el1, %[all]
+        \\msr icc_igrpen1_el1, %[one]
+        \\isb
+        :
+        : [one] "r" (@as(u64, 1)),
+          [all] "r" (@as(u64, 0xff)),
+    );
+    reg(u32, uart0 + 0x038).* = 1 << 4 | 1 << 6; // IMSC: receive, receive timeout
 }
 
 fn psci(function: u64, a: u64, b: u64, c: u64) u64 {
@@ -172,18 +200,25 @@ export fn guestMain() void {
     for (sector[0..512], 0..) |*byte, index| byte.* = "guest data "[index % 11];
     const wrote = disk(&drive, 1, 1, sector[0..512]);
     print("status={d}{d}{d}{d}", .{ read, wrote, disk(&drive, 4, 0, null), disk(&drive, 0, 1 << 40, sector[0..512]) });
+    var read_only = Queue.open(28);
+    print("readonly={d}{d}", .{ disk(&read_only, 1, 0, sector[0..512]), disk(&read_only, 0, 0, sector[0..512]) });
 
     for (0..height) |y| for (0..width) |x| {
         reg(u32, display_addr + y * stride + x * 4).* = @intCast(x * 4 << 16 | y * 8 << 8 | 0x55);
     };
     reg(u32, frame_addr).* += 1;
 
+    // As guests written for QEMU do, whose UART is never full.
+    for (0..burst) |_| reg(u32, uart0).* = '.';
+    write(uart0, "\n");
+
     write(uart1, "!");
+    wakeOnInput();
     write(uart0, "? ");
     var answer: [16]u8 = undefined;
     var len: usize = 0;
     while (len < answer.len) {
-        while (reg(u32, uart0 + 0x018).* & (1 << 4) != 0) {} // FR.RXFE
+        while (reg(u32, uart0 + 0x018).* & (1 << 4) != 0) asm volatile ("wfi"); // FR.RXFE
         const byte: u8 = @truncate(reg(u32, uart0).*);
         if (byte == '\r') break;
         answer[len] = byte;

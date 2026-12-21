@@ -12,6 +12,7 @@ const ninep = @import("ninep.zig");
 const profile = @import("profile.zig");
 const aarch64_cpu = @import("aarch64_cpu.zig");
 const simd = @import("simd.zig");
+const virt = @import("virt.zig");
 const virtq = @import("virtio_queue.zig");
 
 const sector_size = 512;
@@ -36,13 +37,15 @@ const virtio_net_header_size = 12;
 const entropy_request_max = 64 * 1024;
 const config = @import("config.zig");
 const max_console_channels = config.max_console_devices;
-/// How long the runtime holds an unfinished line of UART output, and how much
-/// of one.
-const uart_line_wait_ns = 2 * std.time.ns_per_ms;
+/// How much of an unfinished line of UART output the runtime holds (for
+/// virt.uart_line_wait_ns).
 const uart_line_max = 1024;
 const mux_record_separator = 0x1e;
 const max_stdin_mux_frame_bytes = 64 * 1024;
 const max_pending_console_input_bytes = 256 * 1024;
+/// Stdin is left alone while a UART has this much to read, so that input the
+/// guest takes slowly waits in the pipe instead of overflowing the queue.
+const uart_input_backlog = 64 * 1024;
 
 pub const BlockSpec = struct {
     path: []const u8,
@@ -84,11 +87,13 @@ const BlockBackend = struct {
         return try self.file.?.readPositionalAll(io, dest, offset) == dest.len;
     }
 
-    /// Guest writes are in the host's file already; this puts them on its disk.
-    fn flush(self: *BlockBackend, io: std.Io) !void {
-        if (!self.writable) return;
-        const file = self.file orelse return;
+    /// Guest writes are in the host's file already; this puts them on its
+    /// disk. Returns whether there was anything to do.
+    fn flush(self: *BlockBackend, io: std.Io) !bool {
+        if (!self.writable) return false;
+        const file = self.file orelse return false;
         try file.sync(io);
+        return true;
     }
 
     /// Gives the whole host file system blocks inside the range back to the
@@ -441,15 +446,16 @@ pub const Runtime = struct {
             if (bus.host_work.load(.seq_cst)) return;
             // An unfinished line waits for the rest of it, not for a timer.
             for (bus.uarts()) |uart| {
-                if (uart.output_len > 0) wait_ns = @min(wait_ns, uart_line_wait_ns);
+                if (uart.output_len > 0) wait_ns = @min(wait_ns, virt.uart_line_wait_ns);
             }
         }
         var fds: [3]std.posix.pollfd = undefined;
         var count: usize = 1; // fds[0]: the wake pipe
         if (hostwake.supported) {
             // Stdin is read into the console queues whether or not the guest
-            // has buffers, so readable stdin never ends waits unread.
-            if (self.console.host_stdin and !self.console.host_stdin_eof and !embed.hostConsole()) {
+            // has buffers, so readable stdin never ends waits unread. The
+            // exception is a UART's backlog, where the guest's reads do.
+            if (self.console.host_stdin and !self.console.host_stdin_eof and !embed.hostConsole() and !self.uartBacklogged(mem)) {
                 fds[count] = .{ .fd = std.posix.STDIN_FILENO, .events = std.posix.POLL.IN, .revents = 0 };
                 count += 1;
             }
@@ -507,10 +513,11 @@ pub const Runtime = struct {
             if (channel == 0 and output[output.len - 1] != '\n' and output.len < uart_line_max) if (now_ns) |now| {
                 const seen_ns = uart.output_seen_ns orelse now;
                 uart.output_seen_ns = seen_ns;
-                if (now - seen_ns < uart_line_wait_ns) continue;
+                if (now - seen_ns < virt.uart_line_wait_ns) continue;
             };
-            try self.writeConsoleFrame(channel, output);
-            uart.clearOutput();
+            var frames = std.mem.window(u8, output, virt.Pl011.output_full, virt.Pl011.output_full);
+            while (frames.next()) |frame| try self.writeConsoleFrame(channel, frame);
+            bus.uartOutputTaken(channel);
         }
     }
 
@@ -810,7 +817,7 @@ pub const Runtime = struct {
         if (data_len == 0) return true;
         const offset = std.math.mul(u64, sector, sector_size) catch return false;
         if (offset > block.size or data_len > block.size - offset) return false;
-        if (block.data != null) return false;
+        if (!block.writable) return false; // VIRTIO_BLK_F_RO, or data in memory
         const file = block.file.?;
         var index = desc_index;
         var skip: u64 = 16;
@@ -1164,7 +1171,7 @@ pub const Runtime = struct {
             return;
         }
 
-        try self.pollHostStdinMux();
+        if (!self.uartBacklogged(mem)) try self.pollHostStdinMux();
         for (0..max_console_channels) |channel| {
             try self.servicePendingConsoleInput(mem, bus, channel);
             var sink: EmbedInputSink = .{ .runtime = self, .mem = mem, .bus = bus, .channel = channel };
@@ -1237,6 +1244,16 @@ pub const Runtime = struct {
         if (self.console.scripted_pos < self.console.scripted_input.len) {
             self.console.scripted_pos += count;
         }
+    }
+
+    /// Only UARTs hold stdin back. On the other machine one stdin feeds many
+    /// consoles, and one that nobody reads must not block the rest.
+    fn uartBacklogged(self: *const Runtime, mem: *memory.MachineMemory) bool {
+        const bus = mem.devices orelse return false;
+        for (self.console_input_queues[0..bus.uarts().len]) |queue| {
+            if (queue.items.len >= uart_input_backlog) return true;
+        }
+        return false;
     }
 
     fn pollHostStdinMux(self: *Runtime) !void {
@@ -1834,7 +1851,7 @@ test "virtio runtime services block write requests" {
     try file.writeStreamingAll(std.testing.io, &disk);
 
     var block_storage = try allocator.alloc(BlockBackend, 1);
-    block_storage[0] = .{ .file = file, .size = disk.len };
+    block_storage[0] = .{ .file = file, .size = disk.len, .writable = true };
     var runtime = Runtime{
         .allocator = allocator,
         .io = std.testing.io,
@@ -1881,6 +1898,41 @@ test "virtio runtime services block write requests" {
     try std.testing.expectEqual(@as(u8, virtio_blk_s_ok), try mem.readInt(u8, base + 0x520, .read));
     try std.testing.expectEqual(@as(u16, 1), dev.queues[0].last_avail_idx);
     try std.testing.expect(dev.int_status != 0);
+}
+
+test "a write to a read-only disk fails, the machine goes on" {
+    const allocator = std.testing.allocator;
+    const base = boot.ram_base_addr;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "disk.bin", .data = &@as([sector_size]u8, @splat(7)) });
+    const file = try tmp.dir.openFile(std.testing.io, "disk.bin", .{});
+    const block_storage = try allocator.alloc(BlockBackend, 1);
+    block_storage[0] = .{ .file = file, .size = sector_size, .writable = false };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = block_storage,
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+    var bus = try devices.DeviceBus.initVirt(allocator, std.testing.io, 1, &.{.{ .slot = 31, .kind = .{ .block = .{ .size = sector_size, .writable = false } } }});
+    defer bus.deinit(allocator);
+    var low: [16]u8 = @splat(0);
+    var ram: [4096]u8 = @splat(0);
+    var mem = memory.MachineMemory{ .low_ram = &low, .ram = &ram, .devices = &bus };
+    bus.virtio[0].queues[0] = .{ .ready = 1, .num = 4, .desc_addr = base, .avail_addr = base + 0x100, .used_addr = base + 0x200 };
+    const queue = bus.virtio[0].queues[0];
+    try writeDesc(&mem, queue, 0, .{ .addr = base + 0x300, .len = 16, .flags = virtq.desc_f_next, .next = 1 });
+    try writeDesc(&mem, queue, 1, .{ .addr = base + 0x320, .len = sector_size, .flags = virtq.desc_f_next, .next = 2 });
+    try writeDesc(&mem, queue, 2, .{ .addr = base + 0x520, .len = 1, .flags = virtq.desc_f_write, .next = 0 });
+    try mem.writeInt(u32, base + 0x300, virtio_blk_t_out);
+    try mem.writeInt(u16, queue.avail_addr + 2, 1);
+    bus.pushPendingNotify(.{ .virtio_index = 0, .queue_index = 0 });
+    try runtime.drainNotifications(&mem);
+
+    try std.testing.expectEqual(@as(u8, virtio_blk_s_ioerr), try mem.readInt(u8, base + 0x520, .read));
+    try std.testing.expectEqual(@as(u16, 1), try mem.readInt(u16, queue.used_addr + 2, .read));
 }
 
 test "virtio runtime serves entropy" {
@@ -1952,7 +2004,6 @@ test "UART output is passed on a line at a time" {
     var low: [16]u8 = @splat(0);
     var ram: [16]u8 = @splat(0);
     var mem = memory.MachineMemory{ .low_ram = &low, .ram = &ram, .devices = &bus };
-    const virt = @import("virt.zig");
     const Guest = struct {
         fn print(b: *devices.DeviceBus, uart: u64, bytes: []const u8) void {
             for (bytes) |byte| _ = b.write(uart, byte, .u32);
@@ -1969,9 +2020,9 @@ test "UART output is passed on a line at a time" {
     // A prompt has no line end: it is held for a moment only.
     Guest.print(&bus, virt.uart0_base, "$ ");
     try runtime.serviceUartOutput(&mem, 2000);
-    try runtime.serviceUartOutput(&mem, 2000 + uart_line_wait_ns - 1);
+    try runtime.serviceUartOutput(&mem, 2000 + virt.uart_line_wait_ns - 1);
     try std.testing.expectEqualStrings("", Sink.seen());
-    try runtime.serviceUartOutput(&mem, 2000 + uart_line_wait_ns);
+    try runtime.serviceUartOutput(&mem, 2000 + virt.uart_line_wait_ns);
     try std.testing.expectEqualStrings("0$ ", Sink.seen());
     // The second UART carries signals: never held.
     Guest.print(&bus, virt.uart1_base, "!");
@@ -1984,18 +2035,66 @@ test "UART output is passed on a line at a time" {
     // Input goes to the UART of its channel.
     try std.testing.expectEqual(@as(usize, 2), try runtime.writeConsoleInput(&mem, &bus, 1, "ok"));
     try std.testing.expectEqual(@as(?u64, 'o'), bus.read(virt.uart1_base, .u32));
+
+    // The transmit interrupt that a full UART withheld comes with the room.
+    _ = bus.write(virt.uart0_base + 0x038, 1 << 5, .u32);
+    for (0..virt.Pl011.output_full) |_| _ = bus.write(virt.uart0_base, '\n', .u32);
+    const pending = &bus.gic.pending[1];
+    const line = @as(u32, 1) << virt.uart_irqs[0];
+    pending.* &= ~line;
+    try std.testing.expectEqual(@as(?u64, 0), bus.read(virt.uart0_base + 0x040, .u32));
+    Sink.len = 0;
+    bus.uartOutputTaken(0);
+    try std.testing.expect(pending.* & line != 0);
 }
 
-test "a flush of a read-only or memory disk has nothing to do" {
+test "stdin waits while a UART has a backlog" {
+    const allocator = std.testing.allocator;
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = std.testing.io,
+        .blocks = &.{},
+        .ninep_backends = defaultNinePBackends(std.testing.io, &.{}),
+    };
+    defer runtime.deinit();
+    var bus = try devices.DeviceBus.initVirt(allocator, std.testing.io, 1, &.{});
+    defer bus.deinit(allocator);
+    var low: [16]u8 = @splat(0);
+    var ram: [16]u8 = @splat(0);
+    var mem = memory.MachineMemory{ .low_ram = &low, .ram = &ram, .devices = &bus };
+    const bytes: [uart_input_backlog]u8 = @splat('x');
+    // Channel 1 has no UART here: whatever it holds, stdin goes on.
+    try runtime.enqueueConsoleInput(1, &bytes);
+    try std.testing.expect(!runtime.uartBacklogged(&mem));
+    try runtime.enqueueConsoleInput(0, &bytes);
+    try std.testing.expect(runtime.uartBacklogged(&mem));
+    try runtime.servicePendingConsoleInput(&mem, &bus, 0);
+    try std.testing.expect(!runtime.uartBacklogged(&mem));
+}
+
+test "a flush syncs the file of a writable disk" {
     var bytes: [sector_size]u8 = @splat(0);
     var in_memory: BlockBackend = .{ .data = &bytes, .size = bytes.len, .writable = true };
-    try in_memory.flush(std.testing.io);
+    try std.testing.expect(!try in_memory.flush(std.testing.io));
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(std.testing.io, "disk.bin", .{ .read = true });
     var on_disk: BlockBackend = .{ .file = file, .size = 0, .writable = true };
     defer on_disk.close(std.testing.io);
-    try on_disk.flush(std.testing.io);
+    const Host = struct {
+        var syncs: u32 = 0;
+        fn sync(_: ?*anyopaque, _: std.Io.File) std.Io.File.SyncError!void {
+            syncs += 1;
+        }
+    };
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileSync = Host.sync;
+    const host: std.Io = .{ .userdata = std.testing.io.userdata, .vtable = &vtable };
+    try std.testing.expect(try on_disk.flush(host));
+    try std.testing.expectEqual(@as(u32, 1), Host.syncs);
+    on_disk.writable = false;
+    try std.testing.expect(!try on_disk.flush(host));
+    try std.testing.expectEqual(@as(u32, 1), Host.syncs);
 }
 
 test "console init marker filter spans writes" {
