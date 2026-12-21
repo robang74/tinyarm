@@ -30,29 +30,37 @@ function makeMinimalWasi(memory, cpuIndex, postLog, baseTimeOrigin) {
     return BigInt(Math.max(0, Math.round(ms * 1000000)));
   }
 
+  let cachedBuf = memory.buffer;
+  let cachedView = new DataView(cachedBuf);
+  function getView() {
+    if (memory.buffer !== cachedBuf) {
+      cachedBuf = memory.buffer;
+      cachedView = new DataView(cachedBuf);
+    }
+    return cachedView;
+  }
+
   const base = {
     args_get: () => ERRNO_SUCCESS,
     args_sizes_get: (argcPtr, argvBufSizePtr) => {
-      const v = new DataView(memory.buffer);
+      const v = getView();
       v.setUint32(argcPtr, 0, true);
       v.setUint32(argvBufSizePtr, 0, true);
       return ERRNO_SUCCESS;
     },
     environ_get: () => ERRNO_SUCCESS,
     environ_sizes_get: (countPtr, bufSizePtr) => {
-      const v = new DataView(memory.buffer);
+      const v = getView();
       v.setUint32(countPtr, 0, true);
       v.setUint32(bufSizePtr, 0, true);
       return ERRNO_SUCCESS;
     },
     clock_res_get: (clockId, resPtr) => {
-      const v = new DataView(memory.buffer);
-      v.setBigUint64(resPtr >>> 0, 1000n, true);
+      getView().setBigUint64(resPtr >>> 0, 1000n, true);
       return ERRNO_SUCCESS;
     },
     clock_time_get: (clockId, _precision, timePtr) => {
-      const v = new DataView(memory.buffer);
-      v.setBigUint64(timePtr >>> 0, nowNs(clockId), true);
+      getView().setBigUint64(timePtr >>> 0, nowNs(clockId), true);
       return ERRNO_SUCCESS;
     },
     fd_write: (fd, iovsPtr, iovsLen, nwrittenPtr) => {

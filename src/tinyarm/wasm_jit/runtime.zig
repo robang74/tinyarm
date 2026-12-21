@@ -35,20 +35,27 @@ pub const cap_webkit_desktop: u32 = 1 << 7;
 // placed right after the hot header so `off_tlb_r < 256` fits in ARM64 imm12!).
 // 128 MiB direct-mapped span breaks 64 MiB mmap/heap aliasing with ZERO XOR-fold
 // overhead — saving 5 Wasm ops on every uncoalesced load & store!
-pub const tlb_bits: u6 = 15;
+pub const tlb_bits: u6 = 16;
 pub const tlb_size: usize = 1 << tlb_bits;
 pub const tlb_mask: u64 = tlb_size - 1;
 pub const tlb_invalid_tag: u64 = std.math.maxInt(u64);
-pub const dirty_log_cap: usize = 2048;
+pub const dirty_log_cap: usize = 4096;
 
-/// Direct-mapped 32K SoftTLB index matching `emit_mem.zig:emitTlbProbeCore`.
+/// Direct-mapped 64K SoftTLB index matching `emit_mem.zig:emitTlbProbeCore`.
 pub inline fn tlbIndex(va: u64) usize {
     return @intCast((va >> 12) & tlb_mask);
 }
 
 pub const xfer_bits: u6 = 13;
+pub const xfer_ways: usize = 4;
 pub const xfer_sets: usize = 1 << xfer_bits;
 pub const xfer_mask: u64 = xfer_sets - 1;
+pub const xfer_hash_mul: u32 = 0x9e37_79b1;
+
+pub inline fn xferSetIndex(pc: u64) usize {
+    const h: u32 = @as(u32, @truncate(pc)) *% xfer_hash_mul;
+    return @intCast(h >> (32 - xfer_bits));
+}
 
 pub const ras_size: usize = 16;
 pub const block_sets: usize = 32768;
@@ -72,7 +79,7 @@ pub inline fn blockFingerprint(pc: u64, mode_bits: u8) u8 {
 /// eviction pressure) with non-loop charge capped at 8 so multi-block loops in
 /// gcc/g++/sqlite/node stay hot while giant cold superblocks stay well inside
 /// JSC's fixed executable pool (~215 MB total across 4 workers).
-pub const base_threshold_default: u32 = 24576;
+pub const base_threshold_default: u32 = 8192;
 pub const base_threshold_webkit: u32 = 16384;
 pub const max_cost_shift: u32 = 2;
 pub const max_evict_backoff: u32 = 2;
@@ -138,9 +145,12 @@ pub const SlotEntry = extern struct {
     cache_epoch: u64 = 0,
     decoded_epoch: u64 = 0,
     code_gen: u64 = 0,
-    straddle_pcs: [24]u64 = @splat(0),
+    no_coal_pcs: [4]u64 = @splat(0),
+    straddle_pcs: [12]u64 = @splat(0),
+    tlb_fill_pcs: [8]u64 = @splat(0),
     extra_seeds: [4]u64 = @splat(0),
     hot_dst_pc: u64 = tlb_invalid_tag,
+    hot_tlb_pcs: [4]u64 = @splat(tlb_invalid_tag),
     prof_insns: u64 = 0,
     prof_time_ns: u64 = 0,
     prof_entries: u64 = 0,
@@ -155,6 +165,8 @@ pub const SlotEntry = extern struct {
     prof_wasm_len: u16 = 0,
     faults: u16 = 0,
     straddles: u16 = 0,
+    tlb_misses: u16 = 0,
+    hot_tlb_cnts: [4]u16 = @splat(0),
     hot_dst_hits: u16 = 0,
     member_sets: [compiler.max_blocks]u16 = @splat(0),
     member_ways: [compiler.max_blocks]u8 = @splat(0),
@@ -164,7 +176,9 @@ pub const SlotEntry = extern struct {
     no_coalesce: bool = false,
     inline_slow_mem: bool = false,
     is_self_loop: bool = false,
+    no_coal_pc_count: u8 = 0,
     straddle_pc_count: u8 = 0,
+    tlb_fill_pc_count: u8 = 0,
     extra_seed_count: u8 = 0,
     paddr_count: u8 = 0,
     member_count: u8 = 0,
@@ -247,6 +261,9 @@ pub const Stats = extern struct {
     reval_slot_ok: u64 = 0,
     reval_slot_fail: u64 = 0,
     lookup_miss: u64 = 0,
+    recomp_coal: u64 = 0,
+    recomp_straddle: u64 = 0,
+    recomp_notehot: u64 = 0,
     t_jit_ns: u64 = 0,
     t_lookup_ns: u64 = 0,
     t_interp_ns: u64 = 0,
@@ -306,6 +323,154 @@ const host_api = if (enabled) struct {
 
 pub const RegionFn = *const fn (*aarch64_cpu.Cpu, *memory.MachineMemory, *WasmJit, i32) callconv(.c) i32;
 
+/// Lockless cross-core physical instruction hint table for page-straddling loads/stores.
+/// Stores `paddr >> 2` as `u32` (covers 16 GiB physical RAM with zero collisions and native
+/// wasm32 `i32.atomic.load`/`store`). When any core promotes a straddling PC, all cores
+/// (and post-eviction recompiles) emit inline 2-page straddle codegen on first compile.
+/// Pure codegen hint: identical architectural semantics.
+var shared_straddle_paddrs: [32768]u32 = @splat(0);
+
+pub inline fn recordSharedStraddlePaddr(paddr: u64) void {
+    if (paddr == 0 or (paddr >> 34) != 0) return;
+    const tag: u32 = @truncate(paddr >> 2);
+    if (tag == 0) return;
+    const idx: usize = @truncate((tag *% xfer_hash_mul) >> 17);
+    @atomicStore(u32, &shared_straddle_paddrs[idx], tag, .monotonic);
+}
+
+pub inline fn isSharedStraddlePaddr(paddr: u64) bool {
+    if (paddr == 0 or (paddr >> 34) != 0) return false;
+    const tag: u32 = @truncate(paddr >> 2);
+    if (tag == 0) return false;
+    const idx: usize = @truncate((tag *% xfer_hash_mul) >> 17);
+    return @atomicLoad(u32, &shared_straddle_paddrs[idx], .monotonic) == tag;
+}
+
+/// Lockless cross-core physical instruction hint table for streaming vector loads/stores
+/// (e.g. SHA-1 `ldp q5, q6, [x20]`) that trigger inline `helperFillTlb` on miss while
+/// keeping every other memory op in the slot pure-leaf.
+var shared_tlb_fill_paddrs: [8192]u32 = @splat(0);
+
+pub inline fn recordSharedTlbFillPaddr(paddr: u64) void {
+    if (paddr == 0 or (paddr >> 34) != 0) return;
+    const tag: u32 = @truncate(paddr >> 2);
+    if (tag == 0) return;
+    const idx: usize = @truncate((tag *% xfer_hash_mul) >> 19);
+    @atomicStore(u32, &shared_tlb_fill_paddrs[idx], tag, .monotonic);
+}
+
+pub inline fn isSharedTlbFillPaddr(paddr: u64) bool {
+    if (paddr == 0 or (paddr >> 34) != 0) return false;
+    const tag: u32 = @truncate(paddr >> 2);
+    if (tag == 0) return false;
+    const idx: usize = @truncate((tag *% xfer_hash_mul) >> 19);
+    return @atomicLoad(u32, &shared_tlb_fill_paddrs[idx], .monotonic) == tag;
+}
+
+/// Lockless cross-core `noteHot` edge table (`entry_paddr >> 2` -> up to 4 signed
+/// PC deltas for hot indirect `BR`/`BLR` targets) so sibling cores and post-eviction
+/// recompiles merge hot bytecode/switch handlers immediately on compile #1!
+const SharedNoteHotEntry = struct {
+    tag: u32 = 0,
+    deltas: [4]i32 = @splat(0),
+};
+var shared_notehot_edges: [2048]SharedNoteHotEntry = @splat(.{});
+
+pub fn recordSharedNoteHotEdge(entry_paddr: u64, entry_pc: u64, dst_pc: u64) void {
+    if (entry_paddr == 0 or (entry_paddr >> 34) != 0) return;
+    const tag: u32 = @truncate(entry_paddr >> 2);
+    if (tag == 0) return;
+    const diff_i64: i64 = @bitCast(dst_pc -% entry_pc);
+    if (diff_i64 == 0 or diff_i64 < -0x0fff_ffff or diff_i64 > 0x0fff_ffff) return;
+    const delta: i32 = @intCast(diff_i64);
+    const idx: usize = @truncate((tag *% xfer_hash_mul) >> 21);
+    const e = &shared_notehot_edges[idx];
+    if (@atomicLoad(u32, &e.tag, .monotonic) != tag) {
+        @atomicStore(i32, &e.deltas[1], 0, .monotonic);
+        @atomicStore(i32, &e.deltas[2], 0, .monotonic);
+        @atomicStore(i32, &e.deltas[3], 0, .monotonic);
+        @atomicStore(i32, &e.deltas[0], delta, .monotonic);
+        @atomicStore(u32, &e.tag, tag, .monotonic);
+        return;
+    }
+    for (0..4) |i| {
+        const cur = @atomicLoad(i32, &e.deltas[i], .monotonic);
+        if (cur == delta) return;
+        if (cur == 0) {
+            @atomicStore(i32, &e.deltas[i], delta, .monotonic);
+            return;
+        }
+    }
+}
+
+fn loadSharedNoteHotSeeds(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, entry_paddr: u64, entry_pc: u64, max_seeds: usize, out: *[4]u64) usize {
+    if (entry_paddr == 0 or (entry_paddr >> 34) != 0 or max_seeds == 0) return 0;
+    const tag: u32 = @truncate(entry_paddr >> 2);
+    if (tag == 0) return 0;
+    const idx: usize = @truncate((tag *% xfer_hash_mul) >> 21);
+    const e = &shared_notehot_edges[idx];
+    if (@atomicLoad(u32, &e.tag, .monotonic) != tag) return 0;
+    var count: usize = 0;
+    const lim = @min(max_seeds, 4);
+    for (0..4) |i| {
+        if (count >= lim) break;
+        const delta = @atomicLoad(i32, &e.deltas[i], .monotonic);
+        if (delta == 0) continue;
+        const spc = entry_pc +% @as(u64, @bitCast(@as(i64, delta)));
+        if (spc == entry_pc or (spc & 3) != 0) continue;
+        var dup = false;
+        for (out[0..count]) |prev| {
+            if (prev == spc) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (cpu.fetchCodeWordNoFault(mem, spc) != null) {
+            out[count] = spc;
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// Lockless cross-core physical entry-PC hint table for streaming/random-miss slots
+/// (`memset`/`memcpy`/hash tables) promoted to `inline_slow_mem = true` so sibling
+/// cores handle SoftTLB misses inline on compile #1 without exiting to the interpreter.
+var shared_inline_mem_paddrs: [2048]u32 = @splat(0);
+
+pub inline fn recordSharedInlineMemPaddr(paddr: u64) void {
+    if (paddr == 0 or (paddr >> 34) != 0) return;
+    const tag: u32 = @truncate(paddr >> 2);
+    if (tag == 0) return;
+    const idx: usize = @truncate((tag ^ (tag >> 11)) & (shared_inline_mem_paddrs.len - 1));
+    @atomicStore(u32, &shared_inline_mem_paddrs[idx], tag, .monotonic);
+}
+
+pub inline fn isSharedInlineMemPaddr(paddr: u64) bool {
+    if (paddr == 0 or (paddr >> 34) != 0) return false;
+    const tag: u32 = @truncate(paddr >> 2);
+    if (tag == 0) return false;
+    const idx: usize = @truncate((tag ^ (tag >> 11)) & (shared_inline_mem_paddrs.len - 1));
+    return @atomicLoad(u32, &shared_inline_mem_paddrs[idx], .monotonic) == tag;
+}
+
+pub fn resetSharedStraddlePaddrs() void {
+    for (&shared_straddle_paddrs) |*e| {
+        @atomicStore(u32, e, 0, .monotonic);
+    }
+    for (&shared_tlb_fill_paddrs) |*e| {
+        @atomicStore(u32, e, 0, .monotonic);
+    }
+    for (&shared_notehot_edges) |*e| {
+        @atomicStore(u32, &e.tag, 0, .monotonic);
+        for (&e.deltas) |*d| @atomicStore(i32, d, 0, .monotonic);
+    }
+    for (&shared_inline_mem_paddrs) |*e| {
+        @atomicStore(u32, e, 0, .monotonic);
+    }
+}
+
 pub const WasmJit = extern struct {
     // Hot fields placed first in `extern struct` so `@offsetOf(WasmJit, "tlb_r") < 256`
     // fits in ARM64 imm12 and 2-byte LEB128 (instead of Zig reordering `blocks`/`slots` ahead!).
@@ -339,7 +504,7 @@ pub const WasmJit = extern struct {
     tlb_r: [tlb_size]TlbEntry = undefined,
     tlb_w: [tlb_size]TlbEntry = undefined,
 
-    xfer: [xfer_sets][2]XferEntry = undefined,
+    xfer: [xfer_sets][xfer_ways]XferEntry = undefined,
 
     helpers: HelperIndices = .{},
     ras_pc: [ras_size]u64 = undefined,
@@ -381,9 +546,12 @@ pub const WasmJit = extern struct {
     cur_threshold: u32 = base_threshold_default,
     host_cost_shift: u32 = 0,
     evict_backoff: u32 = 0,
+    evict_grace: u32 = 0,
     evict_win_compiles: u32 = 0,
     evict_win_evictions: u32 = 0,
     evict_win_start_insns: u64 = 0,
+    evict_last_ns: u64 = 0,
+    pending_compile_pc: u64 = 0,
     stats_enabled: bool = false,
     profile_enabled: bool = false,
     is_webkit: bool = false,
@@ -421,8 +589,7 @@ pub const WasmJit = extern struct {
         @memset(&self.ras_pc, tlb_invalid_tag);
         @memset(&self.ras_idx, 0);
         for (&self.xfer) |*set| {
-            set[0] = .{};
-            set[1] = .{};
+            for (set) |*e| e.* = .{};
         }
         for (&self.blocks) |*set| {
             for (set) |*b| b.* = .{};
@@ -647,8 +814,9 @@ pub const WasmJit = extern struct {
 
     pub fn flushTlbPage(self: *WasmJit, vpage: u64) void {
         const idx = tlbIndex(vpage);
-        self.tlb_r[idx].tag = tlb_invalid_tag;
-        self.tlb_w[idx].tag = tlb_invalid_tag;
+        const vpn = vpage >> 12;
+        if ((self.tlb_r[idx].tag & 0x000f_ffff_ffff_ffff) == vpn) self.tlb_r[idx].tag = tlb_invalid_tag;
+        if ((self.tlb_w[idx].tag & 0x000f_ffff_ffff_ffff) == vpn) self.tlb_w[idx].tag = tlb_invalid_tag;
         if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
@@ -715,6 +883,7 @@ pub const WasmJit = extern struct {
     }
 
     pub fn resetAll(self: *WasmJit) void {
+        if (self.smp_active == 0) resetSharedStraddlePaddrs();
         self.flushTlb();
         self.invalidateCode();
         for (0..self.slot_count) |i| {
@@ -733,9 +902,11 @@ pub const WasmJit = extern struct {
         }
         @memset(&self.block_fp, 0);
         self.evict_backoff = 0;
+        self.evict_grace = 0;
         self.evict_win_compiles = 0;
         self.evict_win_evictions = 0;
         self.evict_win_start_insns = self.stats.jit_insns;
+        self.evict_last_ns = 0;
         self.recomputeThreshold();
         @memset(&self.slot_ppages, 0);
         self.block_gen +%= 1;
@@ -752,8 +923,9 @@ pub const WasmJit = extern struct {
         if (self.xfer_gen_el0 == 0) {
             self.xfer_gen_el0 = 128;
             for (&self.xfer) |*set| {
-                if ((set[0].el_gen & 3) == 0) set[0].tag_pc = tlb_invalid_tag;
-                if ((set[1].el_gen & 3) == 0) set[1].tag_pc = tlb_invalid_tag;
+                inline for (0..xfer_ways) |w| {
+                    if ((set[w].el_gen & 3) == 0) set[w].tag_pc = tlb_invalid_tag;
+                }
             }
         }
         self.clearRas();
@@ -769,8 +941,9 @@ pub const WasmJit = extern struct {
         if (self.xfer_gen_el1 == 0) {
             self.xfer_gen_el1 = 128;
             for (&self.xfer) |*set| {
-                if ((set[0].el_gen & 3) != 0) set[0].tag_pc = tlb_invalid_tag;
-                if ((set[1].el_gen & 3) != 0) set[1].tag_pc = tlb_invalid_tag;
+                inline for (0..xfer_ways) |w| {
+                    if ((set[w].el_gen & 3) != 0) set[w].tag_pc = tlb_invalid_tag;
+                }
             }
         }
         self.clearRas();
@@ -797,10 +970,11 @@ pub const WasmJit = extern struct {
     }
 
     inline fn evictXferPc(self: *WasmJit, pc: u64) void {
-        const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
+        const set_idx = xferSetIndex(pc);
         const set = &self.xfer[set_idx];
-        if (set[0].tag_pc == pc) set[0].tag_pc = tlb_invalid_tag;
-        if (set[1].tag_pc == pc) set[1].tag_pc = tlb_invalid_tag;
+        inline for (0..xfer_ways) |w| {
+            if (set[w].tag_pc == pc) set[w].tag_pc = tlb_invalid_tag;
+        }
         for (&self.ras_pc) |*r| {
             if (r.* == pc) r.* = tlb_invalid_tag;
         }
@@ -808,24 +982,28 @@ pub const WasmJit = extern struct {
 
     inline fn installXfer(self: *WasmJit, pc: u64, mode_bits: u8, entry_pos: u8, table_idx: u32) void {
         self.markXferVpage(pc);
-        const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & xfer_mask);
+        const set_idx = xferSetIndex(pc);
         const set = &self.xfer[set_idx];
         const gen = if ((mode_bits & 3) == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
         const el_gen = gen | @as(u32, mode_bits);
         const packed_idx: u32 = (@as(u32, entry_pos) << 24) | (table_idx & 0x00ff_ffff);
-        if (set[0].tag_pc == pc and set[0].el_gen == el_gen) {
-            set[0].table_idx = packed_idx;
-            return;
+        inline for (0..xfer_ways) |w| {
+            if (set[w].tag_pc == pc and set[w].el_gen == el_gen) {
+                set[w].table_idx = packed_idx;
+                if (w > 0) {
+                    const hit = set[w];
+                    var k: usize = w;
+                    while (k > 0) : (k -= 1) set[k] = set[k - 1];
+                    set[0] = hit;
+                }
+                return;
+            }
         }
-        if (set[1].tag_pc == pc and set[1].el_gen == el_gen) {
-            set[1].table_idx = packed_idx;
-            return;
-        }
-        // True 2-way MRU replacement (shift way 0 -> way 1, install new entry at way 0)
-        // so hot call targets never permanently alias onto the same way!
-        if (set[0].el_gen == el_gen) {
-            set[1] = set[0];
-        }
+        // True 4-way MRU shift: insert at way 0 and push valid entries down so
+        // 3-way and 4-way hot call cycles never conflict-thrash out to `runChunk`!
+        set[3] = set[2];
+        set[2] = set[1];
+        set[1] = set[0];
         set[0] = .{
             .tag_pc = pc,
             .table_idx = packed_idx,
@@ -880,7 +1058,7 @@ pub const WasmJit = extern struct {
             self.smp_active = 1;
             self.smp_epoch_ptr = @intCast(@intFromPtr(&shared.decoded_epoch.raw));
             self.smp_tlb_req_ptr = @intCast(@intFromPtr(&per.tlb_request.raw));
-            self.smp_irq_sig_ptr = @intCast(@intFromPtr(&shared.gic.signal[cpu.cpu_index].raw));
+            self.smp_irq_sig_ptr = @intCast(@intFromPtr(&shared.gic.signal[cpu.cpu_index].val.raw));
             self.smp_stop_ptr = @intCast(@intFromPtr(&shared.stop.raw));
             self.smp_poll_ptr = @intCast(@intFromPtr(&per.poll_flags.raw));
             self.seen_tlb_req = cpu.smp_tlb_done;
@@ -1088,8 +1266,18 @@ pub const WasmJit = extern struct {
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
+        const entry_fw = cpu.fetchCodeWordNoFault(mem, pc) orelse {
+            // Transient `tlb_execute` miss (e.g. right after `TLBI` or `mode_bits` change):
+            // do NOT permanently blacklist `pc` with `jit_st_never`; `stepSingleCold` will fill `tlb_execute`.
+            return null;
+        };
+        const entry_paddr: u64 = entry_fw.paddr_base | (pc & 0xfff);
+        const init_inline_slow: bool = isSharedInlineMemPaddr(entry_paddr);
+        var init_extra_seeds: [4]u64 = @splat(0);
+        const init_max_seeds: usize = if (self.is_webkit) 2 else 4;
+        const init_extra_seed_count = loadSharedNoteHotSeeds(cpu, mem, entry_paddr, pc, init_max_seeds, &init_extra_seeds);
         const t_zig0 = if (self.profile_enabled) nowNs() else 0;
-        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, false, &.{}, &.{}) orelse {
+        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count]) orelse {
             if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
             self.stats.compiles_fail += 1;
             cpu.setDecodedBlockJitState(pc, jit_st_never, self.block_gen);
@@ -1097,10 +1285,12 @@ pub const WasmJit = extern struct {
         };
         if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
 
-        // Mark every physical code page touched by this region; flush `tlb_w`
+        // Mark every physical & virtual code page touched by this region; flush `tlb_w`
         // ONLY when a genuinely new page transitioned 0 -> 1 AND was cached in `tlb_w`!
-        for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
+        for (0..compile_res.paddr_count) |pi| {
+            const pa_page = compile_res.paddrs[pi];
             if (cpu.trackDecodedCodePageWasNew(pa_page)) self.flushWriteTlbIfCached(pa_page);
+            if (el == 0) cpu.markDecodedVpage(compile_res.vpages[pi]);
         }
 
         const alloc = self.allocSlot(cpu);
@@ -1114,6 +1304,19 @@ pub const WasmJit = extern struct {
         //   evicted modules mid-worker-loop (`collected=0`), so step threshold up
         //   on eviction pressure (capped at `max_evict_backoff = 2`, i.e. 131K) to
         //   stay safely inside JSC's executable pool without hitting LLInt fallback.
+        if (!self.is_webkit) {
+            const now_c = nowNs();
+            if (self.evict_backoff > 0 and self.evict_last_ns != 0 and (now_c -| self.evict_last_ns) >= 1_000_000_000) {
+                self.evict_backoff = 0;
+                self.evict_grace = 512;
+                self.evict_win_compiles = 0;
+                self.evict_win_evictions = 0;
+                self.evict_win_start_insns = self.stats.jit_insns;
+                self.recomputeThreshold();
+            }
+            self.evict_last_ns = now_c;
+            if (self.evict_grace > 0) self.evict_grace -= 1;
+        }
         self.evict_win_compiles += 1;
         if (alloc.evicted) self.evict_win_evictions += 1;
         if (self.evict_win_compiles >= evict_window) {
@@ -1122,11 +1325,11 @@ pub const WasmJit = extern struct {
             const high_pressure = if (is_webkit)
                 (self.evict_win_evictions >= evict_window / 2)
             else
-                (self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 128_000_000);
+                (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 32_000_000);
             const low_pressure = if (is_webkit)
                 (self.evict_win_evictions < evict_window / 8)
             else
-                (self.evict_win_evictions < evict_window / 4 or retired >= 256_000_000);
+                (self.evict_win_evictions < evict_window / 4 or retired >= 64_000_000);
             if (high_pressure and self.evict_backoff < max_evict_backoff) {
                 self.evict_backoff += 1;
                 self.recomputeThreshold();
@@ -1191,16 +1394,22 @@ pub const WasmJit = extern struct {
             .valid = true,
             .ref = 1,
             .no_coalesce = false,
-            .inline_slow_mem = false,
+            .inline_slow_mem = init_inline_slow,
             .is_self_loop = compile_res.is_self_loop,
             .prof_meta = compile_res.prof_meta,
             .prof_wasm_len = @intCast(@min(compile_res.wasm_len, 65535)),
             .faults = 0,
             .straddles = 0,
+            .tlb_misses = 0,
+            .hot_tlb_cnts = @splat(0),
+            .hot_tlb_pcs = @splat(tlb_invalid_tag),
             .hot_dst_hits = 0,
             .hot_dst_pc = tlb_invalid_tag,
+            .no_coal_pc_count = 0,
             .straddle_pc_count = 0,
-            .extra_seed_count = 0,
+            .tlb_fill_pc_count = 0,
+            .extra_seeds = init_extra_seeds,
+            .extra_seed_count = @intCast(init_extra_seed_count),
             .paddr_count = compile_res.paddr_count,
             .member_count = 0,
             .paddrs = compile_res.paddrs,
@@ -1358,7 +1567,9 @@ pub const WasmJit = extern struct {
             fpcr_fz,
             allow_coalesce,
             inline_slow_mem,
+            slot.no_coal_pcs[0..slot.no_coal_pc_count],
             slot.straddle_pcs[0..slot.straddle_pc_count],
+            slot.tlb_fill_pcs[0..slot.tlb_fill_pc_count],
             slot.extra_seeds[0..slot.extra_seed_count],
         ) orelse {
             slot.no_coalesce = !allow_coalesce;
@@ -1366,9 +1577,11 @@ pub const WasmJit = extern struct {
             return;
         };
 
-        // Track any newly discovered physical code pages from the recompiled CFG.
-        for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
+        // Track any newly discovered physical & virtual code pages from the recompiled CFG.
+        for (0..compile_res.paddr_count) |pi| {
+            const pa_page = compile_res.paddrs[pi];
             if (cpu.trackDecodedCodePageWasNew(pa_page)) self.flushWriteTlbIfCached(pa_page);
+            if (el == 0) cpu.markDecodedVpage(compile_res.vpages[pi]);
         }
 
         const shared = cpu.smpShared();
@@ -1421,6 +1634,9 @@ pub const WasmJit = extern struct {
         slot.inline_slow_mem = inline_slow_mem;
         slot.faults = 0;
         slot.straddles = 0;
+        slot.tlb_misses = 0;
+        slot.hot_tlb_cnts = @splat(0);
+        slot.hot_tlb_pcs = @splat(tlb_invalid_tag);
         slot.hot_dst_hits = 0;
         slot.hot_dst_pc = tlb_invalid_tag;
         slot.is_self_loop = compile_res.is_self_loop;
@@ -1459,6 +1675,7 @@ pub const WasmJit = extern struct {
         self.syncSmpPointers(cpu);
         var prev_was_br = false;
         var pending_target: ?CompiledTarget = null;
+        var last_tlb_retry_pc: u64 = tlb_invalid_tag;
 
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
             const do_sample = self.profile_enabled and ((self.stats.sample_ctr & 255) == 0);
@@ -1492,6 +1709,7 @@ pub const WasmJit = extern struct {
                 if (do_sample) self.stats.t_jit_ns += dt_j_ns;
                 const ran: u64 = @intCast(@max(rem - left, 0));
                 if (ran > 0) {
+                    last_tlb_retry_pc = tlb_invalid_tag;
                     cpu.insn_counter +%= ran;
                     executed += ran;
                     self.stats.jit_insns += ran;
@@ -1519,6 +1737,103 @@ pub const WasmJit = extern struct {
                     if (!was_cached) {
                         filled = (helperFillTlb(cpu, mem, self, miss_va, if (is_write) 1 else 0) != 0);
                     }
+                    // Record in-page SoftTLB misses BEFORE block-header fast retry so hot
+                    // entry-PC loads/stores (e.g. `el0t_64_sync` stack `stp`, SHA-1 `ldp q`)
+                    // promote promptly instead of taking hundreds of thousands of exits!
+                    if (!was_cached and filled and ran < 16384 and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
+                        const miss_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
+                        const ms = &self.slots[miss_slot];
+                        const m_icnt = (ms.prof_meta >> 18) & 0x3ff;
+                        if (ms.valid and !ms.inline_slow_mem) {
+                            const mf_fetched = cpu.fetchCodeWordNoFault(mem, fault_pc);
+                            const mf_word = if (mf_fetched) |fw| fw.insn else 0;
+                            const is_uimm = (mf_word & 0x3b00_0000) == 0x3900_0000;
+                            const is_unsc = (mf_word & 0x3b20_0000) == 0x3800_0000 and ((mf_word >> 10) & 3) != 2;
+                            const is_rego = (mf_word & 0x3b20_0c00) == 0x3820_0800;
+                            const is_pair = (mf_word & 0x3a00_0000) == 0x2800_0000;
+                            const m_leaf = is_uimm or is_unsc or is_rego or is_pair;
+                            // 1. Tiny pure-streaming loops (`<= 18` insns) and 1-block streaming
+                            //    self-loops (`is_self_loop and <= 36` insns, e.g. ZSTD row-hash):
+                            //    promote whole slot while keeping multi-block Clang/CPython DAGs pure-leaf!
+                            if ((m_icnt <= 18 or (ms.is_self_loop and m_icnt <= 36)) and
+                                ran < (if (ms.is_self_loop) @as(u64, 2048) else @as(u64, 256)) and m_leaf)
+                            {
+                                ms.tlb_misses +|= 1;
+                                if (ms.tlb_misses >= 256) {
+                                    if (ms.paddr_count > 0) {
+                                        recordSharedInlineMemPaddr(ms.paddrs[0] | (ms.entry_pc & 0xfff));
+                                    }
+                                    self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, true);
+                                    self.syncSmpPointers(cpu);
+                                }
+                            } else if (m_icnt > 18 and (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1) and (is_pair or is_uimm or is_unsc) and
+                                (miss_va & 0xfff) <= (if (cpu.current_el == 1) @as(u64, 4096 - 16) else @as(u64, 4096 - 32)) and
+                                ms.tlb_fill_pc_count < ms.tlb_fill_pcs.len)
+                            {
+                                // 2. Larger streaming vector loops (SHA-1 `ldp q`) and hot EL1
+                                //    exception/kernel paths (`el0t_64_sync`): 4-slot Misra-Gries
+                                //    top-K tracker (`>= 64` misses) promotes multiple alternating PCs!
+                                var matched_k: ?usize = null;
+                                var empty_k: ?usize = null;
+                                for (0..4) |tk| {
+                                    if (ms.hot_tlb_pcs[tk] == fault_pc) {
+                                        matched_k = tk;
+                                        break;
+                                    }
+                                    if (empty_k == null and ms.hot_tlb_cnts[tk] == 0) empty_k = tk;
+                                }
+                                if (matched_k) |tk| {
+                                    ms.hot_tlb_cnts[tk] +|= 1;
+                                    if (ms.hot_tlb_cnts[tk] >= 64) {
+                                        ms.hot_tlb_cnts[tk] = 0;
+                                        ms.hot_tlb_pcs[tk] = tlb_invalid_tag;
+                                        var already = false;
+                                        for (ms.tlb_fill_pcs[0..ms.tlb_fill_pc_count]) |tpc| {
+                                            if (tpc == fault_pc) {
+                                                already = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!already) {
+                                            ms.tlb_fill_pcs[ms.tlb_fill_pc_count] = fault_pc;
+                                            ms.tlb_fill_pc_count += 1;
+                                            if (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1) {
+                                                if (mf_fetched) |fw| {
+                                                    recordSharedTlbFillPaddr(fw.paddr_base | (fault_pc & 0xfff));
+                                                }
+                                            }
+                                            self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false);
+                                            self.syncSmpPointers(cpu);
+                                        }
+                                    }
+                                } else if (empty_k) |tk| {
+                                    ms.hot_tlb_pcs[tk] = fault_pc;
+                                    ms.hot_tlb_cnts[tk] = 1;
+                                } else {
+                                    for (0..4) |tk| {
+                                        if (ms.hot_tlb_cnts[tk] > 0) ms.hot_tlb_cnts[tk] -= 1;
+                                        if (ms.hot_tlb_cnts[tk] == 0) ms.hot_tlb_pcs[tk] = tlb_invalid_tag;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Fast block-header TLB retry: when a normal in-page SoftTLB fill succeeds
+                    // at a compiled block entry, re-enter JIT directly instead of falling back
+                    // to `stepSingleCold` + `runDecodedOneBlockCold` (avoids 23-MIPS block interp
+                    // and `decoded_cache` pollution!). Guarded by `last_tlb_retry_pc` (max 1 retry).
+                    if (!was_cached and filled and fault_pc != last_tlb_retry_pc and
+                        (miss_va & 0xfff) <= (if (is_coal) @as(u64, 4096 - 256) else @as(u64, 4096 - 32)))
+                    {
+                        if (self.findCompiledHint(cpu, fault_pc)) |h| {
+                            if (self.directCompiledTarget(cpu, mem, fault_pc, h)) |retry_t| {
+                                cpu.pc = fault_pc;
+                                last_tlb_retry_pc = fault_pc;
+                                pending_target = retry_t;
+                                continue;
+                            }
+                        }
+                    }
                     cpu.pc = fault_pc;
                     try stepSingleCold(cpu, mem);
                     if (self.smp_active == 0) self.up_irq_pending = @intFromBool(cpu.irqPendingNow());
@@ -1529,23 +1844,84 @@ pub const WasmJit = extern struct {
                             const fault_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
                             const s = &self.slots[fault_slot];
                             if (s.valid) {
-                                const f_word = if (cpu.fetchCodeWordNoFault(mem, fault_pc)) |fw| fw.insn else 0;
-                                const is_ls = ((f_word >> 25) & 5) == 4;
-                                const is_vec_ls = is_ls and (((f_word >> 26) & 1) != 0);
-                                const is_pair_ls = is_ls and ((f_word & 0x3a00_0000) == 0x2800_0000);
-                                const is_scalar_single = is_ls and !is_vec_ls and !is_pair_ls;
-                                const is_scalar_pair = is_pair_ls and !is_vec_ls;
-                                const is_vec_q_single = is_vec_ls and !is_pair_ls and ((f_word >> 30) & 3) == 0 and ((f_word >> 23) & 1) != 0;
-                                const is_vec_q_pair = is_pair_ls and is_vec_ls and ((f_word >> 30) & 3) == 2;
-                                const is_leaf_straddle = is_scalar_single or is_scalar_pair or is_vec_q_single or is_vec_q_pair;
+                                const f_fetched = cpu.fetchCodeWordNoFault(mem, fault_pc);
+                                const f_word = if (f_fetched) |fw| fw.insn else 0;
+                                const f_paddr: u64 = if (f_fetched) |fw| (fw.paddr_base | (fault_pc & 0xfff)) else 0;
+                                const is_ls_uimm = (f_word & 0x3b00_0000) == 0x3900_0000;
+                                const is_ls_unsc = (f_word & 0x3b20_0000) == 0x3800_0000 and ((f_word >> 10) & 3) != 2;
+                                const is_ls_rego = (f_word & 0x3b20_0c00) == 0x3820_0800;
+                                const is_pair_ls = (f_word & 0x3a00_0000) == 0x2800_0000;
+                                const ld_multi_bytes: u32 = if ((f_word & 0xbf40_0000) == 0x0c40_0000) blk_lm: {
+                                    const mq = ((f_word >> 30) & 1) != 0;
+                                    const mop: u4 = @truncate((f_word >> 12) & 0xf);
+                                    const mn: u32 = switch (mop) {
+                                        0b0111 => 1,
+                                        0b1010, 0b1000 => 2,
+                                        0b0110, 0b0100 => 3,
+                                        0b0010, 0b0000 => 4,
+                                        else => 0,
+                                    };
+                                    const tb = mn * (if (mq) @as(u32, 16) else 8);
+                                    break :blk_lm if (tb <= 32) tb else 0;
+                                } else 0;
+                                const is_leaf_straddle = is_ls_uimm or is_ls_unsc or is_ls_rego or is_pair_ls or (ld_multi_bytes != 0);
+                                const acc_bytes: u32 = blk_ab: {
+                                    if (ld_multi_bytes != 0) break :blk_ab ld_multi_bytes;
+                                    const f_vec = ((f_word >> 26) & 1) != 0;
+                                    if (is_pair_ls) {
+                                        const opc: u2 = @truncate((f_word >> 30) & 3);
+                                        if (f_vec) {
+                                            if (opc == 3) break :blk_ab 0;
+                                            break :blk_ab @as(u32, 8) << opc; // S=8B, D=16B, Q=32B pair
+                                        }
+                                        break :blk_ab if ((opc & 2) != 0) 16 else 8;
+                                    } else if (is_ls_uimm or is_ls_unsc or is_ls_rego) {
+                                        const sz: u2 = @truncate((f_word >> 30) & 3);
+                                        const opc: u2 = @truncate((f_word >> 22) & 3);
+                                        if (f_vec and sz == 0 and (opc & 2) != 0) break :blk_ab 16; // LDR/STR Q
+                                        break :blk_ab @as(u32, 1) << sz;
+                                    }
+                                    break :blk_ab 0;
+                                };
+                                const is_true_straddle = acc_bytes >= 2 and (((miss_va & 0xfff) + acc_bytes) > 4096);
                                 if (is_coal and !s.no_coalesce) {
-                                    s.faults +|= 1;
-                                    if (s.faults >= 16) {
-                                        // If a coalesced leaf-straddlable access straddled a page boundary,
-                                        // promote ONLY `fault_pc` to `straddle_pcs` first so the rest of
-                                        // the slot stays coalesced while `fault_pc` uses leaf straddling!
-                                        var promoted_pc = false;
-                                        if (was_cached and is_leaf_straddle and s.straddle_pc_count < s.straddle_pcs.len) {
+                                    // Peel `fault_pc` into `no_coal_pcs` (10-op normal pure-leaf load/store!)
+                                    // WITHOUT emitting 80-op 2-page straddle codegen or polluting
+                                    // `shared_straddle_paddrs` with aligned struct loads!
+                                    if (ran < 512) {
+                                        s.faults +|= 1;
+                                        if (s.faults >= 128) {
+                                            var promoted_pc = false;
+                                            if (was_cached and s.no_coal_pc_count < s.no_coal_pcs.len) {
+                                                var already = false;
+                                                for (s.no_coal_pcs[0..s.no_coal_pc_count]) |npc| {
+                                                    if (npc == fault_pc) {
+                                                        already = true;
+                                                        break;
+                                                    }
+                                                }
+                                                if (!already) {
+                                                    s.no_coal_pcs[s.no_coal_pc_count] = fault_pc;
+                                                    s.no_coal_pc_count += 1;
+                                                    self.stats.recomp_straddle += 1;
+                                                    self.recompileSlot(cpu, mem, fault_slot, true, s.inline_slow_mem);
+                                                    self.syncSmpPointers(cpu);
+                                                    promoted_pc = true;
+                                                }
+                                            }
+                                            if (!promoted_pc) {
+                                                self.stats.recomp_coal += 1;
+                                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
+                                                self.syncSmpPointers(cpu);
+                                            }
+                                        }
+                                    }
+                                } else if (was_cached and !is_coal and !s.inline_slow_mem) {
+                                    // Record ONLY genuinely page-straddling scalar/vector/LD1..LD4 PCs
+                                    // (`>= 16` true straddles -> 2-page pure-leaf straddle + cross-core hint).
+                                    if (is_leaf_straddle and is_true_straddle and s.straddle_pc_count < s.straddle_pcs.len) {
+                                        s.straddles +|= 1;
+                                        if (s.straddles >= 32) {
                                             var already = false;
                                             for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
                                                 if (spc == fault_pc) {
@@ -1556,38 +1932,9 @@ pub const WasmJit = extern struct {
                                             if (!already) {
                                                 s.straddle_pcs[s.straddle_pc_count] = fault_pc;
                                                 s.straddle_pc_count += 1;
-                                                self.recompileSlot(cpu, mem, fault_slot, true, s.inline_slow_mem);
-                                                self.syncSmpPointers(cpu);
-                                                promoted_pc = true;
-                                            }
-                                        }
-                                        if (!promoted_pc) {
-                                            // Disable coalescing for this slot in one single recompile!
-                                            self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
-                                            self.syncSmpPointers(cpu);
-                                        }
-                                    }
-                                } else if (was_cached and !is_coal and !s.inline_slow_mem) {
-                                    // Record hot page-straddling scalar LDR/STR and vector LDR/STR/LDP/STP Q PCs
-                                    // in `s.straddle_pcs` (all emit 100% pure-leaf inline 2-page straddle paths
-                                    // with zero `call_indirect`, safe for ANY `ran` including `zstd` & glibc `memcpy`!).
-                                    if (is_leaf_straddle or (is_vec_ls and ran < 2048)) {
-                                        s.straddles +|= 1;
-                                        if (s.straddles >= 32) {
-                                            var already = false;
-                                            for (s.straddle_pcs[0..s.straddle_pc_count]) |spc| {
-                                                if (spc == fault_pc) {
-                                                    already = true;
-                                                    break;
-                                                }
-                                            }
-                                            if (!already and s.straddle_pc_count < s.straddle_pcs.len) {
-                                                s.straddle_pcs[s.straddle_pc_count] = fault_pc;
-                                                s.straddle_pc_count += 1;
+                                                recordSharedStraddlePaddr(f_paddr);
+                                                self.stats.recomp_straddle += 1;
                                                 self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
-                                                self.syncSmpPointers(cpu);
-                                            } else if (is_vec_ls and !is_leaf_straddle and !already) {
-                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, true);
                                                 self.syncSmpPointers(cpu);
                                             } else {
                                                 s.straddles = 0;
@@ -1603,6 +1950,16 @@ pub const WasmJit = extern struct {
                             self.stats.interp_insns += rem_blk;
                         }
                         if (cpu.decoded_epoch != self.seen_epoch) break;
+                        continue;
+                    }
+                    self.cur_el = cpu.current_el;
+                    const irq_t = cpu.irqPendingNow();
+                    if (self.smp_active == 0) self.up_irq_pending = @intFromBool(irq_t);
+                    const smp_t = self.smp_active == 0 or
+                        @as(*const std.atomic.Value(u32), @ptrFromInt(self.smp_poll_ptr)).load(.monotonic) == 0;
+                    if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and !irq_t and smp_t and
+                        cpu.decoded_epoch == self.seen_epoch)
+                    {
                         continue;
                     }
                     break;
@@ -1640,15 +1997,26 @@ pub const WasmJit = extern struct {
                         if (s.valid and !s.no_coalesce) {
                             s.faults +|= 1;
                             if (s.faults >= 8) {
+                                self.stats.recomp_coal += 1;
                                 self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
                                 self.syncSmpPointers(cpu);
                             }
                         }
-                        if (executed < limit) {
+                        if (executed < limit and !self.hasCompiledPc(cpu, cpu.pc)) {
                             const rem_blk = try cpu.runDecodedOneBlockCold(mem, @intCast(limit - executed));
                             executed += rem_blk;
                             self.stats.interp_insns += rem_blk;
                         }
+                    }
+                    self.cur_el = cpu.current_el;
+                    const irq_f = cpu.irqPendingNow();
+                    if (self.smp_active == 0) self.up_irq_pending = @intFromBool(irq_f);
+                    const smp_f = self.smp_active == 0 or
+                        @as(*const std.atomic.Value(u32), @ptrFromInt(self.smp_poll_ptr)).load(.monotonic) == 0;
+                    if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and !irq_f and smp_f and
+                        cpu.decoded_epoch == self.seen_epoch)
+                    {
+                        continue;
                     }
                     break;
                 }
@@ -1658,6 +2026,17 @@ pub const WasmJit = extern struct {
                 }
                 if (self.exit_reason == ExitReason.fallback_exit) {
                     self.stats.exits_fallback += 1;
+                    self.cur_el = cpu.current_el;
+                    const irq_now = cpu.irqPendingNow();
+                    if (self.smp_active == 0) self.up_irq_pending = @intFromBool(irq_now);
+                    const smp_clean = self.smp_active == 0 or
+                        @as(*const std.atomic.Value(u32), @ptrFromInt(self.smp_poll_ptr)).load(.monotonic) == 0;
+                    if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and !irq_now and smp_clean and
+                        cpu.decoded_epoch == self.seen_epoch and
+                        !(cpu.current_el == 0 and ((cpu.cpacr_el1 >> 20) & 3) != 3))
+                    {
+                        continue;
+                    }
                     break;
                 }
                 if (self.exit_reason == ExitReason.budget) {
@@ -1671,19 +2050,28 @@ pub const WasmJit = extern struct {
                     if ((self.stats.exits_branch & 63) == 0) {
                         const dst_pc = cpu.pc;
                         Stats.recordPc(&self.stats.br_hist, dst_pc);
-                        // Sampled Boyer-Moore `noteHot` dynamic region merging: if a non-self-loop
-                        // region exits predominantly (~4096+ net exits) to an UNCOMPILED or small
-                        // external target PC, pull `dst_pc` into it (skipping already-merged targets
-                        // and throttling once pool evictions begin to avoid recompile storms!).
+                        // Sampled Boyer-Moore `noteHot` dynamic region merging: ONLY for regions
+                        // containing an indirect `BR` or `BLR` (computed-goto / virtual dispatch)
+                        // with real block/insn headroom! Never merge on `RET` or `Shape C-Natural`
+                        // loops (eliminates ~190K wasted recompiles & dead caller code bloat!).
                         if (self.evict_backoff == 0) {
                             const mode_bits = currentModeBits(cpu);
                             if (self.findSlotByEntryPc(self.fault_entry_pc, mode_bits)) |src_slot_off| {
                                 const s = &self.slots[src_slot_off];
-                                const max_seeds: usize = if (self.stats.evictions > 0) 1 else s.extra_seeds.len;
-                                if (s.valid and !s.is_self_loop and s.extra_seed_count < max_seeds and s.member_count + 4 < compiler.max_blocks and dst_pc != s.entry_pc) {
+                                const shape = s.prof_meta & 3;
+                                const blks = (s.prof_meta >> 12) & 0x3f;
+                                const icnt = (s.prof_meta >> 18) & 0x3ff;
+                                const has_br = (s.prof_meta & compiler.meta_has_br) != 0;
+                                const has_blr = (s.prof_meta & compiler.meta_has_blr) != 0;
+                                const max_seeds: usize = if (self.is_webkit) 2 else s.extra_seeds.len;
+                                if (s.valid and !s.is_self_loop and shape != 1 and (has_br or has_blr) and
+                                    s.extra_seed_count < max_seeds and blks + 4 <= compiler.max_blocks and
+                                    icnt + 48 <= compiler.max_region_insns and dst_pc != s.entry_pc)
+                                {
+                                    const need_hits: u16 = if (has_br) 12 else 64;
                                     if (s.hot_dst_pc == dst_pc) {
                                         s.hot_dst_hits +|= 1;
-                                        if (s.hot_dst_hits >= 64) {
+                                        if (s.hot_dst_hits >= need_hits) {
                                             s.hot_dst_hits = 0;
                                             var dup = false;
                                             for (s.extra_seeds[0..s.extra_seed_count]) |es| {
@@ -1700,6 +2088,10 @@ pub const WasmJit = extern struct {
                                             if (!dup and cpu.fetchCodeWordNoFault(mem, dst_pc) != null) {
                                                 s.extra_seeds[s.extra_seed_count] = dst_pc;
                                                 s.extra_seed_count += 1;
+                                                if (s.paddr_count > 0) {
+                                                    recordSharedNoteHotEdge(s.paddrs[0] | (s.entry_pc & 0xfff), s.entry_pc, dst_pc);
+                                                }
+                                                self.stats.recomp_notehot += 1;
                                                 self.recompileSlot(cpu, mem, src_slot_off, !s.no_coalesce, s.inline_slow_mem);
                                                 self.syncSmpPointers(cpu);
                                             }
@@ -1757,15 +2149,19 @@ pub const WasmJit = extern struct {
                     self.stats.interp_insns += 1;
                 },
                 .compile_now => {
-                    const compiled = self.compileAt(cpu, mem, cpu.pc);
+                    const target_pc = if (self.pending_compile_pc != 0) self.pending_compile_pc else cpu.pc;
+                    self.pending_compile_pc = 0;
+                    const compiled = self.compileAt(cpu, mem, target_pc);
                     self.syncSmpPointers(cpu);
-                    if (compiled) |t| {
-                        pending_target = t;
-                        continue;
+                    if (target_pc == cpu.pc) {
+                        if (compiled) |t| {
+                            pending_target = t;
+                            continue;
+                        }
+                        try stepSingleCold(cpu, mem);
+                        executed += 1;
+                        self.stats.interp_insns += 1;
                     }
-                    try stepSingleCold(cpu, mem);
-                    executed += 1;
-                    self.stats.interp_insns += 1;
                 },
                 .none => {
                     if (cold.steps == 0) {
@@ -1817,7 +2213,7 @@ pub const WasmJit = extern struct {
             },
         );
         try writer.print(
-            "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
+            "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) recomp(c={d} s={d} nh={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
             .{
                 self.stats.el0_jit_insns / 1_000_000,
                 self.stats.el0_interp_insns / 1_000_000,
@@ -1829,6 +2225,9 @@ pub const WasmJit = extern struct {
                 self.stats.xfer_bumps_codep,
                 self.stats.reval_slot_ok,
                 self.stats.reval_slot_fail,
+                self.stats.recomp_coal,
+                self.stats.recomp_straddle,
+                self.stats.recomp_notehot,
                 self.stats.lookup_miss,
                 cpu.decoded_fills,
                 cpu.decoded_conflicts,
@@ -2045,7 +2444,12 @@ fn helperFillTlb(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJi
         jit.stats.store_slow_calls += 1;
         if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
-                jit.fillTlbW(addr & ~@as(u64, 0xfff), res.paddr_base, target_el, res.host_page);
+                const vpage = addr & ~@as(u64, 0xfff);
+                jit.fillTlbW(vpage, res.paddr_base, target_el, res.host_page);
+                // In AArch64 VMSA every writable page is architecturally readable at the
+                // same EL: pre-warming `tlb_r` alongside `tlb_w` avoids a second SoftTLB
+                // miss exit on subsequent reads from newly-written RW buffers/stack!
+                jit.fillTlbR(vpage, target_el, res.host_page);
                 return 1;
             }
         }
@@ -2177,12 +2581,25 @@ fn helperLd128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
     jit.stats.load_slow_calls += 1;
     const pc = jit.exit_pc;
     const dst: *[16]u8 = @ptrFromInt(dst_ptr);
-    if ((addr & 0xfff) + 16 <= 4096) {
+    const off: usize = @intCast(addr & 0xfff);
+    if (off + 16 <= 4096) {
         if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
             jit.fillTlbR(addr & ~@as(u64, 0xfff), cpu.current_el, host_page);
-            const off: usize = @intCast(addr & 0xfff);
             @memcpy(dst, host_page[off..][0..16]);
             return 0;
+        }
+    } else {
+        const first_len: usize = 4096 - off;
+        const second_len: usize = 16 - first_len;
+        const addr2 = addr +% first_len;
+        if (cpu.translateDataPageFast(mem, addr, .read)) |hp1| {
+            if (cpu.translateDataPageFast(mem, addr2, .read)) |hp2| {
+                jit.fillTlbR(addr & ~@as(u64, 0xfff), cpu.current_el, hp1);
+                jit.fillTlbR(addr2 & ~@as(u64, 0xfff), cpu.current_el, hp2);
+                @memcpy(dst[0..first_len], hp1[off..][0..first_len]);
+                @memcpy(dst[first_len..16], hp2[0..second_len]);
+                return 0;
+            }
         }
     }
     const val = cpu.jitLoadU128(mem, addr) catch {

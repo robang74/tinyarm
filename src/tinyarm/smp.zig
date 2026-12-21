@@ -608,7 +608,7 @@ pub const Shared = struct {
         // Seq-cst loads after the store above: whoever changes these and
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
-            self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1 and
+            self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
         if (nothing_pending) {
             // The boot core waits through its hooks, which also end the wait
@@ -790,7 +790,7 @@ pub const Shared = struct {
                 cpu.current_el,
                 cpu.daif,
                 cpu.icc_pmr_el1,
-                self.gic.signal[index].load(.monotonic),
+                self.gic.signal[index].val.load(.monotonic),
                 cpu.insn_counter,
                 @as(f64, @floatFromInt(cpu.insn_counter)) / @max(1.0, (busy / 100.0) * @as(f64, @floatFromInt(wall_ns)) / 1e3),
                 busy,
