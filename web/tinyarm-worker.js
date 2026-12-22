@@ -184,6 +184,7 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitS
           jitEnabled,
           jitStats,
           baseTimeOrigin,
+          bootTimeOriginMs: baseTimeOrigin,
         });
       }),
     );
