@@ -35,10 +35,10 @@ pub fn build(b: *std.Build) void {
     const runtime_debug_trace_enabled = b.option(bool, "runtime-debug-trace", "Compile optional TinyARM runtime trace/debug hooks") orelse false;
     const arm64_fast_enabled = b.option(bool, "arm64-fast", "Compile native AArch64-on-AArch64 assembly fast engine") orelse (target.result.cpu.arch == .aarch64);
     const fast_stats_enabled = b.option(bool, "fast-stats", "Collect FastEngine resolve/cold/TLB profiling stats without disabling FastEngine") orelse false;
-    // Optional native ARM64 JIT: enabled by default on macOS/Linux aarch64,
-    // DISABLED by default on iOS (App Store builds link zero MAP_JIT symbols).
-    const native_jit_default = target.result.cpu.arch == .aarch64 and target.result.os.tag != .ios;
-    const native_jit_enabled = b.option(bool, "jit", "Compile native ARM64 JIT engine (default: true on macOS/Linux aarch64, false on iOS)") orelse native_jit_default;
+    // Optional native JIT (`Arm64Jit` on macOS/Linux aarch64, `X86Jit` on Linux/macOS x86_64):
+    // enabled by default on desktop/server hosts, DISABLED by default on iOS (App Store builds link zero MAP_JIT symbols).
+    const native_jit_default = (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64) and target.result.os.tag != .ios;
+    const native_jit_enabled = b.option(bool, "jit", "Compile native host JIT engine (default: true on macOS/Linux aarch64 & x86_64, false on iOS)") orelse native_jit_default;
     const wasm_jit_opt = b.option(bool, "wasm-jit", "Compile browser WebAssembly JIT engine into web/tinyarm.wasm") orelse true;
     const use_arm64_fast = target.result.cpu.arch == .aarch64 and arm64_fast_enabled;
     const cpu_profile_options = b.addOptions();
