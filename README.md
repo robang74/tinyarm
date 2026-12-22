@@ -67,7 +67,7 @@ make microterm-pack-aarch64
 ```
 
 The default source image is `docker.direct/aarch64/alpine/microterm`.
-The default kernel is stock Linux 7.3, built from the kernel.org release
+The default kernel is stock Linux 7.4, built from the kernel.org release
 tarball with `layers-converter/assets/config/tinyarm/linux_arm64_config`
 (patches, if any, in `layers-converter/assets/patches/linux/`).
 

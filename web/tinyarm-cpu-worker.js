@@ -11,43 +11,56 @@
 
 importScripts('./tinyarm-jit.js');
 
-function makeMinimalWasi(memory, cpuIndex, postLog) {
+function makeMinimalWasi(memory, cpuIndex, postLog, baseTimeOrigin) {
   const ERRNO_SUCCESS = 0;
   const ERRNO_BADF = 8;
   const ERRNO_INVAL = 28;
   const ERRNO_NOSYS = 52;
   const CLOCKID_REALTIME = 0;
+  const originDeltaMs =
+    Number.isFinite(baseTimeOrigin) && typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)
+      ? performance.timeOrigin - baseTimeOrigin
+      : 0;
 
   function nowNs(clockId) {
     if (clockId === CLOCKID_REALTIME) {
       return BigInt(Date.now()) * 1000000n;
     }
-    return BigInt(Math.round(performance.now() * 1000000));
+    const ms = originDeltaMs + performance.now();
+    return BigInt(Math.max(0, Math.round(ms * 1000000)));
+  }
+
+  let cachedBuf = memory.buffer;
+  let cachedView = new DataView(cachedBuf);
+  function getView() {
+    if (memory.buffer !== cachedBuf) {
+      cachedBuf = memory.buffer;
+      cachedView = new DataView(cachedBuf);
+    }
+    return cachedView;
   }
 
   const base = {
     args_get: () => ERRNO_SUCCESS,
     args_sizes_get: (argcPtr, argvBufSizePtr) => {
-      const v = new DataView(memory.buffer);
+      const v = getView();
       v.setUint32(argcPtr, 0, true);
       v.setUint32(argvBufSizePtr, 0, true);
       return ERRNO_SUCCESS;
     },
     environ_get: () => ERRNO_SUCCESS,
     environ_sizes_get: (countPtr, bufSizePtr) => {
-      const v = new DataView(memory.buffer);
+      const v = getView();
       v.setUint32(countPtr, 0, true);
       v.setUint32(bufSizePtr, 0, true);
       return ERRNO_SUCCESS;
     },
     clock_res_get: (clockId, resPtr) => {
-      const v = new DataView(memory.buffer);
-      v.setBigUint64(resPtr >>> 0, 1000n, true);
+      getView().setBigUint64(resPtr >>> 0, 1000n, true);
       return ERRNO_SUCCESS;
     },
     clock_time_get: (clockId, _precision, timePtr) => {
-      const v = new DataView(memory.buffer);
-      v.setBigUint64(timePtr >>> 0, nowNs(clockId), true);
+      getView().setBigUint64(timePtr >>> 0, nowNs(clockId), true);
       return ERRNO_SUCCESS;
     },
     fd_write: (fd, iovsPtr, iovsLen, nwrittenPtr) => {
@@ -176,7 +189,7 @@ self.onmessage = async (event) => {
   const msg = event.data || {};
   if (msg.type !== 'init') return;
 
-  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats } = msg;
+  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats, baseTimeOrigin } = msg;
   const mailbox = new Int32Array(mailboxSab);
   const slot = cpuIndex * 4;
 
@@ -193,7 +206,7 @@ self.onmessage = async (event) => {
 
     const wasiImport = makeMinimalWasi(memory, cpuIndex, (stream, bytes) => {
       postMessage({ type: stream, buffer: bytes.buffer }, [bytes.buffer]);
-    });
+    }, baseTimeOrigin);
 
     const instance = await WebAssembly.instantiate(wasmModule, {
       env: { memory },

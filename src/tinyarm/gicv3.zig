@@ -99,6 +99,10 @@ pub const Kick = struct {
     func: *const fn (context: *anyopaque, index: u32) void,
 };
 
+pub const SignalSlot = struct {
+    val: std.atomic.Value(u32) align(128) = .init(no_irq),
+};
+
 pub const Gic3 = struct {
     mutex: std.Io.Mutex = .init,
     io: std.Io,
@@ -116,8 +120,8 @@ pub const Gic3 = struct {
     spi_route: [spi_count]u64 = @splat(0),
     cpus: [max_cpus]CpuState = @splat(.{}),
     /// Per core: the priority of the interrupt it would signal now, or no_irq.
-    /// Read by the core without the lock.
-    signal: [max_cpus]std.atomic.Value(u32) = @splat(.init(no_irq)),
+    /// Read by the core without the lock; cache-line-isolated (128 B for Apple Silicon).
+    signal: [max_cpus]SignalSlot = @splat(.{}),
 
     pub fn init(io: std.Io, cpu_count: u32) Gic3 {
         std.debug.assert(cpu_count >= 1 and cpu_count <= max_cpus);
@@ -599,7 +603,7 @@ pub const Gic3 = struct {
 
     fn recompute(self: *Gic3, kicks: *KickSet, cpu: u32) void {
         const prio = self.highestPending(cpu).prio;
-        const old = self.signal[cpu].swap(prio, .seq_cst);
+        const old = self.signal[cpu].val.swap(prio, .seq_cst);
         if (prio < old) kicks.mask |= @as(u64, 1) << @intCast(cpu);
     }
 
@@ -652,11 +656,11 @@ test "gicv3 sgi reaches its target cpu only" {
     gic.cpus[2].enabled = 1 << 3;
     // SGI 3 to Aff0 = 2.
     gic.sendSgi(0, (3 << 24) | (1 << 2));
-    try std.testing.expectEqual(@as(u32, 0xa0), gic.signal[2].load(.monotonic));
-    try std.testing.expectEqual(no_irq, gic.signal[1].load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0xa0), gic.signal[2].val.load(.monotonic));
+    try std.testing.expectEqual(no_irq, gic.signal[1].val.load(.monotonic));
     try std.testing.expectEqual(spurious, gic.acknowledge(2, 0x80));
     try std.testing.expectEqual(@as(u32, 3), gic.acknowledge(2, 0xf0));
-    try std.testing.expectEqual(no_irq, gic.signal[2].load(.monotonic));
+    try std.testing.expectEqual(no_irq, gic.signal[2].val.load(.monotonic));
     gic.endOfInterrupt(2, 3);
     try std.testing.expectEqual(@as(u32, 0), gic.cpus[2].active);
 }
@@ -666,7 +670,7 @@ test "gicv3 spi follows irouter and stays pending while its level is high" {
     gic.write(boot.gic_dist_base_addr + 0x100 + 4, 1 << 1, .u32); // enable SPI 33
     gic.write(boot.gic_dist_base_addr + 0x6000 + 8 * 33, 1, .u32); // route to Aff0 = 1
     gic.setSpiLevel(33, true);
-    try std.testing.expectEqual(no_irq, gic.signal[0].load(.monotonic));
+    try std.testing.expectEqual(no_irq, gic.signal[0].val.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 33), gic.acknowledge(1, 0xf0));
     gic.endOfInterrupt(1, 33);
     try std.testing.expectEqual(@as(u32, 33), gic.highestPendingId(1));

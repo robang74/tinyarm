@@ -14,6 +14,7 @@
 //! - Exact SMP polling on loop back-edges (tlb_request, decoded_epoch, stop, irq)
 //!   and exact `helperStepOne` inline fallback for rare/exotic instructions.
 const std = @import("std");
+const cpu_profile_options = @import("cpu_profile_options");
 const W = @import("wasm_emit.zig");
 const rt = @import("runtime.zig");
 const emit_alu = @import("emit_alu.zig");
@@ -28,6 +29,8 @@ pub const max_block_insns: usize = 48;
 pub const max_region_insns: usize = 384;
 pub const max_code_pages: usize = 12;
 pub const max_hoists: usize = 4;
+pub const meta_has_br: u32 = 1 << 28;
+pub const meta_has_blr: u32 = 1 << 29;
 
 const off_cpu_pc: u32 = @offsetOf(aarch64_cpu.Cpu, "pc");
 const off_cpu_regs: u32 = @offsetOf(aarch64_cpu.Cpu, "regs");
@@ -35,11 +38,21 @@ const off_cpu_sp: u32 = @offsetOf(aarch64_cpu.Cpu, "sp");
 const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
 const off_cpu_daif: u32 = @offsetOf(aarch64_cpu.Cpu, "daif");
 const off_cpu_dit: u32 = @offsetOf(aarch64_cpu.Cpu, "dit");
+const off_cpu_current_el: u32 = @offsetOf(aarch64_cpu.Cpu, "current_el");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
+const off_cpu_sctlr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
+const off_cpu_vbar_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "vbar_el1");
 const off_cpu_elr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "elr_el1");
 const off_cpu_spsr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "spsr_el1");
 const off_cpu_esr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "esr_el1");
 const off_cpu_far_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "far_el1");
+const off_cpu_cpacr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "cpacr_el1");
+const off_cpu_block_generation: u32 = @offsetOf(aarch64_cpu.Cpu, "block_generation");
+const off_cpu_user_block_generation: u32 = @offsetOf(aarch64_cpu.Cpu, "user_block_generation");
+const off_cpu_block_validity: u32 = @offsetOf(aarch64_cpu.Cpu, "block_validity");
+const off_cpu_exclusive_valid: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_valid");
+const off_cpu_exclusive_addr: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_addr");
+const off_cpu_exclusive_size: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_size");
 const off_cpu_icc_pmr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "icc_pmr_el1");
 const off_cpu_cntv_cval_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "cntv_cval_el0");
 const off_cpu_cntv_ctl_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "cntv_ctl_el0");
@@ -61,12 +74,14 @@ const off_jit_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_jit_xfer_gen_el0: u32 = @offsetOf(rt.WasmJit, "xfer_gen_el0");
 const off_jit_xfer_gen_el1: u32 = @offsetOf(rt.WasmJit, "xfer_gen_el1");
 const off_jit_xfer: u32 = @offsetOf(rt.WasmJit, "xfer");
+const off_jit_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
 const off_jit_smp_epoch_ptr: u32 = @offsetOf(rt.WasmJit, "smp_epoch_ptr");
 const off_jit_smp_tlb_req_ptr: u32 = @offsetOf(rt.WasmJit, "smp_tlb_req_ptr");
 const off_jit_smp_irq_sig_ptr: u32 = @offsetOf(rt.WasmJit, "smp_irq_sig_ptr");
 const off_jit_smp_stop_ptr: u32 = @offsetOf(rt.WasmJit, "smp_stop_ptr");
 const off_jit_smp_poll_ptr: u32 = @offsetOf(rt.WasmJit, "smp_poll_ptr");
 const off_jit_up_irq_pending: u32 = @offsetOf(rt.WasmJit, "up_irq_pending");
+const off_jit_cur_el: u32 = @offsetOf(rt.WasmJit, "cur_el");
 const off_jit_seen_epoch: u32 = @offsetOf(rt.WasmJit, "seen_epoch");
 const off_jit_seen_tlb_req: u32 = @offsetOf(rt.WasmJit, "seen_tlb_req");
 const off_jit_last_ic_vpage: u32 = @offsetOf(rt.WasmJit, "last_ic_vpage");
@@ -97,6 +112,7 @@ pub const CompileResult = struct {
     entry_pcs: [max_blocks]u64,
     entry_pos: [max_blocks]u8,
     is_self_loop: bool = false,
+    prof_meta: u32 = 0,
 };
 
 const TermKind = enum(u8) {
@@ -227,6 +243,7 @@ pub const EmitCtx = struct {
     fpcr_rn: bool = true,
     fpcr_fz: bool = false,
     has_simd: bool,
+    has_shared_mem: bool = false,
     has_tail_call: bool,
     has_relaxed_fma: bool,
     has_wide_mul: bool,
@@ -250,7 +267,13 @@ pub const EmitCtx = struct {
     v_mask: u32 = 0,
     v_write_mask: u32 = 0,
     sha256_i32_base: u32 = 0xffff_ffff,
+    sha1_sc_base: u32 = 0xffff_ffff,
     pmull_i64_base: u32 = 0xffff_ffff,
+    sha1_sc_reg: [4]u8 = @splat(0xff),
+    sha1_sc_age: [4]u16 = @splat(0),
+    sha1_sc_tick: u16 = 0,
+    sha1_sc_dirty: u4 = 0,
+    sha1_sc_lane0_only: u4 = 0,
 
     // Compile-time lazy flag state
     flag_state: FlagState = .materialized,
@@ -275,10 +298,19 @@ pub const EmitCtx = struct {
     mem_plan_active: bool = false,
     allow_coalesce: bool = true,
     inline_slow_mem: bool = false,
+    no_coal_pcs: []const u64 = &.{},
     straddle_pcs: []const u64 = &.{},
+    tlb_fill_pcs: []const u64 = &.{},
     dead_flags_mask: u64 = 0,
     cur_blk_idx: u8 = 0xff,
     sp_aligned_known: bool = false,
+
+    pub inline fn isNoCoalPc(self: *const EmitCtx, pc: u64) bool {
+        for (self.no_coal_pcs) |npc| {
+            if (npc == pc) return true;
+        }
+        return false;
+    }
 
     pub inline fn isStraddlePc(self: *const EmitCtx, pc: u64) bool {
         for (self.straddle_pcs) |spc| {
@@ -287,9 +319,16 @@ pub const EmitCtx = struct {
         return false;
     }
 
+    pub inline fn isTlbFillPc(self: *const EmitCtx, pc: u64) bool {
+        for (self.tlb_fill_pcs) |tpc| {
+            if (tpc == pc) return true;
+        }
+        return false;
+    }
+
     pub inline fn useInlineSlowMem(self: *const EmitCtx, pc: u64) bool {
         if (self.inline_slow_mem) return true;
-        return self.isStraddlePc(pc);
+        return self.isTlbFillPc(pc);
     }
 
     pub inline fn isCurrentInsnFlagsDead(self: *const EmitCtx) bool {
@@ -377,7 +416,131 @@ pub const EmitCtx = struct {
         }
     }
 
+    pub inline fn sha1SlotLocal(self: *const EmitCtx, s: u2, lane: usize) u32 {
+        return self.sha1_sc_base + @as(u32, s) * 4 + @as(u32, @intCast(lane));
+    }
+
+    pub inline fn findSha1Slot(self: *const EmitCtx, reg: u5) ?u2 {
+        if (self.sha1_sc_base == 0xffff_ffff) return null;
+        inline for (0..4) |s| {
+            if (self.sha1_sc_reg[s] == reg) return @intCast(s);
+        }
+        return null;
+    }
+
+    pub inline fn touchSha1Slot(self: *EmitCtx, s: u2) void {
+        self.sha1_sc_tick +%= 1;
+        self.sha1_sc_age[s] = self.sha1_sc_tick;
+    }
+
+    pub inline fn markSha1SlotWritten(self: *EmitCtx, s: u2, lane0_only: bool) void {
+        const bit = @as(u4, 1) << s;
+        self.sha1_sc_dirty |= bit;
+        if (lane0_only) {
+            self.sha1_sc_lane0_only |= bit;
+        } else {
+            self.sha1_sc_lane0_only &= ~bit;
+        }
+    }
+
+    pub fn emitMaterializeSha1Slot(self: *EmitCtx, s: u2) void {
+        const reg_u8 = self.sha1_sc_reg[s];
+        if (reg_u8 >= 32) return;
+        const vloc = self.v_loc[reg_u8];
+        if (vloc == 0xffff_ffff) return;
+        const bit = @as(u4, 1) << s;
+        if ((self.sha1_sc_lane0_only & bit) != 0) {
+            self.buf.v128Const(0, 0);
+            self.buf.localGet(self.sha1SlotLocal(s, 0));
+            self.buf.i32x4ReplaceLane(0);
+        } else {
+            self.buf.localGet(self.sha1SlotLocal(s, 0));
+            self.buf.simdOp(0x11); // i32x4.splat
+            self.buf.localGet(self.sha1SlotLocal(s, 1));
+            self.buf.i32x4ReplaceLane(1);
+            self.buf.localGet(self.sha1SlotLocal(s, 2));
+            self.buf.i32x4ReplaceLane(2);
+            self.buf.localGet(self.sha1SlotLocal(s, 3));
+            self.buf.i32x4ReplaceLane(3);
+        }
+        self.buf.localSet(vloc);
+    }
+
+    pub fn allocSha1Slot(self: *EmitCtx, reg: u5) u2 {
+        if (self.findSha1Slot(reg)) |existing| {
+            self.touchSha1Slot(existing);
+            return existing;
+        }
+        var pick: u2 = 0;
+        var found_empty = false;
+        inline for (0..4) |s| {
+            if (!found_empty and self.sha1_sc_reg[s] == 0xff) {
+                pick = @intCast(s);
+                found_empty = true;
+            }
+        }
+        if (!found_empty) {
+            var best_age = self.sha1_sc_age[0];
+            inline for (1..4) |s| {
+                const d: u16 = self.sha1_sc_tick -% self.sha1_sc_age[s];
+                const best_d: u16 = self.sha1_sc_tick -% best_age;
+                if (d > best_d) {
+                    best_age = self.sha1_sc_age[s];
+                    pick = @intCast(s);
+                }
+            }
+            const bit = @as(u4, 1) << pick;
+            if ((self.sha1_sc_dirty & bit) != 0) {
+                self.emitMaterializeSha1Slot(pick);
+                self.sha1_sc_dirty &= ~bit;
+            }
+        }
+        const pbit = @as(u4, 1) << pick;
+        self.sha1_sc_reg[pick] = reg;
+        self.sha1_sc_dirty &= ~pbit;
+        self.sha1_sc_lane0_only &= ~pbit;
+        self.touchSha1Slot(pick);
+        return pick;
+    }
+
+    pub fn emitMaterializeDirtySha1ScalarCold(self: *EmitCtx) void {
+        if (self.sha1_sc_dirty == 0) return;
+        inline for (0..4) |s| {
+            const bit = @as(u4, 1) << @intCast(s);
+            if ((self.sha1_sc_dirty & bit) != 0) {
+                self.emitMaterializeSha1Slot(@intCast(s));
+            }
+        }
+    }
+
+    pub fn flushAllSha1Scalar(self: *EmitCtx) void {
+        if (self.sha1_sc_dirty != 0) {
+            inline for (0..4) |s| {
+                const bit = @as(u4, 1) << @intCast(s);
+                if ((self.sha1_sc_dirty & bit) != 0) {
+                    self.emitMaterializeSha1Slot(@intCast(s));
+                }
+            }
+            self.sha1_sc_dirty = 0;
+        }
+    }
+
+    pub fn resetAndFlushSha1Scalar(self: *EmitCtx) void {
+        self.flushAllSha1Scalar();
+        self.sha1_sc_reg = @splat(0xff);
+        self.sha1_sc_lane0_only = 0;
+    }
+
     pub inline fn getV(self: *EmitCtx, reg: u5) void {
+        if (self.sha1_sc_dirty != 0) {
+            if (self.findSha1Slot(reg)) |s| {
+                const bit = @as(u4, 1) << s;
+                if ((self.sha1_sc_dirty & bit) != 0) {
+                    self.emitMaterializeSha1Slot(s);
+                    self.sha1_sc_dirty &= ~bit;
+                }
+            }
+        }
         const loc = self.v_loc[reg];
         if (loc != 0xffff_ffff) {
             self.buf.localGet(loc);
@@ -388,6 +551,14 @@ pub const EmitCtx = struct {
     }
 
     pub inline fn setV(self: *EmitCtx, reg: u5) void {
+        if (self.sha1_sc_base != 0xffff_ffff) {
+            if (self.findSha1Slot(reg)) |s| {
+                const bit = @as(u4, 1) << s;
+                self.sha1_sc_reg[s] = 0xff;
+                self.sha1_sc_dirty &= ~bit;
+                self.sha1_sc_lane0_only &= ~bit;
+            }
+        }
         const loc = self.v_loc[reg];
         if (loc != 0xffff_ffff) {
             self.buf.localSet(loc);
@@ -1190,6 +1361,7 @@ pub const EmitCtx = struct {
     /// FJCVTZS out-of-range): keeps FP/V8 functions 100% leaf (ZERO `call_indirect`)!
     pub fn emitStepOneExit(self: *EmitCtx, pc: u64) void {
         const b = &self.buf;
+        self.emitMaterializeDirtySha1ScalarCold();
         self.emitEnsureFlagsMaterializedCold();
         b.u64Const(pc);
         b.localSet(l_npc);
@@ -1202,6 +1374,7 @@ pub const EmitCtx = struct {
     /// `ExitReason.fault` at `pc` (`fault_entry_pc` is stamped once in `emitEpilogue`!).
     pub fn emitFaultExit(self: *EmitCtx, pc: u64) void {
         const b = &self.buf;
+        self.emitMaterializeDirtySha1ScalarCold();
         self.emitEnsureFlagsMaterializedCold();
         b.u64Const(pc);
         b.localSet(l_npc);
@@ -1217,6 +1390,7 @@ pub const EmitCtx = struct {
     /// already populated `jit.exit_reason = fault` and `jit.faulted = 1`.
     pub fn emitFaultExitFromHelper(self: *EmitCtx, pc: u64) void {
         const b = &self.buf;
+        self.emitMaterializeDirtySha1ScalarCold();
         self.emitEnsureFlagsMaterializedCold();
         b.u64Const(pc);
         b.localSet(l_npc);
@@ -1229,6 +1403,7 @@ pub const EmitCtx = struct {
     /// `runChunk` warms `WasmJit.tlb` for `exit_va`, steps `pc`, finishes the block, and continues!
     pub fn emitTlbMissExit(self: *EmitCtx, pc: u64, is_write: bool, is_coal: bool) void {
         const b = &self.buf;
+        self.emitMaterializeDirtySha1ScalarCold();
         self.emitEnsureFlagsMaterializedCold();
         b.u64Const(pc);
         b.localSet(l_npc);
@@ -1501,7 +1676,13 @@ fn scanUsageCluster(
     ctx.v_tmp0 = 0xffff_ffff;
     ctx.v_tmp1 = 0xffff_ffff;
     ctx.sha256_i32_base = 0xffff_ffff;
+    ctx.sha1_sc_base = 0xffff_ffff;
     ctx.pmull_i64_base = 0xffff_ffff;
+    ctx.sha1_sc_reg = @splat(0xff);
+    ctx.sha1_sc_age = @splat(0);
+    ctx.sha1_sc_tick = 0;
+    ctx.sha1_sc_dirty = 0;
+    ctx.sha1_sc_lane0_only = 0;
     ctx.flag_state = .materialized;
     ctx.flag_imm = null;
     ctx.ccmp_def = 0;
@@ -1576,10 +1757,10 @@ fn scanUsageCluster(
                             (@as(u32, 1) << @as(u5, @truncate(r5 +% 2))) |
                             (@as(u32, 1) << @as(u5, @truncate(r5 +% 3)));
                     }
-                    // SHA256H / SHA256H2 inline pure-leaf locals (13 trailing i32 locals)
+                    // SHA1C/P/M & SHA256H/H2 inline pure-leaf locals (13 trailing i32 locals)
                     if ((insn & 0xff20_8c00) == 0x5e00_0000) {
                         const sha_op: u3 = @truncate((insn >> 12) & 0x7);
-                        if (sha_op == 4 or sha_op == 5) needs_sha256 = true;
+                        if (sha_op <= 2 or sha_op == 4 or sha_op == 5) needs_sha256 = true;
                     }
                     // PMULL / PMULL2 .1Q inline Karatsuba locals (15 trailing i64 locals)
                     if ((insn & 0xbfe0_fc00) == 0x0ee0_e000) {
@@ -1917,8 +2098,9 @@ fn scanUsageCluster(
         }
         if (needs_sha256) {
             ctx.sha256_i32_base = next_loc;
-            next_loc += 13;
-            counts.n_extra_i32 = 13;
+            ctx.sha1_sc_base = next_loc + 13;
+            next_loc += 29;
+            counts.n_extra_i32 = 29;
         }
         if (needs_pmull) {
             ctx.pmull_i64_base = next_loc;
@@ -2071,6 +2253,9 @@ fn findLoopHoists(entries: []const InsnEntry, x_write_mask: u32, has_simd: bool,
 fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     const b = &ctx.buf;
 
+    if ((insn & 0xffc0_0000) == 0xd500_0000 and ctx.sha1_sc_dirty != 0) {
+        ctx.flushAllSha1Scalar();
+    }
     // All architectural HINT NOPs (NOP, YIELD, SEV, SEVL, BTI, CSDB, XPACLRI, PACIASP, etc.; WFE in SMP too!)
     if ((insn & 0xffff_f01f) == 0xd503_201f and insn != 0xd503_207f and (ctx.smp_active or insn != 0xd503_205f)) {
         return;
@@ -2082,6 +2267,19 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     }
     // DSB barrier: when SMP active, clear last_ic_vpage and wait via helperStepOne ONLY if
     // any broadcast TLBI/IC shootdown is pending; otherwise pure inline atomicFence!
+    // CLREX: clear local exclusive monitor inline (zero fallback!).
+    if ((insn & 0xffff_f0ff) == 0xd503_305f) {
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Const(0);
+        b.i32Store8(off_cpu_exclusive_valid);
+        b.localGet(EmitCtx.p_cpu);
+        b.u64Const(0);
+        b.i64Store(3, off_cpu_exclusive_addr);
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Const(0);
+        b.i32Store8(off_cpu_exclusive_size);
+        return;
+    }
     if ((insn & 0xffff_f0ff) == 0xd503_309f) {
         if (ctx.smp_active) {
             ctx.materializeFlags();
@@ -2487,8 +2685,10 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     }
 
     if (emit_alu.tryEmit(ctx, pc, insn)) return;
+    if (ctx.sha1_sc_dirty != 0 and (((insn >> 25) & 0x5) == 0x4)) ctx.flushAllSha1Scalar();
     if (emit_mem.tryEmit(ctx, pc, insn)) return;
     if (emit_fp.tryEmit(ctx, pc, insn)) return;
+    if (ctx.sha1_sc_dirty != 0) ctx.flushAllSha1Scalar();
 
     // Fallback to exact reference step_one (keeps running inside compiled region if PC == pc+4!)
     ctx.emitFallbackStep(pc, insn);
@@ -2512,20 +2712,17 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         b.i32And();
         b.if_(.void);
 
-        // l_t32_0 = jit + ((((l_npc >> 2) ^ (l_npc >> 14)) & xfer_mask) << 5)
+        // l_t32_0 = jit + (xferSetIndex(l_npc) << 6) via Fibonacci multiplicative hash (4-way 64B set, 7 ops)
+        comptime std.debug.assert(rt.xfer_ways == 4 and @sizeOf(rt.XferEntry) == 16);
         b.localGet(EmitCtx.p_jit);
         b.localGet(EmitCtx.l_npc);
-        b.i64Const(2);
-        b.i64ShrU();
-        b.localGet(EmitCtx.l_npc);
-        b.i64Const(14);
-        b.i64ShrU();
-        b.i64Xor();
         b.i32WrapI64();
-        b.u32Const(@intCast(rt.xfer_mask));
+        b.u32Const(rt.xfer_hash_mul);
+        b.i32Mul();
+        b.i32Const(32 - rt.xfer_bits - 6);
+        b.i32ShrU();
+        b.u32Const(@intCast(rt.xfer_mask << 6));
         b.i32And();
-        b.i32Const(5);
-        b.i32Shl();
         b.i32Add();
         b.localSet(EmitCtx.l_t32_0);
 
@@ -2538,39 +2735,30 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         }
         b.localSet(EmitCtx.l_t32_1);
 
-        // Check Way 0 then Way 1 -> merge into ONE `return_call_indirect` site!
+        // Check Ways 0..3 -> merge into ONE `return_call_indirect` site!
         b.i32Const(0);
         b.localSet(EmitCtx.l_t32_2);
 
-        b.localGet(EmitCtx.l_t32_0);
-        b.i64Load(3, off_jit_xfer);
-        b.localGet(EmitCtx.l_npc);
-        b.i64Eq();
-        b.localGet(EmitCtx.l_t32_0);
-        b.i32Load(2, off_jit_xfer + 12);
-        b.localGet(EmitCtx.l_t32_1);
-        b.i32Eq();
-        b.i32And();
-        b.if_(.void);
-        b.localGet(EmitCtx.l_t32_0);
-        b.i32Load(2, off_jit_xfer + 8);
-        b.localSet(EmitCtx.l_t32_2);
-        b.else_();
-        b.localGet(EmitCtx.l_t32_0);
-        b.i64Load(3, off_jit_xfer + 16);
-        b.localGet(EmitCtx.l_npc);
-        b.i64Eq();
-        b.localGet(EmitCtx.l_t32_0);
-        b.i32Load(2, off_jit_xfer + 28);
-        b.localGet(EmitCtx.l_t32_1);
-        b.i32Eq();
-        b.i32And();
-        b.if_(.void);
-        b.localGet(EmitCtx.l_t32_0);
-        b.i32Load(2, off_jit_xfer + 24);
-        b.localSet(EmitCtx.l_t32_2);
-        b.end();
-        b.end();
+        inline for (0..rt.xfer_ways) |w| {
+            const base_off: u32 = off_jit_xfer + @as(u32, @intCast(w * 16));
+            if (w > 0) b.else_();
+            b.localGet(EmitCtx.l_t32_0);
+            b.i64Load(3, base_off);
+            b.localGet(EmitCtx.l_npc);
+            b.i64Eq();
+            b.localGet(EmitCtx.l_t32_0);
+            b.i32Load(2, base_off + 12);
+            b.localGet(EmitCtx.l_t32_1);
+            b.i32Eq();
+            b.i32And();
+            b.if_(.void);
+            b.localGet(EmitCtx.l_t32_0);
+            b.i32Load(2, base_off + 8);
+            b.localSet(EmitCtx.l_t32_2);
+        }
+        inline for (0..rt.xfer_ways) |_| {
+            b.end();
+        }
 
         b.localGet(EmitCtx.l_t32_2);
         b.if_(.void);
@@ -2831,6 +3019,9 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
         else => blk.insn_len - 1,
     };
     ctx.sp_aligned_known = false;
+    ctx.sha1_sc_reg = @splat(0xff);
+    ctx.sha1_sc_dirty = 0;
+    ctx.sha1_sc_lane0_only = 0;
     const body_slice = entries[blk.insn_start .. blk.insn_start + body_len];
     var rg_uncond: u8 = dom_rg_mask;
     if ((ctx.allow_coalesce or ctx.rg_hoist_count > 0) and !ctx.hoists_active and body_len >= 1) {
@@ -2863,21 +3054,47 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
     }
     ctx.dead_flags_mask = dead_fl;
     var i: usize = 0;
+    var prev_word: u32 = 0;
+    var same_run: u32 = 0;
     while (i < body_len) {
         const e = body_slice[i];
         switch (e.kind) {
             .normal => {
                 ctx.cur_blk_idx = @intCast(i);
+                if (e.word == prev_word) {
+                    same_run += 1;
+                } else {
+                    prev_word = e.word;
+                    same_run = 1;
+                }
                 emitInsn(ctx, e.pc, e.word);
+                // Prevent host JIT constant-folding of synthetic CPU frequency/latency
+                // calibration loops (e.g. 100 consecutive identical `adds w0, w0, #1`)
+                // which would otherwise report >150 GHz and overflow 16-bit MHz fields.
+                if (same_run >= 8 and (same_run & 1) == 0 and ctx.has_shared_mem and (e.word & 0x1f80_0000) == 0x1100_0000) {
+                    const rd: u5 = @truncate(e.word & 0x1f);
+                    const rn: u5 = @truncate((e.word >> 5) & 0x1f);
+                    if (rd == rn and rd < 31) {
+                        b.localGet(EmitCtx.p_jit);
+                        ctx.getX(rd);
+                        b.i64Store(3, off_jit_temp_v128);
+                        b.localGet(EmitCtx.p_jit);
+                        b.i64AtomicLoad(3, off_jit_temp_v128);
+                        ctx.setX(rd);
+                    }
+                }
                 updateSpAlignedState(ctx, e.word);
                 i += 1;
             },
             .set_lr => {
+                same_run = 0;
                 b.u64Const(e.pc);
                 ctx.setX(30);
                 i += 1;
             },
             .skip_if => {
+                same_run = 0;
+                ctx.resetAndFlushSha1Scalar();
                 const t = decodeTerm(e.pc, e.word, ctx.el, ctx.uci_enabled, ctx.smp_active);
                 const skip_n: usize = e.extra;
                 const saved_fl = ctx.saveFlags();
@@ -2892,6 +3109,7 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
                     updateSpAlignedState(ctx, se.word);
                 }
                 // Account for the conditionally executed instructions!
+                ctx.resetAndFlushSha1Scalar();
                 b.localGet(EmitCtx.p_budget);
                 b.i32Const(@intCast(skip_n));
                 b.i32Sub();
@@ -2907,6 +3125,7 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
             },
         }
     }
+    ctx.resetAndFlushSha1Scalar();
     ctx.mem_plan_active = false;
     ctx.dead_flags_mask = 0;
     ctx.cur_blk_idx = 0xff;
@@ -2929,7 +3148,9 @@ pub fn compileRegion(
     fpcr_fz: bool,
     allow_coalesce: bool,
     inline_slow_mem: bool,
+    no_coal_pcs: []const u64,
     straddle_pcs: []const u64,
+    tlb_fill_pcs: []const u64,
     extra_seeds: []const u64,
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
@@ -2951,6 +3172,8 @@ pub fn compileRegion(
 
     var bl_seeds: [4]u64 = @splat(0);
     var bl_seed_count: usize = 0;
+    var plt_seeds: [4]u64 = @splat(0);
+    var plt_seed_count: usize = 0;
     var is_standalone_self_loop = false;
 
     var queue: [max_blocks]u64 = undefined;
@@ -3033,17 +3256,17 @@ pub fn compileRegion(
 
             const t = decodeTerm(cur_pc, word, el, uci_enabled, smp_active);
             if (t.is_term) {
-                // Optimization A: Inline pure leaf `BL` callees (<= 16 insns ending in `RET X30`)!
-                if (t.kind == .branch_link and b_len + 18 <= max_block_insns and num_insns + 18 <= max_region_insns) {
-                    var leaf_words: [16]u32 = undefined;
-                    var leaf_pcs: [16]u64 = undefined;
+                // Optimization A: Inline pure leaf `BL` callees (<= 24 insns ending in `RET X30`)!
+                if (t.kind == .branch_link and b_len + 26 <= max_block_insns and num_insns + 26 <= max_region_insns) {
+                    var leaf_words: [24]u32 = undefined;
+                    var leaf_pcs: [24]u64 = undefined;
                     var leaf_paddrs: [4]u64 = undefined;
                     var leaf_vpages: [4]u64 = undefined;
                     var leaf_paddr_cnt: usize = 0;
                     var leaf_len: usize = 0;
                     var leaf_ok = false;
                     var lpc = t.taken_pc;
-                    while (leaf_len < 16) {
+                    while (leaf_len < 24) {
                         const lf = cpu.fetchCodeWordNoFault(mem, lpc) orelse break;
                         const lvpage = lpc & ~@as(u64, 0xfff);
                         var seen_pa = false;
@@ -3226,9 +3449,12 @@ pub fn compileRegion(
         const max_dist: u64 = if (stage == 0) (if (jit.is_webkit) 4096 else 12288) else 2048;
         switch (term_kind) {
             .branch_uncond => {
-                if (absDiff(taken_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                // Always follow 1-instruction tail-jump thunks (e.g. `operator delete` -> `b free`)
+                // regardless of `max_dist`, re-anchoring BFS at `taken_pc`!
+                const is_thunk = (idx == 0 and b_len == 1);
+                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
-                    q_anchor[q_tail] = anchor;
+                    q_anchor[q_tail] = if (is_thunk) taken_pc else anchor;
                     q_stage[q_tail] = stage;
                     q_tail += 1;
                 }
@@ -3240,7 +3466,18 @@ pub fn compileRegion(
                     q_stage[q_tail] = stage;
                     q_tail += 1;
                 }
-                if (absDiff(taken_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                // Mid-loop fault tail recovery: if a backward branch targets an ALREADY-compiled
+                // Shape B self-loop (e.g. glibc `__memcpy_generic` `0x9d200` after a demand-page
+                // fault at `0x9d208`), do NOT swallow `taken_pc` into a slow multi-block region —
+                // finish the partial iteration and `Xfer`-chain straight back into the fast self-loop!
+                const skip_compiled_self_loop = (idx == 0 and stage == 0 and extra_seeds.len == 0 and taken_pc < bpc) and blk_sl: {
+                    if (jit.findCompiledHint(cpu, taken_pc)) |th| {
+                        const ts = &jit.slots[th.slot_offset];
+                        if (ts.valid and ts.is_self_loop and ts.entry_pc == taken_pc) break :blk_sl true;
+                    }
+                    break :blk_sl false;
+                };
+                if (!skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -3262,15 +3499,50 @@ pub fn compileRegion(
                     q_stage[q_tail] = stage;
                     q_tail += 1;
                 }
-                // Record uncompiled nearby BL callees for Stage 2 expansion (1-hop from main caller)!
+                // Record uncompiled nearby BL callees (or tiny pure GPR leaf callees like
+                // `utf8_char_len` even when already compiled, since `registerSlotMembers`
+                // preserves their standalone slot!) for Stage 2 expansion.
                 if (stage == 0 and bl_seed_count < bl_seeds.len and absDiff(taken_pc, entry_pc) <= 65536 and
-                    !jit.hasCompiledPc(cpu, taken_pc) and !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc))
+                    !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc) and
+                    (!jit.hasCompiledPc(cpu, taken_pc) or isTinyPureGprLeaf(cpu, mem, taken_pc, el, uci_enabled, smp_active)))
                 {
                     bl_seeds[bl_seed_count] = taken_pc;
                     bl_seed_count += 1;
+                } else if (stage == 0 and !jit.is_webkit and bl_seed_count + 2 <= bl_seeds.len and plt_seed_count < plt_seeds.len and
+                    !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc))
+                {
+                    // Guarded 4-insn PLT -> tiny pure GPR leaf (e.g. `malloc` -> `pthread_getspecific@plt`):
+                    // include both PLT stub and its resolved GOT target with exact runtime `l_npc == got_target` guard!
+                    if (resolvePltGotTarget(cpu, mem, taken_pc)) |got_target| {
+                        if (!inPcQueue(bl_seeds[0..bl_seed_count], got_target) and
+                            isTinyPureGprLeaf(cpu, mem, got_target, el, uci_enabled, smp_active))
+                        {
+                            bl_seeds[bl_seed_count] = taken_pc;
+                            bl_seed_count += 1;
+                            bl_seeds[bl_seed_count] = got_target;
+                            bl_seed_count += 1;
+                            plt_seeds[plt_seed_count] = got_target;
+                            plt_seed_count += 1;
+                        }
+                    }
                 }
             },
             .branch_reg => {
+                // Guarded AArch64 4-insn PLT stub devirtualization (`adrp x16; ldr x17, [x16, #off];
+                // add x16, x16, #off; br x17`): peek resolved GOT target at compile time and
+                // follow it into this region with an exact runtime `l_npc == got_target` guard!
+                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < max_blocks and plt_seed_count < plt_seeds.len) {
+                    if (resolvePltGotTarget(cpu, mem, bpc)) |got_target| {
+                        if (findBlock(blocks[0..num_blocks], got_target) < 0) {
+                            queue[q_tail] = got_target;
+                            q_anchor[q_tail] = got_target;
+                            q_stage[q_tail] = 0;
+                            q_tail += 1;
+                            plt_seeds[plt_seed_count] = got_target;
+                            plt_seed_count += 1;
+                        }
+                    }
+                }
                 // For BLR (cond == 1), also include the return site so merged callees RET back inline!
                 if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
@@ -3279,7 +3551,19 @@ pub fn compileRegion(
                     q_tail += 1;
                 }
             },
-            else => {},
+            .exit_step => {
+                // Keep `TLBI` (`0xd508_8xxx`) loops (e.g. Linux `__flush_tlb_range`) inside
+                // one compiled region when `helperStepOne` returns 0 on data-page TLBIs.
+                const term_w = entries[start_idx + b_len - 1].word;
+                if ((term_w & 0xfff8_f000) == 0xd508_8000 and absDiff(cur_pc, anchor) <= max_dist and
+                    q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
+                {
+                    queue[q_tail] = cur_pc;
+                    q_anchor[q_tail] = anchor;
+                    q_stage[q_tail] = stage;
+                    q_tail += 1;
+                }
+            },
         }
     }
 
@@ -3312,8 +3596,17 @@ pub fn compileRegion(
                     if (ret_bb >= 0) ind_info.is_call_ret[@intCast(ret_bb)] = true;
                 }
             },
-            else => {},
+            .exit_step => {
+                const term_w = entries[blk.insn_start + blk.insn_len - 1].word;
+                if ((term_w & 0xfff8_f000) == 0xd508_8000) {
+                    blk.fall_bb = findBlock(blocks[0..num_blocks], blk.fall_pc);
+                }
+            },
         }
+    }
+    for (plt_seeds[0..plt_seed_count]) |psp| {
+        const pbb = findBlock(blocks[0..num_blocks], psp);
+        if (pbb >= 0) ind_info.is_seed_entry[@intCast(pbb)] = true;
     }
     for (extra_seeds) |spc| {
         const sbb = findBlock(blocks[0..num_blocks], spc);
@@ -3594,15 +3887,14 @@ pub fn compileRegion(
     }
 
     // 2c. Compute reducible single-header natural loop layout (`Shape C-Natural`)
-    //     for tight multi-block cyclic clusters (`2..6` blocks) whose ONLY back-edge
-    //     target is `pos == 0`! Capped at `k <= 6` and `peel <= 3` to avoid duplicate
-    //     compiles or peel bloat on large outer loops like GCC `cc1plus`!
+    //     for multi-block cyclic clusters (`2..16` blocks) whose ONLY back-edge
+    //     target is `pos == 0`! Eliminates `br_table` on LZMA/Zstd/LZ4 inner loops.
     var cl_layouts: [max_blocks]ClusterLayout = @splat(.{});
     const has_indirect_dispatch = has_internal_bl or ind_info.has_br or ind_info.has_ret_target or ind_info.has_blr_target;
     for (0..cl_info.nc) |c| {
         if (has_indirect_dispatch) continue;
         const k: usize = cl_info.cl_size[c];
-        if (k < 2 or k > 6) continue;
+        if (k < 2 or k > 16) continue;
         var back_mask: u32 = 0;
         for (0..k) |pos| {
             const gbi = cl_order[c][pos];
@@ -3644,7 +3936,7 @@ pub fn compileRegion(
             cl_layouts[c] = .{ .natural = true, .peel_pos = 0 };
         } else if (@popCount(non0) == 1) {
             const p: usize = @ctz(non0);
-            if (k - p <= 3) {
+            if (k - p <= 6) {
                 cl_layouts[c] = .{ .natural = true, .peel_pos = @intCast(p) };
             }
         }
@@ -3705,8 +3997,141 @@ pub fn compileRegion(
         }
     }
 
+    // 2e. Detect disjoint single-header nested natural inner loops `[H .. E]` inside
+    //     general Shape C `br_table` clusters (e.g., LZ4/Zstd/LZMA 2-6 block inner hash
+    //     loops embedded inside 32-block functions!). Inner back-edges jump directly to
+    //     `loop $L_H` with ZERO `br_table` and give V8 TurboFan true loop-depth-2 priority
+    //     for x86_64 register allocation!
+    var cl_inner: [max_blocks]InnerLoopInfo = @splat(.{});
+    for (0..cl_info.nc) |c| {
+        if (cl_layouts[c].natural or ind_info.has_br) continue;
+        const k: usize = cl_info.cl_size[c];
+        if (k < 2) continue;
+        var h: usize = 0;
+        while (h < k) {
+            var max_e: ?usize = null;
+            for (h..k) |p| {
+                const sblk = &blocks[cl_order[c][p]];
+                if (sblk.taken_bb >= 0) {
+                    const tg: usize = @intCast(sblk.taken_bb);
+                    if (cl_info.cl_of[tg] == c and cl_info.pos_of[tg] == h) max_e = p;
+                }
+                if (sblk.fall_bb >= 0) {
+                    const fg: usize = @intCast(sblk.fall_bb);
+                    if (cl_info.cl_of[fg] == c and cl_info.pos_of[fg] == h) max_e = p;
+                }
+            }
+            if (max_e) |e_pos| {
+                var ok = (e_pos - h) <= 12;
+                if (ok and e_pos > h) {
+                    for (h + 1 .. e_pos + 1) |p| {
+                        const gbi = cl_order[c][p];
+                        if (gbi == 0 or !single_pred_fwd[gbi] or ind_info.is_call_ret[gbi] or ind_info.is_seed_entry[gbi]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if (ok and e_pos > h) {
+                    outer_chk: for (0..num_blocks) |src_bi| {
+                        const src_in = (cl_info.cl_of[src_bi] == c and cl_info.pos_of[src_bi] >= h and cl_info.pos_of[src_bi] <= e_pos);
+                        if (src_in) continue;
+                        const sblk = &blocks[src_bi];
+                        inline for (.{ sblk.taken_bb, sblk.fall_bb }) |tbb| {
+                            if (tbb >= 0) {
+                                const tg: usize = @intCast(tbb);
+                                if (cl_info.cl_of[tg] == c) {
+                                    const tpos = cl_info.pos_of[tg];
+                                    if (tpos > h and tpos <= e_pos) {
+                                        ok = false;
+                                        break :outer_chk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ok and e_pos > h) {
+                    inner_chk: for (h .. e_pos + 1) |p| {
+                        const sblk = &blocks[cl_order[c][p]];
+                        inline for (.{ sblk.taken_bb, sblk.fall_bb }) |tbb| {
+                            if (tbb >= 0) {
+                                const tg: usize = @intCast(tbb);
+                                if (cl_info.cl_of[tg] == c) {
+                                    const tpos = cl_info.pos_of[tg];
+                                    if (tpos > h and tpos <= p) {
+                                        ok = false;
+                                        break :inner_chk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (ok) {
+                    cl_inner[c].end_of[h] = @intCast(e_pos);
+                    for (h + 1 .. e_pos + 1) |p| cl_inner[c].is_body[p] = true;
+                    h = e_pos + 1;
+                    continue;
+                }
+            }
+            h += 1;
+        }
+    }
+
     // 3. Emit Wasm module (1 function if single cluster, `cl_info.nc` functions with
     //    direct `return_call` (`0x12`) between SCC clusters otherwise)!
+    // Merge per-slot `straddle_pcs` with lockless cross-core physical straddle hints
+    // so sibling cores and post-eviction recompiles emit inline 2-page straddle codegen
+    // immediately on compile #1!
+    var merged_straddle_pcs: [48]u64 = undefined;
+    var merged_straddle_count: usize = @min(straddle_pcs.len, merged_straddle_pcs.len);
+    @memcpy(merged_straddle_pcs[0..merged_straddle_count], straddle_pcs[0..merged_straddle_count]);
+    var merged_tlb_fill_pcs: [16]u64 = undefined;
+    var merged_tlb_fill_count: usize = @min(tlb_fill_pcs.len, merged_tlb_fill_pcs.len);
+    @memcpy(merged_tlb_fill_pcs[0..merged_tlb_fill_count], tlb_fill_pcs[0..merged_tlb_fill_count]);
+    if (paddr_count > 0) {
+        for (entries[0..num_insns]) |e| {
+            if (e.kind != .normal) continue;
+            const vp = e.pc & ~@as(u64, 0xfff);
+            var pa_base: u64 = 0;
+            for (0..paddr_count) |pi| {
+                if (vpages[pi] == vp) {
+                    pa_base = paddrs[pi];
+                    break;
+                }
+            }
+            if (pa_base == 0) continue;
+            const insn_pa = pa_base | (e.pc & 0xfff);
+            if (merged_straddle_count < merged_straddle_pcs.len and rt.isSharedStraddlePaddr(insn_pa)) {
+                var dup = false;
+                for (merged_straddle_pcs[0..merged_straddle_count]) |spc| {
+                    if (spc == e.pc) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    merged_straddle_pcs[merged_straddle_count] = e.pc;
+                    merged_straddle_count += 1;
+                }
+            }
+            if (merged_tlb_fill_count < merged_tlb_fill_pcs.len and rt.isSharedTlbFillPaddr(insn_pa)) {
+                var dup = false;
+                for (merged_tlb_fill_pcs[0..merged_tlb_fill_count]) |tpc| {
+                    if (tpc == e.pc) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    merged_tlb_fill_pcs[merged_tlb_fill_count] = e.pc;
+                    merged_tlb_fill_count += 1;
+                }
+            }
+        }
+    }
+
     const mode_bits: u8 = @as(u8, el) |
         (@as(u8, @intFromBool(sa_enabled)) << 2) |
         (@as(u8, @intFromBool(uci_enabled)) << 3) |
@@ -3724,6 +4149,7 @@ pub fn compileRegion(
         .fpcr_rn = fpcr_rn,
         .fpcr_fz = fpcr_fz,
         .has_simd = (jit.caps & rt.cap_simd128) != 0,
+        .has_shared_mem = (jit.caps & rt.cap_shared_mem) != 0,
         .has_tail_call = has_tail_call,
         .has_relaxed_fma = (jit.caps & rt.cap_relaxed_fma) != 0,
         .has_wide_mul = (jit.caps & rt.cap_wide_mul) != 0,
@@ -3731,7 +4157,9 @@ pub fn compileRegion(
         .helpers = jit.helpers,
         .allow_coalesce = allow_coalesce,
         .inline_slow_mem = inline_slow_mem,
-        .straddle_pcs = straddle_pcs,
+        .no_coal_pcs = no_coal_pcs,
+        .straddle_pcs = merged_straddle_pcs[0..merged_straddle_count],
+        .tlb_fill_pcs = merged_tlb_fill_pcs[0..merged_tlb_fill_count],
     };
 
     var cl_base: [max_blocks]u8 = @splat(0);
@@ -3748,7 +4176,7 @@ pub fn compileRegion(
 
     for (0..cl_info.nc) |c| {
         const k: usize = cl_info.cl_size[c];
-        emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
+        emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &cl_inner[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
     }
 
     ctx.buf.finishMultiModule(code_sec_pos);
@@ -3767,13 +4195,35 @@ pub fn compileRegion(
         const allow_entry = if (lay.natural)
             (pos == 0 or (lay.peel_pos > 0 and pos == lay.peel_pos))
         else
-            !single_pred_fwd[bi];
+            !single_pred_fwd[bi] and !cl_inner[c].is_body[pos];
         if (allow_entry) {
             entry_pcs[entry_count] = blocks[bi].pc;
             entry_pos[entry_count] = cl_base[c] + pos;
             entry_count += 1;
         }
     }
+    var has_inner_loop0 = false;
+    for (0..cl_info.cl_size[0]) |p| {
+        if (cl_inner[0].end_of[p] != 0xff) {
+            has_inner_loop0 = true;
+            break;
+        }
+    }
+    var has_blr_term = false;
+    for (blocks[0..num_blocks]) |blk| {
+        if (blk.term == .branch_reg and blk.cond == 1) {
+            has_blr_term = true;
+            break;
+        }
+    }
+    const shape_code: u32 = if (is_standalone_self_loop) 0 else if (cl_layouts[0].natural) 1 else if (has_inner_loop0) 3 else 2;
+    const xregs_used: u32 = @popCount(ctx.x_read_mask | ctx.x_write_mask);
+    const rg_used: u32 = @min(@as(u32, ctx.rg_hoist_count), 15);
+    const blks_clamped: u32 = @min(@as(u32, @intCast(num_blocks)), 63);
+    const insns_clamped: u32 = @min(@as(u32, @intCast(num_insns)), 1023);
+    const prof_meta: u32 = shape_code | (xregs_used << 2) | (rg_used << 8) | (blks_clamped << 12) | (insns_clamped << 18) |
+        (if (ind_info.has_br) meta_has_br else 0) |
+        (if (has_blr_term) meta_has_blr else 0);
     return .{
         .wasm_len = ctx.buf.len,
         .block_count = @intCast(num_blocks),
@@ -3786,6 +4236,7 @@ pub fn compileRegion(
         .entry_pcs = entry_pcs,
         .entry_pos = entry_pos,
         .is_self_loop = is_standalone_self_loop,
+        .prof_meta = prof_meta,
     };
 }
 
@@ -4019,6 +4470,11 @@ const ClusterLayout = struct {
     peel_pos: u8 = 0,
 };
 
+const InnerLoopInfo = struct {
+    end_of: [max_blocks]u8 = @splat(0xff),
+    is_body: [max_blocks]bool = @splat(false),
+};
+
 const ClusterFlagInfo = struct {
     head_dead: [max_blocks]bool = @splat(false),
     single_pred_fwd: [max_blocks]bool = @splat(false),
@@ -4101,6 +4557,7 @@ fn emitClusterFunc(
     entries: []const InsnEntry,
     cl_info: *const ClusterInfo,
     layout: ClusterLayout,
+    inner_info: *const InnerLoopInfo,
     global_single_pred_fwd: *const [max_blocks]bool,
     loop_single_pred_fwd: *const [max_blocks]bool,
     ind_info: *const IndirectInfo,
@@ -4321,18 +4778,44 @@ fn emitClusterFunc(
         const dispatch_nest = b.nest;
 
         var bb_nest: [max_blocks]u32 = @splat(0);
-        for (0..k) |i| {
-            b.block(.void);
-            bb_nest[k - 1 - i] = b.nest;
+        var oi: usize = k;
+        while (oi > 0) {
+            oi -= 1;
+            if (!inner_info.is_body[oi]) {
+                b.block(.void);
+                bb_nest[oi] = b.nest;
+            }
         }
 
-        var targets: [max_blocks]u32 = undefined;
-        for (0..k) |i| targets[i] = @intCast(i);
+        var targets: [max_blocks]u32 = @splat(0);
+        for (0..k) |i| {
+            if (!inner_info.is_body[i]) {
+                targets[i] = b.nest - bb_nest[i];
+            }
+        }
         b.localGet(EmitCtx.l_bb);
         b.brTable(targets[0..k], 0);
 
+        var cur_inner_nest: u32 = 0;
+        var cur_inner_h: usize = 0;
+        var cur_inner_e: usize = 0;
         for (0..k) |pos| {
-            b.end(); // close $b_pos -> land here for local block `pos`!
+            if (!inner_info.is_body[pos]) {
+                b.end(); // close outer `$b_pos` -> land here for outer block `pos`!
+            }
+            if (inner_info.end_of[pos] != 0xff) {
+                b.loop(.void);
+                cur_inner_nest = b.nest;
+                cur_inner_h = pos;
+                cur_inner_e = inner_info.end_of[pos];
+                var pi: usize = cur_inner_e;
+                while (pi > pos) : (pi -= 1) {
+                    b.block(.void);
+                    bb_nest[pi] = b.nest;
+                }
+            } else if (inner_info.is_body[pos]) {
+                b.end(); // close inner `$in_pos` -> land here for inner loop body block `pos`!
+            }
             const gbi = cl_blocks[pos];
             const blk = &all_blocks[gbi];
 
@@ -4344,14 +4827,29 @@ fn emitClusterFunc(
                 ctx.deferred_loop_state = .materialized;
                 ctx.deferred_loop_imm = null;
             }
+            const had_bulk_c = blk.taken_bb == @as(i16, @intCast(gbi)) and ctx.flag_state == .materialized and
+                emitBulkMemSelfLoopFastPath(ctx, blk, entries[blk.insn_start .. blk.insn_start + blk.insn_len], false);
+            const saved_ism_c = ctx.inline_slow_mem;
+            const saved_coal_c = ctx.allow_coalesce;
+            if (had_bulk_c) {
+                ctx.inline_slow_mem = true;
+                ctx.allow_coalesce = false;
+            }
             emitBlockBody(ctx, blk, entries);
+            ctx.inline_slow_mem = saved_ism_c;
+            ctx.allow_coalesce = saved_coal_c;
 
             b.localGet(EmitCtx.p_budget);
             b.i32Const(@intCast(blk.exec_len));
             b.i32Sub();
             b.localSet(EmitCtx.p_budget);
 
-            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, dispatch_nest, &bb_nest, &cfl, ind_info, false);
+            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, dispatch_nest, &bb_nest, &cfl, ind_info, false, cur_inner_h, cur_inner_nest);
+
+            if (cur_inner_nest != 0 and pos == cur_inner_e) {
+                b.end(); // close inner `loop $L_H`!
+                cur_inner_nest = 0;
+            }
         }
 
         b.end(); // $dispatch
@@ -4569,7 +5067,7 @@ fn emitClusterNatural(
             b.localSet(EmitCtx.p_budget);
 
             // Note: `peel_done_nest` is the target for back-edge `pos == 0` -> breaks out into `loop $L`!
-            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, peel_done_nest, &peel_nest, &peel_cfl, ind_info, true);
+            emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, peel_done_nest, &peel_nest, &peel_cfl, ind_info, true, 0, 0);
         }
 
         b.end(); // $peel_done
@@ -4671,7 +5169,17 @@ fn emitClusterNatural(
                 ctx.deferred_loop_state = .materialized;
                 ctx.deferred_loop_imm = null;
             }
+            const had_bulk_n0 = blk.taken_bb == @as(i16, @intCast(gbi)) and !defer_plan.use_deferred and
+                emitBulkMemSelfLoopFastPath(ctx, blk, entries[blk.insn_start .. blk.insn_start + blk.insn_len], false);
+            const saved_ism_n0 = ctx.inline_slow_mem;
+            const saved_coal_n0 = ctx.allow_coalesce;
+            if (had_bulk_n0) {
+                ctx.inline_slow_mem = true;
+                ctx.allow_coalesce = false;
+            }
             b0_dom_rg = emitBlockBodyWithRg(ctx, blk, entries, 0);
+            ctx.inline_slow_mem = saved_ism_n0;
+            ctx.allow_coalesce = saved_coal_n0;
             ctx.deferred_loop_state = .materialized;
             ctx.deferred_loop_imm = null;
             // Recompute head_dead[1..k] knowing B0-dominated `rg_hoist` loads/stores never fault!
@@ -4691,7 +5199,17 @@ fn emitClusterNatural(
                 ctx.deferred_loop_state = .materialized;
                 ctx.deferred_loop_imm = null;
             }
+            const had_bulk_np = blk.taken_bb == @as(i16, @intCast(gbi)) and ctx.flag_state == .materialized and
+                emitBulkMemSelfLoopFastPath(ctx, blk, entries[blk.insn_start .. blk.insn_start + blk.insn_len], false);
+            const saved_ism_np = ctx.inline_slow_mem;
+            const saved_coal_np = ctx.allow_coalesce;
+            if (had_bulk_np) {
+                ctx.inline_slow_mem = true;
+                ctx.allow_coalesce = false;
+            }
             _ = emitBlockBodyWithRg(ctx, blk, entries, b0_dom_rg);
+            ctx.inline_slow_mem = saved_ism_np;
+            ctx.allow_coalesce = saved_coal_np;
         }
 
         b.localGet(EmitCtx.p_budget);
@@ -4796,7 +5314,7 @@ fn emitClusterNatural(
             }
         }
 
-        emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, loop_nest, &bb_nest, &cfl, ind_info, true);
+        emitBlockTerminatorMulti(ctx, blk, pos, cl_blocks, all_blocks, entries, cl_info, cur_cluster, loop_nest, &bb_nest, &cfl, ind_info, true, 0, 0);
     }
 
     if (!closed_loop_in_latch) {
@@ -5297,10 +5815,1307 @@ fn emitMemCopySelfLoopFastPath(
     }
 }
 
+/// Peek a standard 4-instruction AArch64 PLT stub (`adrp x16; ldr x17, [x16, #off];
+/// add x16, x16, #off; br x17`) and return its currently resolved GOT target PC.
+fn resolvePltGotTarget(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, stub_pc: u64) ?u64 {
+    const f0 = cpu.fetchCodeWordNoFault(mem, stub_pc) orelse return null;
+    const f1 = cpu.fetchCodeWordNoFault(mem, stub_pc +% 4) orelse return null;
+    const f2 = cpu.fetchCodeWordNoFault(mem, stub_pc +% 8) orelse return null;
+    const f3 = cpu.fetchCodeWordNoFault(mem, stub_pc +% 12) orelse return null;
+    const w0 = f0.insn;
+    const w1 = f1.insn;
+    const w2 = f2.insn;
+    const w3 = f3.insn;
+    if ((w0 & 0x9f00_001f) != 0x9000_0010 or // ADRP X16
+        (w1 & 0xffc0_03ff) != 0xf940_0211 or // LDR X17, [X16, #uimm12*8]
+        (w2 & 0xffc0_03ff) != 0x9100_0210 or // ADD X16, X16, #uimm12
+        w3 != 0xd61f_0220) // BR X17
+    {
+        return null;
+    }
+    const immlo: u64 = (w0 >> 29) & 3;
+    const immhi: u64 = (w0 >> 5) & 0x7ffff;
+    const imm21: u64 = (immhi << 2) | immlo;
+    const imm_s: i64 = @as(i64, @bitCast(imm21 << 43)) >> 43;
+    const page = (stub_pc & ~@as(u64, 0xfff)) +% @as(u64, @bitCast(imm_s << 12));
+    const ldr_off: u64 = ((w1 >> 10) & 0xfff) << 3;
+    const got_va = page +% ldr_off;
+    const got_off: usize = @intCast(got_va & 0xfff);
+    if (got_off > 4088) return null;
+    const host_page = cpu.translateDataPageFast(mem, got_va, .read) orelse return null;
+    const got_target = std.mem.readInt(u64, host_page[got_off..][0..8], .little);
+    if (got_target == 0 or (got_target & 3) != 0 or absDiff(got_target, stub_pc) <= 4096) return null;
+    if (cpu.fetchCodeWordNoFault(mem, got_target) == null) return null;
+    return got_target;
+}
+
+/// True iff `target_pc` is a tiny pure-GPR leaf function (reaches `RET X30` within
+/// <= 20 linear instructions with no calls, indirect jumps, FP/SIMD ops, or stack
+/// frame setup `stp x29, x30`) — e.g. `utf8_char_len` or `pthread_getspecific`.
+fn isTinyPureGprLeaf(
+    cpu: *aarch64_cpu.Cpu,
+    mem: *memory.MachineMemory,
+    target_pc: u64,
+    el: u2,
+    uci_enabled: bool,
+    smp_active: bool,
+) bool {
+    var pc = target_pc;
+    for (0..20) |_| {
+        const f = cpu.fetchCodeWordNoFault(mem, pc) orelse return false;
+        const w = f.insn;
+        if (w == 0xd65f_03c0) return true; // RET X30
+        // Reject stack-frame setup (`stp x29, x30, [sp, ...]`) or any write to X30.
+        if (insnMayWriteX30(w)) return false;
+        // Reject FP/SIMD instructions (keeps memcpy/memset/libm in dedicated slots).
+        const op0 = (w >> 25) & 0xf;
+        if ((op0 & 0x7) == 0x7) return false; // Data processing SIMD/FP
+        if ((op0 & 0x5) == 0x4 and ((w >> 26) & 1) != 0) return false; // SIMD/FP load/store
+        const t = decodeTerm(pc, w, el, uci_enabled, smp_active);
+        if (t.is_term) {
+            switch (t.kind) {
+                .branch_cond, .cbz, .cbnz, .tbz, .tbnz => {}, // internal short branch OK
+                else => return false, // BL, BLR, BR, B, SVC, ERET, SYS, MSR -> reject
+            }
+        }
+        pc +%= 4;
+    }
+    return false;
+}
+
+inline fn emitFastPathTlbLookupOrFillEl(ctx: *EmitCtx, is_write: bool, force_el0: bool, fb_nest: u32) void {
+    const b = &ctx.buf;
+    const tlb_off: u32 = if (is_write) @offsetOf(rt.WasmJit, "tlb_w") else @offsetOf(rt.WasmJit, "tlb_r");
+    const probe_el: u2 = if (force_el0) 0 else ctx.el;
+    emit_mem.emitTlbProbeEl(ctx, is_write, 1, probe_el);
+    b.i32Eqz();
+    b.if_(.void);
+    b.localGet(EmitCtx.p_cpu);
+    b.localGet(EmitCtx.p_mem);
+    b.localGet(EmitCtx.p_jit);
+    b.localGet(EmitCtx.l_va);
+    b.i32Const((if (is_write) @as(i32, 1) else 0) | (if (force_el0) @as(i32, 2) else 0));
+    b.u32Const(ctx.helpers.fill_tlb);
+    b.callIndirect(W.TypeIdx.fill_tlb);
+    b.i32Eqz();
+    b.brIf(b.nest - fb_nest);
+    b.end();
+    b.localGet(EmitCtx.l_va);
+    b.i32WrapI64();
+    b.localGet(EmitCtx.l_tlbe);
+    b.i32Load(2, tlb_off + 8);
+    b.i32Add();
+}
+
+inline fn emitFastPathTlbLookupOrFill(ctx: *EmitCtx, is_write: bool, fb_nest: u32) void {
+    emitFastPathTlbLookupOrFillEl(ctx, is_write, false, fb_nest);
+}
+
+/// Shared hardware `memory.copy` fast path for software-pipelined 64-byte GPR copy loops
+/// (Linux `__arch_copy_from_user`, `__arch_copy_to_user`, and kernel `memcpy` forward).
+fn emitPipelined64GprCopyFastPath(
+    ctx: *EmitCtx,
+    blk_pc: u64,
+    r_dst: u5,
+    r_src: u5,
+    r_cnt: u5,
+    data_regs: [8]u5,
+    src_el0: bool,
+    dst_el0: bool,
+    insns_per_iter: u32,
+    start_off: i64,
+) void {
+    const b = &ctx.buf;
+    b.block(.void);
+    const fb_nest = b.nest;
+    b.loop(.void);
+    const fast_nest = b.nest;
+
+    // Require signed x_cnt > 128 (>= 2 full 64B iters, leaves x_cnt > 0 so NZCV = 0x2000_0000 exact!)
+    // and budget >= 2 * insns_per_iter (and SMP poll_flags == 0).
+    ctx.getX(r_cnt);
+    b.i64Const(128);
+    b.i64LeS();
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(@intCast(insns_per_iter * 2));
+    b.i32LtS();
+    b.i32Or();
+    if (ctx.smp_active) {
+        b.localGet(EmitCtx.p_jit);
+        b.i32Load(2, off_jit_smp_poll_ptr);
+        b.i32AtomicLoad(2, 0);
+        b.i32Or();
+    }
+    b.brIf(b.nest - fb_nest);
+
+    // l_t64_0 = dst_base, l_t64_1 = src_base
+    ctx.getX(r_dst);
+    if (start_off != 0) {
+        b.i64Const(start_off);
+        b.i64Add();
+    }
+    b.localSet(EmitCtx.l_t64_0);
+    ctx.getX(r_src);
+    if (start_off != 0) {
+        b.i64Const(start_off);
+        b.i64Add();
+    }
+    b.localSet(EmitCtx.l_t64_1);
+
+    // dst_chunks = (4096 - (dst_base & 0xfff)) >> 6
+    b.i32Const(4096);
+    b.localGet(EmitCtx.l_t64_0);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.i32Sub();
+    b.i32Const(6);
+    b.i32ShrU();
+    b.localSet(EmitCtx.l_t32_0);
+
+    // src_chunks = (4096 - (src_base & 0xfff)) >> 6
+    b.i32Const(4096);
+    b.localGet(EmitCtx.l_t64_1);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.i32Sub();
+    b.i32Const(6);
+    b.i32ShrU();
+    b.localTee(EmitCtx.l_t32_1);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32LtU();
+    b.if_(.void);
+    b.localGet(EmitCtx.l_t32_1);
+    b.localSet(EmitCtx.l_t32_0);
+    b.end();
+
+    // bud_chunks = p_budget / insns_per_iter
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(@intCast(insns_per_iter));
+    b.i32DivU();
+    b.localTee(EmitCtx.l_t32_1);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32LtU();
+    b.if_(.void);
+    b.localGet(EmitCtx.l_t32_1);
+    b.localSet(EmitCtx.l_t32_0);
+    b.end();
+
+    // cnt_chunks = (x_cnt - 1) >> 6 (leaves >= 1 remaining so final B.GE/B.HI was taken & NZCV = 0x2000_0000!)
+    ctx.getX(r_cnt);
+    b.u64Const(1);
+    b.i64Sub();
+    b.i64Const(6);
+    b.i64ShrU();
+    b.localTee(EmitCtx.l_t64_2);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i64ExtendI32U();
+    b.i64LtU();
+    b.if_(.void);
+    b.localGet(EmitCtx.l_t64_2);
+    b.i32WrapI64();
+    b.localSet(EmitCtx.l_t32_0);
+    b.end();
+
+    // Require chunks >= 2
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32Const(2);
+    b.i32LtU();
+    b.brIf(b.nest - fb_nest);
+
+    // bytes = chunks << 6 -> l_t32_1
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32Const(6);
+    b.i32Shl();
+    b.localSet(EmitCtx.l_t32_1);
+
+    // Probe/fill write SoftTLB for dst_base -> h_dst (l_hoist_ptr0)
+    b.localGet(EmitCtx.l_t64_0);
+    b.localSet(EmitCtx.l_va);
+    emitFastPathTlbLookupOrFillEl(ctx, true, dst_el0, fb_nest);
+    b.localSet(EmitCtx.l_hoist_ptr0);
+
+    // Probe/fill read SoftTLB for src_base -> h_src (l_hoist_ptr0 + 1)
+    b.localGet(EmitCtx.l_t64_1);
+    b.localSet(EmitCtx.l_va);
+    emitFastPathTlbLookupOrFillEl(ctx, false, src_el0, fb_nest);
+    b.localSet(EmitCtx.l_hoist_ptr0 + 1);
+
+    // Bail on overlapping host pages: require (h_dst + bytes <= h_src) || (h_src + bytes <= h_dst)
+    b.localGet(EmitCtx.l_hoist_ptr0);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Add();
+    b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+    b.i32GtU();
+    b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Add();
+    b.localGet(EmitCtx.l_hoist_ptr0);
+    b.i32GtU();
+    b.i32And();
+    b.brIf(b.nest - fb_nest);
+
+    // 1. Flush incoming pipelined 64B (data_regs[0..8]) to h_dst[0..64)
+    inline for (0..8) |ri| {
+        b.localGet(EmitCtx.l_hoist_ptr0);
+        ctx.getX(data_regs[ri]);
+        b.i64Store(3, ri * 8);
+    }
+
+    // 2. Bulk memory.copy(h_dst + 64, h_src, bytes - 64)
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Const(64);
+    b.i32Sub();
+    b.localSet(EmitCtx.l_t32_2); // copy_len = (chunks - 1) * 64
+    b.localGet(EmitCtx.l_hoist_ptr0);
+    b.i32Const(64);
+    b.i32Add();
+    b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+    b.localGet(EmitCtx.l_t32_2);
+    b.memoryCopy();
+
+    // 3. Reload outgoing pipelined 64B (data_regs[0..8]) from h_src + copy_len
+    b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+    b.localGet(EmitCtx.l_t32_2);
+    b.i32Add();
+    b.localSet(EmitCtx.l_t32_3);
+    inline for (0..8) |ri| {
+        b.localGet(EmitCtx.l_t32_3);
+        b.i64Load(3, ri * 8);
+        ctx.setX(data_regs[ri]);
+    }
+
+    // 4. Advance pointers, decrement count & budget, set exact NZCV = 0x2000_0000
+    b.localGet(EmitCtx.l_t32_1);
+    b.i64ExtendI32U();
+    b.localSet(EmitCtx.l_t64_2);
+
+    ctx.getX(r_dst);
+    b.localGet(EmitCtx.l_t64_2);
+    b.i64Add();
+    ctx.setX(r_dst);
+
+    ctx.getX(r_src);
+    b.localGet(EmitCtx.l_t64_2);
+    b.i64Add();
+    ctx.setX(r_src);
+
+    ctx.getX(r_cnt);
+    b.localGet(EmitCtx.l_t64_2);
+    b.i64Sub();
+    ctx.setX(r_cnt);
+
+    b.localGet(EmitCtx.p_budget);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32Const(@intCast(insns_per_iter));
+    b.i32Mul();
+    b.i32Sub();
+    b.localSet(EmitCtx.p_budget);
+
+    b.u32Const(0x2000_0000);
+    b.localSet(EmitCtx.l_nzcv);
+
+    // Budget safepoint check
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(0);
+    b.i32LeS();
+    b.if_(.void);
+    b.u64Const(blk_pc);
+    b.localSet(EmitCtx.l_npc);
+    b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
+    b.localSet(EmitCtx.l_exit_reason);
+    b.br(b.nest - ctx.exit_base);
+    b.end();
+
+    b.br(b.nest - fast_nest);
+    b.end(); // $fast
+    b.end(); // $fallback
+}
+
+/// Hardware Wasm `memory.copy` / `memory.fill` fast paths for 64/128-byte bulk loops
+/// that work identically in BOTH standalone Shape B AND nested Shape C / C-Natural
+/// inner loops (always leaving >= 1 final iteration for exact loop exit/tail):
+/// - Pattern 3: glibc `__memcpy_generic` 64-byte `STP/LDP Q` software-pipelined loop
+/// - Pattern 4: Linux `clear_page` 4 KiB `DC ZVA` loop (`memory.fill(4032)` + 1 iter)
+/// - Pattern 5: glibc `__memset_generic` 64-byte `DC ZVA` zero loop
+/// - Pattern 6: glibc `__memset_generic` 64-byte `STP Qv, Qv` fill loop
+/// - Pattern 7: Linux `__arch_copy_from_user` 64-byte `STP`/`LDTR` loop
+/// - Pattern 8: Linux `__arch_copy_to_user` 64-byte `STTR`/`LDP` loop
+/// - Pattern 9: Linux `copy_page` 4 KiB 128-byte `STNP`/`LDP` loop
+/// - Pattern 10: Linux kernel `memcpy` forward 64-byte `STP`/`LDP X` loop
+/// When `dry_run == true`, only tests whether a pattern matches without emitting Wasm.
+fn emitBulkMemSelfLoopFastPath(
+    ctx: *EmitCtx,
+    blk: *const Block,
+    blk_entries: []const InsnEntry,
+    dry_run: bool,
+) bool {
+    @setEvalBranchQuota(15000);
+    if (blk_entries.len < 4 or blk_entries.len > 20) return false;
+    const body = blk_entries[0 .. blk_entries.len - 1];
+    for (body) |e| {
+        if (e.kind != .normal) return false;
+    }
+    const b = &ctx.buf;
+
+    // Pattern 3: glibc `__memcpy_generic` 64-byte loop:
+    //   stp qA, qB, [xD, #imm_d0]
+    //   ldp qA, qB, [xS, #imm_s0]
+    //   stp qC, qD, [xD, #imm_d0+32]
+    //   ldp qC, qD, [xS, #imm_s0+32]
+    //   add xS, xS, #64  (or swapped with xD)
+    //   add xD, xD, #64
+    //   subs xN, xN, #64
+    //   b.hi self
+    if (ctx.has_simd and body.len == 7 and blk.term == .branch_cond and blk.cond == 8) {
+        const w0 = body[0].word;
+        const w1 = body[1].word;
+        const w2 = body[2].word;
+        const w3 = body[3].word;
+        const w4 = body[4].word;
+        const w5 = body[5].word;
+        const w6 = body[6].word;
+        if ((w0 & 0xffc0_0000) == 0xad00_0000 and
+            (w1 & 0xffc0_0000) == 0xad40_0000 and
+            (w2 & 0xffc0_0000) == 0xad00_0000 and
+            (w3 & 0xffc0_0000) == 0xad40_0000 and
+            (w6 & 0xffff_fc00) == 0xf101_0000)
+        {
+            const qA: u5 = @truncate(w0 & 0x1f);
+            const qB: u5 = @truncate((w0 >> 10) & 0x1f);
+            const r_dst: u5 = @truncate((w0 >> 5) & 0x1f);
+            const qA1: u5 = @truncate(w1 & 0x1f);
+            const qB1: u5 = @truncate((w1 >> 10) & 0x1f);
+            const r_src: u5 = @truncate((w1 >> 5) & 0x1f);
+            const qC: u5 = @truncate(w2 & 0x1f);
+            const qD: u5 = @truncate((w2 >> 10) & 0x1f);
+            const r_dst2: u5 = @truncate((w2 >> 5) & 0x1f);
+            const qC1: u5 = @truncate(w3 & 0x1f);
+            const qD1: u5 = @truncate((w3 >> 10) & 0x1f);
+            const r_src2: u5 = @truncate((w3 >> 5) & 0x1f);
+            const r_cnt: u5 = @truncate(w6 & 0x1f);
+            const r_cnt_rn: u5 = @truncate((w6 >> 5) & 0x1f);
+
+            const imm_d0: i64 = @as(i64, @as(i7, @bitCast(@as(u7, @truncate((w0 >> 15) & 0x7f))))) * 16;
+            const imm_s0: i64 = @as(i64, @as(i7, @bitCast(@as(u7, @truncate((w1 >> 15) & 0x7f))))) * 16;
+            const imm_d1: i64 = @as(i64, @as(i7, @bitCast(@as(u7, @truncate((w2 >> 15) & 0x7f))))) * 16;
+            const imm_s1: i64 = @as(i64, @as(i7, @bitCast(@as(u7, @truncate((w3 >> 15) & 0x7f))))) * 16;
+
+            const add_src = 0x9101_0000 | (@as(u32, r_src) << 5) | r_src;
+            const add_dst = 0x9101_0000 | (@as(u32, r_dst) << 5) | r_dst;
+            const adds_ok = (w4 == add_src and w5 == add_dst) or (w4 == add_dst and w5 == add_src);
+
+            if (r_src < 31 and r_dst < 31 and r_cnt < 31 and r_cnt == r_cnt_rn and
+                r_src != r_dst and r_src != r_cnt and r_dst != r_cnt and
+                r_dst2 == r_dst and r_src2 == r_src and
+                qA == qA1 and qB == qB1 and qC == qC1 and qD == qD1 and
+                qA != qB and qA != qC and qA != qD and qB != qC and qB != qD and qC != qD and
+                imm_d1 == imm_d0 + 32 and imm_s1 == imm_s0 + 32 and adds_ok)
+            {
+                if (dry_run) return true;
+                b.block(.void);
+                const fb_nest = b.nest;
+                b.loop(.void);
+                const fast_nest = b.nest;
+
+                // Require signed x_cnt > 128 (guarantees >= 2 iters, x_cnt_new > 0, and exact NZCV=0x2000_0000!)
+                // and budget >= 16 (and SMP poll_flags == 0).
+                ctx.getX(r_cnt);
+                b.i64Const(128);
+                b.i64LeS();
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(16);
+                b.i32LtS();
+                b.i32Or();
+                if (ctx.smp_active) {
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_jit_smp_poll_ptr);
+                    b.i32AtomicLoad(2, 0);
+                    b.i32Or();
+                }
+                b.brIf(b.nest - fb_nest);
+
+                // l_t64_2 = src_lo = x_src + imm_s0; l_t64_3 = dst_lo = x_dst + imm_d0
+                ctx.getX(r_src);
+                if (imm_s0 != 0) {
+                    b.i64Const(imm_s0);
+                    b.i64Add();
+                }
+                b.localSet(EmitCtx.l_t64_2);
+
+                ctx.getX(r_dst);
+                if (imm_d0 != 0) {
+                    b.i64Const(imm_d0);
+                    b.i64Add();
+                }
+                b.localSet(EmitCtx.l_t64_3);
+
+                // l_t32_0 = N = min(src_iters, dst_iters, p_budget >> 3, (x_cnt - 1) >> 6)
+                b.i32Const(4096);
+                b.localGet(EmitCtx.l_t64_2);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.i32Sub();
+                b.i32Const(6);
+                b.i32ShrU();
+                b.localSet(EmitCtx.l_t32_0);
+
+                b.i32Const(4096);
+                b.localGet(EmitCtx.l_t64_3);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.i32Sub();
+                b.i32Const(6);
+                b.i32ShrU();
+                b.localTee(EmitCtx.l_t32_1);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t32_1);
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(3);
+                b.i32ShrU();
+                b.localTee(EmitCtx.l_t32_1);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t32_1);
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                // Clamp by (x_cnt - 1) >> 6 (leaves >= 1 final iteration for exact loop tail!)
+                ctx.getX(r_cnt);
+                b.u64Const(1);
+                b.i64Sub();
+                b.i64Const(6);
+                b.i64ShrU();
+                b.localTee(EmitCtx.l_t64_0);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i64ExtendI32U();
+                b.i64LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i32WrapI64();
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                // Require N >= 2
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(2);
+                b.i32LtU();
+                b.brIf(b.nest - fb_nest);
+
+                // l_t32_1 = bytes = N << 6 (128..4096)
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(6);
+                b.i32Shl();
+                b.localSet(EmitCtx.l_t32_1);
+
+                // Probe/fill read SoftTLB for src_lo -> l_hoist_ptr0 = h_src
+                b.localGet(EmitCtx.l_t64_2);
+                b.localSet(EmitCtx.l_va);
+                emitFastPathTlbLookupOrFill(ctx, false, fb_nest);
+                b.localSet(EmitCtx.l_hoist_ptr0);
+
+                // Probe/fill write SoftTLB for dst_lo -> l_hoist_ptr0 + 1 = h_dst
+                b.localGet(EmitCtx.l_t64_3);
+                b.localSet(EmitCtx.l_va);
+                emitFastPathTlbLookupOrFill(ctx, true, fb_nest);
+                b.localSet(EmitCtx.l_hoist_ptr0 + 1);
+
+                // Strict physical non-overlap check (overflow-safe):
+                // safe iff (h_dst >= h_src && h_dst - h_src >= bytes) || (h_src >= h_dst && h_src - h_dst >= bytes)
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.i32GeU();
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.i32Sub();
+                b.localGet(EmitCtx.l_t32_1);
+                b.i32GeU();
+                b.i32And();
+
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.i32GeU();
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.i32Sub();
+                b.localGet(EmitCtx.l_t32_1);
+                b.i32GeU();
+                b.i32And();
+
+                b.i32Or();
+                b.i32Eqz();
+                b.brIf(b.nest - fb_nest);
+
+                // 1. Store initial qA..qD to h_dst[0..64)
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                ctx.getV(qA);
+                b.v128Store(0, 0);
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                ctx.getV(qB);
+                b.v128Store(0, 16);
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                ctx.getV(qC);
+                b.v128Store(0, 32);
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                ctx.getV(qD);
+                b.v128Store(0, 48);
+
+                // 2. Hardware bulk memory.copy(h_dst + 64, h_src, bytes - 64)
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.i32Const(64);
+                b.i32Add();
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.localGet(EmitCtx.l_t32_1);
+                b.i32Const(64);
+                b.i32Sub();
+                b.memoryCopy();
+
+                // 3. Load final qA..qD from h_src + (bytes - 64)
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.localGet(EmitCtx.l_t32_1);
+                b.i32Const(64);
+                b.i32Sub();
+                b.i32Add();
+                b.localSet(EmitCtx.l_t32_2);
+
+                b.localGet(EmitCtx.l_t32_2);
+                b.v128Load(0, 0);
+                ctx.setV(qA);
+                b.localGet(EmitCtx.l_t32_2);
+                b.v128Load(0, 16);
+                ctx.setV(qB);
+                b.localGet(EmitCtx.l_t32_2);
+                b.v128Load(0, 32);
+                ctx.setV(qC);
+                b.localGet(EmitCtx.l_t32_2);
+                b.v128Load(0, 48);
+                ctx.setV(qD);
+
+                // 4. Advance x_src, x_dst, x_cnt, p_budget, and exact l_nzcv = 0x2000_0000!
+                b.localGet(EmitCtx.l_t32_1);
+                b.i64ExtendI32U();
+                b.localSet(EmitCtx.l_t64_0);
+
+                ctx.getX(r_src);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Add();
+                ctx.setX(r_src);
+
+                ctx.getX(r_dst);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Add();
+                ctx.setX(r_dst);
+
+                ctx.getX(r_cnt);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Sub();
+                ctx.setX(r_cnt);
+
+                b.localGet(EmitCtx.p_budget);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(3);
+                b.i32Shl();
+                b.i32Sub();
+                b.localSet(EmitCtx.p_budget);
+
+                b.u32Const(0x2000_0000);
+                b.localSet(EmitCtx.l_nzcv);
+
+                // Clean budget/SMP exit at blk.pc if budget <= 0
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(0);
+                b.i32LeS();
+                b.if_(.void);
+                b.u64Const(blk.pc);
+                b.localSet(EmitCtx.l_npc);
+                b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
+                b.localSet(EmitCtx.l_exit_reason);
+                b.br(b.nest - ctx.exit_base);
+                b.end();
+
+                b.br(b.nest - fast_nest);
+                b.end(); // $fast
+                b.end(); // $fallback
+                return true;
+            }
+        }
+    }
+
+    // Pattern 4: Linux `clear_page` 4 KiB `DC ZVA` loop:
+    //   dc zva, xR; add xR, xR, xS; tst xR, #0xfff; b.ne self
+    if (body.len == 3 and blk.term == .branch_cond and blk.cond == 1) {
+        const w0 = body[0].word;
+        const w1 = body[1].word;
+        const w2 = body[2].word;
+        if ((w0 & 0xffff_ffe0) == 0xd50b_7420 and (w1 & 0xffe0_fc00) == 0x8b00_0000) {
+            const r_dst: u5 = @truncate(w0 & 0x1f);
+            const rd1: u5 = @truncate(w1 & 0x1f);
+            const rn1: u5 = @truncate((w1 >> 5) & 0x1f);
+            const r_step: u5 = @truncate((w1 >> 16) & 0x1f);
+            if (r_dst < 31 and r_step < 31 and r_dst != r_step and rd1 == r_dst and rn1 == r_dst and
+                w2 == (0xf240_2c1f | (@as(u32, r_dst) << 5)))
+            {
+                if (dry_run) return true;
+                b.block(.void);
+                const fb_nest = b.nest;
+                // Require (xR & 0xfff) == 0, xS == 64, budget >= 256, and SMP poll == 0
+                ctx.getX(r_dst);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                ctx.getX(r_step);
+                b.u64Const(64);
+                b.i64Ne();
+                b.i32Or();
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(256);
+                b.i32LtS();
+                b.i32Or();
+                if (ctx.smp_active) {
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_jit_smp_poll_ptr);
+                    b.i32AtomicLoad(2, 0);
+                    b.i32Or();
+                }
+                b.brIf(b.nest - fb_nest);
+
+                ctx.getX(r_dst);
+                b.localSet(EmitCtx.l_va);
+                emitFastPathTlbLookupOrFill(ctx, true, fb_nest);
+                b.i32Const(0);
+                b.i32Const(4032); // 63 * 64B -> leave 64th iter for exact loop exit!
+                b.memoryFill();
+
+                ctx.getX(r_dst);
+                b.u64Const(4032);
+                b.i64Add();
+                ctx.setX(r_dst);
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(252);
+                b.i32Sub();
+                b.localSet(EmitCtx.p_budget);
+
+                b.i32Const(0);
+                b.localSet(EmitCtx.l_nzcv);
+                b.end(); // $fallback
+                return true;
+            }
+        }
+    }
+
+    // Pattern 5: glibc `__memset_generic` 64-byte `DC ZVA` zero loop:
+    //   add xD, xD, #64; dc zva, xD; subs xN, xN, #64; b.hi self
+    if (body.len == 3 and blk.term == .branch_cond and blk.cond == 8) {
+        const w0 = body[0].word;
+        const w1 = body[1].word;
+        const w2 = body[2].word;
+        if ((w0 & 0xffff_fc00) == 0x9101_0000 and (w2 & 0xffff_fc00) == 0xf101_0000) {
+            const r_dst: u5 = @truncate(w0 & 0x1f);
+            const r_dst_rn: u5 = @truncate((w0 >> 5) & 0x1f);
+            const r_cnt: u5 = @truncate(w2 & 0x1f);
+            const r_cnt_rn: u5 = @truncate((w2 >> 5) & 0x1f);
+            if (r_dst < 31 and r_cnt < 31 and r_dst == r_dst_rn and r_cnt == r_cnt_rn and r_dst != r_cnt and
+                w1 == (0xd50b_7420 | @as(u32, r_dst)))
+            {
+                if (dry_run) return true;
+                b.block(.void);
+                const fb_nest = b.nest;
+                b.loop(.void);
+                const fast_nest = b.nest;
+
+                // Require signed xN > 128, budget >= 8, (xD & 63) == 0, SMP poll == 0
+                ctx.getX(r_cnt);
+                b.i64Const(128);
+                b.i64LeS();
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(8);
+                b.i32LtS();
+                b.i32Or();
+                ctx.getX(r_dst);
+                b.i32WrapI64();
+                b.i32Const(63);
+                b.i32And();
+                b.i32Or();
+                if (ctx.smp_active) {
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_jit_smp_poll_ptr);
+                    b.i32AtomicLoad(2, 0);
+                    b.i32Or();
+                }
+                b.brIf(b.nest - fb_nest);
+
+                // l_va = dst_lo = xD + 64
+                ctx.getX(r_dst);
+                b.u64Const(64);
+                b.i64Add();
+                b.localSet(EmitCtx.l_va);
+
+                // l_t32_0 = N = min((4096 - (dst_lo & 0xfff)) >> 6, p_budget >> 2, (xN - 1) >> 6)
+                b.i32Const(4096);
+                b.localGet(EmitCtx.l_va);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.i32Sub();
+                b.i32Const(6);
+                b.i32ShrU();
+                b.localSet(EmitCtx.l_t32_0);
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(2);
+                b.i32ShrU();
+                b.localTee(EmitCtx.l_t32_1);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t32_1);
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                ctx.getX(r_cnt);
+                b.u64Const(1);
+                b.i64Sub();
+                b.i64Const(6);
+                b.i64ShrU();
+                b.localTee(EmitCtx.l_t64_0);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i64ExtendI32U();
+                b.i64LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i32WrapI64();
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(2);
+                b.i32LtU();
+                b.brIf(b.nest - fb_nest);
+
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(6);
+                b.i32Shl();
+                b.localSet(EmitCtx.l_t32_1); // bytes
+
+                emitFastPathTlbLookupOrFill(ctx, true, fb_nest);
+                b.i32Const(0);
+                b.localGet(EmitCtx.l_t32_1);
+                b.memoryFill();
+
+                b.localGet(EmitCtx.l_t32_1);
+                b.i64ExtendI32U();
+                b.localSet(EmitCtx.l_t64_0);
+
+                ctx.getX(r_dst);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Add();
+                ctx.setX(r_dst);
+
+                ctx.getX(r_cnt);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Sub();
+                ctx.setX(r_cnt);
+
+                b.localGet(EmitCtx.p_budget);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(2);
+                b.i32Shl();
+                b.i32Sub();
+                b.localSet(EmitCtx.p_budget);
+
+                b.u32Const(0x2000_0000);
+                b.localSet(EmitCtx.l_nzcv);
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(0);
+                b.i32LeS();
+                b.if_(.void);
+                b.u64Const(blk.pc);
+                b.localSet(EmitCtx.l_npc);
+                b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
+                b.localSet(EmitCtx.l_exit_reason);
+                b.br(b.nest - ctx.exit_base);
+                b.end();
+
+                b.br(b.nest - fast_nest);
+                b.end(); // $fast
+                b.end(); // $fallback
+                return true;
+            }
+        }
+    }
+
+    // Pattern 6: glibc `__memset_generic` 64-byte non-zero `STP Qv, Qv` loop:
+    //   stp qV, qV, [xD, #imm0]; stp qV, qV, [xD, #imm0+32]; add xD, xD, #64; subs xN, xN, #64; b.hi self
+    if (ctx.has_simd and body.len == 4 and blk.term == .branch_cond and blk.cond == 8) {
+        const w0 = body[0].word;
+        const w1 = body[1].word;
+        const w2 = body[2].word;
+        const w3 = body[3].word;
+        if ((w0 & 0xffc0_0000) == 0xad00_0000 and
+            (w1 & 0xffc0_0000) == 0xad00_0000 and
+            (w2 & 0xffff_fc00) == 0x9101_0000 and
+            (w3 & 0xffff_fc00) == 0xf101_0000)
+        {
+            const qv: u5 = @truncate(w0 & 0x1f);
+            const qt0b: u5 = @truncate((w0 >> 10) & 0x1f);
+            const r_dst: u5 = @truncate((w0 >> 5) & 0x1f);
+            const qt1a: u5 = @truncate(w1 & 0x1f);
+            const qt1b: u5 = @truncate((w1 >> 10) & 0x1f);
+            const r_dst1: u5 = @truncate((w1 >> 5) & 0x1f);
+            const r_dst2: u5 = @truncate(w2 & 0x1f);
+            const r_dst2_rn: u5 = @truncate((w2 >> 5) & 0x1f);
+            const r_cnt: u5 = @truncate(w3 & 0x1f);
+            const r_cnt_rn: u5 = @truncate((w3 >> 5) & 0x1f);
+            const imm0: i64 = @as(i64, @as(i7, @bitCast(@as(u7, @truncate((w0 >> 15) & 0x7f))))) * 16;
+            const imm1: i64 = @as(i64, @as(i7, @bitCast(@as(u7, @truncate((w1 >> 15) & 0x7f))))) * 16;
+
+            if (r_dst < 31 and r_cnt < 31 and r_dst != r_cnt and
+                qt0b == qv and qt1a == qv and qt1b == qv and
+                r_dst1 == r_dst and r_dst2 == r_dst and r_dst2_rn == r_dst and
+                r_cnt == r_cnt_rn and imm1 == imm0 + 32)
+            {
+                if (dry_run) return true;
+                b.block(.void);
+                const fb_nest = b.nest;
+
+                // Verify qV is a uniform repeated byte (`l_t32_3 = qV[0]`, all 16 bytes equal)
+                ctx.getV(qv);
+                b.i8x16ExtractLaneU(0);
+                b.localTee(EmitCtx.l_t32_3);
+                b.simdOp(0x0f); // i8x16.splat
+                ctx.getV(qv);
+                b.simdOp(0x23); // i8x16.eq
+                b.simdOp(0x63); // i8x16.all_true
+                b.i32Eqz();
+                b.brIf(b.nest - fb_nest);
+
+                b.loop(.void);
+                const fast_nest = b.nest;
+
+                ctx.getX(r_cnt);
+                b.i64Const(128);
+                b.i64LeS();
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(10);
+                b.i32LtS();
+                b.i32Or();
+                if (ctx.smp_active) {
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_jit_smp_poll_ptr);
+                    b.i32AtomicLoad(2, 0);
+                    b.i32Or();
+                }
+                b.brIf(b.nest - fb_nest);
+
+                ctx.getX(r_dst);
+                if (imm0 != 0) {
+                    b.i64Const(imm0);
+                    b.i64Add();
+                }
+                b.localSet(EmitCtx.l_va);
+
+                b.i32Const(4096);
+                b.localGet(EmitCtx.l_va);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.i32Sub();
+                b.i32Const(6);
+                b.i32ShrU();
+                b.localSet(EmitCtx.l_t32_0);
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(5);
+                b.i32DivU();
+                b.localTee(EmitCtx.l_t32_1);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t32_1);
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                ctx.getX(r_cnt);
+                b.u64Const(1);
+                b.i64Sub();
+                b.i64Const(6);
+                b.i64ShrU();
+                b.localTee(EmitCtx.l_t64_0);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i64ExtendI32U();
+                b.i64LtU();
+                b.if_(.void);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i32WrapI64();
+                b.localSet(EmitCtx.l_t32_0);
+                b.end();
+
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(2);
+                b.i32LtU();
+                b.brIf(b.nest - fb_nest);
+
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(6);
+                b.i32Shl();
+                b.localSet(EmitCtx.l_t32_1);
+
+                emitFastPathTlbLookupOrFill(ctx, true, fb_nest);
+                b.localGet(EmitCtx.l_t32_3);
+                b.localGet(EmitCtx.l_t32_1);
+                b.memoryFill();
+
+                b.localGet(EmitCtx.l_t32_1);
+                b.i64ExtendI32U();
+                b.localSet(EmitCtx.l_t64_0);
+
+                ctx.getX(r_dst);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Add();
+                ctx.setX(r_dst);
+
+                ctx.getX(r_cnt);
+                b.localGet(EmitCtx.l_t64_0);
+                b.i64Sub();
+                ctx.setX(r_cnt);
+
+                b.localGet(EmitCtx.p_budget);
+                b.localGet(EmitCtx.l_t32_0);
+                b.i32Const(5);
+                b.i32Mul();
+                b.i32Sub();
+                b.localSet(EmitCtx.p_budget);
+
+                b.u32Const(0x2000_0000);
+                b.localSet(EmitCtx.l_nzcv);
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(0);
+                b.i32LeS();
+                b.if_(.void);
+                b.u64Const(blk.pc);
+                b.localSet(EmitCtx.l_npc);
+                b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
+                b.localSet(EmitCtx.l_exit_reason);
+                b.br(b.nest - ctx.exit_base);
+                b.end();
+
+                b.br(b.nest - fast_nest);
+                b.end(); // $fast
+                b.end(); // $fallback
+                return true;
+            }
+        }
+    }
+
+    // Pattern 7: Linux `__arch_copy_from_user` 64-byte software-pipelined loop (EL1):
+    //   4x { stp xA, xB, [xD], #16; ldtr xA, [xS, #0]; ldtr xB, [xS, #8]; add xS, xS, #16 }
+    //   subs xN, xN, #64; b.ge self
+    if (ctx.el >= 1 and body.len == 17 and blk.term == .branch_cond and blk.cond == 10) {
+        const w_sub = body[16].word;
+        if ((w_sub & 0xffff_fc00) == 0xf101_0000 and (body[0].word & 0xffff_8000) == 0xa881_0000) {
+            const r_dst: u5 = @truncate((body[0].word >> 5) & 0x1f);
+            const r_src: u5 = @truncate((body[1].word >> 5) & 0x1f);
+            const r_cnt: u5 = @truncate(w_sub & 0x1f);
+            const r_cnt_rn: u5 = @truncate((w_sub >> 5) & 0x1f);
+            var dregs: [8]u5 = undefined;
+            var ok = r_dst < 31 and r_src < 31 and r_cnt < 31 and r_cnt == r_cnt_rn and
+                r_dst != r_src and r_dst != r_cnt and r_src != r_cnt;
+            var seen_mask: u32 = (@as(u32, 1) << r_dst) | (@as(u32, 1) << r_src) | (@as(u32, 1) << r_cnt) | (@as(u32, 1) << 31);
+            const want_add_src: u32 = 0x9100_4000 | (@as(u32, r_src) << 5) | r_src;
+            for (0..4) |g| {
+                if (!ok) break;
+                const ws = body[g * 4 + 0].word;
+                const wl0 = body[g * 4 + 1].word;
+                const wl1 = body[g * 4 + 2].word;
+                const wa = body[g * 4 + 3].word;
+                if ((ws & 0xffff_8000) != 0xa881_0000 or @as(u5, @truncate((ws >> 5) & 0x1f)) != r_dst or wa != want_add_src) {
+                    ok = false;
+                    break;
+                }
+                const ra: u5 = @truncate(ws & 0x1f);
+                const rb: u5 = @truncate((ws >> 10) & 0x1f);
+                if (wl0 != (0xf840_0800 | (@as(u32, r_src) << 5) | ra) or
+                    wl1 != (0xf840_8800 | (@as(u32, r_src) << 5) | rb))
+                {
+                    ok = false;
+                    break;
+                }
+                const m_ab = (@as(u32, 1) << ra) | (@as(u32, 1) << rb);
+                if (ra == rb or (seen_mask & m_ab) != 0) {
+                    ok = false;
+                    break;
+                }
+                seen_mask |= m_ab;
+                dregs[g * 2] = ra;
+                dregs[g * 2 + 1] = rb;
+            }
+            if (ok) {
+                if (dry_run) return true;
+                emitPipelined64GprCopyFastPath(ctx, blk.pc, r_dst, r_src, r_cnt, dregs, true, false, 18, 0);
+                return true;
+            }
+        }
+    }
+
+    // Pattern 8: Linux `__arch_copy_to_user` 64-byte software-pipelined loop (EL1):
+    //   4x { sttr xA, [xD, #0]; sttr xB, [xD, #8]; add xD, xD, #16; ldp xA, xB, [xS], #16 }
+    //   subs xN, xN, #64; b.ge self
+    if (ctx.el >= 1 and body.len == 17 and blk.term == .branch_cond and blk.cond == 10) {
+        const w_sub = body[16].word;
+        if ((w_sub & 0xffff_fc00) == 0xf101_0000 and (body[3].word & 0xffff_8000) == 0xa8c1_0000) {
+            const r_dst: u5 = @truncate((body[0].word >> 5) & 0x1f);
+            const r_src: u5 = @truncate((body[3].word >> 5) & 0x1f);
+            const r_cnt: u5 = @truncate(w_sub & 0x1f);
+            const r_cnt_rn: u5 = @truncate((w_sub >> 5) & 0x1f);
+            var dregs: [8]u5 = undefined;
+            var ok = r_dst < 31 and r_src < 31 and r_cnt < 31 and r_cnt == r_cnt_rn and
+                r_dst != r_src and r_dst != r_cnt and r_src != r_cnt;
+            var seen_mask: u32 = (@as(u32, 1) << r_dst) | (@as(u32, 1) << r_src) | (@as(u32, 1) << r_cnt) | (@as(u32, 1) << 31);
+            const want_add_dst: u32 = 0x9100_4000 | (@as(u32, r_dst) << 5) | r_dst;
+            for (0..4) |g| {
+                if (!ok) break;
+                const ws0 = body[g * 4 + 0].word;
+                const ws1 = body[g * 4 + 1].word;
+                const wa = body[g * 4 + 2].word;
+                const wl = body[g * 4 + 3].word;
+                if ((wl & 0xffff_8000) != 0xa8c1_0000 or @as(u5, @truncate((wl >> 5) & 0x1f)) != r_src or wa != want_add_dst) {
+                    ok = false;
+                    break;
+                }
+                const ra: u5 = @truncate(wl & 0x1f);
+                const rb: u5 = @truncate((wl >> 10) & 0x1f);
+                if (ws0 != (0xf800_0800 | (@as(u32, r_dst) << 5) | ra) or
+                    ws1 != (0xf800_8800 | (@as(u32, r_dst) << 5) | rb))
+                {
+                    ok = false;
+                    break;
+                }
+                const m_ab = (@as(u32, 1) << ra) | (@as(u32, 1) << rb);
+                if (ra == rb or (seen_mask & m_ab) != 0) {
+                    ok = false;
+                    break;
+                }
+                seen_mask |= m_ab;
+                dregs[g * 2] = ra;
+                dregs[g * 2 + 1] = rb;
+            }
+            if (ok) {
+                if (dry_run) return true;
+                emitPipelined64GprCopyFastPath(ctx, blk.pc, r_dst, r_src, r_cnt, dregs, false, true, 18, 0);
+                return true;
+            }
+        }
+    }
+
+    // Pattern 9: Linux `copy_page` 4 KiB 128-byte `STNP`/`LDP` software-pipelined loop (EL1):
+    //   tst xD, #0xfff; 8x { stnp xA,xB,[xD,#-256+16g]; ldp xA,xB,[xS,#16g] }; add xD,#128; add xS,#128; b.ne self
+    if (ctx.el >= 1 and body.len == 19 and blk.term == .branch_cond and blk.cond == 1) {
+        const w0 = body[0].word;
+        if ((w0 & 0xffff_fc1f) == 0xf240_2c1f and (body[1].word & 0xffff_8000) == 0xa830_0000 and (body[2].word & 0xffff_8000) == 0xa940_0000) {
+            const r_dst: u5 = @truncate((w0 >> 5) & 0x1f);
+            const r_src: u5 = @truncate((body[2].word >> 5) & 0x1f);
+            const want_add_dst: u32 = 0x9102_0000 | (@as(u32, r_dst) << 5) | r_dst;
+            const want_add_src: u32 = 0x9102_0000 | (@as(u32, r_src) << 5) | r_src;
+            var dregs: [16]u5 = undefined;
+            var ok = r_dst < 31 and r_src < 31 and r_dst != r_src and
+                ((body[17].word == want_add_dst and body[18].word == want_add_src) or
+                (body[17].word == want_add_src and body[18].word == want_add_dst));
+            var seen_mask: u32 = (@as(u32, 1) << r_dst) | (@as(u32, 1) << r_src) | (@as(u32, 1) << 31);
+            for (0..8) |g| {
+                if (!ok) break;
+                const ws = body[1 + g * 2].word;
+                const wl = body[2 + g * 2].word;
+                const want_stnp_hi: u32 = 0xa800_0000 | ((0x60 + @as(u32, @intCast(g * 2))) << 15);
+                const want_ldp_hi: u32 = 0xa940_0000 | ((@as(u32, @intCast(g * 2))) << 15);
+                if ((ws & 0xffff_8000) != want_stnp_hi or (wl & 0xffff_8000) != want_ldp_hi or
+                    @as(u5, @truncate((ws >> 5) & 0x1f)) != r_dst or @as(u5, @truncate((wl >> 5) & 0x1f)) != r_src)
+                {
+                    ok = false;
+                    break;
+                }
+                const ra: u5 = @truncate(ws & 0x1f);
+                const rb: u5 = @truncate((ws >> 10) & 0x1f);
+                if (ra != @as(u5, @truncate(wl & 0x1f)) or rb != @as(u5, @truncate((wl >> 10) & 0x1f))) {
+                    ok = false;
+                    break;
+                }
+                const m_ab = (@as(u32, 1) << ra) | (@as(u32, 1) << rb);
+                if (ra == rb or (seen_mask & m_ab) != 0) {
+                    ok = false;
+                    break;
+                }
+                seen_mask |= m_ab;
+                dregs[g * 2] = ra;
+                dregs[g * 2 + 1] = rb;
+            }
+            if (ok) {
+                if (dry_run) return true;
+                b.block(.void);
+                const fb_nest = b.nest;
+                // Require (xD & 0xfff) == 256, (xS & 0xfff) == 128, budget >= 620, and SMP poll == 0
+                ctx.getX(r_dst);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.i32Const(256);
+                b.i32Ne();
+                ctx.getX(r_src);
+                b.i32WrapI64();
+                b.i32Const(0xfff);
+                b.i32And();
+                b.i32Const(128);
+                b.i32Ne();
+                b.i32Or();
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(620);
+                b.i32LtS();
+                b.i32Or();
+                if (ctx.smp_active) {
+                    b.localGet(EmitCtx.p_jit);
+                    b.i32Load(2, off_jit_smp_poll_ptr);
+                    b.i32AtomicLoad(2, 0);
+                    b.i32Or();
+                }
+                b.brIf(b.nest - fb_nest);
+
+                // Probe/fill dst page (xD - 256) and src page (xS - 128)
+                ctx.getX(r_dst);
+                b.u64Const(256);
+                b.i64Sub();
+                b.localSet(EmitCtx.l_va);
+                emitFastPathTlbLookupOrFillEl(ctx, true, false, fb_nest);
+                b.localSet(EmitCtx.l_hoist_ptr0); // h_dst_page
+
+                ctx.getX(r_src);
+                b.u64Const(128);
+                b.i64Sub();
+                b.localSet(EmitCtx.l_va);
+                emitFastPathTlbLookupOrFillEl(ctx, false, false, fb_nest);
+                b.localSet(EmitCtx.l_hoist_ptr0 + 1); // h_src_page
+
+                // Bail if same physical page (h_dst_page == h_src_page)
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.i32Eq();
+                b.brIf(b.nest - fb_nest);
+
+                // 1. Store incoming 128B (dregs[0..16]) to h_dst_page[0..128)
+                inline for (0..16) |ri| {
+                    b.localGet(EmitCtx.l_hoist_ptr0);
+                    ctx.getX(dregs[ri]);
+                    b.i64Store(3, ri * 8);
+                }
+                // 2. Copy 29 * 128 = 3712 bytes: h_src_page[128..3840) -> h_dst_page[128..3840)
+                b.localGet(EmitCtx.l_hoist_ptr0);
+                b.i32Const(128);
+                b.i32Add();
+                b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                b.i32Const(128);
+                b.i32Add();
+                b.i32Const(3712);
+                b.memoryCopy();
+                // 3. Reload outgoing 128B (dregs[0..16]) from h_src_page[3840..3968)
+                inline for (0..16) |ri| {
+                    b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+                    b.i64Load(3, 3840 + ri * 8);
+                    ctx.setX(dregs[ri]);
+                }
+                // 4. Advance xD += 3840, xS += 3840, budget -= 600, l_nzcv = 0 -> fall into 31st iter!
+                ctx.getX(r_dst);
+                b.u64Const(3840);
+                b.i64Add();
+                ctx.setX(r_dst);
+
+                ctx.getX(r_src);
+                b.u64Const(3840);
+                b.i64Add();
+                ctx.setX(r_src);
+
+                b.localGet(EmitCtx.p_budget);
+                b.i32Const(600);
+                b.i32Sub();
+                b.localSet(EmitCtx.p_budget);
+
+                b.i32Const(0);
+                b.localSet(EmitCtx.l_nzcv);
+                b.end(); // $fallback
+                return true;
+            }
+        }
+    }
+
+    // Pattern 10: Linux kernel `memcpy` forward 64-byte `STP`/`LDP X` software-pipelined loop (EL1):
+    //   stp xA,xB,[xD,#16]; ldp xA,xB,[xS,#16]; stp xC,xD,[xD,#32]; ldp xC,xD,[xS,#32];
+    //   stp xE,xF,[xD,#48]; ldp xE,xF,[xS,#48]; stp xG,xH,[xD,#64]!; ldp xG,xH,[xS,#64]!;
+    //   subs xN, xN, #64; b.hi self
+    if (body.len == 9 and blk.term == .branch_cond and blk.cond == 8) {
+        const w_sub = body[8].word;
+        if ((w_sub & 0xffff_fc00) == 0xf101_0000 and
+            (body[0].word & 0xffff_8000) == 0xa901_0000 and (body[1].word & 0xffff_8000) == 0xa941_0000 and
+            (body[2].word & 0xffff_8000) == 0xa902_0000 and (body[3].word & 0xffff_8000) == 0xa942_0000 and
+            (body[4].word & 0xffff_8000) == 0xa903_0000 and (body[5].word & 0xffff_8000) == 0xa943_0000 and
+            (body[6].word & 0xffff_8000) == 0xa984_0000 and (body[7].word & 0xffff_8000) == 0xa9c4_0000)
+        {
+            const r_dst: u5 = @truncate((body[0].word >> 5) & 0x1f);
+            const r_src: u5 = @truncate((body[1].word >> 5) & 0x1f);
+            const r_cnt: u5 = @truncate(w_sub & 0x1f);
+            const r_cnt_rn: u5 = @truncate((w_sub >> 5) & 0x1f);
+            var dregs: [8]u5 = undefined;
+            var ok = r_dst < 31 and r_src < 31 and r_cnt < 31 and r_cnt == r_cnt_rn and
+                r_dst != r_src and r_dst != r_cnt and r_src != r_cnt;
+            var seen_mask: u32 = (@as(u32, 1) << r_dst) | (@as(u32, 1) << r_src) | (@as(u32, 1) << r_cnt) | (@as(u32, 1) << 31);
+            for (0..4) |g| {
+                if (!ok) break;
+                const ws = body[g * 2].word;
+                const wl = body[g * 2 + 1].word;
+                if (@as(u5, @truncate((ws >> 5) & 0x1f)) != r_dst or @as(u5, @truncate((wl >> 5) & 0x1f)) != r_src) {
+                    ok = false;
+                    break;
+                }
+                const ra: u5 = @truncate(ws & 0x1f);
+                const rb: u5 = @truncate((ws >> 10) & 0x1f);
+                if (ra != @as(u5, @truncate(wl & 0x1f)) or rb != @as(u5, @truncate((wl >> 10) & 0x1f))) {
+                    ok = false;
+                    break;
+                }
+                const m_ab = (@as(u32, 1) << ra) | (@as(u32, 1) << rb);
+                if (ra == rb or (seen_mask & m_ab) != 0) {
+                    ok = false;
+                    break;
+                }
+                seen_mask |= m_ab;
+                dregs[g * 2] = ra;
+                dregs[g * 2 + 1] = rb;
+            }
+            if (ok) {
+                if (dry_run) return true;
+                emitPipelined64GprCopyFastPath(ctx, blk.pc, r_dst, r_src, r_cnt, dregs, false, false, 10, 16);
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
 fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry, cl_info: *const ClusterInfo, cur_cluster: usize) void {
     const b = &ctx.buf;
+    const blk_entries = entries[blk.insn_start .. blk.insn_start + blk.insn_len];
     const body = entries[blk.insn_start .. blk.insn_start + blk.insn_len - 1];
-    const defer_plan = predictDeferredLoopFlags(body, ctx.hoists_active);
+    const has_bulk_fast = !ctx.hoists_active and emitBulkMemSelfLoopFastPath(ctx, blk, blk_entries, true);
+    const defer_plan = if (has_bulk_fast) DeferredLoopPlan{} else predictDeferredLoopFlags(body, ctx.hoists_active);
 
     ctx.materializeFlags();
     if (defer_plan.use_deferred) {
@@ -5326,7 +7141,18 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
         ctx.deferred_loop_imm = null;
     }
 
+    if (has_bulk_fast) {
+        _ = emitBulkMemSelfLoopFastPath(ctx, blk, blk_entries, false);
+    }
+    const saved_ism_b = ctx.inline_slow_mem;
+    const saved_coal_b = ctx.allow_coalesce;
+    if (has_bulk_fast) {
+        ctx.inline_slow_mem = true;
+        ctx.allow_coalesce = false;
+    }
     emitBlockBody(ctx, blk, entries);
+    ctx.inline_slow_mem = saved_ism_b;
+    ctx.allow_coalesce = saved_coal_b;
 
     const use_defer_backedge = defer_plan.use_deferred and
         ctx.flag_state == defer_plan.state and
@@ -5401,6 +7227,352 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
     ctx.deferred_loop_imm = null;
 }
 
+/// Emit cross-EL 2-way `Xfer` `return_call_indirect` after an inline `SVC` (to EL1)
+/// or inline `ERET` (to EL0), or publish `ExitReason.fallback_exit` and return `p_budget`.
+/// Precondition: all guest registers spilled, `cpu.current_el` & `cpu.block_validity` &
+/// `jit.cur_el` updated to `target_el`, `l_npc` set to target PC.
+fn emitCrossElXferOrExit(ctx: *EmitCtx, target_el: u2) void {
+    const b = &ctx.buf;
+    if (ctx.has_tail_call) {
+        b.localGet(EmitCtx.p_budget);
+        b.i32Const(0);
+        b.i32GtS();
+        if (ctx.smp_active) {
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_smp_poll_ptr);
+            b.i32AtomicLoad(2, 0);
+            b.i32Eqz();
+            b.i32And();
+        }
+        b.if_(.void);
+
+        // l_t32_0 = jit + (xferSetIndex(l_npc) << 6) via Fibonacci multiplicative hash (4-way 64B set, 7 ops)
+        comptime std.debug.assert(rt.xfer_ways == 4 and @sizeOf(rt.XferEntry) == 16);
+        b.localGet(EmitCtx.p_jit);
+        b.localGet(EmitCtx.l_npc);
+        b.i32WrapI64();
+        b.u32Const(rt.xfer_hash_mul);
+        b.i32Mul();
+        b.i32Const(32 - rt.xfer_bits - 6);
+        b.i32ShrU();
+        b.u32Const(@intCast(rt.xfer_mask << 6));
+        b.i32And();
+        b.i32Add();
+        b.localSet(EmitCtx.l_t32_0);
+
+        // Compute exact target `el_gen = xfer_gen_{el0,el1} | target_mode_bits` matching `WasmJit.currentModeBits`!
+        const fpcr_bits: u32 = (if (ctx.fpcr_rn) @as(u32, 1 << 5) else 0) | (if (ctx.fpcr_fz) @as(u32, 1 << 6) else 0);
+        if (target_el == 1) {
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_xfer_gen_el1);
+            b.u32Const(0x19 | fpcr_bits); // el=1 | uci=1 | uct=1 | fpcr_rn | fpcr_fz
+            b.i32Or();
+            b.localGet(EmitCtx.p_cpu);
+            b.i32Load(2, off_cpu_sctlr_el1);
+            b.i32Const(1);
+            b.i32ShrU();
+            b.i32Const(4); // (sctlr.SA [bit 3]) << 2
+            b.i32And();
+            b.i32Or();
+            b.localSet(EmitCtx.l_t32_1);
+        } else {
+            b.localGet(EmitCtx.p_cpu);
+            b.i32Load(2, off_cpu_sctlr_el1);
+            b.localTee(EmitCtx.l_t32_3);
+            b.i32Const(2);
+            b.i32ShrU();
+            b.i32Const(4); // (sctlr.SA0 [bit 4]) << 2
+            b.i32And();
+            b.localGet(EmitCtx.l_t32_3);
+            b.i32Const(23);
+            b.i32ShrU();
+            b.i32Const(8); // (sctlr.UCI [bit 26]) << 3
+            b.i32And();
+            b.i32Or();
+            b.localGet(EmitCtx.l_t32_3);
+            b.i32Const(11);
+            b.i32ShrU();
+            b.i32Const(16); // (sctlr.UCT [bit 15]) << 4
+            b.i32And();
+            b.i32Or();
+            if (fpcr_bits != 0) {
+                b.u32Const(fpcr_bits);
+                b.i32Or();
+            }
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_xfer_gen_el0);
+            b.i32Or();
+            b.localSet(EmitCtx.l_t32_1);
+        }
+
+        // Probe Ways 0..3 -> direct cross-EL `return_call_indirect`!
+        b.i32Const(0);
+        b.localSet(EmitCtx.l_t32_2);
+
+        inline for (0..rt.xfer_ways) |w| {
+            const base_off: u32 = off_jit_xfer + @as(u32, @intCast(w * 16));
+            if (w > 0) b.else_();
+            b.localGet(EmitCtx.l_t32_0);
+            b.i64Load(3, base_off);
+            b.localGet(EmitCtx.l_npc);
+            b.i64Eq();
+            b.localGet(EmitCtx.l_t32_0);
+            b.i32Load(2, base_off + 12);
+            b.localGet(EmitCtx.l_t32_1);
+            b.i32Eq();
+            b.i32And();
+            b.if_(.void);
+            b.localGet(EmitCtx.l_t32_0);
+            b.i32Load(2, base_off + 8);
+            b.localSet(EmitCtx.l_t32_2);
+        }
+        inline for (0..rt.xfer_ways) |_| {
+            b.end();
+        }
+
+        b.localGet(EmitCtx.l_t32_2);
+        b.if_(.void);
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.p_mem);
+        b.localGet(EmitCtx.p_jit);
+        b.localGet(EmitCtx.p_budget);
+        b.localGet(EmitCtx.l_t32_2);
+        b.u32Const(0x7f00_0000);
+        b.i32And();
+        b.i32Or();
+        b.localGet(EmitCtx.l_t32_2);
+        b.u32Const(0x00ff_ffff);
+        b.i32And();
+        b.returnCallIndirect(W.TypeIdx.region);
+        b.end();
+
+        b.end(); // if (budget > 0 && smp_poll == 0)
+    }
+
+    // Xfer miss / budget <= 0 / smp_poll != 0: hand back to `runChunk` via `fallback_exit`!
+    b.localGet(EmitCtx.p_jit);
+    b.u32Const(rt.ExitReason.fallback_exit);
+    b.i32Store(2, off_jit_exit_reason);
+    b.localGet(EmitCtx.p_cpu);
+    b.localGet(EmitCtx.l_npc);
+    b.i64Store(3, off_cpu_pc);
+    b.localGet(EmitCtx.p_jit);
+    b.localGet(EmitCtx.l_npc);
+    b.i64Store(3, off_jit_exit_pc);
+    b.localGet(EmitCtx.p_jit);
+    b.u64Const(ctx.entry_pc);
+    b.i64Store(3, off_jit_fault_entry_pc);
+    b.localGet(EmitCtx.p_budget);
+    b.return_();
+}
+
+/// Inline architectural fast paths for `SVC #imm16` (EL0 -> EL1) and `ERET` (EL1 -> EL0t)
+/// with direct cross-EL `Xfer` `return_call_indirect` (eliminates ~20M `helperStepOne` exits!).
+/// Returns `true` if handled (falling back cleanly to `emitFallbackStep` on rare edge cases).
+fn emitFastExceptionTerm(ctx: *EmitCtx, pc: u64, insn: u32) bool {
+    if (comptime cpu_profile_options.runtime_debug_trace_enabled) return false;
+    const b = &ctx.buf;
+
+    // 1. `SVC #imm16` at EL0 (`ctx.el == 0`, `(insn & 0xffe0_001f) == 0xd400_0001`)
+    if (ctx.el == 0 and (insn & 0xffe0_001f) == 0xd400_0001) {
+        ctx.materializeFlags();
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_vbar_el1);
+        b.localTee(EmitCtx.l_t64_0);
+        b.u64Const(0);
+        b.i64Ne();
+        b.if_(.void);
+
+        ctx.emitSpillRegsOnly();
+        // Clear exclusive monitor
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Const(0);
+        b.i32Store8(off_cpu_exclusive_valid);
+        b.localGet(EmitCtx.p_cpu);
+        b.u64Const(0);
+        b.i64Store(3, off_cpu_exclusive_addr);
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Const(0);
+        b.i32Store8(off_cpu_exclusive_size);
+
+        // esr_el1 = (0x15 << 26) | (1 << 25) | imm16
+        const esr_val: u64 = 0x5600_0000 | @as(u64, (insn >> 5) & 0xffff);
+        b.localGet(EmitCtx.p_cpu);
+        b.u64Const(esr_val);
+        b.i64Store(3, off_cpu_esr_el1);
+
+        // elr_el1 = pc + 4
+        b.localGet(EmitCtx.p_cpu);
+        b.u64Const(pc +% 4);
+        b.i64Store(3, off_cpu_elr_el1);
+
+        // spsr_el1 = cpu.nzcv | (cpu.dit << 24) | (cpu.daif & 0x3c0) | 0
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Load(2, off_cpu_nzcv);
+        b.i64ExtendI32U();
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Load8U(off_cpu_dit);
+        b.i64ExtendI32U();
+        b.i64Const(24);
+        b.i64Shl();
+        b.i64Or();
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_daif);
+        b.localTee(EmitCtx.l_t64_1);
+        b.u64Const(0x3c0);
+        b.i64And();
+        b.i64Or();
+        b.i64Store(3, off_cpu_spsr_el1);
+
+        // daif |= 0x3c0
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.l_t64_1);
+        b.u64Const(0x3c0);
+        b.i64Or();
+        b.i64Store(3, off_cpu_daif);
+
+        // current_el = 1, block_validity = (block_generation << 2) | 1, jit.cur_el = 1
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Const(1);
+        b.i32Store8(off_cpu_current_el);
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_block_generation);
+        b.i64Const(2);
+        b.i64Shl();
+        b.u64Const(1);
+        b.i64Or();
+        b.i64Store(3, off_cpu_block_validity);
+        b.localGet(EmitCtx.p_jit);
+        b.i32Const(1);
+        b.i32Store(2, off_jit_cur_el);
+
+        // l_npc = vbar_el1 + 0x400
+        b.localGet(EmitCtx.l_t64_0);
+        b.u64Const(0x400);
+        b.i64Add();
+        b.localSet(EmitCtx.l_npc);
+
+        emitCrossElXferOrExit(ctx, 1);
+
+        b.else_();
+        ctx.emitFallbackStep(pc, insn);
+        b.end();
+        return true;
+    }
+
+    // 2. `ERET` at EL1 -> EL0t (`ctx.el == 1`, `insn == 0xd69f_03e0`)
+    if (ctx.el == 1 and insn == 0xd69f_03e0) {
+        ctx.materializeFlags();
+        // Fast-path guard:
+        //   (spsr_el1 & 0xf) == 0  &&  ((cpacr_el1 >> 20) & 3) == 3  &&
+        //   elr_el1 canonical      &&  !irq_pending_now  &&  (!smp || smp_poll == 0)
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_spsr_el1);
+        b.localTee(EmitCtx.l_t64_0);
+        b.u64Const(0xf);
+        b.i64And();
+        b.i64Eqz();
+
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Load(2, off_cpu_cpacr_el1);
+        b.i32Const(20);
+        b.i32ShrU();
+        b.i32Const(3);
+        b.i32And();
+        b.i32Const(3);
+        b.i32Eq();
+        b.i32And();
+
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_elr_el1);
+        b.localTee(EmitCtx.l_t64_1);
+        b.localGet(EmitCtx.l_t64_1);
+        b.i64Const(8);
+        b.i64Shl();
+        b.i64Const(8);
+        b.i64ShrS();
+        b.i64Eq();
+        b.i32And();
+
+        if (ctx.smp_active) {
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_smp_irq_sig_ptr);
+            b.i32AtomicLoad(2, 0);
+            b.localGet(EmitCtx.p_cpu);
+            b.i64Load(3, off_cpu_icc_pmr_el1);
+            b.i32WrapI64();
+            b.i32GeU();
+            b.i32And();
+
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_smp_poll_ptr);
+            b.i32AtomicLoad(2, 0);
+            b.i32Eqz();
+            b.i32And();
+        } else {
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_up_irq_pending);
+            b.i32Eqz();
+            b.i32And();
+        }
+
+        b.if_(.void);
+
+        ctx.emitSpillRegsOnly();
+        // Restore nzcv, dit, daif from spsr_el1 (`l_t64_0`)
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i32WrapI64();
+        b.u32Const(0xf000_0000);
+        b.i32And();
+        b.i32Store(2, off_cpu_nzcv);
+
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Const(24);
+        b.i64ShrU();
+        b.i32WrapI64();
+        b.i32Const(1);
+        b.i32And();
+        b.i32Store8(off_cpu_dit);
+
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.l_t64_0);
+        b.u64Const(0x3c0);
+        b.i64And();
+        b.i64Store(3, off_cpu_daif);
+
+        // current_el = 0, block_validity = user_block_generation << 2, jit.cur_el = 0
+        b.localGet(EmitCtx.p_cpu);
+        b.i32Const(0);
+        b.i32Store8(off_cpu_current_el);
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_user_block_generation);
+        b.i64Const(2);
+        b.i64Shl();
+        b.i64Store(3, off_cpu_block_validity);
+        b.localGet(EmitCtx.p_jit);
+        b.i32Const(0);
+        b.i32Store(2, off_jit_cur_el);
+
+        // l_npc = elr_el1
+        b.localGet(EmitCtx.l_t64_1);
+        b.localSet(EmitCtx.l_npc);
+
+        emitCrossElXferOrExit(ctx, 0);
+
+        b.else_();
+        ctx.emitFallbackStep(pc, insn);
+        b.end();
+        return true;
+    }
+
+    return false;
+}
+
 fn emitSingleTargetEdge(ctx: *EmitCtx, target_bb: i16, target_pc: u64, cl_info: *const ClusterInfo, cur_cluster: usize) void {
     if (target_bb >= 0 and cl_info.multi and cl_info.cl_of[@intCast(target_bb)] != cur_cluster) {
         emitClusterTransfer(ctx, @intCast(target_bb), target_pc, cl_info);
@@ -5445,7 +7617,9 @@ fn emitBlockTerminatorSingle(ctx: *EmitCtx, blk: *const Block, entries: []const 
         },
         .exit_step => {
             const term_e = entries[blk.insn_start + blk.insn_len - 1];
-            ctx.emitFallbackStep(term_e.pc, term_e.word);
+            if (!emitFastExceptionTerm(ctx, term_e.pc, term_e.word)) {
+                ctx.emitFallbackStep(term_e.pc, term_e.word);
+            }
             emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster);
         },
     }
@@ -5462,6 +7636,8 @@ fn emitInternalEdge(
     bb_nest: *const [max_blocks]u32,
     cfl: *ClusterFlagInfo,
     natural_no_bb: bool,
+    inner_loop_h: usize,
+    inner_loop_nest: u32,
 ) void {
     const b = &ctx.buf;
     if (target_bb < 0) {
@@ -5478,6 +7654,7 @@ fn emitInternalEdge(
     const is_backedge = target_pos <= cur_pos;
 
     if (is_backedge) {
+        const direct_inner = (inner_loop_nest != 0 and target_pos == inner_loop_h);
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);
         b.i32GtS();
@@ -5485,11 +7662,15 @@ fn emitInternalEdge(
         if (!cfl.head_dead[target_pos]) {
             ctx.emitEnsureFlagsMaterializedCold();
         }
-        if (!natural_no_bb) {
-            b.i32Const(@intCast(target_pos));
-            b.localSet(EmitCtx.l_bb);
+        if (direct_inner) {
+            b.br(b.nest - inner_loop_nest);
+        } else {
+            if (!natural_no_bb) {
+                b.i32Const(@intCast(target_pos));
+                b.localSet(EmitCtx.l_bb);
+            }
+            b.br(b.nest - dispatch_nest);
         }
-        b.br(b.nest - dispatch_nest);
         b.else_();
         // Cold exit to runChunk ALWAYS materializes exact architectural NZCV!
         ctx.emitEnsureFlagsMaterializedCold();
@@ -5550,6 +7731,35 @@ fn emitIndirectTargetIf(
     b.end();
 }
 
+const IndirectTarget = struct {
+    pc: u64,
+    pos: usize,
+};
+
+fn emitIndirectBinSearch(
+    ctx: *EmitCtx,
+    cands: []const IndirectTarget,
+    cur_pos: usize,
+    dispatch_nest: u32,
+    bb_nest: *const [max_blocks]u32,
+) void {
+    const b = &ctx.buf;
+    if (cands.len == 0) return;
+    if (cands.len <= 2) {
+        for (cands) |c| emitIndirectTargetIf(ctx, c.pos, c.pc, cur_pos, dispatch_nest, bb_nest);
+        return;
+    }
+    const mid = cands.len / 2;
+    b.localGet(EmitCtx.l_npc);
+    b.u64Const(cands[mid].pc);
+    b.i64LtU();
+    b.if_(.void);
+    emitIndirectBinSearch(ctx, cands[0..mid], cur_pos, dispatch_nest, bb_nest);
+    b.else_();
+    emitIndirectBinSearch(ctx, cands[mid..], cur_pos, dispatch_nest, bb_nest);
+    b.end();
+}
+
 fn emitBlockTerminatorMulti(
     ctx: *EmitCtx,
     blk: *const Block,
@@ -5564,15 +7774,17 @@ fn emitBlockTerminatorMulti(
     cfl: *ClusterFlagInfo,
     ind_info: *const IndirectInfo,
     natural_no_bb: bool,
+    inner_loop_h: usize,
+    inner_loop_nest: u32,
 ) void {
     const b = &ctx.buf;
     switch (blk.term) {
-        .fallthrough => emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb),
-        .branch_uncond => emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb),
+        .fallthrough => emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest),
+        .branch_uncond => emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest),
         .branch_link => {
             b.u64Const(blk.fall_pc);
             ctx.setX(30);
-            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
         },
         .branch_cond, .cbz, .cbnz, .tbz, .tbnz => {
             const saved_fl = ctx.saveFlags();
@@ -5581,13 +7793,13 @@ fn emitBlockTerminatorMulti(
             if (!edgeIsHeadDead(blk.taken_bb, cl_info, cur_cluster, cfl)) {
                 _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, true);
             }
-            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.taken_bb, blk.taken_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
             b.else_();
             ctx.restoreFlags(saved_fl);
             if (!edgeIsHeadDead(blk.fall_bb, cl_info, cur_cluster, cfl)) {
                 _ = ctx.emitKnownBranchFlagsIfAny(blk.term, blk.cond, false);
             }
-            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
             b.end();
             ctx.flag_state = .materialized;
             ctx.flag_imm = null;
@@ -5609,20 +7821,45 @@ fn emitBlockTerminatorMulti(
                         }
                     }
                 } else if (blk.cond == 0) {
-                    // BR: prioritize merged seed entries, then other enterable blocks (up to 16)
-                    var emitted: usize = 0;
+                    // BR: prioritize merged seed entries, then other enterable blocks (up to 16,
+                    // including `tpos == cur_pos` for back-to-back opcodes like `LOAD_FAST -> LOAD_FAST`!).
+                    // Keep linear chain when <= 4 targets (preserves hot-seed order); use balanced
+                    // binary search when > 4 targets.
+                    var cands: [16]IndirectTarget = undefined;
+                    var n_cands: usize = 0;
+                    var n_seeds: usize = 0;
                     for (cl_blocks, 0..) |tgbi, tpos| {
-                        if (emitted >= 16) break;
+                        if (n_cands >= cands.len) break;
                         if (ind_info.is_seed_entry[tgbi]) {
-                            emitIndirectTargetIf(ctx, tpos, all_blocks[tgbi].pc, cur_pos, dispatch_nest, bb_nest);
-                            emitted += 1;
+                            cands[n_cands] = .{ .pc = all_blocks[tgbi].pc, .pos = tpos };
+                            n_cands += 1;
+                            n_seeds += 1;
                         }
                     }
                     for (cl_blocks, 0..) |tgbi, tpos| {
-                        if (emitted >= 16) break;
-                        if (!ind_info.is_seed_entry[tgbi] and !cfl.single_pred_fwd[tpos] and tpos != cur_pos) {
-                            emitIndirectTargetIf(ctx, tpos, all_blocks[tgbi].pc, cur_pos, dispatch_nest, bb_nest);
-                            emitted += 1;
+                        if (n_cands >= cands.len) break;
+                        if (!ind_info.is_seed_entry[tgbi] and !cfl.single_pred_fwd[tpos]) {
+                            cands[n_cands] = .{ .pc = all_blocks[tgbi].pc, .pos = tpos };
+                            n_cands += 1;
+                        }
+                    }
+                    if (n_cands <= 4) {
+                        for (cands[0..n_cands]) |c| emitIndirectTargetIf(ctx, c.pos, c.pc, cur_pos, dispatch_nest, bb_nest);
+                    } else {
+                        // Probe top 1..2 `noteHot`-merged seed targets in 1 branch first,
+                        // then binary-search the remaining enterable blocks!
+                        const hot_prefix: usize = @min(n_seeds, 2);
+                        for (cands[0..hot_prefix]) |c| emitIndirectTargetIf(ctx, c.pos, c.pc, cur_pos, dispatch_nest, bb_nest);
+                        const rest = cands[hot_prefix..n_cands];
+                        if (rest.len <= 3) {
+                            for (rest) |c| emitIndirectTargetIf(ctx, c.pos, c.pc, cur_pos, dispatch_nest, bb_nest);
+                        } else {
+                            std.mem.sort(IndirectTarget, rest, {}, struct {
+                                fn lt(_: void, a: IndirectTarget, b_it: IndirectTarget) bool {
+                                    return a.pc < b_it.pc;
+                                }
+                            }.lt);
+                            emitIndirectBinSearch(ctx, rest, cur_pos, dispatch_nest, bb_nest);
                         }
                     }
                 } else if (blk.cond == 1 and ind_info.has_blr_target) {
@@ -5643,8 +7880,10 @@ fn emitBlockTerminatorMulti(
         },
         .exit_step => {
             const term_e = entries[blk.insn_start + blk.insn_len - 1];
-            ctx.emitFallbackStep(term_e.pc, term_e.word);
-            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb);
+            if (!emitFastExceptionTerm(ctx, term_e.pc, term_e.word)) {
+                ctx.emitFallbackStep(term_e.pc, term_e.word);
+            }
+            emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
         },
     }
 }

@@ -248,6 +248,9 @@ pub const Shared = struct {
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
+    /// Shared monotonic floor for CNTVCT_EL0 across all SMP cores so cross-core
+    /// migration never observes a backwards timer tick under browser timer jitter.
+    timer_max_ticks: atomic64.Value align(std.atomic.cache_line) = .init(0),
 
     /// Builds the machine around the boot core, which keeps its own storage
     /// (and so its place on the caller's stack).
@@ -576,6 +579,7 @@ pub const Shared = struct {
             cpu.smpPublishAsid();
             if (index == 0) continue;
             // One machine clock: the boot core's.
+            self.timer_max_ticks.store(0, .monotonic);
             cpu.timer_started = boot_cpu.timer_started;
             cpu.timer_start_ns = boot_cpu.timer_start_ns;
             cpu.timer_start_insn = boot_cpu.timer_start_insn;
@@ -605,7 +609,7 @@ pub const Shared = struct {
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
             !self.pause_requested.load(.seq_cst) and
-            self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1 and
+            self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
         if (nothing_pending) {
             // The boot core waits through its hooks, which also end the wait
@@ -787,7 +791,7 @@ pub const Shared = struct {
                 cpu.current_el,
                 cpu.daif,
                 cpu.icc_pmr_el1,
-                self.gic.signal[index].load(.monotonic),
+                self.gic.signal[index].val.load(.monotonic),
                 cpu.insn_counter,
                 @as(f64, @floatFromInt(cpu.insn_counter)) / @max(1.0, (busy / 100.0) * @as(f64, @floatFromInt(wall_ns)) / 1e3),
                 busy,

@@ -349,6 +349,15 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         // FMOV Wd, Sn / Xd, Dn
         if (rmode == 0 and opcode == 6 and ((sf and ftype == 1) or (!sf and ftype == 0))) {
             if (rd != 31) {
+                if (!sf) {
+                    if (ctx.findSha1Slot(rn)) |sn| {
+                        ctx.touchSha1Slot(sn);
+                        b.localGet(ctx.sha1SlotLocal(sn, 0));
+                        b.i64ExtendI32U();
+                        ctx.setX(rd);
+                        return true;
+                    }
+                }
                 ctx.getV(rn);
                 if (sf) {
                     b.i64x2ExtractLane(0);
@@ -1028,7 +1037,33 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     0 => { ctx.getV(rn); ctx.getV(rm); b.simdOp(0x4e); }, // AND
                     1 => { ctx.getV(rn); ctx.getV(rm); b.simdOp(0x4f); }, // BIC
                     2 => {
-                        if (rn == rm) ctx.getV(rn) else { ctx.getV(rn); ctx.getV(rm); b.simdOp(0x50); }
+                        if (rn == rm) {
+                            if (q and ctx.sha1_sc_base != 0xffff_ffff and ctx.v_loc[rd] != 0xffff_ffff) {
+                                if (ctx.findSha1Slot(rn)) |sn| {
+                                    ctx.touchSha1Slot(sn);
+                                    if (rd == rn) return true;
+                                    const src_l0_only = (ctx.sha1_sc_lane0_only & (@as(u4, 1) << sn)) != 0;
+                                    const sd = ctx.allocSha1Slot(rd);
+                                    if (src_l0_only) {
+                                        b.localGet(ctx.sha1SlotLocal(sn, 0));
+                                        b.localSet(ctx.sha1SlotLocal(sd, 0));
+                                        ctx.markSha1SlotWritten(sd, true);
+                                    } else {
+                                        inline for (0..4) |lane| {
+                                            b.localGet(ctx.sha1SlotLocal(sn, lane));
+                                            b.localSet(ctx.sha1SlotLocal(sd, lane));
+                                        }
+                                        ctx.markSha1SlotWritten(sd, false);
+                                    }
+                                    return true;
+                                }
+                            }
+                            ctx.getV(rn);
+                        } else {
+                            ctx.getV(rn);
+                            ctx.getV(rm);
+                            b.simdOp(0x50);
+                        }
                     }, // ORR / MOV
                     3 => { ctx.getV(rn); ctx.getV(rm); b.simdOp(0x4d); b.simdOp(0x50); }, // ORN
                 }
@@ -4151,8 +4186,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         return true;
     }
 
-    // ---- Crypto SHA256 (100% PURE INLINE LEAF WASM — ZERO call_indirect!) ---
-    // Eliminates 64 call_indirects + 192 v128 spills per 64B SHA-256 block!
+    // ---- Crypto SHA1 & SHA256 (100% PURE INLINE LEAF WASM — ZERO call_indirect!) ---
+    // Eliminates 64-80 call_indirects + 192 v128 spills per 64B SHA-1 / SHA-256 block!
     {
         const sha_op: u3 = @truncate((insn >> 12) & 0x7);
         const is_sha3 = (insn & 0xff20_8c00) == 0x5e00_0000 and sha_op <= 6;
@@ -4161,6 +4196,202 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const rd: u5 = @truncate(insn & 0x1f);
             const rn: u5 = @truncate((insn >> 5) & 0x1f);
             const rm: u5 = @truncate((insn >> 16) & 0x1f);
+
+            // SHA1H Sd, Sn: rd = zeroext128(rotl32(rn[0], 30))
+            if (is_sha2 and sha_op == 0) {
+                if (ctx.sha1_sc_base != 0xffff_ffff and ctx.v_loc[rd] != 0xffff_ffff) {
+                    if (ctx.findSha1Slot(rn)) |sn| {
+                        ctx.touchSha1Slot(sn);
+                        b.localGet(ctx.sha1SlotLocal(sn, 0));
+                    } else {
+                        ctx.getV(rn);
+                        b.i32x4ExtractLane(0);
+                    }
+                    b.i32Const(30);
+                    b.i32Rotl();
+                    b.localSet(compiler.EmitCtx.l_t32_0);
+                    const sd = ctx.allocSha1Slot(rd);
+                    b.localGet(compiler.EmitCtx.l_t32_0);
+                    b.localSet(ctx.sha1SlotLocal(sd, 0));
+                    ctx.markSha1SlotWritten(sd, true);
+                    return true;
+                }
+                ctx.getV(rn);
+                b.localTee(ctx.v_tmp0);
+                b.i32Const(30);
+                b.simdOp(0xab); // i32x4.shl 30
+                b.localGet(ctx.v_tmp0);
+                b.i32Const(2);
+                b.simdOp(0xad); // i32x4.shr_u 2
+                b.simdOp(0x50); // v128.or
+                b.v128Const(0, 0);
+                b.i8x16Shuffle(.{ 0, 1, 2, 3, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16 });
+                ctx.setV(rd);
+                return true;
+            }
+
+            // SHA1SU0 Vd.4S, Vn.4S, Vm.4S: ((n << 64) | (d >> 64)) ^ d ^ m
+            if (is_sha3 and sha_op == 3) {
+                ctx.getV(rd);
+                ctx.getV(rn);
+                b.i8x16Shuffle(.{ 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23 });
+                ctx.getV(rd);
+                b.simdOp(0x51); // v128.xor
+                ctx.getV(rm);
+                b.simdOp(0x51); // v128.xor
+                ctx.setV(rd);
+                return true;
+            }
+
+            // SHA1SU1 Vd.4S, Vn.4S: t = d ^ (n >> 32); rot1 = rotl32(t, 1); rot1[3] ^= rotl32(t[0], 2)
+            // Pure NEON/SIMD128: zero GPR <-> SIMD lane transfers!
+            if (is_sha2 and sha_op == 1) {
+                ctx.getV(rd);
+                ctx.getV(rn);
+                b.v128Const(0, 0);
+                b.i8x16Shuffle(.{ 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 });
+                b.simdOp(0x51); // t = d ^ (n >> 32)
+                b.localTee(ctx.v_tmp0);
+                b.i32Const(1);
+                b.simdOp(0xab); // i32x4.shl 1
+                b.localGet(ctx.v_tmp0);
+                b.i32Const(31);
+                b.simdOp(0xad); // i32x4.shr_u 31
+                b.simdOp(0x50); // rot1 = v128.or
+                b.v128Const(0, 0);
+                b.localGet(ctx.v_tmp0);
+                b.i32Const(2);
+                b.simdOp(0xab); // i32x4.shl 2
+                b.localGet(ctx.v_tmp0);
+                b.i32Const(30);
+                b.simdOp(0xad); // i32x4.shr_u 30
+                b.simdOp(0x50); // rot2 = rotl32(t, 2)
+                b.i8x16Shuffle(.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 17, 18, 19 });
+                b.simdOp(0x51); // v128.xor
+                ctx.setV(rd);
+                return true;
+            }
+
+            // SHA1C (op 0) / SHA1P (op 1) / SHA1M (op 2): Qd, Sn, Vm.4S (4 unrolled scalar i32 rounds!)
+            if (is_sha3 and sha_op <= 2 and ctx.sha256_i32_base != 0xffff_ffff) {
+                const base = ctx.sha256_i32_base;
+                var x = [4]u32{ base, base + 1, base + 2, base + 3 };
+                var y: u32 = base + 4;
+                const w = [4]u32{ base + 5, base + 6, base + 7, base + 8 };
+                if (ctx.findSha1Slot(rd)) |sr| {
+                    ctx.touchSha1Slot(sr);
+                    const l0_only = (ctx.sha1_sc_lane0_only & (@as(u4, 1) << sr)) != 0;
+                    b.localGet(ctx.sha1SlotLocal(sr, 0));
+                    b.localSet(x[0]);
+                    inline for (1..4) |i| {
+                        if (l0_only) b.i32Const(0) else b.localGet(ctx.sha1SlotLocal(sr, i));
+                        b.localSet(x[i]);
+                    }
+                } else {
+                    ctx.getV(rd);
+                    b.localSet(ctx.v_tmp0);
+                    inline for (0..4) |i| {
+                        b.localGet(ctx.v_tmp0);
+                        b.i32x4ExtractLane(@intCast(i));
+                        b.localSet(x[i]);
+                    }
+                }
+                if (ctx.findSha1Slot(rn)) |sn| {
+                    ctx.touchSha1Slot(sn);
+                    b.localGet(ctx.sha1SlotLocal(sn, 0));
+                    b.localSet(y);
+                } else {
+                    ctx.getV(rn);
+                    b.i32x4ExtractLane(0);
+                    b.localSet(y);
+                }
+                if (ctx.findSha1Slot(rm)) |sm| {
+                    ctx.touchSha1Slot(sm);
+                    const l0_only = (ctx.sha1_sc_lane0_only & (@as(u4, 1) << sm)) != 0;
+                    b.localGet(ctx.sha1SlotLocal(sm, 0));
+                    b.localSet(w[0]);
+                    inline for (1..4) |i| {
+                        if (l0_only) b.i32Const(0) else b.localGet(ctx.sha1SlotLocal(sm, i));
+                        b.localSet(w[i]);
+                    }
+                } else {
+                    ctx.getV(rm);
+                    b.localSet(ctx.v_tmp0);
+                    inline for (0..4) |i| {
+                        b.localGet(ctx.v_tmp0);
+                        b.i32x4ExtractLane(@intCast(i));
+                        b.localSet(w[i]);
+                    }
+                }
+                inline for (0..4) |r| {
+                    // y = y +% rotl(x[0], 5) +% f(x[1], x[2], x[3]) +% w[r]
+                    b.localGet(y);
+                    b.localGet(x[0]);
+                    b.i32Const(5);
+                    b.i32Rotl();
+                    b.i32Add();
+                    if (sha_op == 0) {
+                        // Choose: ((c ^ d) & b) ^ d
+                        b.localGet(x[2]);
+                        b.localGet(x[3]);
+                        b.i32Xor();
+                        b.localGet(x[1]);
+                        b.i32And();
+                        b.localGet(x[3]);
+                        b.i32Xor();
+                    } else if (sha_op == 1) {
+                        // Parity: b ^ c ^ d
+                        b.localGet(x[1]);
+                        b.localGet(x[2]);
+                        b.i32Xor();
+                        b.localGet(x[3]);
+                        b.i32Xor();
+                    } else {
+                        // Majority: (b & c) | ((b | c) & d)
+                        b.localGet(x[1]);
+                        b.localGet(x[2]);
+                        b.i32And();
+                        b.localGet(x[1]);
+                        b.localGet(x[2]);
+                        b.i32Or();
+                        b.localGet(x[3]);
+                        b.i32And();
+                        b.i32Or();
+                    }
+                    b.i32Add();
+                    b.localGet(w[r]);
+                    b.i32Add();
+                    b.localSet(y);
+                    // x[1] = rotl(x[1], 30)
+                    b.localGet(x[1]);
+                    b.i32Const(30);
+                    b.i32Rotl();
+                    b.localSet(x[1]);
+                    // ROL(Y:X, 32): new (x0, x1, x2, x3, y) = (y, x0, x1, x2, x3)
+                    const nx = [4]u32{ y, x[0], x[1], x[2] };
+                    y = x[3];
+                    x = nx;
+                }
+                if (ctx.sha1_sc_base != 0xffff_ffff and ctx.v_loc[rd] != 0xffff_ffff) {
+                    const sd = ctx.allocSha1Slot(rd);
+                    inline for (0..4) |i| {
+                        b.localGet(x[i]);
+                        b.localSet(ctx.sha1SlotLocal(sd, i));
+                    }
+                    ctx.markSha1SlotWritten(sd, false);
+                } else {
+                    b.localGet(x[0]);
+                    b.simdOp(0x11); // i32x4.splat
+                    b.localGet(x[1]);
+                    b.i32x4ReplaceLane(1);
+                    b.localGet(x[2]);
+                    b.i32x4ReplaceLane(2);
+                    b.localGet(x[3]);
+                    b.i32x4ReplaceLane(3);
+                    ctx.setV(rd);
+                }
+                return true;
+            }
 
             const emitSigmaVec32 = struct {
                 fn run(buf: *W.Buf, loc: u32, comptime r0: i32, comptime r1: i32, comptime sh: i32) void {
