@@ -74,7 +74,7 @@ fn flushIcacheLinux(start: [*]const u8, len: usize) void {
     const dic = ((ctr >> 29) & 1) != 0;
     const idc = ((ctr >> 28) & 1) != 0;
     if (dic and idc) {
-        asm volatile ("isb" ::: .{ .memory = true });
+        asm volatile ("dsb ish\nisb" ::: .{ .memory = true });
         return;
     }
     const end = @intFromPtr(start) + len;

@@ -363,13 +363,7 @@ pub const Ctx = struct {
 
     /// Call before emitting any x86 instruction that clobbers `EFLAGS` (when not intentionally setting guest flags).
     pub inline fn clobberFlags(self: *Ctx) void {
-        if (self.live_flags != .synced_mem) {
-            if (self.cur_flags_dead) {
-                self.live_flags = .synced_mem;
-            } else {
-                self.flushLiveFlags();
-            }
-        }
+        self.flushLiveFlags();
     }
 
     pub fn directArmCondCc(live: LiveFlags, arm_cond: u4) ?u4 {
@@ -1510,31 +1504,23 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
 }
 
 fn classifyFlagTouch(insn: u32) struct { reads: bool, writes: bool } {
-    // Unconditional flag writers (that do NOT read old flags):
-    if (((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) or // ADDS/SUBS imm
-        ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) or // ANDS imm
-        ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) or // ANDS/BICS reg
-        ((insn & 0x1f20_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0 and ((insn >> 22) & 3) != 3) or // ADDS/SUBS shifted
+    const is64 = (insn & 0x8000_0000) != 0;
+    // Unconditional non-faulting flag writers (that do NOT read old flags):
+    if (((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0 and ((insn >> 22) & 3) <= 1) or // ADDS/SUBS imm
+        ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3 and (is64 or ((insn >> 10) & 0x3f) < 32)) or // ANDS/BICS reg
+        ((insn & 0x1f20_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0 and ((insn >> 22) & 3) != 3 and (is64 or ((insn >> 10) & 0x3f) < 32)) or // ADDS/SUBS shifted
         ((insn & 0x1f20_0000) == 0x0b20_0000 and (insn & 0x2000_0000) != 0 and ((insn >> 22) & 3) == 0 and ((insn >> 10) & 7) <= 4) or // ADDS/SUBS ext
-        ((insn & 0xff20_fc07) == 0x1e20_2000 and ((insn >> 22) & 3) <= 1) or // FCMP/FCMPE
         ((insn & 0xffff_ffe0) == 0xd51b_4200)) // MSR NZCV
     {
         return .{ .reads = false, .writes = true };
     }
-    // Pure non-faulting ALU/SIMD ops that neither read nor write NZCV:
-    const op0 = (insn >> 25) & 0xf;
+    // Pure non-faulting ALU ops that neither read nor write NZCV:
     if ((insn & 0x1f00_0000) == 0x1000_0000 or // ADR/ADRP
-        ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) == 0) or // ADD/SUB imm
-        ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3) or // AND/ORR/EOR imm
-        (insn & 0x1f80_0000) == 0x1280_0000 or // MOVN/MOVZ/MOVK
-        (insn & 0x1f80_0000) == 0x1300_0000 or // SBFM/BFM/UBFM
-        (insn & 0x1f80_0000) == 0x1380_0000 or // EXTR
-        ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) != 3) or // AND/BIC/ORR/EOR reg
-        ((insn & 0x1f20_0000) == 0x0b00_0000 and (insn & 0x2000_0000) == 0) or // ADD/SUB shifted
-        ((insn & 0x1f20_0000) == 0x0b20_0000 and (insn & 0x2000_0000) == 0) or // ADD/SUB ext
-        (insn & 0x5fe0_0000) == 0x1ac0_0000 or // UDIV/SDIV/LSLV/CRC32
-        (insn & 0x5fe0_0000) == 0x5ac0_0000 or // RBIT/REV/CLZ/CLS
-        (insn & 0x7f00_0000) == 0x1b00_0000) // MADD/MSUB/SMULH/UMULH
+        ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) == 0 and ((insn >> 22) & 3) <= 1) or // ADD/SUB imm
+        ((insn & 0x1f80_0000) == 0x1280_0000 and ((insn >> 29) & 3) != 1 and (is64 or ((insn >> 21) & 3) < 2)) or // MOVN/MOVZ/MOVK
+        ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) != 3 and (is64 or ((insn >> 10) & 0x3f) < 32)) or // AND/BIC/ORR/EOR reg
+        ((insn & 0x1f20_0000) == 0x0b00_0000 and (insn & 0x2000_0000) == 0 and ((insn >> 22) & 3) != 3 and (is64 or ((insn >> 10) & 0x3f) < 32)) or // ADD/SUB shifted
+        ((insn & 0x1f20_0000) == 0x0b20_0000 and (insn & 0x2000_0000) == 0 and ((insn >> 22) & 3) == 0 and ((insn >> 10) & 7) <= 4)) // ADD/SUB ext
     {
         return .{ .reads = false, .writes = false };
     }
@@ -1545,15 +1531,8 @@ fn classifyFlagTouch(insn: u32) struct { reads: bool, writes: bool } {
     {
         return .{ .reads = true, .writes = true };
     }
-    if ((op0 & 0x7) == 0x7) {
-        // FCSEL & FJCVTZS touch NZCV; other FP/SIMD instructions don't, unless they trap on FPCR
-        if ((insn & 0xff20_0c00) == 0x1e20_0c00 or (insn & 0xffff_fc00) == 0x1e7e_0000) {
-            return .{ .reads = true, .writes = true };
-        }
-        return .{ .reads = false, .writes = false };
-    }
-    // Memory loads/stores, CSEL, ADC/SBC, MRS, or fallback instructions:
-    // treat conservatively as reading NZCV so `cpu.nzcv` is always exact before faults!
+    // All other instructions (memory loads/stores, FP/SIMD, CSEL, ADC/SBC, MRS, or potential fallbacks):
+    // treat conservatively as reading NZCV so `cpu.nzcv` is always exact before any fault or UNDEF!
     return .{ .reads = true, .writes = false };
 }
 
@@ -1836,11 +1815,8 @@ fn emitExternalBranch(ctx: *Ctx, target_pc: u64) void {
 }
 
 fn emitBackedgeGuard(ctx: *Ctx, blocks: []const Block, target_pc: u64, target_bb: u16) void {
-    if (!blocks[target_bb].kills_flags_on_entry) {
-        ctx.flushLiveFlags();
-    } else {
-        ctx.live_flags = .synced_mem;
-    }
+    _ = blocks;
+    ctx.flushLiveFlags();
 
     // `test r15, r15; jle exit_budget`!
     ctx.cb.testReg(true, r_budget, r_budget);
@@ -2397,9 +2373,7 @@ fn emitBlockFull(ctx: *Ctx, blocks: []const Block, bi: usize, entries: []const I
             }
         },
         .cbz, .cbnz => {
-            const taken_kills = blk.taken_bb >= 0 and blocks[@intCast(blk.taken_bb)].kills_flags_on_entry;
-            const fall_kills = blk.fall_bb >= 0 and blocks[@intCast(blk.fall_bb)].kills_flags_on_entry;
-            if (taken_kills and fall_kills) ctx.live_flags = .synced_mem else ctx.flushLiveFlags();
+            ctx.flushLiveFlags();
 
             const ht = ctx.loadX(blk.reg, R.rax);
             ctx.cb.testReg(blk.is64, ht, ht);
@@ -2409,9 +2383,7 @@ fn emitBlockFull(ctx: *Ctx, blocks: []const Block, bi: usize, entries: []const I
             emitEdge(ctx, blocks, blk.fall_bb, blk.fall_pc, bi);
         },
         .tbz, .tbnz => {
-            const taken_kills = blk.taken_bb >= 0 and blocks[@intCast(blk.taken_bb)].kills_flags_on_entry;
-            const fall_kills = blk.fall_bb >= 0 and blocks[@intCast(blk.fall_bb)].kills_flags_on_entry;
-            if (taken_kills and fall_kills) ctx.live_flags = .synced_mem else ctx.flushLiveFlags();
+            ctx.flushLiveFlags();
 
             const ht = ctx.loadX(blk.reg, R.rax);
             if (blk.bit_pos < 32) {

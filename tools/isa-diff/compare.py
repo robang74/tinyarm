@@ -202,6 +202,15 @@ def classify(h, t, verdict, group, mnemonic, enc_name=None, sb_viol=False):
         key = (2 + ((word >> 19) & 1), (word >> 16) & 7, (word >> 12) & 15, (word >> 8) & 15, (word >> 5) & 7)
         if t_undef and not h_undef and key in FEATURE_SYSREGS:
             return "feature-undef"
+    # Post-ARMv8.0 EL0 SYS sub-encodings inside SYS_CR_systeminstrs:
+    # FEAT_MTE tag cache ops (DC GVA/GZVA/CGVAC/CGDVAC/CGVAP/CGDVAP/CGVADP/CGDVADP)
+    # and FEAT_DPB / FEAT_DPB2 persistent cache ops (DC CVAP / DC CVADP).
+    if ((word & 0xFFFF_FFE0) in (
+            0xD50B_7460, 0xD50B_7480, 0xD50B_7A60, 0xD50B_7AA0,
+            0xD50B_7C20, 0xD50B_7C60, 0xD50B_7CA0,
+            0xD50B_7D20, 0xD50B_7D60, 0xD50B_7DA0)
+            and t_undef and not h_undef):
+        return "feature-undef"
     # CTR_EL0.DIC=1 (IC IVAU) on hardware vs DIC=0 on tinyarm (so guest JITs
     # emit IC IVAU for code-cache coherency), and CTR_EL0.IDC=1 (DC CVAU) on
     # tinyarm vs IDC=0 on older hardware (e.g. Neoverse-V1 / AmpereOne):

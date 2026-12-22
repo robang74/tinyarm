@@ -41,6 +41,7 @@ const off_cpu_dit: u32 = @offsetOf(aarch64_cpu.Cpu, "dit");
 const off_cpu_current_el: u32 = @offsetOf(aarch64_cpu.Cpu, "current_el");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
 const off_cpu_sctlr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
+const off_cpu_tcr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tcr_el1");
 const off_cpu_vbar_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "vbar_el1");
 const off_cpu_elr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "elr_el1");
 const off_cpu_spsr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "spsr_el1");
@@ -1752,13 +1753,13 @@ fn scanUsageCluster(
                         v_mask |= @as(u32, 1) << (r16 & 0xf);
                     }
                     // Multi-register TBL/TBX reads up to 4 consecutive V regs starting at r5 (Rn)!
-                    if ((insn & 0xbf20_8c00) == 0x0e00_0000) {
+                    if ((insn & 0xbfe0_8c00) == 0x0e00_0000) {
                         v_mask |= (@as(u32, 1) << @as(u5, @truncate(r5 +% 1))) |
                             (@as(u32, 1) << @as(u5, @truncate(r5 +% 2))) |
                             (@as(u32, 1) << @as(u5, @truncate(r5 +% 3)));
                     }
                     // SHA1C/P/M & SHA256H/H2 inline pure-leaf locals (13 trailing i32 locals)
-                    if ((insn & 0xff20_8c00) == 0x5e00_0000) {
+                    if ((insn & 0xffe0_8c00) == 0x5e00_0000) {
                         const sha_op: u3 = @truncate((insn >> 12) & 0x7);
                         if (sha_op <= 2 or sha_op == 4 or sha_op == 5) needs_sha256 = true;
                     }
@@ -1861,6 +1862,10 @@ fn scanUsageCluster(
                 } else if ((insn & 0xffff_ffe0) == 0xd51b_4200) {
                     writes_nzcv = true;
                     if (r0 != 31) x_mask |= @as(u32, 1) << r0;
+                } else if ((insn & 0xffff_f01f) == 0xd500_401f) {
+                    // MSR (immediate) PSTATE ops (CFINV / XAFLAG / AXFLAG) read & write NZCV
+                    uses_nzcv = true;
+                    writes_nzcv = true;
                 } else if ((insn & 0xffff_f01f) == 0xd503_201f or (insn & 0xffff_f09f) == 0xd503_309f) {
                     // HINT / DMB / DSB / ISB touch no GPRs
                 } else if ((insn & 0xfff0_0000) == 0xd510_0000 or (insn & 0xfff8_0000) == 0xd508_0000) {
@@ -1952,12 +1957,15 @@ fn scanUsageCluster(
                     }
                     continue;
                 }
-                // Exclusives / LSE atomics: conservative
+                // Exclusives / LSE atomics / PAC load writeback: conservative
                 if (r0 != 31) {
                     x_mask |= @as(u32, 1) << r0;
                     x_write |= @as(u32, 1) << r0;
                 }
                 x_mask |= @as(u32, 1) << r5;
+                if ((insn & 0x3b20_0400) == 0x3820_0400 and ((insn >> 11) & 1) != 0) {
+                    x_write |= @as(u32, 1) << r5; // LDRAA/LDRAB pre-index writeback
+                }
                 if (r16 != 31) {
                     x_mask |= @as(u32, 1) << r16;
                     x_write |= @as(u32, 1) << r16;
@@ -2022,15 +2030,17 @@ fn scanUsageCluster(
             const touches_sp_rn = (insn & 0x1f20_0000) == 0x0b20_0000; // ADD/SUB ext
             const touches_sp_rd = (insn & 0x3f20_0000) == 0x0b20_0000; // ADD/SUB ext (S=0)
             const is_ccmp = (insn & 0x1fe0_0410) == 0x1a40_0000;
+            const is_rmif = (insn & 0xffe0_7c10) == 0xba00_0400;
+            const is_setf = (insn & 0xffff_bc1f) == 0x3a00_080d;
 
-            if (!is_ccmp and (r0 != 31 or touches_sp_rd)) {
+            if (!is_ccmp and !is_rmif and !is_setf and (r0 != 31 or touches_sp_rd)) {
                 x_mask |= @as(u32, 1) << r0;
                 x_write |= @as(u32, 1) << r0;
             }
             if (r5 != 31 or touches_sp_rn) {
                 x_mask |= @as(u32, 1) << r5;
             }
-            if (r16 != 31 and !(is_ccmp and ((insn >> 11) & 1) != 0)) {
+            if (r16 != 31 and !is_rmif and !is_setf and !(is_ccmp and ((insn >> 11) & 1) != 0)) {
                 x_mask |= @as(u32, 1) << r16;
             }
             if (r10 != 31 and (insn & 0x1f00_0000) == 0x1b00_0000) {
@@ -2044,10 +2054,11 @@ fn scanUsageCluster(
                 uses_nzcv = true;
                 if ((insn & 0x2000_0000) != 0) writes_nzcv = true;
             }
-            if (is_ccmp) {
+            if (is_ccmp or is_rmif) {
                 uses_nzcv = true;
                 writes_nzcv = true;
             }
+            if (is_setf) writes_nzcv = true;
             if ((insn & 0x1fe0_0800) == 0x1a80_0000) uses_nzcv = true; // CSEL/CSINC/CSINV/CSNEG
         }
     }
@@ -2887,6 +2898,8 @@ fn insnWritesFlags(insn: u32) bool {
     if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) return true; // ANDS/BICS reg
     if ((insn & 0x1fe0_fc00) == 0x1a00_0000 and (insn & 0x2000_0000) != 0) return true; // ADCS/SBCS
     if ((insn & 0x1fe0_0410) == 0x1a40_0000) return true; // CCMP/CCMN
+    if ((insn & 0xffe0_7c10) == 0xba00_0400) return true; // RMIF
+    if ((insn & 0xffff_bc1f) == 0x3a00_080d) return true; // SETF8/SETF16
     return false;
 }
 
@@ -2972,9 +2985,50 @@ fn updateSpAlignedState(ctx: *EmitCtx, insn: u32) void {
     const r0: u5 = @truncate(insn & 0x1f);
     const r5: u5 = @truncate((insn >> 5) & 0x1f);
     const op0 = (insn >> 25) & 0xf;
-    if ((op0 & 0x7) == 0x7) return; // FP/SIMD never writes SP
+    if ((op0 & 0x7) == 0x7) return; // FP/SIMD data-processing never writes SP
     if ((insn & 0xffc0_0000) == 0xd500_0000) {
         ctx.sp_aligned_known = false;
+        return;
+    }
+    // Load/Store instructions: only base-register writeback (r5 == 31) can modify SP.
+    if ((op0 & 0x5) == 0x4) {
+        if ((insn & 0x3b00_0000) == 0x3900_0000 or // Unsigned-offset LDR/STR
+            (insn & 0x3b00_0000) == 0x1800_0000 or // Literal LDR
+            (insn & 0x3b20_0c00) == 0x3820_0800) // Register-offset LDR/STR
+        {
+            return;
+        }
+        // Load/Store pair pre/post-index on SP: keeps alignment iff (byte_off & 15) == 0!
+        if ((insn & 0x3a00_0000) == 0x2800_0000) {
+            const mode: u3 = @truncate((insn >> 23) & 7);
+            if (r5 == 31 and mode != 0 and mode != 2) {
+                if (mode == 1 or mode == 3) {
+                    const opc: u2 = @truncate((insn >> 30) & 3);
+                    const is_vec = ((insn >> 26) & 1) != 0;
+                    const shift: u3 = if (is_vec) (@as(u3, opc) + 2) else (if ((opc & 2) != 0) @as(u3, 3) else @as(u3, 2));
+                    const imm7_raw: u64 = (insn >> 15) & 0x7f;
+                    const imm7: i64 = @as(i64, @bitCast(imm7_raw << 57)) >> 57;
+                    const byte_off: i64 = imm7 << shift;
+                    if ((@as(u64, @bitCast(byte_off)) & 15) != 0) ctx.sp_aligned_known = false;
+                } else {
+                    ctx.sp_aligned_known = false;
+                }
+            }
+            return;
+        }
+        // Load/Store unscaled/pre/post/unpriv on SP
+        if ((insn & 0x3b20_0000) == 0x3800_0000) {
+            const mode: u2 = @truncate((insn >> 10) & 3);
+            if ((mode == 1 or mode == 3) and r5 == 31) {
+                const simm9_raw: u64 = (insn >> 12) & 0x1ff;
+                const simm9: i64 = @as(i64, @bitCast(simm9_raw << 55)) >> 55;
+                if ((@as(u64, @bitCast(simm9)) & 15) != 0) ctx.sp_aligned_known = false;
+            }
+            return;
+        }
+        // Any other load/store on SP (AdvSIMD structure post-index LD1..LD4/ST1..ST4,
+        // LDRAA/LDRAB pre-index writeback, etc.): conservatively invalidate SP alignment!
+        if (r5 == 31) ctx.sp_aligned_known = false;
         return;
     }
     // 64-bit ADD/SUB SP, SP, #imm12 (S=0): keeps 16-byte alignment iff (imm & 15) == 0!
@@ -2983,37 +3037,15 @@ fn updateSpAlignedState(ctx: *EmitCtx, insn: u32) void {
             const sh = (insn >> 22) & 1;
             const imm12 = (insn >> 10) & 0xfff;
             const imm: u64 = if (sh != 0) imm12 << 12 else imm12;
-            if (r5 != 31 or (imm & 15) != 0) ctx.sp_aligned_known = false;
+            if (((insn >> 22) & 2) != 0 or r5 != 31 or (imm & 15) != 0) ctx.sp_aligned_known = false;
         }
         return;
     }
-    // Load/Store pair pre/post-index on SP: keeps alignment iff (byte_off & 15) == 0!
-    if ((insn & 0x3a00_0000) == 0x2800_0000) {
-        const mode: u3 = @truncate((insn >> 23) & 7);
-        if ((mode == 1 or mode == 3) and r5 == 31) {
-            const opc: u2 = @truncate((insn >> 30) & 3);
-            const is_vec = ((insn >> 26) & 1) != 0;
-            const shift: u3 = if (is_vec) (@as(u3, opc) + 2) else (if ((opc & 2) != 0) @as(u3, 3) else @as(u3, 2));
-            const imm7_raw: u64 = (insn >> 15) & 0x7f;
-            const imm7: i64 = @as(i64, @bitCast(imm7_raw << 57)) >> 57;
-            const byte_off: i64 = imm7 << shift;
-            if ((@as(u64, @bitCast(byte_off)) & 15) != 0) ctx.sp_aligned_known = false;
-        }
-        return;
-    }
-    // Load/Store unscaled/pre/post on SP
-    if ((insn & 0x3b20_0000) == 0x3800_0000) {
-        const mode: u2 = @truncate((insn >> 10) & 3);
-        if ((mode == 1 or mode == 3) and r5 == 31) {
-            const simm9_raw: u64 = (insn >> 12) & 0x1ff;
-            const simm9: i64 = @as(i64, @bitCast(simm9_raw << 55)) >> 55;
-            if ((@as(u64, @bitCast(simm9)) & 15) != 0) ctx.sp_aligned_known = false;
-        }
-        return;
-    }
-    // Any other instruction that could write SP (e.g. ADD/SUB ext, logical imm with r0==31)
+    // Any other instruction that could write SP (e.g. ADD/SUB imm32/ext, logical imm, MTE ADDG/SUBG/IRG)
     if (r0 == 31 and (((insn & 0x3f80_0000) == 0x1100_0000) or
+        ((insn & 0x1f80_0000) == 0x1180_0000) or
         ((insn & 0x3f20_0000) == 0x0b20_0000) or
+        ((insn & 0x5fe0_f000) == 0x1ac0_1000) or
         ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) != 3)))
     {
         ctx.sp_aligned_known = false;
@@ -4417,20 +4449,28 @@ fn insnIsGuaranteedInlinePureAlu(insn: u32) bool {
         return opc != 1 and (sf == 1 or hw < 2);
     }
     if ((insn & 0x3f80_0000) == 0x1100_0000) return ((insn >> 22) & 3) <= 1; // ADD/SUB imm (S=0)
-    if ((insn & 0x3f20_0000) == 0x0b00_0000) return ((insn >> 22) & 3) < 3; // ADD/SUB shifted reg (S=0)
-    if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) != 3) return true; // logical shifted reg (S=0)
+    if ((insn & 0x3f20_0000) == 0x0b00_0000) { // ADD/SUB shifted reg (S=0)
+        return ((insn >> 22) & 3) < 3 and ((insn & 0x8000_0000) != 0 or ((insn >> 10) & 0x3f) < 32);
+    }
+    if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) != 3) { // logical shifted reg (S=0)
+        return (insn & 0x8000_0000) != 0 or ((insn >> 10) & 0x3f) < 32;
+    }
     if ((insn & 0x1f80_0000) == 0x1300_0000) { // SBFM / BFM / UBFM
         const sf = (insn >> 31) & 1;
         const n_bit = (insn >> 22) & 1;
-        return sf == n_bit and ((insn >> 29) & 3) != 3;
+        return sf == n_bit and ((insn >> 29) & 3) != 3 and (sf == 1 or (((insn >> 16) & 0x20) == 0 and ((insn >> 10) & 0x20) == 0));
     }
     return false;
 }
 
 fn insnGuaranteedInlineWritesFlags(insn: u32) bool {
     if ((insn & 0x3f80_0000) == 0x3100_0000) return ((insn >> 22) & 3) <= 1; // ADDS/SUBS imm
-    if ((insn & 0x3f20_0000) == 0x2b00_0000) return ((insn >> 22) & 3) < 3; // ADDS/SUBS shifted reg
-    if ((insn & 0x7f00_0000) == 0x6a00_0000) return true; // ANDS/BICS shifted reg
+    if ((insn & 0x3f20_0000) == 0x2b00_0000) { // ADDS/SUBS shifted reg
+        return ((insn >> 22) & 3) < 3 and ((insn & 0x8000_0000) != 0 or ((insn >> 10) & 0x3f) < 32);
+    }
+    if ((insn & 0x7f00_0000) == 0x6a00_0000) { // ANDS/BICS shifted reg
+        return (insn & 0x8000_0000) != 0 or ((insn >> 10) & 0x3f) < 32;
+    }
     return false;
 }
 
@@ -4540,14 +4580,14 @@ fn computeEntryKills(blk: *const Block, entries: []const InsnEntry) EntryKills {
             continue;
         }
         // ADD / SUB shifted reg (with or without S)
-        if ((insn & 0x1f20_0000) == 0x0b00_0000 and ((insn >> 22) & 3) < 3) {
+        if ((insn & 0x1f20_0000) == 0x0b00_0000 and ((insn >> 22) & 3) < 3 and ((insn & 0x8000_0000) != 0 or ((insn >> 10) & 0x3f) < 32)) {
             if (r5 != 31) read_x |= @as(u32, 1) << r5;
             if (r16 != 31) read_x |= @as(u32, 1) << r16;
             if (r0 != 31) kill_x |= (@as(u32, 1) << r0) & ~read_x;
             continue;
         }
         // Logical shifted reg (AND/ORR/EOR/BIC/ORN/EON/ANDS/BICS)
-        if ((insn & 0x1f00_0000) == 0x0a00_0000) {
+        if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn & 0x8000_0000) != 0 or ((insn >> 10) & 0x3f) < 32)) {
             if (r5 != 31) read_x |= @as(u32, 1) << r5;
             if (r16 != 31) read_x |= @as(u32, 1) << r16;
             if (r0 != 31) kill_x |= (@as(u32, 1) << r0) & ~read_x;
@@ -4879,10 +4919,17 @@ fn emitClusterFunc(
 }
 
 fn insnUnconditionallyWritesFlags(insn: u32) bool {
-    if ((insn & 0x1f80_0000) == 0x1100_0000 and (insn & 0x2000_0000) != 0) return true; // ADDS/SUBS imm
-    if ((insn & 0x1f00_0000) == 0x0b00_0000 and (insn & 0x2000_0000) != 0) return true; // ADDS/SUBS reg
-    if ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) return true; // ANDS imm
-    if ((insn & 0x1f00_0000) == 0x0a00_0000 and ((insn >> 29) & 3) == 3) return true; // ANDS/BICS reg
+    if (insnGuaranteedInlineWritesFlags(insn)) return true;
+    if ((insn & 0x1f20_0000) == 0x0b20_0000 and (insn & 0x2000_0000) != 0) { // ADDS/SUBS ext reg
+        return ((insn >> 22) & 3) == 0 and ((insn >> 10) & 7) <= 4;
+    }
+    if ((insn & 0x1f80_0000) == 0x1200_0000 and ((insn >> 29) & 3) == 3) { // ANDS imm
+        const is64 = (insn & 0x8000_0000) != 0;
+        const n: u1 = @truncate((insn >> 22) & 1);
+        const immr: u6 = @truncate((insn >> 16) & 0x3f);
+        const imms: u6 = @truncate((insn >> 10) & 0x3f);
+        return emit_alu.decodeBitmaskImm(is64, n, immr, imms) != null;
+    }
     return false;
 }
 
@@ -4890,7 +4937,10 @@ fn insnReadsFlags(insn: u32) bool {
     return (insn & 0x1fe0_fc00) == 0x1a00_0000 or // ADC/SBC
         (insn & 0x1fe0_0410) == 0x1a40_0000 or // CCMP/CCMN
         (insn & 0x1fe0_0800) == 0x1a80_0000 or // CSEL/CSINC/CSINV/CSNEG
+        (insn & 0xffe0_7c10) == 0xba00_0400 or // RMIF
+        (insn & 0xffff_f01f) == 0xd500_401f or // CFINV/XAFLAG/AXFLAG
         (insn & 0xffff_ffe0) == 0xd53b_4200 or // MRS NZCV
+        (insn & 0x5f20_0c00) == 0x1e20_0400 or // FCCMP/FCCMPE
         (insn & 0xff20_0c00) == 0x1e20_0c00; // FCSEL
 }
 
@@ -7585,6 +7635,39 @@ fn emitFastExceptionTerm(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     return false;
 }
 
+/// Load `X[reg]` into `l_npc` applying `AArch64.BranchAddr` Top-Byte-Ignore (`TCR_EL1.TBI0`/`TBI1`).
+fn emitLoadBranchRegTarget(ctx: *EmitCtx, reg: u5) void {
+    const b = &ctx.buf;
+    ctx.getX(reg);
+    b.localTee(EmitCtx.l_npc);
+    b.i64Const(8);
+    b.i64Shl();
+    b.i64Const(8);
+    b.i64ShrS();
+    b.localTee(EmitCtx.l_t64_0);
+    b.localGet(EmitCtx.l_npc);
+    b.i64Ne();
+    b.if_(.void);
+    b.localGet(EmitCtx.p_cpu);
+    b.i64Load(3, off_cpu_tcr_el1);
+    b.i64Const(37);
+    b.localGet(EmitCtx.l_npc);
+    b.i64Const(55);
+    b.i64ShrU();
+    b.i64Const(1);
+    b.i64And();
+    b.i64Add();
+    b.i64ShrU();
+    b.i64Const(1);
+    b.i64And();
+    b.i32WrapI64();
+    b.if_(.void);
+    b.localGet(EmitCtx.l_t64_0);
+    b.localSet(EmitCtx.l_npc);
+    b.end();
+    b.end();
+}
+
 fn emitSingleTargetEdge(ctx: *EmitCtx, target_bb: i16, target_pc: u64, cl_info: *const ClusterInfo, cur_cluster: usize) void {
     if (target_bb >= 0 and cl_info.multi and cl_info.cl_of[@intCast(target_bb)] != cur_cluster) {
         emitClusterTransfer(ctx, @intCast(target_bb), target_pc, cl_info);
@@ -7616,8 +7699,7 @@ fn emitBlockTerminatorSingle(ctx: *EmitCtx, blk: *const Block, entries: []const 
             b.end();
         },
         .branch_reg => {
-            ctx.getX(blk.reg);
-            b.localSet(EmitCtx.l_npc);
+            emitLoadBranchRegTarget(ctx, blk.reg);
             if (blk.cond == 1) { // BLR writes X30 AFTER reading Xn
                 b.u64Const(blk.fall_pc);
                 ctx.setX(30);
@@ -7817,8 +7899,7 @@ fn emitBlockTerminatorMulti(
             ctx.flag_imm = null;
         },
         .branch_reg => {
-            ctx.getX(blk.reg);
-            b.localSet(EmitCtx.l_npc);
+            emitLoadBranchRegTarget(ctx, blk.reg);
             if (blk.cond == 1) {
                 b.u64Const(blk.fall_pc);
                 ctx.setX(30);
