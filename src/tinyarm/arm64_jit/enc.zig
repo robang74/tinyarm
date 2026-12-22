@@ -73,10 +73,6 @@ fn flushIcacheLinux(start: [*]const u8, len: usize) void {
     );
     const dic = ((ctr >> 29) & 1) != 0;
     const idc = ((ctr >> 28) & 1) != 0;
-    if (dic and idc) {
-        asm volatile ("isb" ::: .{ .memory = true });
-        return;
-    }
     const end = @intFromPtr(start) + len;
     if (!idc) {
         const dline: usize = @as(usize, 4) << @intCast((ctr >> 16) & 0xf);
@@ -87,8 +83,9 @@ fn flushIcacheLinux(start: [*]const u8, len: usize) void {
                 : [addr] "r" (p),
                 : .{ .memory = true });
         }
-        asm volatile ("dsb ish" ::: .{ .memory = true });
     }
+    // Whatever CTR_EL0 says: instruction fetch sees the new code only once the writes are complete.
+    asm volatile ("dsb ish" ::: .{ .memory = true });
     if (!dic) {
         const iline: usize = @as(usize, 4) << @intCast(ctr & 0xf);
         var p = @intFromPtr(start) & ~(iline - 1);
