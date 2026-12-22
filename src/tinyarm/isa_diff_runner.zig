@@ -157,8 +157,8 @@ fn dataHash(data: []const u8) u64 {
 }
 
 const Worker = struct {
-    low: []u8,
-    ram: []u8,
+    low: []align(16) u8,
+    ram: []align(16) u8,
     mem: memory.MachineMemory,
     decoded_cache: *aarch64.DecodedCacheStorage,
     fast_eng: ?*fast_engine.FastEngine = null,
@@ -194,8 +194,8 @@ const Worker = struct {
             break :blk @as(?*x86_jit.X86Jit, null);
         } else {};
         self.* = .{
-            .low = try a.alloc(u8, @intCast(boot.low_ram_size)),
-            .ram = try a.alloc(u8, ram_size),
+            .low = try a.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size)),
+            .ram = try a.alignedAlloc(u8, .@"16", ram_size),
             .mem = undefined,
             .decoded_cache = try a.create(aarch64.DecodedCacheStorage),
             .fast_eng = fe,

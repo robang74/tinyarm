@@ -137,7 +137,9 @@ pub fn releaseRetiredRam() void {
 
 pub const LoadedImage = struct {
     ram: []u8,
-    low_ram: []u8,
+    /// Aligned like `ram`: the engines run a guest's 16-byte atomic as one of the host's, which
+    /// faults unless the host address is aligned too.
+    low_ram: []align(16) u8,
     layout: Layout,
 
     /// Guest RAM mapped from a snapshot file rather than allocated.
@@ -169,7 +171,7 @@ pub fn loadRawImages(
     errdefer guest_ram_allocator.free(ram);
 
     const low_len: usize = @intCast(low_ram_size);
-    const low_ram = try allocator.alloc(u8, low_len);
+    const low_ram = try allocator.alignedAlloc(u8, .@"16", low_len);
     errdefer allocator.free(low_ram);
     @memset(low_ram, 0);
 
@@ -222,7 +224,7 @@ pub fn loadVirtImages(
         if (comptime @import("builtin").target.os.tag == .wasi) return error.RamFileUnsupported;
         break :blk try std.posix.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
     } else try allocGuestRam(ram_len);
-    const low_ram = try allocator.alloc(u8, 0);
+    const low_ram = try allocator.alignedAlloc(u8, .@"16", 0);
     const image: LoadedImage = .{
         .ram = ram,
         .low_ram = low_ram,

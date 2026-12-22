@@ -19959,11 +19959,11 @@ fn writeInsn(ram: []u8, addr: u64, insn: u32) void {
     std.mem.writeInt(u32, ram[offset..][0..4], insn, .little);
 }
 
-fn testMemory() !struct { low: []u8, ram: []u8, mem: memory.MachineMemory } {
+fn testMemory() !struct { low: []align(16) u8, ram: []align(16) u8, mem: memory.MachineMemory } {
     const allocator = std.testing.allocator;
-    const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+    const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
     errdefer allocator.free(low);
-    const ram = try allocator.alloc(u8, 16 * 1024);
+    const ram = try allocator.alignedAlloc(u8, .@"16", 16 * 1024);
     errdefer allocator.free(ram);
     @memset(low, 0);
     @memset(ram, 0);
@@ -25495,9 +25495,9 @@ test "aarch64 FastEngine V2g sqshl/srshl and uqshl/urshl match reference" {
 
 test "aarch64 cache maintenance data abort reports CM=1 and WnR=1 in ESR" {
     const allocator = std.testing.allocator;
-    const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+    const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
     defer allocator.free(low);
-    const ram = try allocator.alloc(u8, 32 * 1024);
+    const ram = try allocator.alignedAlloc(u8, .@"16", 32 * 1024);
     defer allocator.free(ram);
     @memset(low, 0);
     @memset(ram, 0);
@@ -25590,9 +25590,9 @@ test "aarch64 cache maintenance data abort reports CM=1 and WnR=1 in ESR" {
 
 test "aarch64 page-crossing faulting pair and vector loads/stores leave zero partial state" {
     const allocator = std.testing.allocator;
-    const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+    const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
     defer allocator.free(low);
-    const ram = try allocator.alloc(u8, 32 * 1024);
+    const ram = try allocator.alignedAlloc(u8, .@"16", 32 * 1024);
     defer allocator.free(ram);
     @memset(low, 0);
     @memset(ram, 0);

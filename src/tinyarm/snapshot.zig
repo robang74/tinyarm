@@ -485,8 +485,9 @@ pub const Snapshot = struct {
         var layout: boot.Layout = undefined;
         @memcpy(std.mem.asBytes(&layout), self.parts.layout);
         if (layout.ram_size != self.header.ram_size) return error.SnapshotCorrupt;
-        const low_ram = try allocator.dupe(u8, self.parts.low_ram);
+        const low_ram = try allocator.alignedAlloc(u8, .@"16", self.parts.low_ram.len);
         errdefer allocator.free(low_ram);
+        @memcpy(low_ram, self.parts.low_ram);
         const ram_len = std.math.cast(usize, self.header.ram_size) orelse return error.SnapshotCorrupt;
         if (self.is_sparse) {
             const ram = try boot.allocGuestRam(ram_len);
