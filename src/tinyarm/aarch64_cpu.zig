@@ -13,6 +13,7 @@ const atomic64 = @import("atomic64.zig");
 const wasm_allocator = @import("wasm_allocator.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
+const x86_jit = @import("x86_jit/runtime.zig");
 const hostwake = @import("hostwake.zig");
 const gicv3 = @import("gicv3.zig");
 const fast_engine = @import("aarch64_fast.zig");
@@ -575,7 +576,11 @@ const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block:
 /// callee-saved registers in every prologue and exit (AOT region code exits
 /// in many places), and passes the arguments in registers that survive the
 /// calls a handler makes.
-const handler_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .aarch64) .{ .aarch64_preserve_none = .{} } else .auto;
+const handler_cc: std.builtin.CallingConvention = switch (builtin.cpu.arch) {
+    .aarch64 => .{ .aarch64_preserve_none = .{} },
+    .x86_64 => .{ .x86_64_preserve_none = .{} },
+    else => .auto,
+};
 
 /// One handler per DecodedKind, indexed by its backing integer. Each is the
 /// user-scalar executor specialized for that kind, ending in a tail call to
@@ -1659,6 +1664,7 @@ pub const Cpu = struct {
     jit_profile_enabled: bool = false,
     wasm_jit: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else void = if (wasm_jit.enabled) null else {},
     arm64_jit: if (arm64_jit.enabled) ?*arm64_jit.Arm64Jit else void = if (arm64_jit.enabled) null else {},
+    x86_jit: if (x86_jit.enabled) ?*x86_jit.X86Jit else void = if (x86_jit.enabled) null else {},
     /// Error-union-free cold-interpreter slow-path sideband (eliminates Wasm `sret`
     /// shadow-stack frames and fast-path load store->reload spills in `$295`/`$296`!).
     cold_fault_err: anyerror = error.UnsupportedInstruction,
@@ -1980,6 +1986,7 @@ pub const Cpu = struct {
         const jit_profile_enabled = self.jit_profile_enabled;
         const wasm_jit_ptr = self.wasm_jit;
         const arm64_jit_ptr = self.arm64_jit;
+        const x86_jit_ptr = self.x86_jit;
         const code_page_bits = self.code_page_bits;
         const code_write_epoch = self.code_write_epoch;
         @memcpy(std.mem.asBytes(self), bytes);
@@ -2002,12 +2009,16 @@ pub const Cpu = struct {
         self.jit_profile_enabled = jit_profile_enabled;
         self.wasm_jit = wasm_jit_ptr;
         self.arm64_jit = arm64_jit_ptr;
+        self.x86_jit = x86_jit_ptr;
         if (self.fast_engine) |fe| fe.resetCaches();
         if (comptime wasm_jit.enabled) {
             if (self.wasm_jit) |wj| wj.resetAll();
         }
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.resetAll();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.resetAll();
         }
         self.threaded_error = error.Unexpected;
         self.threaded_block = undefined;
@@ -2048,6 +2059,12 @@ pub const Cpu = struct {
             if (self.arm64_jit) |aj| {
                 aj.destroy();
                 self.arm64_jit = null;
+            }
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| {
+                xj.destroy();
+                self.x86_jit = null;
             }
         }
         if (self.fast_engine) |fe| {
@@ -2215,6 +2232,7 @@ pub const Cpu = struct {
 
             if (comptime arm64_jit.enabled) {
                 if (self.jit_enabled and
+                    (max_steps - steps > 96 or self.arm64_jit != null) and
                     !aot_profile_enabled and
                     (!self.aot_enabled or aot_blocks.len == 0) and
                     !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
@@ -2240,6 +2258,48 @@ pub const Cpu = struct {
                         const exact = (max_steps - steps) < 1_000_000;
                         jlimit = @min(jlimit, if (self.smpShared() != null) hot_chunk_limit else 65536);
                         const ran = try aj.runChunk(self, mem, jlimit, exact);
+                        steps +%= ran;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval <= 1 or steps >= next_hook_step) {
+                                try step_hooks.after_step(step_hooks.context, self, mem);
+                                if (step_hooks.interval > 1) {
+                                    while (next_hook_step <= steps) next_hook_step +|= step_hooks.interval;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (comptime x86_jit.enabled) {
+                if (self.jit_enabled and
+                    (max_steps - steps > 128 or self.x86_jit != null) and
+                    !aot_profile_enabled and
+                    (!self.aot_enabled or aot_blocks.len == 0) and
+                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    (self.fpcr & 0x0000_9f00) == 0 and
+                    !cpu_profile_options.enabled and
+                    !cpu_profile_options.runtime_debug_trace_enabled and
+                    !cpu_profile_options.runtime_profile_enabled and
+                    mem.profile == null and
+                    (hooks == null or hooks.?.interval > 1))
+                {
+                    const xj = self.x86_jit orelse blk: {
+                        const created = try x86_jit.X86Jit.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                        self.x86_jit = created;
+                        break :blk created;
+                    };
+                    if (xj.isAvailable()) {
+                        var jlimit = max_steps - steps;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval > 1 and next_hook_step > steps) {
+                                jlimit = @min(jlimit, next_hook_step - steps);
+                            }
+                        }
+                        const exact = (max_steps - steps) < 1_000_000;
+                        jlimit = @min(jlimit, if (self.smpShared() != null) @as(u64, 16384) else 65536);
+                        const ran = try xj.runChunk(self, mem, jlimit, exact);
                         steps +%= ran;
                         if (hooks) |step_hooks| {
                             if (step_hooks.interval <= 1 or steps >= next_hook_step) {
@@ -4094,6 +4154,12 @@ pub const Cpu = struct {
     inline fn executeFpSimd(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         if (try self.executeFpSimdHead(insn)) return;
         return self.executeTail(mem, insn, pc_before);
+    }
+
+    pub fn execFpSimdDirect(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) bool {
+        @setEvalBranchQuota(100_000);
+        self.executeFpSimd(mem, insn, pc_before) catch return false;
+        return true;
     }
 
     /// The rest of execute: FP/SIMD data processing, then the remaining
@@ -17050,6 +17116,9 @@ pub const Cpu = struct {
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.flushTlb();
         }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.flushTlb();
+        }
         self.user_block_generation +%= 1;
         self.refreshBlockValidity();
     }
@@ -17096,6 +17165,9 @@ pub const Cpu = struct {
         }
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.flushTlbPage(va);
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.flushTlbPage(va);
         }
         self.tlbi_pages +%= 1;
         if (self.decodedVpageMarked(va)) {
@@ -17182,6 +17254,9 @@ pub const Cpu = struct {
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.flushTlb();
         }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.flushTlb();
+        }
         self.block_generation +%= 1;
         self.user_block_generation +%= 1;
         self.refreshBlockValidity();
@@ -17231,6 +17306,9 @@ pub const Cpu = struct {
         }
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| try aj.printStats(self.cpu_index, writer);
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| try xj.printStats(self.cpu_index, writer);
         }
     }
 
@@ -17382,6 +17460,9 @@ pub const Cpu = struct {
             if (comptime arm64_jit.enabled) {
                 if (self.arm64_jit) |aj| aj.invalidateCode();
             }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
+            }
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {
                 per.code_done.store(self.decoded_epoch, .seq_cst);
@@ -17406,6 +17487,9 @@ pub const Cpu = struct {
             }
             if (comptime arm64_jit.enabled) {
                 if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
         }
     }
@@ -17541,6 +17625,9 @@ pub const Cpu = struct {
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.resetAll();
         }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.resetAll();
+        }
         self.bumpPageCacheEpoch();
     }
 
@@ -17575,6 +17662,7 @@ pub const Cpu = struct {
             .jit_profile_enabled = self.jit_profile_enabled,
             .wasm_jit = self.wasm_jit,
             .arm64_jit = self.arm64_jit,
+            .x86_jit = self.x86_jit,
             .aot_profile = self.aot_profile,
             .insn_profile = self.insn_profile,
             .insn_counter = self.insn_counter,
@@ -17602,6 +17690,9 @@ pub const Cpu = struct {
         }
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.resetAll();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.resetAll();
         }
         self.bumpPageCacheEpoch();
         // One clock for the machine: the boot core's.
@@ -17741,6 +17832,9 @@ pub const Cpu = struct {
             }
             if (comptime arm64_jit.enabled) {
                 if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
         }
         if (per.code_done.load(.monotonic) < epoch) {
@@ -17894,6 +17988,9 @@ pub const Cpu = struct {
             }
             if (comptime arm64_jit.enabled) {
                 if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {

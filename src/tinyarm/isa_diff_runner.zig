@@ -22,6 +22,7 @@ const memory = @import("memory.zig");
 const aarch64 = @import("aarch64_cpu.zig");
 const fast_engine = @import("aarch64_fast.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
+const x86_jit = @import("x86_jit/runtime.zig");
 const Cpu = aarch64.Cpu;
 
 const code_va: u64 = 0x0000_0010_0000_0000;
@@ -162,6 +163,7 @@ const Worker = struct {
     decoded_cache: *aarch64.DecodedCacheStorage,
     fast_eng: ?*fast_engine.FastEngine = null,
     jit_eng: if (arm64_jit.enabled) ?*arm64_jit.Arm64Jit else void = if (arm64_jit.enabled) null else {},
+    x86_jit_eng: if (x86_jit.enabled) ?*x86_jit.X86Jit else void = if (x86_jit.enabled) null else {},
     template: [data_size]u8,
     serial: u64 = 1,
     engine: Engine,
@@ -183,6 +185,14 @@ const Worker = struct {
             }
             break :blk @as(?*arm64_jit.Arm64Jit, null);
         } else {};
+        const xj = if (comptime x86_jit.enabled) blk: {
+            if (engine == .jit) {
+                const created = try x86_jit.X86Jit.create(a);
+                created.hot_threshold = 1;
+                break :blk created;
+            }
+            break :blk @as(?*x86_jit.X86Jit, null);
+        } else {};
         self.* = .{
             .low = try a.alloc(u8, @intCast(boot.low_ram_size)),
             .ram = try a.alloc(u8, ram_size),
@@ -190,6 +200,7 @@ const Worker = struct {
             .decoded_cache = try a.create(aarch64.DecodedCacheStorage),
             .fast_eng = fe,
             .jit_eng = aj,
+            .x86_jit_eng = xj,
             .template = undefined,
             .engine = engine,
         };
@@ -276,6 +287,13 @@ const Worker = struct {
                 aj.invalidateCode();
                 aj.flushTlb();
                 cpu.arm64_jit = aj;
+            }
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit_eng) |xj| {
+                xj.invalidateCode();
+                xj.flushTlb();
+                cpu.x86_jit = xj;
             }
         }
         cpu.current_el = 0;
@@ -470,6 +488,12 @@ fn workerMain(engine: Engine, states: []const State, cases: Cases, results: []Re
         if (w.jit_eng) |aj| {
             _ = jit_compiled_total.fetchAdd(aj.stats.compiles_ok, .monotonic);
             _ = jit_insns_total.fetchAdd(aj.stats.jit_insns, .monotonic);
+        }
+    }
+    if (comptime x86_jit.enabled) {
+        if (w.x86_jit_eng) |xj| {
+            _ = jit_compiled_total.fetchAdd(xj.stats.compiles_ok, .monotonic);
+            _ = jit_insns_total.fetchAdd(xj.stats.jit_insns, .monotonic);
         }
     }
 }
