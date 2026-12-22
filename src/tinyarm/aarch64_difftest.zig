@@ -67,9 +67,9 @@ pub const State = struct {
 /// returns the state. At EL0 blocks are user-scalar; at EL1 they are general.
 pub fn run(program: *const Program, engine: Engine, budget: u64, el: u2) !State {
     const allocator = std.testing.allocator;
-    const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+    const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
     defer allocator.free(low);
-    const ram = try allocator.alloc(u8, 16 * 1024);
+    const ram = try allocator.alignedAlloc(u8, .@"16", 16 * 1024);
     defer allocator.free(ram);
     @memset(low, 0);
     @memset(ram, 0);

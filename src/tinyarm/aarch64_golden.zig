@@ -71,8 +71,8 @@ const code_slots = data_offset / 8;
 const Engine = enum { reference, decoded };
 
 const Fixture = struct {
-    low: []u8,
-    ram: []u8,
+    low: []align(16) u8,
+    ram: []align(16) u8,
     mem: memory.MachineMemory,
     /// Shared decoded-block cache for the decoded engine (Cpu.init would map
     /// a fresh one per run, which dominates the run time).
@@ -81,9 +81,9 @@ const Fixture = struct {
 
     fn init() !Fixture {
         const allocator = std.testing.allocator;
-        const low = try allocator.alloc(u8, @intCast(boot.low_ram_size));
+        const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
         errdefer allocator.free(low);
-        const ram = try allocator.alloc(u8, ram_size);
+        const ram = try allocator.alignedAlloc(u8, .@"16", ram_size);
         errdefer allocator.free(ram);
         const decoded_cache = try std.heap.page_allocator.create(aarch64.DecodedCacheStorage);
         decoded_cache.* = .{};

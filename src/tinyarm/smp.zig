@@ -976,7 +976,7 @@ fn runSmpCrossCoreJitTest(fast_enabled: bool, use_ialluis: bool) !void {
     const mbox_err: u64 = ram_base + 0x4010; // Non-zero if mismatch
     const rounds: u16 = 64;
 
-    const ram = try allocator.alloc(u8, ram_size);
+    const ram = try allocator.alignedAlloc(u8, .@"16", ram_size);
     defer allocator.free(ram);
     @memset(ram, 0);
 
@@ -1166,7 +1166,7 @@ fn runSmpMutualIcDsbTest(fast_enabled: bool) !void {
     const done1_addr: u64 = ram_base + 0x4000;
     const rounds: u16 = 40;
 
-    const ram = try allocator.alloc(u8, ram_size);
+    const ram = try allocator.alignedAlloc(u8, .@"16", ram_size);
     defer allocator.free(ram);
     @memset(ram, 0);
 
