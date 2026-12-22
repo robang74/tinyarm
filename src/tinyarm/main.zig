@@ -229,6 +229,8 @@ const runtime_idle_wait: ?*const fn (*anyopaque, *aarch64_cpu.Cpu, *memory.Machi
     if (hostwake.supported) virtio_runtime.Runtime.idleWait else null;
 
 fn mainDefault(init: std.process.Init) !u8 {
+    embed.beginRun();
+    defer embed.endRun();
     if (snapshot_state) |state| {
         try state.resumeFromSnapshot(init);
         return 0;
@@ -237,6 +239,8 @@ fn mainDefault(init: std.process.Init) !u8 {
 }
 
 fn mainWasm(minimal: std.process.Init.Minimal) !u8 {
+    embed.beginRun();
+    defer embed.endRun();
     const gpa = wasm_allocator.allocator;
     var arena_allocator = std.heap.ArenaAllocator.init(gpa);
     defer arena_allocator.deinit();
@@ -703,7 +707,7 @@ pub fn run(init: std.process.Init) !u8 {
 fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64) !void {
     const stats = try snapshot.save(allocator, io, path, machine, identity);
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    var file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
     defer file.close(io);
     try file.sync(io);
     const sync_ns: u64 = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0);
