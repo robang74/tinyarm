@@ -252,6 +252,11 @@ pub fn requestStop() void {
     hostwake.kick();
 }
 
+/// The byte behind it, for hosts that share memory with the VM but cannot call it.
+pub fn stopByte() *const u8 {
+    return @ptrCast(&stop_requested.raw);
+}
+
 pub fn stopRequested() bool {
     return stop_requested.load(.monotonic);
 }

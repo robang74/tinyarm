@@ -1055,15 +1055,11 @@
               t,
               t + e,
             );
-            if (
-              !('crypto' in globalThis) ||
-              ('undefined' !== typeof SharedArrayBuffer &&
-                o.inst.exports.memory.buffer instanceof SharedArrayBuffer)
-            )
-              for (let t = 0; t < e; t++) r[t] = (256 * Math.random()) | 0;
-            else
-              for (let t = 0; t < e; t += 65536)
-                crypto.getRandomValues(r.subarray(t, t + 65536));
+            // TinyARM: getRandomValues refuses shared memory, so it fills a
+            // buffer of our own. Never Math.random: guests make keys of this.
+            const part = new Uint8Array(Math.min(e, 65536));
+            for (let t = 0; t < e; t += 65536)
+              r.set(crypto.getRandomValues(part.subarray(0, e - t)), t);
           },
           sock_recv(t, e, r) {
             throw 'sockets not supported';

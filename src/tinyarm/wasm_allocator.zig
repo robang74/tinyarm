@@ -80,20 +80,40 @@ fn allocBigPages(pages: usize) ?usize {
     return math.mul(usize, idx, page_size) catch null;
 }
 
+/// `len` zeroed bytes, freed through `allocator`. Pages straight from
+/// memory.grow are zero and cost the host nothing until they are touched, so
+/// only recycled ones are cleared.
+pub fn allocZeroed(len: usize) Allocator.Error![]u8 {
+    std.debug.assert(isHuge(len, .@"1"));
+    const pages = exactPages(len) orelse return error.OutOfMemory;
+    lockState();
+    defer unlockState();
+    if (takeHugeFree(pages)) |addr| {
+        const buf = @as([*]u8, @ptrFromInt(addr))[0..len];
+        @memset(buf, 0);
+        return buf;
+    }
+    const addr = allocBigPages(pages) orelse return error.OutOfMemory;
+    return @as([*]u8, @ptrFromInt(addr))[0..len];
+}
+
+fn takeHugeFree(pages: usize) ?usize {
+    for (&state.huge_frees) |*slot| {
+        if (slot.addr != 0 and slot.pages == pages) {
+            defer slot.* = .{};
+            return slot.addr;
+        }
+    }
+    return null;
+}
+
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
     if (len == 0) return @ptrFromInt(alignment.toByteUnits());
     if (isHuge(len, alignment)) {
         const pages = exactPages(len) orelse return null;
         lockState();
         defer unlockState();
-        for (&state.huge_frees) |*slot| {
-            if (slot.addr != 0 and slot.pages == pages) {
-                const addr = slot.addr;
-                slot.* = .{};
-                return @ptrFromInt(addr);
-            }
-        }
-        const addr = allocBigPages(pages) orelse return null;
+        const addr = takeHugeFree(pages) orelse allocBigPages(pages) orelse return null;
         return @ptrFromInt(addr);
     }
     const info = slotSizeAndClass(len, alignment) orelse return null;

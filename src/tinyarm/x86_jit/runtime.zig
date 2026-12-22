@@ -63,6 +63,7 @@ pub const BlockEntry = struct {
     decoded_epoch: u64 = 0,
     paddr_count: u8 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
+    vpages: [compiler.max_code_pages]u64 = @splat(0),
 };
 
 pub const HelperPtrs = extern struct {
@@ -314,13 +315,13 @@ pub const X86Jit = struct {
         self.bumpXferGenBoth();
     }
 
-    pub fn flushTlbPage(self: *X86Jit, vpage: u64) void {
+    pub fn flushTlbPage(self: *X86Jit, vpage: u64, el1_user_code: bool) void {
         self.stats.tlb_page_flushes += 1;
         const idx: usize = @intCast((vpage >> 12) & tlb_mask);
         inline for (0..4) |bank| {
             self.tlb[bank][idx].tag = tlb_invalid_tag;
         }
-        if ((vpage >> 55) == 0) {
+        if (((vpage >> 55) & 1) == 0 and !el1_user_code) {
             self.bumpXferGenEl0();
         } else {
             self.bumpXferGenBoth();
@@ -454,20 +455,26 @@ pub const X86Jit = struct {
         const set_idx: usize = @intCast(((pc >> 2) ^ (pc >> 14)) & (block_sets - 1));
         const set = &self.blocks[set_idx];
 
+        const translation_epoch = cpu.translationEpoch(el);
         for (set) |*b| {
             if (!b.valid or b.pc != pc or b.el != el or b.sa_enabled != sa_enabled or b.el0_sys_ok != el0_sys_ok or b.fpcr_fz != fpcr_fz) continue;
-            if (b.cache_epoch == cpu.cache_epoch and b.decoded_epoch == cpu.decoded_epoch) {
-                self.installXfer(pc, el, b.code_ptr);
-                return b.code_ptr;
+            if (b.cache_epoch != translation_epoch or b.decoded_epoch != cpu.decoded_epoch) {
+                switch (revalidateBlock(self, cpu, mem, b)) {
+                    .current => {
+                        b.cache_epoch = translation_epoch;
+                        b.decoded_epoch = cpu.decoded_epoch;
+                    },
+                    // Keep blocks from other address spaces (e.g. seL4 servers at the same VA).
+                    .other_mapping => continue,
+                    .stale => {
+                        b.valid = false;
+                        b.pc = tlb_invalid_tag;
+                        continue;
+                    },
+                }
             }
-            if (revalidateBlock(self, cpu, mem, b)) {
-                b.cache_epoch = cpu.cache_epoch;
-                b.decoded_epoch = cpu.decoded_epoch;
-                self.installXfer(pc, el, b.code_ptr);
-                return b.code_ptr;
-            }
-            b.valid = false;
-            b.pc = tlb_invalid_tag;
+            self.installXfer(pc, el, b.code_ptr);
+            return b.code_ptr;
         }
 
         const hidx: usize = @intCast(((pc >> 2) ^ (pc >> 16)) & (hot_table_size - 1));
@@ -498,7 +505,8 @@ pub const X86Jit = struct {
         const aligned_bytes = std.mem.alignForward(usize, compile_res.code_bytes, 16);
         enc.CodeRegion.endWrite(start_ptr, aligned_bytes);
 
-        for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
+        for (compile_res.vpages[0..compile_res.paddr_count], compile_res.paddrs[0..compile_res.paddr_count]) |va_page, pa_page| {
+            cpu.noteCompiledCodePage(el, va_page);
             _ = cpu.trackDecodedCodePage(pa_page);
         }
         if (compile_res.paddr_count > 0) {
@@ -506,6 +514,13 @@ pub const X86Jit = struct {
         }
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
             return null;
+        }
+        const post_epoch = cpu.translationEpoch(el);
+        if (post_epoch != translation_epoch) {
+            for (compile_res.vpages[0..compile_res.paddr_count], compile_res.paddrs[0..compile_res.paddr_count]) |va, pa| {
+                const mapped = cpu.translateExecutePageNoFault(mem, va) orelse return null;
+                if (mapped != pa) return null;
+            }
         }
 
         self.code_cursor += aligned_bytes;
@@ -534,10 +549,11 @@ pub const X86Jit = struct {
             .el0_sys_ok = el0_sys_ok,
             .fpcr_fz = fpcr_fz,
             .valid = true,
-            .cache_epoch = cpu.cache_epoch,
+            .cache_epoch = post_epoch,
             .decoded_epoch = cpu.decoded_epoch,
             .paddr_count = compile_res.paddr_count,
             .paddrs = compile_res.paddrs,
+            .vpages = compile_res.vpages,
         };
         self.installXfer(pc, el, code_ptr);
         self.stats.compiles_ok += 1;
@@ -563,6 +579,8 @@ pub const X86Jit = struct {
         const exact_margin: u64 = 128;
 
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
+            // The kernel may have returned to EL0 with FP access off.
+            if (cpu.el0FpTrapped()) break;
             self.syncSmpPointers(cpu);
             const left_in_limit = limit - executed;
             const can_enter_jit = !exact or left_in_limit > exact_margin;
@@ -670,19 +688,26 @@ fn compilePagesStillFresh(cpu: *const aarch64_cpu.Cpu, paddrs: []const u64, star
     return true;
 }
 
-fn revalidateBlock(jit: *X86Jit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, b: *const BlockEntry) bool {
+const Revalidation = enum { current, other_mapping, stale };
+
+fn revalidateBlock(jit: *X86Jit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, b: *const BlockEntry) Revalidation {
+    if (b.paddr_count == 0) return .stale;
     for (b.paddrs[0..b.paddr_count]) |pa| {
-        if (cpu.codeWriteEpochFor(pa) > b.decoded_epoch) return false;
+        if (cpu.codeWriteEpochFor(pa) > b.decoded_epoch) return .stale;
     }
-    const pa0 = cpu.translateExecutePageNoFault(mem, b.pc) orelse return false;
-    if (b.paddr_count == 0 or pa0 != b.paddrs[0]) return false;
-    if (b.paddr_count > 1 and b.cache_epoch != cpu.cache_epoch) return false;
+    if (b.cache_epoch != cpu.translationEpoch(b.el)) {
+        for (b.vpages[0..b.paddr_count], b.paddrs[0..b.paddr_count]) |va, pa| {
+            const mapped = cpu.translateExecutePageNoFault(mem, va) orelse return .other_mapping;
+            if (mapped != pa) return .other_mapping;
+        }
+        for (b.vpages[0..b.paddr_count]) |va| cpu.noteCompiledCodePage(b.el, va);
+    }
     var remarked = false;
     for (b.paddrs[0..b.paddr_count]) |pa| {
         if (cpu.trackDecodedCodePage(pa)) remarked = true;
     }
     if (remarked) jit.flushWriteTlb();
-    return true;
+    return .current;
 }
 
 fn signalFault(jit: *X86Jit, pc: u64) u64 {
@@ -695,18 +720,18 @@ fn signalFault(jit: *X86Jit, pc: u64) u64 {
 fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *X86Jit, pc: u64, insn: u32) callconv(.c) i64 {
     const el_before = cpu.current_el;
     const cache_before = cpu.cache_epoch;
+    const user_cache_before = cpu.user_cache_epoch;
     const dec_before = cpu.decoded_epoch;
     const cnt_before = cpu.insn_counter;
     jit.stats.recordFallbackOp(insn);
     cpu.pc = pc;
     cpu.stepInstructionHot(mem) catch |err| {
         cpu.insn_counter = cnt_before;
-        if (!cpu.tryTakeSyncException(mem, pc, err)) {
-            cpu.power_down = true;
-        }
-        jit.exit_pc = cpu.pc;
-        jit.exit_reason = ExitReason.fallback_exit;
-        return 1;
+        // Nobody takes it: the chunk steps it again and returns the error.
+        const taken = cpu.tryTakeSyncException(mem, pc, err);
+        jit.exit_pc = if (taken) cpu.pc else pc;
+        jit.exit_reason = if (taken) ExitReason.fallback_exit else ExitReason.fault;
+        return if (taken) 1 else 2;
     };
     cpu.insn_counter = cnt_before;
     if (cpu.pc == pc +% 4 and
@@ -715,6 +740,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *X86Jit
         !cpu.irq_window and
         cpu.current_el == el_before and
         cpu.cache_epoch == cache_before and
+        cpu.user_cache_epoch == user_cache_before and
         cpu.decoded_epoch == dec_before)
     {
         return 0;

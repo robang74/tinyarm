@@ -17,6 +17,10 @@ function makeMinimalWasi(memory, cpuIndex, postLog, baseTimeOrigin) {
   const ERRNO_INVAL = 28;
   const ERRNO_NOSYS = 52;
   const CLOCKID_REALTIME = 0;
+  // CLOCKID_MONOTONIC counts from core 0's performance.timeOrigin: each Web Worker's
+  // performance.now() starts at 0 relative to its own timeOrigin, so secondary workers
+  // spawned after pack download would otherwise lag core 0 by tens of seconds and
+  // freeze secondary CPU CNTVCT_EL0 / Linux RCU timers.
   const originDeltaMs =
     Number.isFinite(baseTimeOrigin) && typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)
       ? performance.timeOrigin - baseTimeOrigin

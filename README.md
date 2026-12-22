@@ -58,6 +58,13 @@ shootdown, cross-modifying code and fork under load. `smp-stress.sh` runs
 stress-ng with `--verify`, and `smp-bench.sh` runs thread-scaling
 benchmarks. `TINYARM_SMP=N` runs the acceptance gates multi-core.
 
+## Guests other than Linux
+
+`machine: "virt"` in the config is QEMU `virt`'s memory map with a GICv3, PL011
+UARTs, a clock and virtio-mmio disks, NICs and entropy, for guests with their
+own loader such as seL4 systems. Framebuffers in guest RAM are described to the
+host, which reads the pixels in place. See [docs/VIRT.md](docs/VIRT.md).
+
 ## Image Packs
 
 Build the AArch64 microterm image pack:
@@ -224,6 +231,12 @@ It is also part of the aggregate `make acceptance` target:
 make acceptance-aarch64-bun-host-binary
 ```
 
+The `virt` machine, with a guest without an OS (no image pack needed):
+
+```sh
+make acceptance-virt
+```
+
 A workspace share owned by uid 1000 (`mapped`), used as that user after root
 (mkdir, create, chmod, rename, rm, symlinks, `git init` and commit), with the
 results checked on the host:
@@ -266,8 +279,8 @@ stage-1 4 KiB translation, and PSCI HVC calls.
 
 The current AArch64 pack boots Linux `7.0.3` through the TinyARM acceptance
 gate. Broader ARMv8 instruction coverage, GIC behavior, and device support are
-still intentionally scoped to the current microterm workload rather than a
-general-purpose virt machine.
+still intentionally scoped to the current microterm workload and, on the
+`virt` machine, to what [docs/VIRT.md](docs/VIRT.md) lists.
 
 ## License
 
