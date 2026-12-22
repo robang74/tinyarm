@@ -409,6 +409,37 @@ pub fn build(b: *std.Build) void {
     const isa_diff_step = b.step("isa-diff", "Build the isa-diff emulator runner (tools/isa-diff)");
     isa_diff_step.dependOn(&b.addInstallArtifact(isa_diff_runner, .{}).step);
 
+    const web_isa_diff_module = b.createModule(.{
+        .root_source_file = b.path("src/tinyarm/isa_diff_runner.zig"),
+        .target = web_target,
+        .optimize = wasi_optimize,
+        .single_threaded = false,
+        .strip = wasi_optimize != .debug,
+        .link_libc = false,
+        .imports = &.{
+            .{ .name = "cpu_profile_options", .module = web_cpu_profile_options.createModule() },
+            .{ .name = "aot_blocks", .module = aot_blocks_module },
+            .{ .name = "aot_options", .module = aotOptionsModule(b, 0, -1) },
+        },
+    });
+    const web_isa_diff = b.addExecutable(.{
+        .name = "isa-diff-runner",
+        .root_module = web_isa_diff_module,
+    });
+    web_isa_diff.import_memory = true;
+    web_isa_diff.shared_memory = true;
+    web_isa_diff.initial_memory = 64 * 1024 * 1024;
+    web_isa_diff.max_memory = 4096 * 1024 * 1024;
+    web_isa_diff.export_table = true;
+    web_isa_diff.growable_table = true;
+    web_isa_diff.rdynamic = true;
+    const install_web_isa_diff = b.addInstallArtifact(web_isa_diff, .{
+        .dest_dir = .{ .override = .{ .custom = "web" } },
+    });
+    const isa_diff_web_step = b.step("isa-diff-web", "Build the browser WebAssembly SMP + WasmJit isa-diff runner");
+    isa_diff_web_step.dependOn(&install_web_isa_diff.step);
+    isa_diff_web_step.dependOn(&install_web_assets.step);
+
     const simd_helper_bench = b.addExecutable(.{
         .name = "simd-helper-bench",
         .root_module = b.createModule(.{

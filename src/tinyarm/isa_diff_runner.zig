@@ -17,12 +17,15 @@
 //!
 //! usage: isa-diff-runner <cases.bin> <results.bin> [--engine reference|interpreter|threaded|aot|fast|aot_fast] [--threads N]
 const std = @import("std");
+const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const memory = @import("memory.zig");
 const aarch64 = @import("aarch64_cpu.zig");
 const fast_engine = @import("aarch64_fast.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
+const wasm_jit = @import("wasm_jit/runtime.zig");
+const wasm_allocator = @import("wasm_allocator.zig");
 const Cpu = aarch64.Cpu;
 
 const code_va: u64 = 0x0000_0010_0000_0000;
@@ -164,14 +167,22 @@ const Worker = struct {
     fast_eng: ?*fast_engine.FastEngine = null,
     jit_eng: if (arm64_jit.enabled) ?*arm64_jit.Arm64Jit else void = if (arm64_jit.enabled) null else {},
     x86_jit_eng: if (x86_jit.enabled) ?*x86_jit.X86Jit else void = if (x86_jit.enabled) null else {},
+    wasm_jit_eng: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else void = if (wasm_jit.enabled) null else {},
     template: [data_size]u8,
     serial: u64 = 1,
     engine: Engine,
     /// Words of the previous case still in the code page.
     loaded: usize = 0,
+    prev_words: [max_stream]u32 = @splat(0),
+    prev_len: usize = 0,
+    prev_fpcr: u64 = std.math.maxInt(u64),
+    compiles_since_reset: u32 = 0,
 
     fn init(engine: Engine) !*Worker {
-        const a = std.heap.page_allocator;
+        return initWithAllocator(std.heap.page_allocator, engine);
+    }
+
+    fn initWithAllocator(a: std.mem.Allocator, engine: Engine) !*Worker {
         const self = try a.create(Worker);
         const fe: ?*fast_engine.FastEngine = if ((engine == .fast or engine == .aot_fast) and fast_engine.enabled)
             try fast_engine.FastEngine.create(a)
@@ -193,6 +204,12 @@ const Worker = struct {
             }
             break :blk @as(?*x86_jit.X86Jit, null);
         } else {};
+        const wj = if (comptime wasm_jit.enabled) blk: {
+            const is_jit = engine == .jit;
+            const created = try wasm_jit.WasmJit.create(a, if (is_jit) 1 else wasm_jit.base_threshold_default, is_jit);
+            if (is_jit) created.cur_threshold = wasm_jit.jit_st_trigger;
+            break :blk created;
+        } else {};
         self.* = .{
             .low = try a.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size)),
             .ram = try a.alignedAlloc(u8, .@"16", ram_size),
@@ -201,6 +218,7 @@ const Worker = struct {
             .fast_eng = fe,
             .jit_eng = aj,
             .x86_jit_eng = xj,
+            .wasm_jit_eng = wj,
             .template = undefined,
             .engine = engine,
         };
@@ -254,29 +272,51 @@ const Worker = struct {
         return @intCast((va >> 12) & 0x1ff);
     }
 
+    inline fn wasmFpcrModeKey(fpcr: u64) u64 {
+        const fpcr_rn: u64 = @intFromBool((fpcr & (3 << 22)) == 0);
+        const fpcr_fz: u64 = @intFromBool((fpcr & (1 << 24)) != 0);
+        return fpcr_rn | (fpcr_fz << 1);
+    }
+
     fn run(self: *Worker, case: CaseView, state: *const State, out: *Result) void {
         out.* = std.mem.zeroes(Result);
         out.word = case.words[0];
         out.state = case.state;
         out.mem_first = 0xffff_ffff;
         out.mem_last = 0xffff_ffff;
-        // The stream, then UDF #0 (also over the previous, longer stream).
-        @memset(self.ram[code_off + 0x800 ..][0 .. self.loaded * 4], 0);
-        for (case.words, 0..) |word, i| std.mem.writeInt(u32, self.ram[code_off + 0x800 + i * 4 ..][0..4], word, .little);
-        self.loaded = case.words.len;
+        const fpcr_key = wasmFpcrModeKey(state.fpcr);
+        const reuse_wasm_code = (comptime wasm_jit.enabled) and
+            self.wasm_jit_eng != null and
+            self.prev_len == case.words.len and
+            self.prev_fpcr == fpcr_key and
+            std.mem.eql(u8, std.mem.sliceAsBytes(self.prev_words[0..self.prev_len]), std.mem.sliceAsBytes(case.words));
+
+        if (!reuse_wasm_code) {
+            // The stream, then UDF #0 (also over the previous, longer stream).
+            @memset(self.ram[code_off + 0x800 ..][0 .. self.loaded * 4], 0);
+            for (case.words, 0..) |word, i| {
+                std.mem.writeInt(u32, self.ram[code_off + 0x800 + i * 4 ..][0..4], word, .little);
+                self.prev_words[i] = word;
+            }
+            self.loaded = case.words.len;
+            self.prev_len = case.words.len;
+            self.prev_fpcr = fpcr_key;
+            self.serial += 1;
+        }
         @memcpy(self.ram[data_off..][0..data_size], &self.template);
 
-        // A fresh CPU per case; epochs unique per case so no decoded block
-        // from an earlier case (different word, same address) is reused.
-        self.serial += 1;
         const s = self.serial;
         var cpu: Cpu = .{ .pc = insn_va };
         cpu.useDecodedCache(self.decoded_cache);
         cpu.cache_epoch = s;
+        cpu.user_cache_epoch = s;
         cpu.decoded_epoch = s;
         cpu.block_generation = s;
+        cpu.user_block_generation = s;
         cpu.block_validity = s << 2;
-        self.decoded_cache.code_write_epoch[@intCast(((boot.ram_base_addr + code_off) >> 12) & 0xffff)] = s;
+        if (!reuse_wasm_code) {
+            self.decoded_cache.code_write_epoch[@intCast(((boot.ram_base_addr + code_off) >> 12) & 0xffff)] = s;
+        }
         cpu.aot_enabled = self.engine == .aot or self.engine == .aot_fast;
         cpu.threaded_enabled = self.engine == .threaded or self.engine == .aot or self.engine == .aot_fast;
         cpu.fast_enabled = self.engine == .fast or self.engine == .aot_fast;
@@ -294,6 +334,25 @@ const Worker = struct {
                 xj.invalidateCode();
                 xj.flushTlb();
                 cpu.x86_jit = xj;
+            }
+        }
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit_eng) |wj| {
+                if (self.engine == .jit) {
+                    if (!reuse_wasm_code) {
+                        self.compiles_since_reset += 1;
+                        if (self.compiles_since_reset >= 1024) {
+                            self.compiles_since_reset = 0;
+                            wj.resetAll();
+                        } else {
+                            wj.invalidateCode();
+                        }
+                    }
+                    wj.cur_threshold = wasm_jit.jit_st_trigger;
+                } else if (!reuse_wasm_code) {
+                    wj.invalidateCode();
+                }
+                cpu.wasm_jit = wj;
             }
         }
         cpu.current_el = 0;
@@ -449,7 +508,9 @@ const Worker = struct {
                 out.mem_last = @intCast(i);
             }
         }
-        if (cpu.aot_blocks_installed != 0) _ = aot_installed.fetchAdd(cpu.aot_blocks_installed, .monotonic);
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            if (cpu.aot_blocks_installed != 0) _ = aot_installed.fetchAdd(cpu.aot_blocks_installed, .monotonic);
+        }
     }
 };
 
@@ -503,7 +564,17 @@ fn usage() error{Usage} {
     return error.Usage;
 }
 
-pub fn main(init: std.process.Init) !void {
+pub const debug = if (builtin.target.cpu.arch.isWasm()) struct {
+    pub fn getDebugInfoAllocator() std.mem.Allocator {
+        return wasm_allocator.allocator;
+    }
+} else struct {};
+
+pub const main = if (builtin.target.cpu.arch.isWasm() and !builtin.single_threaded) mainWasm else mainNative;
+
+fn mainWasm(_: std.process.Init.Minimal) !void {}
+
+fn mainNative(init: std.process.Init) !void {
     const io = init.io;
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
@@ -556,8 +627,237 @@ pub fn main(init: std.process.Init) !void {
 
     var out = try std.Io.Dir.cwd().createFile(io, paths[1], .{ .truncate = true });
     defer out.close(io);
-    try out.writeStreamingAll(io, std.mem.sliceAsBytes(results));
+    const out_bytes = std.mem.sliceAsBytes(results);
+    var written: usize = 0;
+    while (written < out_bytes.len) {
+        const chunk = @min(out_bytes.len - written, 256 * 1024 * 1024);
+        try out.writeStreamingAll(io, out_bytes[written..][0..chunk]);
+        written += chunk;
+    }
     std.debug.print("isa-diff-runner: {d} cases, engine {t}, {d} threads\n", .{ ncases, engine, threads });
     if (engine == .aot or engine == .aot_fast) std.debug.print("isa-diff-runner: {d} AOT blocks installed\n", .{aot_installed.load(.monotonic)});
     if (engine == .jit) std.debug.print("isa-diff-runner: {d} JIT regions compiled, {d} JIT insns executed\n", .{ jit_compiled_total.load(.monotonic), jit_insns_total.load(.monotonic) });
+}
+
+// ---- Browser WebAssembly Shared-Memory Multi-Worker (`SMP`) Batch Harness ---
+const wasm_smp_harness = if (builtin.target.cpu.arch.isWasm() and !builtin.single_threaded) struct {
+    const max_wasm_workers = 16;
+    const worker_arena_bytes: usize = 48 * 1024 * 1024;
+    const worker_stack_bytes: usize = 512 * 1024;
+
+    extern fn __wasm_init_tls(mem: [*]u8) void;
+
+    inline fn tlsSize() u32 {
+        return asm volatile (
+            \\ .globaltype __tls_size, i32, immutable
+            \\ global.get __tls_size
+            \\ local.set %[ret]
+            : [ret] "=r" (-> u32),
+        );
+    }
+
+    var g_cases_buf: []align(16) u8 = &.{};
+    var g_states_storage: []State = &.{};
+    var g_states: []State = &.{};
+    var g_cases: Cases = .{ .single = &.{} };
+    var g_order: []u32 = &.{};
+    var g_batch_out: []Result = &.{};
+    var g_worker_arenas: [max_wasm_workers][]align(16) u8 = undefined;
+    var g_worker_fbas: [max_wasm_workers]std.heap.FixedBufferAllocator = undefined;
+    var g_worker_stacks: [max_wasm_workers]usize = @splat(0);
+    var g_worker_tls: [max_wasm_workers][*]u8 = undefined;
+    var g_workers: [max_wasm_workers]?*Worker = @splat(null);
+    var g_num_workers: u32 = 0;
+
+    var g_batch_next: std.atomic.Value(u32) = .init(0);
+    var g_batch_start: u32 = 0;
+    var g_batch_end: u32 = 0;
+
+    fn allocShared(max_cases_bytes: usize, max_ncases: usize, batch_cap: usize, num_workers: u32) callconv(.c) i32 {
+        if (num_workers == 0 or num_workers > max_wasm_workers) return -1;
+        const a = wasm_allocator.allocator;
+        g_cases_buf = a.alignedAlloc(u8, .@"16", max_cases_bytes) catch return -2;
+        g_states_storage = a.alloc(State, 64) catch return -3;
+        g_order = a.alloc(u32, max_ncases) catch return -4;
+        g_batch_out = a.alloc(Result, batch_cap) catch return -5;
+        const tls_sz: usize = @max(@as(usize, tlsSize()), 64);
+        var w: u32 = 0;
+        while (w < num_workers) : (w += 1) {
+            g_worker_arenas[w] = a.alignedAlloc(u8, .@"16", worker_arena_bytes) catch return -6;
+            const stk = a.alignedAlloc(u8, .@"16", worker_stack_bytes) catch return -7;
+            g_worker_stacks[w] = @intFromPtr(stk.ptr) + stk.len;
+            const tls = a.alignedAlloc(u8, .@"16", tls_sz) catch return -8;
+            @memset(tls, 0);
+            g_worker_tls[w] = tls.ptr;
+        }
+        g_num_workers = num_workers;
+        return 0;
+    }
+
+    fn casesPtr() callconv(.c) usize {
+        return @intFromPtr(g_cases_buf.ptr);
+    }
+
+    fn orderPtr() callconv(.c) usize {
+        return @intFromPtr(g_order.ptr);
+    }
+
+    fn resultsPtr() callconv(.c) usize {
+        return @intFromPtr(g_batch_out.ptr);
+    }
+
+    fn workerStackTop(w: u32) callconv(.c) usize {
+        return if (w < g_num_workers) g_worker_stacks[w] else 0;
+    }
+
+    fn workerThreadInit(w: u32, jit_mode: u32) callconv(.c) i32 {
+        if (w >= g_num_workers) return -1;
+        if (tlsSize() > 0) {
+            __wasm_init_tls(g_worker_tls[w]);
+        }
+        g_worker_fbas[w] = std.heap.FixedBufferAllocator.init(g_worker_arenas[w]);
+        const eng: Engine = if (jit_mode != 0) .jit else .interpreter;
+        const worker = Worker.initWithAllocator(g_worker_fbas[w].allocator(), eng) catch return -2;
+        g_workers[w] = worker;
+        if (comptime wasm_jit.enabled) {
+            if (worker.wasm_jit_eng) |wj| {
+                return @intCast(wj.caps);
+            }
+        }
+        return 1;
+    }
+
+    fn loadSuite(cases_len: usize) callconv(.c) i32 {
+        if (cases_len < 16 or cases_len > g_cases_buf.len) return -1;
+        const file = g_cases_buf[0..cases_len];
+        const streams = std.mem.eql(u8, file[0..8], "ISADIFF2");
+        if (!streams and !std.mem.eql(u8, file[0..8], "ISADIFF1")) return -2;
+        const nstates = std.mem.readInt(u32, file[8..12], .little);
+        const ncases = std.mem.readInt(u32, file[12..16], .little);
+        if (nstates > g_states_storage.len or ncases > g_order.len) return -3;
+        g_states = g_states_storage[0..nstates];
+        @memcpy(std.mem.sliceAsBytes(g_states), file[16..][0 .. nstates * @sizeOf(State)]);
+        const case_off = 16 + nstates * @sizeOf(State);
+        g_cases = if (streams) blk: {
+            const list_bytes = file[case_off..][0 .. ncases * @sizeOf(Stream)];
+            const pool_off = case_off + list_bytes.len;
+            const nwords = std.mem.readInt(u32, file[pool_off..][0..4], .little);
+            break :blk .{ .streams = .{
+                .list = std.mem.bytesAsSlice(Stream, list_bytes),
+                .pool = std.mem.bytesAsSlice(u32, file[pool_off + 4 ..][0 .. nwords * 4]),
+            } };
+        } else .{ .single = std.mem.bytesAsSlice(Case, file[case_off..][0 .. ncases * @sizeOf(Case)]) };
+
+        var i: u32 = 0;
+        while (i < ncases) : (i += 1) g_order[i] = i;
+
+        // Sort single-instruction cases by (word, fpcr_mode_bits, state) so all states
+        // sharing (word, WasmJit mode_bits) execute consecutively through the compiled module!
+        if (!streams) {
+            const list = g_cases.single;
+            const states_ref = g_states;
+            const Ctx = struct {
+                cases: []align(1) const Case,
+                states: []const State,
+                pub fn lessThan(ctx: @This(), a_idx: u32, b_idx: u32) bool {
+                    const ca = ctx.cases[a_idx];
+                    const cb = ctx.cases[b_idx];
+                    if (ca.word != cb.word) return ca.word < cb.word;
+                    const fa = Worker.wasmFpcrModeKey(ctx.states[ca.state].fpcr);
+                    const fb = Worker.wasmFpcrModeKey(ctx.states[cb.state].fpcr);
+                    if (fa != fb) return fa < fb;
+                    return ca.state < cb.state;
+                }
+            };
+            std.mem.sort(u32, g_order[0..ncases], Ctx{ .cases = list, .states = states_ref }, Ctx.lessThan);
+        }
+
+        for (g_workers[0..g_num_workers]) |w_opt| {
+            if (w_opt) |worker| {
+                worker.prev_len = 0;
+                worker.prev_fpcr = std.math.maxInt(u64);
+                worker.compiles_since_reset = 0;
+                if (comptime wasm_jit.enabled) {
+                    if (worker.wasm_jit_eng) |wj| {
+                        wj.resetAll();
+                        if (worker.engine == .jit) {
+                            wj.cur_threshold = wasm_jit.jit_st_trigger;
+                        }
+                    }
+                }
+            }
+        }
+        return @intCast(ncases);
+    }
+
+    fn prepareBatch(start: u32, end: u32) callconv(.c) void {
+        g_batch_start = start;
+        g_batch_end = end;
+        g_batch_next.store(start, .seq_cst);
+    }
+
+    fn workerRunBatch(w: u32) callconv(.c) u32 {
+        if (w >= g_num_workers) return 0;
+        const worker = g_workers[w] orelse return 0;
+        var processed: u32 = 0;
+        const chunk: u32 = 128;
+        while (true) {
+            const s = g_batch_next.fetchAdd(chunk, .monotonic);
+            if (s >= g_batch_end) break;
+            const e = @min(s + chunk, g_batch_end);
+            var k = s;
+            while (k < e) : (k += 1) {
+                const orig_idx = g_order[k];
+                const case = g_cases.get(orig_idx);
+                const out = &g_batch_out[k - g_batch_start];
+                if (case.state >= g_states.len or case.words.len == 0 or case.words.len > max_stream) {
+                    out.* = std.mem.zeroes(Result);
+                    if (case.words.len > 0) out.word = case.words[0];
+                } else {
+                    worker.run(case, &g_states[case.state], out);
+                }
+                processed += 1;
+            }
+        }
+        return processed;
+    }
+
+    fn workerJitCompiles(w: u32) callconv(.c) u64 {
+        if (comptime wasm_jit.enabled) {
+            if (w < g_num_workers) if (g_workers[w]) |worker| if (worker.wasm_jit_eng) |wj| return wj.stats.compiles_ok;
+        }
+        return 0;
+    }
+
+    fn workerJitInsns(w: u32) callconv(.c) u64 {
+        if (comptime wasm_jit.enabled) {
+            if (w < g_num_workers) if (g_workers[w]) |worker| if (worker.wasm_jit_eng) |wj| return wj.stats.jit_insns;
+        }
+        return 0;
+    }
+
+    fn workerJitFails(w: u32) callconv(.c) u64 {
+        if (comptime wasm_jit.enabled) {
+            if (w < g_num_workers) if (g_workers[w]) |worker| if (worker.wasm_jit_eng) |wj| return wj.stats.compiles_fail;
+        }
+        return 0;
+    }
+
+    comptime {
+        @export(&allocShared, .{ .name = "wasm_isadiff_alloc_shared" });
+        @export(&casesPtr, .{ .name = "wasm_isadiff_cases_ptr" });
+        @export(&orderPtr, .{ .name = "wasm_isadiff_order_ptr" });
+        @export(&resultsPtr, .{ .name = "wasm_isadiff_results_ptr" });
+        @export(&workerStackTop, .{ .name = "wasm_isadiff_worker_stack_top" });
+        @export(&workerThreadInit, .{ .name = "wasm_isadiff_worker_thread_init" });
+        @export(&loadSuite, .{ .name = "wasm_isadiff_load_suite" });
+        @export(&prepareBatch, .{ .name = "wasm_isadiff_prepare_batch" });
+        @export(&workerRunBatch, .{ .name = "wasm_isadiff_worker_run_batch" });
+        @export(&workerJitCompiles, .{ .name = "wasm_isadiff_worker_jit_compiles" });
+        @export(&workerJitInsns, .{ .name = "wasm_isadiff_worker_jit_insns" });
+        @export(&workerJitFails, .{ .name = "wasm_isadiff_worker_jit_fails" });
+    }
+} else struct {};
+comptime {
+    _ = wasm_smp_harness;
 }

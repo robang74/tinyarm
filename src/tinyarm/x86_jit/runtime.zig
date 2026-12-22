@@ -481,7 +481,7 @@ pub const X86Jit = struct {
         const htag = (pc & ~@as(u64, 3)) | @as(u64, el);
         if (self.hot_tags[hidx] == htag) {
             if (self.hot_counts[hidx] == 0xffff) return null;
-            self.hot_counts[hidx] +|= 1;
+            if (self.hot_counts[hidx] < 0xfffe) self.hot_counts[hidx] += 1;
         } else {
             self.hot_tags[hidx] = htag;
             self.hot_counts[hidx] = 1;
@@ -499,7 +499,7 @@ pub const X86Jit = struct {
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, el0_sys_ok, fpcr_fz, start_ptr, avail_bytes) orelse {
             enc.CodeRegion.endWrite(start_ptr, 0);
             self.stats.compiles_fail += 1;
-            self.hot_counts[hidx] = 0xffff;
+            self.hot_counts[hidx] = 0;
             return null;
         };
         const aligned_bytes = std.mem.alignForward(usize, compile_res.code_bytes, 16);

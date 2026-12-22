@@ -910,7 +910,7 @@ pub fn tryEmitFpSimd(ctx: *Ctx, pc: u64, insn: u32, next_insn_opt: ?u32) u2 {
     }
 
     // ---- AdvSIMD EXT (`VPALIGNR`), ZIP1, ZIP2, TBL (1-reg `VPSHUFB`) --------
-    if ((insn & 0xbf20_8400) == 0x2e00_0000) { // EXT Vd, Vn, Vm, #imm4
+    if ((insn & 0xbfe0_8400) == 0x2e00_0000) { // EXT Vd, Vn, Vm, #imm4
         const q = ((insn >> 30) & 1) != 0;
         const imm4: u8 = @truncate((insn >> 11) & 0xf);
         if (q or (imm4 & 8) == 0) {

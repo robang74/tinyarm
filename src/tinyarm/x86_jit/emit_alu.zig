@@ -822,6 +822,12 @@ pub fn tryEmitAlu(ctx: *Ctx, pc: u64, insn: u32) bool {
             return true;
         }
 
+        // If `!cond` cannot be tested directly from `live_flags` (e.g. `HI`/`LS` after `live_add`),
+        // flush `live_flags` BEFORE computing the false-value in `rdx` (`flushLiveFlags` uses `rdx` as scratch!).
+        if (compiler.Ctx.directArmCondCc(ctx.live_flags, cond ^ 1) == null) {
+            ctx.flushLiveFlags();
+        }
+
         // Prepare false-value in `rdx` using flagless `NOT` + `LEA +1` so `live_flags` is NEVER clobbered!
         const hm = ctx.loadX(rm, R.rdx);
         if (is64) ctx.cb.movReg64(R.rdx, hm) else ctx.cb.movReg32(R.rdx, hm);

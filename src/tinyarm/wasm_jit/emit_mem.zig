@@ -159,7 +159,7 @@ fn decodeCoalescableMemOp(insn: u32, has_simd: bool) ?MemOpDesc {
                 .is_pair = true,
             };
         }
-        if (opc == 3 or (opc == 1 and !is_load)) return null;
+        if (opc == 3 or (opc == 1 and (!is_load or mode == 0))) return null;
         if (is_load and rt1 == rt2) return null;
         if ((mode == 1 or mode == 3) and rn != 31 and (rt1 == rn or rt2 == rn)) return null;
         const shift: u3 = if (opc == 2) 3 else 2;
@@ -3241,8 +3241,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             return true;
         }
 
-        // GPR LDP/STP/LDPSW
-        if (opc == 3 or (opc == 1 and !is_load)) return false;
+        // GPR LDP/STP/LDPSW (no non-temporal LDPSW: mode == 0 with opc == 1 is unallocated!)
+        if (opc == 3 or (opc == 1 and (!is_load or mode == 0))) return false;
         // Constrained unpredictable cases -> let reference handle
         if (is_load and rt1 == rt2) return false;
         if ((mode == 1 or mode == 3) and rn != 31 and (rt1 == rn or rt2 == rn)) return false;

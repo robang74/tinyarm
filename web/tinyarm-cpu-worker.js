@@ -26,15 +26,6 @@ function makeMinimalWasi(memory, cpuIndex, postLog, baseTimeOrigin) {
       ? performance.timeOrigin - baseTimeOrigin
       : 0;
 
-  // Align CLOCKID_MONOTONIC to core 0's performance.timeOrigin: each Web Worker's
-  // performance.now() starts at 0 relative to its own timeOrigin, so secondary workers
-  // spawned after pack download would otherwise lag core 0 by tens of seconds and
-  // freeze secondary CPU CNTVCT_EL0 / Linux RCU timers.
-  const monoOffsetMs =
-    typeof bootTimeOriginMs === 'number' && Number.isFinite(bootTimeOriginMs)
-      ? performance.timeOrigin - bootTimeOriginMs
-      : 0;
-
   function nowNs(clockId) {
     if (clockId === CLOCKID_REALTIME) {
       return BigInt(Date.now()) * 1000000n;

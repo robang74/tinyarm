@@ -3818,7 +3818,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // ---- AdvSIMD 1..4-register TBL / TBX ------------------------------------
-    if ((insn & 0xbf20_8c00) == 0x0e00_0000) {
+    if ((insn & 0xbfe0_8c00) == 0x0e00_0000) {
         const q = ((insn >> 30) & 1) != 0;
         const rm: u5 = @truncate((insn >> 16) & 0x1f);
         const len_m1: u3 = @truncate((insn >> 13) & 3);
@@ -4190,7 +4190,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     // Eliminates 64-80 call_indirects + 192 v128 spills per 64B SHA-1 / SHA-256 block!
     {
         const sha_op: u3 = @truncate((insn >> 12) & 0x7);
-        const is_sha3 = (insn & 0xff20_8c00) == 0x5e00_0000 and sha_op <= 6;
+        const is_sha3 = (insn & 0xffe0_8c00) == 0x5e00_0000 and sha_op <= 6;
         const is_sha2 = (insn & 0xffff_cc00) == 0x5e28_0800 and sha_op <= 2;
         if (is_sha3 or is_sha2) {
             const rd: u5 = @truncate(insn & 0x1f);

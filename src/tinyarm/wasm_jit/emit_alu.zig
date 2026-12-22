@@ -997,7 +997,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // ---- Data Processing (2 source): UDIV/SDIV/LSLV/LSRV/ASRV/RORV/CRC32 ----
-    if ((insn & 0x5fe0_0000) == 0x1ac0_0000) {
+    if ((insn & 0x7fe0_0000) == 0x1ac0_0000) {
         const is64 = (insn & 0x8000_0000) != 0;
         const opcode: u6 = @truncate((insn >> 10) & 0x3f);
         const rm: u5 = @truncate((insn >> 16) & 0x1f);
@@ -1276,11 +1276,17 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // ---- Data Processing (1 source): RBIT / REV16 / REV32 / REV / CLZ / CLS -
-    if ((insn & 0x5fe0_0000) == 0x5ac0_0000) {
+    if ((insn & 0x7fe0_0000) == 0x5ac0_0000) {
         const is64 = (insn & 0x8000_0000) != 0;
         const opcode2 = (insn >> 16) & 0x1f;
         const opcode: u6 = @truncate((insn >> 10) & 0x3f);
         if (opcode2 != 0) return false;
+        const valid_1src = switch (opcode) {
+            0, 1, 2, 4, 5 => true,
+            3 => is64,
+            else => false,
+        };
+        if (!valid_1src) return false;
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd == 31) return true;
@@ -1512,6 +1518,13 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (op54 != 0) return false;
         const op31: u3 = @truncate((insn >> 21) & 7);
         const o0: u1 = @truncate((insn >> 15) & 1);
+        const valid_3src = switch (op31) {
+            0 => true,
+            1, 5 => is64,
+            2, 6 => is64 and o0 == 0,
+            else => false,
+        };
+        if (!valid_3src) return false;
         const rm: u5 = @truncate((insn >> 16) & 0x1f);
         const ra: u5 = @truncate((insn >> 10) & 0x1f);
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
