@@ -108,8 +108,12 @@ const guest_ram_allocator = if (is_wasm) wasm_allocator.allocator else std.heap.
 /// Zeroed guest RAM. It comes straight from the OS (anonymous mmap) or from
 /// memory.grow, both zero-filled lazily, page by page, so a VM only pays for
 /// the memory its guest actually uses.
-fn allocGuestRam(len: usize) ![]u8 {
+pub fn allocGuestRam(len: usize) ![]u8 {
     return if (is_wasm) wasm_allocator.allocZeroed(len) else guest_ram_allocator.alloc(u8, len);
+}
+
+pub fn freeGuestRam(ram: []u8) void {
+    guest_ram_allocator.free(ram);
 }
 
 /// Address space of the last machine's RAM, with nothing in it (native hosts).
