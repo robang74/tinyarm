@@ -33,6 +33,7 @@ const off_cpu_regs: u32 = @offsetOf(aarch64_cpu.Cpu, "regs");
 const off_cpu_sp: u32 = @offsetOf(aarch64_cpu.Cpu, "sp");
 const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
+const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
 const off_cpu_tpidr_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el0");
 const off_cpu_tpidrro_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidrro_el0");
 const off_cpu_tpidr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el1");
@@ -85,6 +86,8 @@ pub const CompileResult = struct {
     insn_count: u16,
     paddr_count: u8,
     paddrs: [max_code_pages]u64,
+    /// Virtual page of each entry of `paddrs`.
+    vpages: [max_code_pages]u64,
     start_decoded_epoch: u64,
 };
 
@@ -488,9 +491,11 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
     return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
 }
 
-fn recordCodePage(paddrs: *[max_code_pages]u64, count: *u8, pa_page: u64) bool {
-    for (paddrs[0..count.*]) |p| if (p == pa_page) return true;
+fn recordCodePage(vpages: *[max_code_pages]u64, paddrs: *[max_code_pages]u64, count: *u8, vaddr: u64, pa_page: u64) bool {
+    const vpage = vaddr & ~@as(u64, 0xfff);
+    for (vpages[0..count.*], paddrs[0..count.*]) |v, p| if (v == vpage and p == pa_page) return true;
     if (count.* >= max_code_pages) return false;
+    vpages[count.*] = vpage;
     paddrs[count.*] = pa_page;
     count.* += 1;
     return true;
@@ -1807,7 +1812,16 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd != 31) {
             const hd = ctx.dstX(rd, r_tmp0);
-            ctx.cb.movz(hd, 4, 0);
+            if (ctx.el0_sys_ok) {
+                ctx.cb.movz(hd, 4, 0);
+            } else {
+                // EL0 without SCTLR_EL1.DZE or UCI: DZP (bit 4) = !DZE.
+                ctx.cb.ldr64(r_tmp0, r_cpu, off_cpu_sctlr);
+                ctx.cb.ubfx64(r_tmp0, r_tmp0, 14, 1);
+                ctx.cb.lslImm64(r_tmp0, r_tmp0, 4);
+                ctx.cb.movz(r_tmp1, 0x14, 0);
+                ctx.cb.eorReg64(hd, r_tmp0, r_tmp1);
+            }
             ctx.commitX(rd, r_tmp0);
         }
         return;
@@ -2112,6 +2126,7 @@ pub fn compileRegion(
     var entries: [max_region_insns]InsnEntry = undefined;
     var num_insns: usize = 0;
     var paddrs: [max_code_pages]u64 = @splat(0);
+    var vpages: [max_code_pages]u64 = @splat(0);
     var paddr_count: u8 = 0;
 
     var queue: [max_blocks]u64 = undefined;
@@ -2139,7 +2154,7 @@ pub fn compileRegion(
         while (b_len < max_block_insns and num_insns < max_region_insns) {
             if (b_len > 0 and findBlock(blocks[0..num_blocks], cur_pc) >= 0) break;
             const fetched = cpu.fetchCodeWordNoFault(mem, cur_pc) orelse break;
-            if (!recordCodePage(&paddrs, &paddr_count, fetched.paddr_base)) break;
+            if (!recordCodePage(&vpages, &paddrs, &paddr_count, cur_pc, fetched.paddr_base)) break;
             const word = fetched.insn;
 
             const t = decodeTerm(cur_pc, word, el, el0_sys_ok, smp_active);
@@ -2149,6 +2164,7 @@ pub fn compileRegion(
                     var leaf_words: [12]u32 = undefined;
                     var leaf_pcs: [12]u64 = undefined;
                     var leaf_paddrs: [4]u64 = undefined;
+                    var leaf_vpages: [4]u64 = undefined;
                     var leaf_paddr_cnt: usize = 0;
                     var leaf_len: usize = 0;
                     var leaf_ok = false;
@@ -2156,8 +2172,8 @@ pub fn compileRegion(
                     while (leaf_len < 12) {
                         const lf = cpu.fetchCodeWordNoFault(mem, lpc) orelse break;
                         var seen_pa = false;
-                        for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
-                            if (pa == lf.paddr_base) {
+                        for (leaf_vpages[0..leaf_paddr_cnt], leaf_paddrs[0..leaf_paddr_cnt]) |va, pa| {
+                            if (va == lpc & ~@as(u64, 0xfff) and pa == lf.paddr_base) {
                                 seen_pa = true;
                                 break;
                             }
@@ -2165,6 +2181,7 @@ pub fn compileRegion(
                         if (!seen_pa) {
                             if (leaf_paddr_cnt >= leaf_paddrs.len) break;
                             leaf_paddrs[leaf_paddr_cnt] = lf.paddr_base;
+                            leaf_vpages[leaf_paddr_cnt] = lpc & ~@as(u64, 0xfff);
                             leaf_paddr_cnt += 1;
                         }
                         if (lf.insn == 0xd65f_03c0) {
@@ -2180,8 +2197,8 @@ pub fn compileRegion(
                     }
                     if (leaf_ok) {
                         var pages_fit = true;
-                        for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
-                            if (!recordCodePage(&paddrs, &paddr_count, pa)) {
+                        for (leaf_vpages[0..leaf_paddr_cnt], leaf_paddrs[0..leaf_paddr_cnt]) |va, pa| {
+                            if (!recordCodePage(&vpages, &paddrs, &paddr_count, va, pa)) {
                                 pages_fit = false;
                                 break;
                             }
@@ -2379,6 +2396,7 @@ pub fn compileRegion(
         .insn_count = @intCast(num_insns),
         .paddr_count = paddr_count,
         .paddrs = paddrs,
+        .vpages = vpages,
         .start_decoded_epoch = start_epoch,
     };
 }

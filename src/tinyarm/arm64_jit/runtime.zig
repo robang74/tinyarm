@@ -62,6 +62,7 @@ pub const BlockEntry = struct {
     decoded_epoch: u64 = 0,
     paddr_count: u8 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
+    vpages: [compiler.max_code_pages]u64 = @splat(0),
 };
 
 pub const HelperPtrs = extern struct {
@@ -423,20 +424,27 @@ pub const Arm64Jit = struct {
         const set_idx: usize = @intCast((pc >> 2) & (block_sets - 1));
         const set = &self.blocks[set_idx];
 
+        const translation_epoch = cpu.translationEpoch(el);
         for (set) |*b| {
             if (!b.valid or b.pc != pc or b.el != el or b.sa_enabled != sa_enabled or b.el0_sys_ok != el0_sys_ok) continue;
-            if (b.cache_epoch == cpu.cache_epoch and b.decoded_epoch == cpu.decoded_epoch) {
-                self.installXfer(pc, el, b.code_ptr);
-                return b.code_ptr;
+            if (b.cache_epoch != translation_epoch or b.decoded_epoch != cpu.decoded_epoch) {
+                switch (revalidateBlock(self, cpu, mem, b)) {
+                    .current => {
+                        b.cache_epoch = translation_epoch;
+                        b.decoded_epoch = cpu.decoded_epoch;
+                    },
+                    // Programs of different address spaces may be linked at
+                    // the same address: keep their blocks for the next switch.
+                    .other_mapping => continue,
+                    .stale => {
+                        b.valid = false;
+                        b.pc = tlb_invalid_tag;
+                        continue;
+                    },
+                }
             }
-            if (revalidateBlock(self, cpu, mem, b)) {
-                b.cache_epoch = cpu.cache_epoch;
-                b.decoded_epoch = cpu.decoded_epoch;
-                self.installXfer(pc, el, b.code_ptr);
-                return b.code_ptr;
-            }
-            b.valid = false;
-            b.pc = tlb_invalid_tag;
+            self.installXfer(pc, el, b.code_ptr);
+            return b.code_ptr;
         }
 
         const hidx: usize = @intCast((pc >> 2) & (hot_table_size - 1));
@@ -468,7 +476,8 @@ pub const Arm64Jit = struct {
         const aligned_bytes = std.mem.alignForward(usize, compile_res.code_bytes, 16);
         enc.CodeRegion.endWrite(start_ptr, aligned_bytes);
 
-        for (compile_res.paddrs[0..compile_res.paddr_count]) |pa_page| {
+        for (compile_res.vpages[0..compile_res.paddr_count], compile_res.paddrs[0..compile_res.paddr_count]) |va_page, pa_page| {
+            cpu.noteCompiledCodePage(el, va_page);
             _ = cpu.trackDecodedCodePage(pa_page);
         }
         if (compile_res.paddr_count > 0) {
@@ -503,10 +512,11 @@ pub const Arm64Jit = struct {
             .sa_enabled = sa_enabled,
             .el0_sys_ok = el0_sys_ok,
             .valid = true,
-            .cache_epoch = cpu.cache_epoch,
+            .cache_epoch = translation_epoch,
             .decoded_epoch = cpu.decoded_epoch,
             .paddr_count = compile_res.paddr_count,
             .paddrs = compile_res.paddrs,
+            .vpages = compile_res.vpages,
         };
         self.installXfer(pc, el, code_ptr);
         self.stats.compiles_ok += 1;
@@ -532,6 +542,8 @@ pub const Arm64Jit = struct {
         const exact_margin: u64 = 96;
 
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
+            // The kernel may have returned to EL0 with FP access off.
+            if (cpu.el0FpTrapped()) break;
             self.syncSmpPointers(cpu);
             const left_in_limit = limit - executed;
             const can_enter_jit = !exact or left_in_limit > exact_margin;
@@ -578,7 +590,6 @@ pub const Arm64Jit = struct {
             // in short bursts until a PC reaches `hot_threshold` for Tier-2 native JIT!
             if (comptime fast_engine.enabled) {
                 const fast_ok = !exact and cpu.fast_enabled and
-                    !(cpu.current_el == 0 and ((cpu.cpacr_el1 >> 20) & 3) != 3) and
                     (cpu.fpcr & 0x0000_9f00) == 0 and
                     mem.profile == null;
                 if (fast_ok) {
@@ -660,19 +671,28 @@ fn compilePagesStillFresh(cpu: *const aarch64_cpu.Cpu, paddrs: []const u64, star
     return true;
 }
 
-fn revalidateBlock(jit: *Arm64Jit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, b: *const BlockEntry) bool {
+const Revalidation = enum { current, other_mapping, stale };
+
+/// A block is keyed by its virtual address. After a translation change it is
+/// this block only if every page it was compiled from is still mapped there.
+fn revalidateBlock(jit: *Arm64Jit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, b: *const BlockEntry) Revalidation {
+    if (b.paddr_count == 0) return .stale;
     for (b.paddrs[0..b.paddr_count]) |pa| {
-        if (cpu.codeWriteEpochFor(pa) > b.decoded_epoch) return false;
+        if (cpu.codeWriteEpochFor(pa) > b.decoded_epoch) return .stale;
     }
-    const pa0 = cpu.translateExecutePageNoFault(mem, b.pc) orelse return false;
-    if (b.paddr_count == 0 or pa0 != b.paddrs[0]) return false;
-    if (b.paddr_count > 1 and b.cache_epoch != cpu.cache_epoch) return false;
+    if (b.cache_epoch != cpu.translationEpoch(b.el)) {
+        for (b.vpages[0..b.paddr_count], b.paddrs[0..b.paddr_count]) |va, pa| {
+            const mapped = cpu.translateExecutePageNoFault(mem, va) orelse return .other_mapping;
+            if (mapped != pa) return .other_mapping;
+        }
+        for (b.vpages[0..b.paddr_count]) |va| cpu.noteCompiledCodePage(b.el, va);
+    }
     var remarked = false;
     for (b.paddrs[0..b.paddr_count]) |pa| {
         if (cpu.trackDecodedCodePage(pa)) remarked = true;
     }
     if (remarked) jit.flushWriteTlb();
-    return true;
+    return .current;
 }
 
 fn signalFault(jit: *Arm64Jit, pc: u64) u64 {
@@ -685,17 +705,17 @@ fn signalFault(jit: *Arm64Jit, pc: u64) u64 {
 fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64Jit, pc: u64, insn: u32) callconv(.c) i64 {
     const el_before = cpu.current_el;
     const cache_before = cpu.cache_epoch;
+    const user_cache_before = cpu.user_cache_epoch;
     const dec_before = cpu.decoded_epoch;
     const cnt_before = cpu.insn_counter;
     jit.stats.recordFallbackOp(insn);
     cpu.pc = pc;
     cpu.stepInstructionHot(mem) catch |err| {
         cpu.insn_counter = cnt_before;
-        if (!cpu.tryTakeSyncException(mem, pc, err)) {
-            cpu.power_down = true;
-        }
-        jit.exit_pc = cpu.pc;
-        jit.exit_reason = ExitReason.fallback_exit;
+        // Nobody takes it: the chunk steps it again and returns the error.
+        const taken = cpu.tryTakeSyncException(mem, pc, err);
+        jit.exit_pc = if (taken) cpu.pc else pc;
+        jit.exit_reason = if (taken) ExitReason.fallback_exit else ExitReason.fault;
         return 1;
     };
     cpu.insn_counter = cnt_before;
@@ -705,6 +725,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64J
         !cpu.irq_window and
         cpu.current_el == el_before and
         cpu.cache_epoch == cache_before and
+        cpu.user_cache_epoch == user_cache_before and
         cpu.decoded_epoch == dec_before)
     {
         return 0;

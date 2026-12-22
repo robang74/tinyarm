@@ -14,6 +14,7 @@ const off_faulted: u32 = @offsetOf(rt.WasmJit, "faulted");
 const off_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
 const off_helpers: u32 = @offsetOf(rt.WasmJit, "helpers");
 const off_last_ic_vpage: u32 = @offsetOf(rt.WasmJit, "last_ic_vpage");
+const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
 const off_cpu_excl_valid: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_valid");
 const off_cpu_excl_addr: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_addr");
 const off_cpu_excl_val: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_value");
@@ -2475,6 +2476,17 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         // a 4 KiB page. Fill `tlb_w` inline on miss so Linux `clear_page` zeroes every
         // newly-allocated 4 KiB page inside JIT without exiting to the interpreter!
         const rt_reg: u5 = @truncate(insn & 0x1f);
+        if (ctx.el == 0) {
+            // Trapped at EL0 while SCTLR_EL1.DZE is clear.
+            b.localGet(EmitCtx.p_cpu);
+            b.i64Load(3, off_cpu_sctlr);
+            b.u64Const(1 << 14);
+            b.i64And();
+            b.i64Eqz();
+            b.if_(.void);
+            ctx.emitFaultExit(pc);
+            b.end();
+        }
         ctx.getX(rt_reg);
         b.u64Const(~@as(u64, 63));
         b.i64And();

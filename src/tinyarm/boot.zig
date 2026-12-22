@@ -101,21 +101,38 @@ pub const Layout = struct {
     }
 };
 
-/// Guest RAM comes straight from the OS page allocator (anonymous mmap): it is
-/// zero-filled lazily, page by page, so a VM only pays for the memory its
-/// guest actually uses. WebAssembly's page allocator can reuse freed pages,
-/// so wasm builds still clear it.
-const guest_ram_allocator = if (@import("builtin").target.cpu.arch.isWasm()) @import("wasm_allocator.zig").allocator else std.heap.page_allocator;
-const guest_ram_starts_zeroed = !@import("builtin").target.cpu.arch.isWasm();
+const is_wasm = @import("builtin").target.cpu.arch.isWasm();
+const wasm_allocator = @import("wasm_allocator.zig");
+const guest_ram_allocator = if (is_wasm) wasm_allocator.allocator else std.heap.page_allocator;
 
-pub fn allocGuestRam(ram_len: usize) ![]u8 {
-    const ram = try guest_ram_allocator.alloc(u8, ram_len);
-    if (!guest_ram_starts_zeroed) @memset(ram, 0);
-    return ram;
+/// Zeroed guest RAM. It comes straight from the OS (anonymous mmap) or from
+/// memory.grow, both zero-filled lazily, page by page, so a VM only pays for
+/// the memory its guest actually uses.
+pub fn allocGuestRam(len: usize) ![]u8 {
+    return if (is_wasm) wasm_allocator.allocZeroed(len) else guest_ram_allocator.alloc(u8, len);
 }
 
 pub fn freeGuestRam(ram: []u8) void {
     guest_ram_allocator.free(ram);
+}
+
+/// Address space of the last machine's RAM, with nothing in it (native hosts).
+var retired_ram: ?[]align(std.heap.page_size_min) u8 = null;
+
+/// Frees a machine's RAM but keeps its addresses readable until the next
+/// machine starts: a host thread that is drawing a frame when the guest powers
+/// off reads zeros then, not unmapped memory.
+fn retireRam(ram: []u8) void {
+    const pages: []align(std.heap.page_size_min) u8 = @alignCast(ram);
+    _ = std.posix.mmap(pages.ptr, pages.len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .FIXED = true, .NORESERVE = true }, -1, 0) catch {};
+    releaseRetiredRam();
+    retired_ram = pages;
+}
+
+pub fn releaseRetiredRam() void {
+    if (comptime is_wasm) return;
+    if (retired_ram) |pages| std.posix.munmap(pages);
+    retired_ram = null;
 }
 
 pub const LoadedImage = struct {
@@ -132,12 +149,7 @@ pub const LoadedImage = struct {
     pub const RamSource = struct { fd: std.posix.fd_t, ram_offset: u64 };
 
     pub fn deinit(self: LoadedImage, allocator: std.mem.Allocator) void {
-        if (self.ram_mapped) {
-            if (comptime @import("builtin").target.os.tag == .wasi) unreachable;
-            std.posix.munmap(@alignCast(self.ram));
-        } else {
-            guest_ram_allocator.free(self.ram);
-        }
+        if (comptime is_wasm) guest_ram_allocator.free(self.ram) else retireRam(self.ram);
         allocator.free(self.low_ram);
     }
 };
@@ -153,11 +165,8 @@ pub fn loadRawImages(
 ) !LoadedImage {
     const layout = try Layout.compute(ram_size, bios.len, kernel.len, initrd.len, devices);
     const ram_len: usize = @intCast(layout.ram_size);
-    var ram = try guest_ram_allocator.alloc(u8, ram_len);
+    var ram = try allocGuestRam(ram_len);
     errdefer guest_ram_allocator.free(ram);
-    // Fresh OS pages are already zero and are only faulted in when the guest
-    // touches them; zeroing here would touch all of guest RAM up front.
-    if (!guest_ram_starts_zeroed) @memset(ram, 0);
 
     const low_len: usize = @intCast(low_ram_size);
     const low_ram = try allocator.alloc(u8, low_len);
@@ -195,8 +204,68 @@ pub fn loadRawImages(
     };
 }
 
+/// The `virt` machine's memory at power-on: RAM, zeroed or in `ram_file`, with
+/// the config's images and words in it. `images` are paths next to the
+/// config's (resolved by the caller), read straight into RAM.
+pub fn loadVirtImages(
+    allocator: std.mem.Allocator,
+    ram_size: u64,
+    entry: u64,
+    ram_file: ?std.posix.fd_t,
+    context: anytype,
+    comptime loadAll: fn (@TypeOf(context), ram: []u8) anyerror!void,
+) !LoadedImage {
+    try checkVirtRam(ram_size, entry);
+    const ram_len: usize = @intCast(ram_size);
+
+    const ram: []u8 = if (ram_file) |fd| blk: {
+        if (comptime @import("builtin").target.os.tag == .wasi) return error.RamFileUnsupported;
+        break :blk try std.posix.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    } else try allocGuestRam(ram_len);
+    const low_ram = try allocator.alloc(u8, 0);
+    const image: LoadedImage = .{
+        .ram = ram,
+        .low_ram = low_ram,
+        .layout = .{
+            .ram_size = ram_size,
+            .kernel_offset = entry - ram_base_addr,
+            .kernel_addr = entry,
+            .kernel_size = 0,
+            .initrd_offset = 0,
+            .initrd_addr = 0,
+            .initrd_size = 0,
+            .fdt_addr = 0,
+            .virtio_count = 0,
+        },
+        .ram_mapped = ram_file != null,
+    };
+    errdefer image.deinit(allocator);
+    try loadAll(context, ram);
+    return image;
+}
+
+pub fn checkVirtRam(ram_size: u64, entry: u64) !void {
+    if (ram_size == 0 or ram_size % devram_page_size != 0) return error.InvalidRamSize;
+    if (std.math.cast(usize, ram_size) == null) return error.RamTooLarge;
+    if (entry < ram_base_addr or entry - ram_base_addr >= ram_size or entry % 4 != 0) return error.InvalidEntry;
+}
+
 fn alignForward(value: u64, alignment: u64) u64 {
     return (value + alignment - 1) & ~(alignment - 1);
+}
+
+test "the RAM of a machine that ended reads as zeros" {
+    if (comptime is_wasm) return;
+    const allocator = std.testing.allocator;
+    const Nothing = struct {
+        fn load(_: void, _: []u8) anyerror!void {}
+    };
+    const image = try loadVirtImages(allocator, 4 * devram_page_size, ram_base_addr, null, {}, Nothing.load);
+    @memset(image.ram, 0xaa);
+    image.deinit(allocator);
+    try std.testing.expect(std.mem.allEqual(u8, image.ram, 0));
+    releaseRetiredRam();
+    try std.testing.expect(retired_ram == null);
 }
 
 test "layout follows arm64 Image boot placement" {

@@ -33,6 +33,7 @@ pub const off_cpu_regs: u32 = @offsetOf(aarch64_cpu.Cpu, "regs");
 pub const off_cpu_sp: u32 = @offsetOf(aarch64_cpu.Cpu, "sp");
 pub const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
 pub const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
+pub const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
 pub const off_cpu_tpidr_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el0");
 pub const off_cpu_tpidrro_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidrro_el0");
 pub const off_cpu_tpidr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el1");
@@ -86,6 +87,7 @@ pub const CompileResult = struct {
     insn_count: u16,
     paddr_count: u8,
     paddrs: [max_code_pages]u64,
+    vpages: [max_code_pages]u64,
     start_decoded_epoch: u64,
 };
 
@@ -551,10 +553,17 @@ pub const Ctx = struct {
 
         self.cb.testReg(true, R.rax, R.rax);
         const cont_br = self.cb.jccRel32(Cond.e);
-        // Helper changed PC / took exception / WFI / bumped epoch -> return directly to trampoline!
+        // `rax == 2`: unhandled fault (re-stepped in `runChunk`); `rax == 1`: retired / exception taken.
+        self.cb.cmpImm(false, R.rax, 2);
+        const is_unhandled = self.cb.jccRel32(Cond.e);
         const retired_now: i32 = self.cur_exec_before + 1;
         if (retired_now != 0) {
             self.cb.lea64(r_budget, r_budget, -retired_now);
+        }
+        self.cb.ret();
+        self.cb.patchRel32(is_unhandled, self.cb.pos);
+        if (self.cur_exec_before != 0) {
+            self.cb.lea64(r_budget, r_budget, -self.cur_exec_before);
         }
         self.cb.ret();
 
@@ -1405,9 +1414,21 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32, next_insn_opt: ?u32) u2 {
     if ((insn & 0xffff_ffe0) == 0xd53b_00e0) { // MRS Xt, DCZID_EL0
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd != 31) {
-            const hd = ctx.dstX(rd, R.rax);
-            ctx.cb.movImm64(hd, 4);
-            ctx.commitX(rd, R.rax);
+            if (ctx.el0_sys_ok) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.movImm64(hd, 4);
+                ctx.commitX(rd, R.rax);
+            } else {
+                // EL0 without SCTLR_EL1.DZE or UCI: DZP (bit 4) = !DZE (bit 14 of SCTLR_EL1).
+                ctx.clobberFlags();
+                ctx.cb.ldr64(R.rax, r_cpu, @intCast(off_cpu_sctlr));
+                ctx.cb.shrImm(true, R.rax, 10);
+                ctx.cb.andImm(false, R.rax, 0x10);
+                ctx.cb.xorImm(false, R.rax, 0x14);
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.movReg32(hd, R.rax);
+                ctx.commitX(rd, R.rax);
+            }
         }
         return 1;
     }
@@ -1559,9 +1580,11 @@ fn analyzeBlockFlags(blk: *Block, entries: []const InsnEntry) void {
     blk.kills_flags_on_entry = !live;
 }
 
-fn recordCodePage(paddrs: *[max_code_pages]u64, count: *u8, pa_page: u64) bool {
-    for (paddrs[0..count.*]) |p| if (p == pa_page) return true;
+fn recordCodePage(vpages: *[max_code_pages]u64, paddrs: *[max_code_pages]u64, count: *u8, vaddr: u64, pa_page: u64) bool {
+    const vpage = vaddr & ~@as(u64, 0xfff);
+    for (vpages[0..count.*], paddrs[0..count.*]) |v, p| if (v == vpage and p == pa_page) return true;
     if (count.* >= max_code_pages) return false;
+    vpages[count.*] = vpage;
     paddrs[count.*] = pa_page;
     count.* += 1;
     return true;
@@ -2031,6 +2054,7 @@ pub fn compileRegion(
     var entries: [max_region_insns]InsnEntry = undefined;
     var num_insns: usize = 0;
     var paddrs: [max_code_pages]u64 = @splat(0);
+    var vpages: [max_code_pages]u64 = @splat(0);
     var paddr_count: u8 = 0;
 
     var queue: [max_blocks]u64 = undefined;
@@ -2058,7 +2082,7 @@ pub fn compileRegion(
         while (b_len < max_block_insns and num_insns < max_region_insns) {
             if (b_len > 0 and findBlock(blocks[0..num_blocks], cur_pc) >= 0) break;
             const fetched = cpu.fetchCodeWordNoFault(mem, cur_pc) orelse break;
-            if (!recordCodePage(&paddrs, &paddr_count, fetched.paddr_base)) break;
+            if (!recordCodePage(&vpages, &paddrs, &paddr_count, cur_pc, fetched.paddr_base)) break;
             const word = fetched.insn;
 
             const t = decodeTerm(cur_pc, word, el, el0_sys_ok, smp_active);
@@ -2068,6 +2092,7 @@ pub fn compileRegion(
                     var leaf_words: [12]u32 = undefined;
                     var leaf_pcs: [12]u64 = undefined;
                     var leaf_paddrs: [4]u64 = undefined;
+                    var leaf_vpages: [4]u64 = undefined;
                     var leaf_paddr_cnt: usize = 0;
                     var leaf_len: usize = 0;
                     var leaf_ok = false;
@@ -2075,8 +2100,8 @@ pub fn compileRegion(
                     while (leaf_len < 12) {
                         const lf = cpu.fetchCodeWordNoFault(mem, lpc) orelse break;
                         var seen_pa = false;
-                        for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
-                            if (pa == lf.paddr_base) {
+                        for (leaf_vpages[0..leaf_paddr_cnt], leaf_paddrs[0..leaf_paddr_cnt]) |va, pa| {
+                            if (va == (lpc & ~@as(u64, 0xfff)) and pa == lf.paddr_base) {
                                 seen_pa = true;
                                 break;
                             }
@@ -2084,6 +2109,7 @@ pub fn compileRegion(
                         if (!seen_pa) {
                             if (leaf_paddr_cnt >= leaf_paddrs.len) break;
                             leaf_paddrs[leaf_paddr_cnt] = lf.paddr_base;
+                            leaf_vpages[leaf_paddr_cnt] = lpc & ~@as(u64, 0xfff);
                             leaf_paddr_cnt += 1;
                         }
                         if (lf.insn == 0xd65f_03c0) {
@@ -2099,8 +2125,8 @@ pub fn compileRegion(
                     }
                     if (leaf_ok and b_len + leaf_len + 2 <= max_block_insns and num_insns + leaf_len + 2 <= max_region_insns) {
                         var pages_fit = true;
-                        for (leaf_paddrs[0..leaf_paddr_cnt]) |pa| {
-                            if (!recordCodePage(&paddrs, &paddr_count, pa)) {
+                        for (leaf_vpages[0..leaf_paddr_cnt], leaf_paddrs[0..leaf_paddr_cnt]) |va, pa| {
+                            if (!recordCodePage(&vpages, &paddrs, &paddr_count, va, pa)) {
                                 pages_fit = false;
                                 break;
                             }
@@ -2283,6 +2309,7 @@ pub fn compileRegion(
         .insn_count = @intCast(num_insns),
         .paddr_count = paddr_count,
         .paddrs = paddrs,
+        .vpages = vpages,
         .start_decoded_epoch = start_epoch,
     };
 }

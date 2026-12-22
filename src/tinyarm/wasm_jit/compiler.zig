@@ -2670,7 +2670,19 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     if ((insn & 0xffff_ffe0) == 0xd53b_00e0) { // MRS Xt, DCZID_EL0
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd != 31) {
-            b.u64Const(4);
+            if (ctx.el == 0) {
+                // DZP (bit 4) = !SCTLR_EL1.DZE (bit 14).
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_sctlr_el1);
+                b.u64Const(10);
+                b.i64ShrU();
+                b.u64Const(0x10);
+                b.i64And();
+                b.u64Const(0x14);
+                b.i64Xor();
+            } else {
+                b.u64Const(4);
+            }
             ctx.setX(rd);
         }
         return;
@@ -3471,7 +3483,7 @@ pub fn compileRegion(
                 // fault at `0x9d208`), do NOT swallow `taken_pc` into a slow multi-block region —
                 // finish the partial iteration and `Xfer`-chain straight back into the fast self-loop!
                 const skip_compiled_self_loop = (idx == 0 and stage == 0 and extra_seeds.len == 0 and taken_pc < bpc) and blk_sl: {
-                    if (jit.findCompiledHint(cpu, taken_pc)) |th| {
+                    if (jit.compiledHintAt(cpu, mem, taken_pc)) |th| {
                         const ts = &jit.slots[th.slot_offset];
                         if (ts.valid and ts.is_self_loop and ts.entry_pc == taken_pc) break :blk_sl true;
                     }
@@ -3504,7 +3516,7 @@ pub fn compileRegion(
                 // preserves their standalone slot!) for Stage 2 expansion.
                 if (stage == 0 and bl_seed_count < bl_seeds.len and absDiff(taken_pc, entry_pc) <= 65536 and
                     !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc) and
-                    (!jit.hasCompiledPc(cpu, taken_pc) or isTinyPureGprLeaf(cpu, mem, taken_pc, el, uci_enabled, smp_active)))
+                    (!jit.hasCompiledPc(cpu, mem, taken_pc) or isTinyPureGprLeaf(cpu, mem, taken_pc, el, uci_enabled, smp_active)))
                 {
                     bl_seeds[bl_seed_count] = taken_pc;
                     bl_seed_count += 1;

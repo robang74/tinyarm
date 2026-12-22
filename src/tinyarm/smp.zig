@@ -28,6 +28,7 @@ const fast_engine = @import("aarch64_fast.zig");
 const memory = @import("memory.zig");
 const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
+const virt = @import("virt.zig");
 const hostwake = @import("hostwake.zig");
 const atomic64 = @import("atomic64.zig");
 
@@ -262,7 +263,9 @@ pub const Shared = struct {
         mem: *memory.MachineMemory,
         bus: *devices.DeviceBus,
     ) !*Shared {
-        if (cpu_count < 2 or cpu_count > max_cpus) return error.InvalidCpuCount;
+        // One core is a machine with a GICv3 too (the `virt` machine always has
+        // it; the Linux one uses its GICv2 then and needs none of this).
+        if (cpu_count < 1 or cpu_count > max_cpus) return error.InvalidCpuCount;
         if (builtin.single_threaded) return error.SmpNeedsThreads;
         const self = try allocator.create(Shared);
         errdefer allocator.destroy(self);
@@ -335,7 +338,11 @@ pub const Shared = struct {
                 };
                 self.per_cpu[index].wasm_thread = wt;
                 const rc = wasm_smp_host.tinyarm_wasm_spawn_cpu(@intCast(index), @intFromPtr(wt), stack_top);
-                if (rc < 0) return error.SystemResources;
+                if (rc < 0) {
+                    self.per_cpu[index].wasm_thread = null;
+                    std.log.err("tinyarm: no worker for core {d} (pass -smp {d} to the web host)", .{ index, self.cpu_count });
+                    return error.SystemResources;
+                }
             }
             return;
         }
@@ -610,6 +617,7 @@ pub const Shared = struct {
         const nothing_pending = !self.stop.load(.seq_cst) and
             !self.pause_requested.load(.seq_cst) and
             self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
+            (cpu.cpu_index != 0 or !self.bus.host_work.load(.seq_cst)) and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
         if (nothing_pending) {
             // The boot core waits through its hooks, which also end the wait
@@ -620,10 +628,14 @@ pub const Shared = struct {
                 var fds: [1]std.posix.pollfd = undefined;
                 per.waker.wait(max_ns, &fds);
             } else {
-                const wait_ns = if (comptime is_wasm_smp)
-                    (if (cpu.cpu_index == 0) @min(max_ns, 5 * std.time.ns_per_ms) else max_ns)
-                else
-                    max_ns;
+                var wait_ns = max_ns;
+                if (comptime is_wasm_smp) if (cpu.cpu_index == 0) {
+                    wait_ns = @min(wait_ns, 5 * std.time.ns_per_ms);
+                    // As in Runtime.idleWait: a held line waits for its end only.
+                    for (self.bus.uarts()) |uart| {
+                        if (uart.output_len > 0) wait_ns = @min(wait_ns, virt.uart_line_wait_ns);
+                    }
+                };
                 self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } }) catch {};
             }
             per.stats.wfi_sleeps += 1;

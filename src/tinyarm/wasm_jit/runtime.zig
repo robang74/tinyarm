@@ -65,12 +65,17 @@ pub const jit_slot_pool_webkit: u32 = 2560;
 pub const jit_slot_pool_mobile: u32 = 2048;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
-pub inline fn blockSetIndex(pc: u64) usize {
-    return @intCast(((pc >> 2) ^ (pc >> 16)) & (block_sets - 1));
+/// Compiled blocks are keyed by virtual PC and by the physical page behind it:
+/// programs of different address spaces may be linked at the same address (all
+/// of a microkernel's services are), and processes that map the same code still
+/// share its blocks.
+pub inline fn blockSetIndex(pc: u64, pa_page: u64) usize {
+    const pfn = pa_page >> 12;
+    return @intCast(((pc >> 2) ^ (pc >> 16) ^ pfn ^ (pfn << 7)) & (block_sets - 1));
 }
 
-pub inline fn blockFingerprint(pc: u64, mode_bits: u8) u8 {
-    return @as(u8, @truncate((pc >> 17) ^ (pc >> 25) ^ mode_bits)) | 1;
+pub inline fn blockFingerprint(pc: u64, pa_page: u64, mode_bits: u8) u8 {
+    return @as(u8, @truncate((pc >> 17) ^ (pc >> 25) ^ (pa_page >> 11) ^ mode_bits)) | 1;
 }
 
 /// Retired guest instructions a basic block must execute before compiling.
@@ -137,6 +142,13 @@ pub const BlockEntry = extern struct {
     entry_pos: u8 = 0,
     mode_bits: u8 = 0, // [1:0]=el, [2]=sa, [3]=uci, [4]=uct, [5]=fpcr_rn, [6]=fpcr_fz
     valid: bool = false,
+    /// Low bits of the physical page number behind `pc`. A filter: whether the
+    /// whole region is mapped as compiled is up to revalidateSlot.
+    pfn_low: u16 = 0,
+
+    inline fn matches(self: *const BlockEntry, pc: u64, pa_page: u64, mode_bits: u8) bool {
+        return self.pc == pc and self.mode_bits == mode_bits and self.valid and self.pfn_low == @as(u16, @truncate(pa_page >> 12));
+    }
 };
 
 /// Per-Wasm-slot metadata shared by all enterable member blocks of a region.
@@ -812,18 +824,24 @@ pub const WasmJit = extern struct {
         }
     }
 
-    pub fn flushTlbPage(self: *WasmJit, vpage: u64) void {
+    /// `el1_user_code`: EL1 may have run code from user addresses. Transfers
+    /// to it are EL1's, but its pages are not in EL1's page set.
+    pub fn flushTlbPage(self: *WasmJit, vpage: u64, el1_user_code: bool) void {
         const idx = tlbIndex(vpage);
-        const vpn = vpage >> 12;
-        if ((self.tlb_r[idx].tag & 0x000f_ffff_ffff_ffff) == vpn) self.tlb_r[idx].tag = tlb_invalid_tag;
-        if ((self.tlb_w[idx].tag & 0x000f_ffff_ffff_ffff) == vpn) self.tlb_w[idx].tag = tlb_invalid_tag;
+        // Tags hold VA[63:12], and TBI programs put anything into VA[63:56].
+        const vpn_bits: u64 = 0x0000_0fff_ffff_ffff;
+        const vpn = (vpage >> 12) & vpn_bits;
+        if ((self.tlb_r[idx].tag & vpn_bits) == vpn) self.tlb_r[idx].tag = tlb_invalid_tag;
+        if ((self.tlb_w[idx].tag & vpn_bits) == vpn) self.tlb_w[idx].tag = tlb_invalid_tag;
         if (self.last_ic_vpage == (vpage & ~@as(u64, 0xfff))) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
+        const user_half = ((vpage >> 55) & 1) == 0;
         if (self.hasXferVpage(vpage)) {
             self.stats.xfer_bumps_tlbp += 1;
-            if (((vpage >> 55) & 1) == 0) self.bumpXferGenEl0() else self.bumpXferGenEl1();
+            if (user_half) self.bumpXferGenEl0() else self.bumpXferGenEl1();
         }
+        if (user_half and el1_user_code) self.bumpXferGenEl1();
     }
 
     /// Clear ONLY `tlb_w` when a new code page is tracked, preserving all `tlb_r`!
@@ -1082,6 +1100,15 @@ pub const WasmJit = extern struct {
     /// Free a slot cleanly: unlink ALL cluster-0 member entries from `blocks`,
     /// evict them from `xfer`, reset their `DecodedBlock.jit_st`, and release the
     /// Wasm table slot back to the stub function so JS GC can collect the module.
+    /// The physical page a region was compiled from at `pc`.
+    inline fn slotPhysicalPage(slot: *const SlotEntry, pc: u64) ?u64 {
+        const vpage = pc & ~@as(u64, 0xfff);
+        for (slot.vpages[0..slot.paddr_count], slot.paddrs[0..slot.paddr_count]) |va, pa| {
+            if (va == vpage) return pa;
+        }
+        return null;
+    }
+
     fn freeSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, slot_off: u16) void {
         const slot = &self.slots[slot_off];
         if (!slot.valid) return;
@@ -1095,7 +1122,7 @@ pub const WasmJit = extern struct {
                 b.pc = tlb_invalid_tag;
                 self.clearBlockFp(mset, mway);
                 self.evictXferPc(old_pc);
-                cpu.setDecodedBlockJitState(old_pc, self.cur_threshold, self.block_gen);
+                cpu.setDecodedBlockJitState(old_pc, slotPhysicalPage(slot, old_pc), self.cur_threshold, self.block_gen);
             }
         }
         host_api.tinyarm_jit_free(self.base_slot + slot_off);
@@ -1139,10 +1166,10 @@ pub const WasmJit = extern struct {
     }
 
     /// Fast O(1) lookup returning a validated `CompiledHint` for `DecodedBlock` caching.
-    pub fn findCompiledHint(self: *const WasmJit, cpu: *const aarch64_cpu.Cpu, pc: u64) ?CompiledHint {
+    pub fn findCompiledHint(self: *const WasmJit, cpu: *const aarch64_cpu.Cpu, pc: u64, pa_page: u64) ?CompiledHint {
         const mode_bits = currentModeBits(cpu);
-        const set_idx = blockSetIndex(pc);
-        const fp = blockFingerprint(pc, mode_bits);
+        const set_idx = blockSetIndex(pc, pa_page);
+        const fp = blockFingerprint(pc, pa_page, mode_bits);
         const packed_fp = self.block_fp[set_idx];
         const diff = packed_fp ^ (@as(u32, fp) *% 0x0101_0101);
         var match_mask = (diff -% 0x0101_0101) & ~diff & 0x8080_8080;
@@ -1152,7 +1179,7 @@ pub const WasmJit = extern struct {
             const bit: u5 = @intCast(@ctz(match_mask));
             match_mask &= match_mask - 1;
             const b = &set[bit >> 3];
-            if (b.pc == pc and b.mode_bits == mode_bits and b.valid) {
+            if (b.matches(pc, pa_page, mode_bits)) {
                 const slot = &self.slots[b.slot_offset];
                 if (slot.valid) {
                     return .{
@@ -1167,9 +1194,15 @@ pub const WasmJit = extern struct {
         return null;
     }
 
+    /// `findCompiledHint` for the page `pc` is mapped to now.
+    pub fn compiledHintAt(self: *const WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?CompiledHint {
+        const pa_page = cpu.codePhysicalPage(mem, pc) orelse return null;
+        return self.findCompiledHint(cpu, pc, pa_page);
+    }
+
     /// Fast O(1) check used by `fillDecodedBlock` / `runDecodedBlockOnceHot`.
-    pub fn hasCompiledPc(self: *const WasmJit, cpu: *const aarch64_cpu.Cpu, pc: u64) bool {
-        return self.findCompiledHint(cpu, pc) != null;
+    pub fn hasCompiledPc(self: *const WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) bool {
+        return self.compiledHintAt(cpu, mem, pc) != null;
     }
 
     /// Fast O(1) handoff from `DecodedBlock` cached hint directly to a compiled slot,
@@ -1198,8 +1231,12 @@ pub const WasmJit = extern struct {
     /// Look up an already-compiled block (with lazy epoch revalidation) without compiling.
     inline fn lookupCompiled(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?CompiledTarget {
         const mode_bits = currentModeBits(cpu);
-        const set_idx = blockSetIndex(pc);
-        const fp = blockFingerprint(pc, mode_bits);
+        const pa_page = cpu.codePhysicalPage(mem, pc) orelse {
+            self.stats.lookup_miss += 1;
+            return null;
+        };
+        const set_idx = blockSetIndex(pc, pa_page);
+        const fp = blockFingerprint(pc, pa_page, mode_bits);
         const packed_fp = self.block_fp[set_idx];
         const diff = packed_fp ^ (@as(u32, fp) *% 0x0101_0101);
         var match_mask = (diff -% 0x0101_0101) & ~diff & 0x8080_8080;
@@ -1214,7 +1251,7 @@ pub const WasmJit = extern struct {
             match_mask &= match_mask - 1;
             const way: usize = bit >> 3;
             const b = &set[way];
-            if (b.pc != pc or b.mode_bits != mode_bits or !b.valid) continue;
+            if (!b.matches(pc, pa_page, mode_bits)) continue;
             const slot = &self.slots[b.slot_offset];
             if (!slot.valid) {
                 b.valid = false;
@@ -1233,7 +1270,8 @@ pub const WasmJit = extern struct {
                 self.installXfer(pc, mode_bits, b.entry_pos, slot.table_idx);
                 return .{ .table_idx = slot.table_idx, .slot_offset = b.slot_offset, .entry_pos = b.entry_pos };
             }
-            if (revalidateSlot(self, cpu, mem, slot)) {
+            const revalidation = revalidateSlot(self, cpu, mem, slot);
+            if (revalidation == .current) {
                 self.stats.reval_slot_ok += 1;
                 slot.cache_epoch = cur_cache_epoch;
                 slot.decoded_epoch = cpu.decoded_epoch;
@@ -1248,6 +1286,9 @@ pub const WasmJit = extern struct {
                 return .{ .table_idx = slot.table_idx, .slot_offset = b.slot_offset, .entry_pos = b.entry_pos };
             }
             self.stats.reval_slot_fail += 1;
+            // Another page of the region is mapped differently here: the slot
+            // still belongs to the address space it was compiled in.
+            if (revalidation == .other_mapping) continue;
             // Stale slot: free slot and all of its member entries at once.
             self.freeSlot(cpu, b.slot_offset);
         }
@@ -1266,6 +1307,10 @@ pub const WasmJit = extern struct {
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
+        const pa_page = cpu.codePhysicalPage(mem, pc);
+        // The region holds for the translations of this epoch. Another core's
+        // TLBI can end it while the host compiles.
+        const translation_epoch = cpu.translationEpoch(el);
         const entry_fw = cpu.fetchCodeWordNoFault(mem, pc) orelse {
             // Transient `tlb_execute` miss (e.g. right after `TLBI` or `mode_bits` change):
             // do NOT permanently blacklist `pc` with `jit_st_never`; `stepSingleCold` will fill `tlb_execute`.
@@ -1280,17 +1325,16 @@ pub const WasmJit = extern struct {
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count]) orelse {
             if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
             self.stats.compiles_fail += 1;
-            cpu.setDecodedBlockJitState(pc, jit_st_never, self.block_gen);
+            cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
             return null;
         };
         if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
 
         // Mark every physical & virtual code page touched by this region; flush `tlb_w`
         // ONLY when a genuinely new page transitioned 0 -> 1 AND was cached in `tlb_w`!
-        for (0..compile_res.paddr_count) |pi| {
-            const pa_page = compile_res.paddrs[pi];
-            if (cpu.trackDecodedCodePageWasNew(pa_page)) self.flushWriteTlbIfCached(pa_page);
-            if (el == 0) cpu.markDecodedVpage(compile_res.vpages[pi]);
+        for (compile_res.vpages[0..compile_res.paddr_count], compile_res.paddrs[0..compile_res.paddr_count]) |va, pa| {
+            cpu.noteCompiledCodePage(el, va);
+            if (cpu.trackDecodedCodePageWasNew(pa)) self.flushWriteTlbIfCached(pa);
         }
 
         const alloc = self.allocSlot(cpu);
@@ -1356,12 +1400,12 @@ pub const WasmJit = extern struct {
         if (rc == -2) {
             // Transient GC backpressure: do NOT blacklist; retry once GC catches up.
             self.stats.compiles_refused += 1;
-            cpu.setDecodedBlockJitState(pc, self.cur_threshold, self.block_gen);
+            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
         if (rc < 0) {
             self.stats.compiles_fail += 1;
-            cpu.setDecodedBlockJitState(pc, jit_st_never, self.block_gen);
+            cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
             return null;
         }
         if (rc > 0) {
@@ -1375,7 +1419,7 @@ pub const WasmJit = extern struct {
         // If another core modified code while we compiled, discard cleanly.
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
             host_api.tinyarm_jit_free(table_idx);
-            cpu.setDecodedBlockJitState(pc, self.cur_threshold, self.block_gen);
+            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
 
@@ -1387,7 +1431,7 @@ pub const WasmJit = extern struct {
             .table_idx = table_idx,
             .slot_gen = self.next_slot_gen,
             .marked_xfer_gen = 0,
-            .cache_epoch = if (el == 0) cpu.user_cache_epoch else cpu.cache_epoch,
+            .cache_epoch = translation_epoch,
             .decoded_epoch = cpu.decoded_epoch,
             .code_gen = self.code_gen,
             .mode_bits = mode_bits,
@@ -1415,6 +1459,12 @@ pub const WasmJit = extern struct {
             .paddrs = compile_res.paddrs,
             .vpages = compile_res.vpages,
         };
+        if (!self.keepsMapping(cpu, mem, slot)) {
+            host_api.tinyarm_jit_free(table_idx);
+            slot.valid = false;
+            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
+            return null;
+        }
         self.markSlotPages(slot);
 
         // Register ALL enterable member PCs of this region against `slot_off`!
@@ -1425,6 +1475,16 @@ pub const WasmJit = extern struct {
         self.stats.compile_blocks += compile_res.block_count;
         self.stats.compile_insns += compile_res.insn_count;
         return .{ .table_idx = table_idx, .slot_offset = slot_off, .entry_pos = primary_pos };
+    }
+
+    /// Whether a slot just compiled still matches the page tables, which may
+    /// have changed since its epoch; brings it up to the current epoch if so.
+    fn keepsMapping(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot: *SlotEntry) bool {
+        const el: u2 = @truncate(slot.mode_bits & 3);
+        if (slot.cache_epoch == cpu.translationEpoch(el)) return true;
+        if (revalidateSlot(self, cpu, mem, slot) != .current) return false;
+        slot.cache_epoch = cpu.translationEpoch(el);
+        return true;
     }
 
     fn registerSlotMembers(
@@ -1440,13 +1500,14 @@ pub const WasmJit = extern struct {
         for (0..compile_res.entry_count) |mi| {
             const mpc = compile_res.entry_pcs[mi];
             const mpos = compile_res.entry_pos[mi];
-            const set_idx = blockSetIndex(mpc);
+            const pa_page = slotPhysicalPage(slot, mpc) orelse continue;
+            const set_idx = blockSetIndex(mpc, pa_page);
             const set = &self.blocks[set_idx];
 
             // Skip secondary member if already registered in `blocks` for this mode_bits.
             var already_exists = false;
             for (set) |*b| {
-                if (b.valid and b.pc == mpc and b.mode_bits == mode_bits and self.slots[b.slot_offset].valid) {
+                if (b.matches(mpc, pa_page, mode_bits) and self.slots[b.slot_offset].valid) {
                     already_exists = true;
                     break;
                 }
@@ -1480,11 +1541,12 @@ pub const WasmJit = extern struct {
                 const old = &set[way];
                 if (old.valid) {
                     const old_pc = old.pc;
+                    const old_pa = slotPhysicalPage(&self.slots[old.slot_offset], old_pc);
                     old.valid = false;
                     old.pc = tlb_invalid_tag;
                     self.clearBlockFp(set_idx, way);
                     self.evictXferPc(old_pc);
-                    cpu.setDecodedBlockJitState(old_pc, self.cur_threshold, self.block_gen);
+                    cpu.setDecodedBlockJitState(old_pc, old_pa, self.cur_threshold, self.block_gen);
                 }
             }
 
@@ -1494,8 +1556,9 @@ pub const WasmJit = extern struct {
                 .entry_pos = mpos,
                 .mode_bits = mode_bits,
                 .valid = true,
+                .pfn_low = @truncate(pa_page >> 12),
             };
-            self.setBlockFp(set_idx, way, blockFingerprint(mpc, mode_bits));
+            self.setBlockFp(set_idx, way, blockFingerprint(mpc, pa_page, mode_bits));
             slot.member_sets[slot.member_count] = @intCast(set_idx);
             slot.member_ways[slot.member_count] = @intCast(way);
             slot.member_count += 1;
@@ -1506,7 +1569,7 @@ pub const WasmJit = extern struct {
                 slot.marked_xfer_gen = cur_xfer_gen;
             }
             self.installXfer(mpc, mode_bits, mpos, table_idx);
-            cpu.setDecodedBlockCompiled(mpc, self.block_gen, .{
+            cpu.setDecodedBlockCompiled(mpc, pa_page, self.block_gen, .{
                 .slot_offset = slot_off,
                 .entry_pos = mpos,
                 .mode_bits = mode_bits,
@@ -1517,10 +1580,12 @@ pub const WasmJit = extern struct {
         return primary_pos;
     }
 
-    fn findSlotByEntryPc(self: *const WasmJit, entry_pc: u64, mode_bits: u8) ?u16 {
-        const set_idx = blockSetIndex(entry_pc);
+    fn findSlotByEntryPc(self: *const WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, entry_pc: u64) ?u16 {
+        const mode_bits = currentModeBits(cpu);
+        const pa_page = cpu.codePhysicalPage(mem, entry_pc) orelse return null;
+        const set_idx = blockSetIndex(entry_pc, pa_page);
         for (&self.blocks[set_idx]) |*b| {
-            if (b.valid and b.pc == entry_pc and b.mode_bits == mode_bits) {
+            if (b.matches(entry_pc, pa_page, mode_bits)) {
                 if (self.slots[b.slot_offset].valid and self.slots[b.slot_offset].entry_pc == entry_pc) {
                     return b.slot_offset;
                 }
@@ -1554,6 +1619,7 @@ pub const WasmJit = extern struct {
         const fpcr_rn = (mode_bits & (1 << 5)) != 0;
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
+        const translation_epoch = cpu.translationEpoch(el);
         const compile_res = compiler.compileRegion(
             self,
             cpu,
@@ -1578,10 +1644,9 @@ pub const WasmJit = extern struct {
         };
 
         // Track any newly discovered physical & virtual code pages from the recompiled CFG.
-        for (0..compile_res.paddr_count) |pi| {
-            const pa_page = compile_res.paddrs[pi];
-            if (cpu.trackDecodedCodePageWasNew(pa_page)) self.flushWriteTlbIfCached(pa_page);
-            if (el == 0) cpu.markDecodedVpage(compile_res.vpages[pi]);
+        for (compile_res.vpages[0..compile_res.paddr_count], compile_res.paddrs[0..compile_res.paddr_count]) |va, pa| {
+            cpu.noteCompiledCodePage(el, va);
+            if (cpu.trackDecodedCodePageWasNew(pa)) self.flushWriteTlbIfCached(pa);
         }
 
         const shared = cpu.smpShared();
@@ -1619,7 +1684,7 @@ pub const WasmJit = extern struct {
                 b.pc = tlb_invalid_tag;
                 self.clearBlockFp(mset, mway);
                 self.evictXferPc(old_pc);
-                cpu.setDecodedBlockJitState(old_pc, self.cur_threshold, self.block_gen);
+                cpu.setDecodedBlockJitState(old_pc, slotPhysicalPage(slot, old_pc), self.cur_threshold, self.block_gen);
             }
         }
 
@@ -1627,7 +1692,7 @@ pub const WasmJit = extern struct {
         if (self.next_slot_gen == 0) self.next_slot_gen = 1;
         slot.slot_gen = self.next_slot_gen;
         slot.marked_xfer_gen = 0;
-        slot.cache_epoch = if (el == 0) cpu.user_cache_epoch else cpu.cache_epoch;
+        slot.cache_epoch = translation_epoch;
         slot.decoded_epoch = cpu.decoded_epoch;
         slot.code_gen = self.code_gen;
         slot.no_coalesce = !allow_coalesce;
@@ -1646,6 +1711,11 @@ pub const WasmJit = extern struct {
         slot.prof_meta = compile_res.prof_meta;
         slot.prof_wasm_len = @intCast(@min(compile_res.wasm_len, 65535));
         slot.member_count = 0;
+        if (!self.keepsMapping(cpu, mem, slot)) {
+            self.freeSlot(cpu, slot_off);
+            self.bumpXferGenAll();
+            return;
+        }
         self.markSlotPages(slot);
 
         _ = self.registerSlotMembers(cpu, slot_off, mode_bits, slot.table_idx, &compile_res);
@@ -1678,6 +1748,8 @@ pub const WasmJit = extern struct {
         var last_tlb_retry_pc: u64 = tlb_invalid_tag;
 
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
+            // The kernel may have returned to EL0 with FP access off.
+            if (cpu.el0FpTrapped()) break;
             const do_sample = self.profile_enabled and ((self.stats.sample_ctr & 255) == 0);
             if (self.profile_enabled) self.stats.sample_ctr +%= 1;
             const maybe_target = if (pending_target) |pt| blk: {
@@ -1741,7 +1813,7 @@ pub const WasmJit = extern struct {
                     // entry-PC loads/stores (e.g. `el0t_64_sync` stack `stp`, SHA-1 `ldp q`)
                     // promote promptly instead of taking hundreds of thousands of exits!
                     if (!was_cached and filled and ran < 16384 and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
-                        const miss_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
+                        const miss_slot = self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc) orelse target.slot_offset;
                         const ms = &self.slots[miss_slot];
                         const m_icnt = (ms.prof_meta >> 18) & 0x3ff;
                         if (ms.valid and !ms.inline_slow_mem) {
@@ -1825,7 +1897,7 @@ pub const WasmJit = extern struct {
                     if (!was_cached and filled and fault_pc != last_tlb_retry_pc and
                         (miss_va & 0xfff) <= (if (is_coal) @as(u64, 4096 - 256) else @as(u64, 4096 - 32)))
                     {
-                        if (self.findCompiledHint(cpu, fault_pc)) |h| {
+                        if (self.compiledHintAt(cpu, mem, fault_pc)) |h| {
                             if (self.directCompiledTarget(cpu, mem, fault_pc, h)) |retry_t| {
                                 cpu.pc = fault_pc;
                                 last_tlb_retry_pc = fault_pc;
@@ -1841,7 +1913,7 @@ pub const WasmJit = extern struct {
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
                         if (was_cached or (is_coal and !filled)) {
-                            const fault_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
+                            const fault_slot = self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc) orelse target.slot_offset;
                             const s = &self.slots[fault_slot];
                             if (s.valid) {
                                 const f_fetched = cpu.fetchCodeWordNoFault(mem, fault_pc);
@@ -1944,7 +2016,7 @@ pub const WasmJit = extern struct {
                                 }
                             }
                         }
-                        if (executed < limit and !self.hasCompiledPc(cpu, cpu.pc)) {
+                        if (executed < limit and !self.hasCompiledPc(cpu, mem, cpu.pc)) {
                             const rem_blk = try cpu.runDecodedOneBlockCold(mem, @intCast(limit - executed));
                             executed += rem_blk;
                             self.stats.interp_insns += rem_blk;
@@ -1972,7 +2044,7 @@ pub const WasmJit = extern struct {
                     executed += 1;
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == step_pc +% 4) {
-                        if (executed < limit and !self.hasCompiledPc(cpu, cpu.pc)) {
+                        if (executed < limit and !self.hasCompiledPc(cpu, mem, cpu.pc)) {
                             const rem_blk = try cpu.runDecodedOneBlockCold(mem, @intCast(limit - executed));
                             executed += rem_blk;
                             self.stats.interp_insns += rem_blk;
@@ -1992,7 +2064,7 @@ pub const WasmJit = extern struct {
                     executed += 1;
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
-                        const fault_slot = self.findSlotByEntryPc(self.fault_entry_pc, currentModeBits(cpu)) orelse target.slot_offset;
+                        const fault_slot = self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc) orelse target.slot_offset;
                         const s = &self.slots[fault_slot];
                         if (s.valid and !s.no_coalesce) {
                             s.faults +|= 1;
@@ -2002,7 +2074,7 @@ pub const WasmJit = extern struct {
                                 self.syncSmpPointers(cpu);
                             }
                         }
-                        if (executed < limit and !self.hasCompiledPc(cpu, cpu.pc)) {
+                        if (executed < limit and !self.hasCompiledPc(cpu, mem, cpu.pc)) {
                             const rem_blk = try cpu.runDecodedOneBlockCold(mem, @intCast(limit - executed));
                             executed += rem_blk;
                             self.stats.interp_insns += rem_blk;
@@ -2055,8 +2127,7 @@ pub const WasmJit = extern struct {
                         // with real block/insn headroom! Never merge on `RET` or `Shape C-Natural`
                         // loops (eliminates ~190K wasted recompiles & dead caller code bloat!).
                         if (self.evict_backoff == 0) {
-                            const mode_bits = currentModeBits(cpu);
-                            if (self.findSlotByEntryPc(self.fault_entry_pc, mode_bits)) |src_slot_off| {
+                            if (self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc)) |src_slot_off| {
                                 const s = &self.slots[src_slot_off];
                                 const shape = s.prof_meta & 3;
                                 const blks = (s.prof_meta >> 12) & 0x3f;
@@ -2081,7 +2152,7 @@ pub const WasmJit = extern struct {
                                                 }
                                             }
                                             if (!dup) {
-                                                if (self.findCompiledHint(cpu, dst_pc)) |dh| {
+                                                if (self.compiledHintAt(cpu, mem, dst_pc)) |dh| {
                                                     if (dh.slot_offset == src_slot_off) dup = true;
                                                 }
                                             }
@@ -2365,22 +2436,27 @@ fn compilePagesStillFresh(cpu: *const aarch64_cpu.Cpu, paddrs: []const u64, star
     return true;
 }
 
-fn revalidateSlot(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot: *const SlotEntry) bool {
-    if (slot.paddr_count == 0) return false;
+const Revalidation = enum { current, other_mapping, stale };
+
+fn revalidateSlot(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot: *const SlotEntry) Revalidation {
+    if (slot.paddr_count == 0) return .stale;
     const cur_cache_epoch = if ((slot.mode_bits & 3) == 0) cpu.user_cache_epoch else cpu.cache_epoch;
     const need_va_check = (slot.cache_epoch != cur_cache_epoch);
     for (0..slot.paddr_count) |i| {
         const pa = slot.paddrs[i];
-        if (cpu.codeWriteEpochFor(pa) > slot.decoded_epoch) return false;
-        if (need_va_check) {
-            const cur_pa = cpu.translateExecutePageNoFault(mem, slot.vpages[i]) orelse return false;
-            if (cur_pa != pa) return false;
+        if (cpu.codeWriteEpochFor(pa) > slot.decoded_epoch) return .stale;
+    }
+    if (need_va_check) {
+        for (slot.vpages[0..slot.paddr_count], slot.paddrs[0..slot.paddr_count]) |va, pa| {
+            const cur_pa = cpu.codePhysicalPage(mem, va) orelse return .other_mapping;
+            if (cur_pa != pa) return .other_mapping;
         }
+        for (slot.vpages[0..slot.paddr_count]) |va| cpu.noteCompiledCodePage(@truncate(slot.mode_bits & 3), va);
     }
     for (slot.paddrs[0..slot.paddr_count]) |pa| {
         if (cpu.trackDecodedCodePageWasNew(pa)) jit.flushWriteTlbIfCached(pa);
     }
-    return true;
+    return .current;
 }
 
 // ---- Indirect-call helpers invoked directly from compiled Wasm regions ------
@@ -2398,11 +2474,10 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, ins
     cpu.pc = pc;
     cpu.stepInstructionHot(mem) catch |err| {
         cpu.insn_counter = cnt_before;
-        if (!cpu.tryTakeSyncException(mem, pc, err)) {
-            cpu.power_down = true;
-        }
-        jit.exit_pc = cpu.pc;
-        jit.exit_reason = ExitReason.fallback_exit;
+        // Nobody takes it: the chunk steps it again and returns the error.
+        const taken = cpu.tryTakeSyncException(mem, pc, err);
+        jit.exit_pc = if (taken) cpu.pc else pc;
+        jit.exit_reason = if (taken) ExitReason.fallback_exit else ExitReason.fault;
         return 1;
     };
     cpu.insn_counter = cnt_before;

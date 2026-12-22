@@ -15,6 +15,8 @@ const snapshot = @import("snapshot.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
 const smp = @import("smp.zig");
 const hostwake = @import("hostwake.zig");
+const machine_info = @import("machine_info.zig");
+const virt = @import("virt.zig");
 const wasm_allocator = @import("wasm_allocator.zig");
 
 const default_config_path = "/pack/config";
@@ -54,6 +56,10 @@ const CliOptions = struct {
     host_qos: smp.HostQos = .default,
     /// Enable JIT compilation (default true when compiled with JIT support).
     jit: bool = true,
+    /// `virt` machine: keep guest RAM in this file (created, or emptied), mapped
+    /// shared, so other processes can read the guest's framebuffer and exchange
+    /// data with it while it runs, as with QEMU's memory-backend-file.
+    ram_file: ?[]const u8 = null,
 };
 
 const DriveRuntime = struct {
@@ -95,6 +101,7 @@ const SnapshotState = struct {
         state.info_text = &.{};
 
         state.loaded = try loadVm(allocator, io, default_config_path, true);
+        if (state.loaded.machine != .aarch64) return error.SnapshotMachineUnsupported;
 
         const network_config = try netmod.buildRuntimeConfig(allocator, state.loaded.config.eths, null, null);
         defer network_config.deinit(allocator);
@@ -193,7 +200,7 @@ const SnapshotState = struct {
         defer allocator.free(info_text);
 
         if (options.inspect) {
-            try printInspection(io, self.loaded, self.runtime_devices, options, info_text);
+            try printInspection(self.allocator, io, self.loaded, self.runtime_devices, options, info_text);
             return;
         }
 
@@ -287,6 +294,9 @@ comptime {
     if (builtin.target.os.tag == .wasi and !smp.is_wasm_smp) {
         @export(&wizerInitialize, .{ .name = "wizer.initialize" });
     }
+    if (builtin.target.cpu.arch.isWasm()) {
+        @export(&machine_info.get, .{ .name = "tinyarm_machine_info" });
+    }
 }
 
 fn snapshotInitialize() !void {
@@ -336,13 +346,21 @@ pub fn run(init: std.process.Init) !u8 {
     // A snapshot already holds the kernel and initrd in guest RAM.
     var loaded = try loadVm(allocator, io, options.config_path, options.snapshot == null);
     defer loaded.deinit(allocator);
+    const is_virt = loaded.machine == .virt;
+    if (is_virt) {
+        // Snapshots stop at the Linux guest's init handshake.
+        if (options.snapshot != null or options.snapshot_save != null) return error.SnapshotMachineUnsupported;
+        if (!smp.enabled) return error.VirtMachineNeedsThreads; // its GICv3 is smp.zig's
+    } else if (options.ram_file != null) return error.RamFileNeedsVirtMachine;
 
     const network_config = try netmod.buildRuntimeConfig(allocator, loaded.config.eths, options.net, options.mac);
     defer network_config.deinit(allocator);
 
     var runtime_devices = loaded.devices;
     runtime_devices.eth_count = @intCast(network_config.devices.len);
-    runtime_devices.cpu_count = @intCast(options.smp);
+    const configured_cores = if (options.smp_given) options.smp else loaded.config.cpus;
+    if (configured_cores > smp.max_cpus) return error.InvalidCoreCount;
+    runtime_devices.cpu_count = @intCast(configured_cores);
     smp.applyHostQos(options.host_qos);
 
     var effective_mac_buf: [17]u8 = undefined;
@@ -365,7 +383,7 @@ pub fn run(init: std.process.Init) !u8 {
     defer allocator.free(info_text);
 
     if (options.inspect) {
-        try printInspection(io, loaded, runtime_devices, options, info_text);
+        try printInspection(allocator, io, loaded, runtime_devices, options, info_text);
         return 0;
     }
 
@@ -375,14 +393,15 @@ pub fn run(init: std.process.Init) !u8 {
         null;
     defer if (snapshot_file) |*file| file.close(allocator, io);
     // A snapshot has the cores it was taken with.
-    const cores: u32 = if (snapshot_file) |*file| file.cores() else options.smp;
+    const cores: u32 = if (snapshot_file) |*file| file.cores() else configured_cores;
     if (options.smp_given and cores != options.smp) return error.SnapshotCoreCountMismatch;
     if (cores > 1 and !smp.enabled) return error.MultiCoreUnsupported;
 
     const boot_cmdline = try loaded.config.getBootCmdline(allocator);
     defer allocator.free(boot_cmdline);
 
-    const image = if (snapshot_file) |*file| try file.loadImage(allocator, io) else try boot.loadRawImages(
+    boot.releaseRetiredRam();
+    const image = if (snapshot_file) |*file| try file.loadImage(allocator, io) else if (is_virt) try loadVirtMachine(allocator, io, &loaded, options.ram_file) else try boot.loadRawImages(
         allocator,
         loaded.config.ram_size,
         loaded.config.bios.data orelse &.{},
@@ -392,6 +411,7 @@ pub fn run(init: std.process.Init) !u8 {
         runtime_devices,
     );
     defer image.deinit(allocator);
+    try virt.checkDisplays(image.ram.len, loaded.config.displays);
 
     const drive_sizes = try allocator.alloc(u64, loaded.drives.len);
     defer allocator.free(drive_sizes);
@@ -413,7 +433,10 @@ pub fn run(init: std.process.Init) !u8 {
         net_device_specs[index] = .{ .mac = network_device.mac };
     }
 
-    var device_bus = try devmod.DeviceBus.initWithConsoles(allocator, consolesOf(loaded.devices), drive_sizes, net_device_specs);
+    var device_bus = if (is_virt)
+        try virtDeviceBus(allocator, io, &loaded, net_device_specs)
+    else
+        try devmod.DeviceBus.initWithConsoles(allocator, consolesOf(loaded.devices), drive_sizes, net_device_specs);
     defer device_bus.deinit(allocator);
     // Writable drives (data disks) take discard: the guest's fstrim gives the
     // space of deleted files back to the host.
@@ -436,6 +459,7 @@ pub fn run(init: std.process.Init) !u8 {
     runtime.configureWorkspace(try workspaceOptionsFromEnv(init));
     if (options.mounts.len > 0) runtime.shareHostRoot();
     runtime.configureShares(loaded.config.shares);
+    if (is_virt) runtime.openConsoles();
 
     var mem = memory.MachineMemory{
         .low_ram = image.low_ram,
@@ -471,7 +495,7 @@ pub fn run(init: std.process.Init) !u8 {
             cpu.jit_threshold = v;
         } else |_| {}
     }
-    const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (cores > 1) try smp.Shared.create(allocator, io, cores, &cpu, &mem, &device_bus) else null;
+    const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (cores > 1 or is_virt) try smp.Shared.create(allocator, io, cores, &cpu, &mem, &device_bus) else null;
     defer if (machine_smp) |shared| shared.destroy();
     const machine: snapshot.Machine = .{ .cpu = &cpu, .smp = machine_smp, .image = image, .devices = &device_bus, .runtime = &runtime };
     if (snapshot_file) |*file| {
@@ -481,6 +505,8 @@ pub fn run(init: std.process.Init) !u8 {
         }
     }
     cpu.updateTimer(io);
+    machine_info.publish(image.ram, loaded.config.displays, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
+    defer machine_info.withdraw();
     var smp_hooks: smp.Shared.HookContext = undefined;
     var smp_preboot_hooks: smp.Shared.HookContext = undefined;
     if (machine_smp) |shared| {
@@ -586,6 +612,9 @@ pub fn run(init: std.process.Init) !u8 {
             if (bios_result) |_| bios_result = failure.err else |_| {}
         }
     }
+
+    // What the guest printed just before the end.
+    try runtime.serviceUartOutput(&mem, null);
 
     // Stopped on the host's request (tinyarm_request_stop): not a fault.
     if (runtime.stopped) return exit_vm_stopped;
@@ -736,7 +765,59 @@ fn consolesOf(devices: boot.RuntimeDevices) devmod.DeviceBus.Consoles {
     return .{ .count = devices.console_count, .ports = devices.port_count };
 }
 
+/// Guest RAM of the `virt` machine with the config's images and words in it.
+fn loadVirtMachine(allocator: std.mem.Allocator, io: std.Io, loaded: *const LoadedVm, ram_file: ?[]const u8) !boot.LoadedImage {
+    const cfg = &loaded.config;
+    var file: ?std.Io.File = null;
+    defer if (file) |open_file| open_file.close(io); // the mapping keeps it
+    if (ram_file) |path| {
+        file = try std.Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = true });
+        try file.?.setLength(io, cfg.ram_size);
+    }
+    const Loader = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        cfg: *const cfgmod.Config,
+
+        fn loadAll(self: @This(), ram: []u8) anyerror!void {
+            for (self.cfg.images) |image| {
+                const path = try cfgmod.resolvePath(self.allocator, self.cfg.cfg_filename, image.file);
+                defer self.allocator.free(path);
+                if (embedded_pack.file(path)) |bytes| {
+                    @memcpy(try virt.ramRange(ram, image.addr, bytes.len), bytes);
+                    continue;
+                }
+                var source = try std.Io.Dir.cwd().openFile(self.io, hostPath(path), .{ .mode = .read_only, .allow_directory = false });
+                defer source.close(self.io);
+                const dest = try virt.ramRange(ram, image.addr, (try source.stat(self.io)).size);
+                if (try source.readPositionalAll(self.io, dest, 0) != dest.len) return error.EndOfStream;
+            }
+            try virt.storeWords(ram, self.cfg.words);
+        }
+    };
+    return boot.loadVirtImages(allocator, cfg.ram_size, cfg.entry.?, if (file) |open_file| open_file.handle else null, Loader{ .allocator = allocator, .io = io, .cfg = cfg }, Loader.loadAll);
+}
+
+/// Drives first, then the NIC and the entropy device: the order the runtime
+/// numbers them in. Their transports come from the config.
+fn virtDeviceBus(allocator: std.mem.Allocator, io: std.Io, loaded: *const LoadedVm, nets: []const devmod.NetDeviceSpec) !devmod.DeviceBus {
+    const cfg = &loaded.config;
+    var specs: std.ArrayList(devmod.DeviceBus.VirtSpec) = .empty;
+    defer specs.deinit(allocator);
+    for (loaded.drives, cfg.drives) |drive, configured| {
+        try specs.append(allocator, .{ .slot = configured.slot, .kind = .{ .block = .{ .size = drive.size, .writable = drive.writable } } });
+    }
+    for (nets, 0..) |net, index| {
+        // -net adds a NIC the config does not have.
+        const slot = if (index < cfg.eths.len) cfg.eths[index].slot else null;
+        try specs.append(allocator, .{ .slot = slot, .kind = .{ .net = net } });
+    }
+    if (cfg.rng) try specs.append(allocator, .{ .slot = cfg.rng_slot, .kind = .rng });
+    return devmod.DeviceBus.initVirt(allocator, io, cfg.uarts, specs.items);
+}
+
 const LoadedVm = struct {
+    machine: cfgmod.Machine,
     config: cfgmod.Config,
     devices: boot.RuntimeDevices,
     drives: []DriveRuntime,
@@ -759,11 +840,14 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
     var identity = std.hash.Wyhash.init(0);
     cfg.hashIdentitySource(&identity, source);
 
-    if (!std.mem.eql(u8, cfg.machine, "aarch64")) {
-        return error.UnsupportedMachine;
+    const machine = cfg.machineKind() orelse return error.UnsupportedMachine;
+    switch (machine) {
+        .aarch64 => if (cfg.kernel.filename == null) return error.MissingKernel,
+        .virt => {
+            if (cfg.entry == null) return error.MissingEntry;
+            if (cfg.kernel.filename != null or cfg.initrd.filename != null or cfg.cmdline != null) return error.VirtMachineLoadsImages;
+        },
     }
-
-    if (cfg.kernel.filename == null) return error.MissingKernel;
     for ([_]*cfgmod.FileEntry{ &cfg.bios, &cfg.kernel, &cfg.initrd }) |entry| {
         const resolved = try cfgmod.resolvePath(allocator, cfg.cfg_filename, entry.filename orelse continue);
         defer allocator.free(resolved);
@@ -801,6 +885,7 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
 
     const devices = boot.RuntimeDevices.fromConfig(cfg);
     return .{
+        .machine = machine,
         .config = cfg,
         .devices = devices,
         .drives = try drives.toOwnedSlice(allocator),
@@ -1058,6 +1143,7 @@ fn wasiCwdFdForNetworkMode(cli_net: ?[]const u8) std.Io.Dir.Handle {
 }
 
 fn printInspection(
+    allocator: std.mem.Allocator,
     io: std.Io,
     loaded: LoadedVm,
     runtime_devices: boot.RuntimeDevices,
@@ -1065,6 +1151,7 @@ fn printInspection(
     info_text: []const u8,
 ) !void {
     const cfg = loaded.config;
+    if (loaded.machine == .virt) return printVirtInspection(allocator, io, loaded, runtime_devices);
     const layout = try boot.Layout.compute(
         cfg.ram_size,
         if (cfg.bios.data) |bios| bios.len else 0,
@@ -1114,6 +1201,41 @@ fn printInspection(
     try stdout.end();
 }
 
+/// The errors a start would give for what the config puts in RAM.
+fn checkVirtImages(allocator: std.mem.Allocator, io: std.Io, cfg: *const cfgmod.Config) !void {
+    try boot.checkVirtRam(cfg.ram_size, cfg.entry.?);
+    for (cfg.images) |image| {
+        const path = try cfgmod.resolvePath(allocator, cfg.cfg_filename, image.file);
+        defer allocator.free(path);
+        const size = if (embedded_pack.file(path)) |bytes| bytes.len else blk: {
+            var source = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only, .allow_directory = false });
+            defer source.close(io);
+            break :blk (try source.stat(io)).size;
+        };
+        _ = try virt.ramOffset(cfg.ram_size, image.addr, size);
+    }
+    for (cfg.words) |word| _ = try virt.ramOffset(cfg.ram_size, word.addr, 4);
+    try virt.checkDisplays(cfg.ram_size, cfg.displays);
+}
+
+fn printVirtInspection(allocator: std.mem.Allocator, io: std.Io, loaded: LoadedVm, runtime_devices: boot.RuntimeDevices) !void {
+    const cfg = loaded.config;
+    try checkVirtImages(allocator, io, &cfg);
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    try stdout.interface.print("tinyarm_loader_ok\nmachine={s}\nram_size={d}\ncpus={d}\nentry=0x{x}\nuarts={d}\nnet_count={d}\nwords={d}\n", .{
+        cfg.machine, cfg.ram_size, runtime_devices.cpu_count, cfg.entry.?, cfg.uarts, runtime_devices.eth_count, cfg.words.len,
+    });
+    for (cfg.images, 0..) |image, index| try stdout.interface.print("image{d}={s} addr=0x{x}\n", .{ index, image.file, image.addr });
+    for (loaded.drives, 0..) |drive, index| {
+        try stdout.interface.print("drive{d}={s} bytes={d} writable={any}\n", .{ index, drive.path, drive.size, drive.writable });
+    }
+    for (cfg.displays, 0..) |display, index| {
+        try stdout.interface.print("display{d}={d}x{d} addr=0x{x} stride={d} format={s}\n", .{ index, display.width, display.height, display.addr, display.rowBytes(), std.mem.asBytes(&display.format) });
+    }
+    try stdout.end();
+}
+
 fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptions {
     var options: CliOptions = .{};
     var command_args: std.ArrayList([]const u8) = .empty;
@@ -1154,6 +1276,12 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
             options.console_channel = std.fmt.parseInt(usize, args[i], 10) catch return error.InvalidConsoleChannel;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--ram-file") or std.mem.eql(u8, arg, "-ram-file")) {
+            i += 1;
+            if (i >= args.len) return error.MissingOptionValue;
+            options.ram_file = args[i];
             continue;
         }
         if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-config")) {
@@ -1290,8 +1418,12 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\  -snapshot-warmup <command> with -snapshot-save: run <command> in the guest first,
         \\                             so its files are cached in the snapshot
         \\  -snapshot <file>           resume the machine saved in <file> instead of booting
-        \\  -smp <n>                   emulate <n> cores, each on its own host thread (default: 1,
-        \\                             or what a resumed -snapshot has, which must match -smp)
+        \\  -smp <n>                   emulate <n> cores, each on its own host thread (default: the
+        \\                             config's `cpus`, 1 without, or what a resumed -snapshot
+        \\                             has, which must match -smp)
+        \\  -ram-file <file>           `virt` machine: keep guest RAM in <file>, mapped shared, for
+        \\                             host programs that read the framebuffer or talk to the guest
+        \\                             through memory (docs/VIRT.md)
         \\  -host-qos <class>          host thread class: default, interactive, initiated, utility,
         \\                             background (Darwin: background keeps to efficiency cores)
         \\  -jit / -no-jit             enable or disable JIT compilation (default: enabled)

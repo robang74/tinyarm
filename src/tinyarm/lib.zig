@@ -8,6 +8,7 @@
 const std = @import("std");
 const cli = @import("main.zig");
 const embed = @import("embed.zig");
+const machine_info = @import("machine_info.zig");
 
 /// std resolves relative paths through this root hook (see main.zig).
 pub const std_options_cwd = cli.std_options_cwd;
@@ -123,6 +124,13 @@ fn runFromC(argc: c_int, argv: [*]const [*:0]const u8, envp: ?[*:null]const ?[*:
 /// is cleared when the run ends). Called on the VM thread.
 export fn tinyarm_set_console_output(func: ?embed.OutputFn, ctx: ?*anyopaque) void {
     embed.setOutput(func, ctx);
+}
+
+/// const tinyarm_machine *tinyarm_machine_info(void);
+///
+/// Where the running machine's RAM and framebuffers are in this process.
+export fn tinyarm_machine_info() *const machine_info.Info {
+    return machine_info.get();
 }
 
 /// size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);

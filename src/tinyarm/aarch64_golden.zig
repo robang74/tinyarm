@@ -115,10 +115,12 @@ fn run(fixture: *Fixture, words: []const u32, input: Input, fpcr: u32, mem: bool
     const start = boot.ram_base_addr + code_offset;
     var cpu: Cpu = .{ .pc = start };
     // AOT blocks in the test build belong to the differential-test programs,
-    // and `.decoded` tests the decoded-block engine (not FastEngine, which
-    // would otherwise be allocated per case and leaked without Cpu.deinit).
+    // and `.decoded` tests the decoded-block engine (not FastEngine or the
+    // native JIT, which would otherwise be allocated per case and leaked
+    // without Cpu.deinit).
     cpu.aot_enabled = false;
     cpu.fast_enabled = false;
+    cpu.jit_enabled = false;
     cpu.useDecodedCache(fixture.decoded_cache);
     for (vreg_numbers, input.v) |reg, value| cpu.vregs[reg] = value;
     cpu.regs[0] = input.x[0];

@@ -27,6 +27,11 @@ const sctlr_m: u64 = 1 << 0;
 // EL0 access controls (Linux sets DZE, UCT and UCI and leaves UMA clear).
 const sctlr_sa: u64 = 1 << 3;
 const sctlr_sa0: u64 = 1 << 4;
+/// CNTKCTL_EL1: EL0 access to the physical counter, the virtual timer and
+/// the physical timer.
+const cntkctl_el0pcten: u64 = 1 << 0;
+const cntkctl_el0vten: u64 = 1 << 8;
+const cntkctl_el0pten: u64 = 1 << 9;
 const sctlr_uma: u64 = 1 << 9;
 const sctlr_dze: u64 = 1 << 14;
 const sctlr_uct: u64 = 1 << 15;
@@ -140,6 +145,7 @@ const sys_par_el1: u16 = 0xc3a0;
 const sys_mair_el1: u16 = 0xc288;
 const sys_vbar_el1: u16 = 0xc600;
 const sys_contextidr_el1: u16 = 0xc681;
+const sys_cntkctl_el1: u16 = 0xc708;
 const sys_tpidr_el1: u16 = 0xc684;
 const sys_cpacr_el1: u16 = 0xc082;
 const sys_csselr_el1: u16 = 0xd000;
@@ -1798,6 +1804,8 @@ pub const Cpu = struct {
     cntv_tval_el0: u32 = 0,
     cntv_ctl_el0: u32 = 0,
     cntv_cval_el0: u64 = 0,
+    /// Which counters and timers EL0 may use (checkEl0SysregAccess).
+    cntkctl_el1: u64 = 0,
     vregs: [32]u128 = @splat(0),
     tlb_read: [tlb_size]TlbEntry = @splat(.{}),
     tlb_write: [tlb_size]TlbEntry = @splat(.{}),
@@ -1820,6 +1828,9 @@ pub const Cpu = struct {
     /// block's validity is checked with one compare.
     block_generation: u64 = 1,
     user_block_generation: u64 = 1,
+    /// EL1 code at a TTBR0 address is cached under cache_epoch, so a TTBR0
+    /// write must bump that too. Boot code runs there; cleared by flushTlb,
+    /// after which such a block has to be revalidated (which sets it again).
     el1_user_code_decoded: bool = false,
     kernel_ng_cached: bool = false,
     block_validity: u64 = 1 << 2,
@@ -2196,7 +2207,7 @@ pub const Cpu = struct {
                     self.wasm_jit = created;
                 }
                 if (self.jit_enabled and
-                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    !self.el0FpTrapped() and
                     !cpu_profile_options.enabled and
                     !cpu_profile_options.runtime_debug_trace_enabled and
                     !cpu_profile_options.runtime_profile_enabled and
@@ -2235,7 +2246,7 @@ pub const Cpu = struct {
                     (max_steps - steps > 96 or self.arm64_jit != null) and
                     !aot_profile_enabled and
                     (!self.aot_enabled or aot_blocks.len == 0) and
-                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    !self.el0FpTrapped() and
                     (self.fpcr & 0x0000_9f00) == 0 and
                     !cpu_profile_options.enabled and
                     !cpu_profile_options.runtime_debug_trace_enabled and
@@ -2277,7 +2288,7 @@ pub const Cpu = struct {
                     (max_steps - steps > 128 or self.x86_jit != null) and
                     !aot_profile_enabled and
                     (!self.aot_enabled or aot_blocks.len == 0) and
-                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    !self.el0FpTrapped() and
                     (self.fpcr & 0x0000_9f00) == 0 and
                     !cpu_profile_options.enabled and
                     !cpu_profile_options.runtime_debug_trace_enabled and
@@ -2316,7 +2327,7 @@ pub const Cpu = struct {
 
             const use_fast = comptime fast_engine.enabled;
             const fast_eligible = use_fast and self.fast_enabled and
-                !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                !self.el0FpTrapped() and
                 (self.fpcr & 0x0000_9f00) == 0 and
                 !cpu_profile_options.enabled and
                 !cpu_profile_options.runtime_debug_trace_enabled and
@@ -2460,26 +2471,28 @@ pub const Cpu = struct {
         return false;
     }
 
-    pub fn setDecodedBlockJitState(self: *Cpu, pc: u64, st: u32, gen: u32) void {
+    /// `pa_page` is the physical page behind `pc`: blocks of other address
+    /// spaces at the same PC keep their state.
+    pub fn setDecodedBlockJitState(self: *Cpu, pc: u64, pa_page: ?u64, st: u32, gen: u32) void {
         if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return;
         const cache = self.decoded_cache;
         const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
-            if (entry.tag == pc) {
+            if (entry.tag == pc and (pa_page == null or entry.paddr & ~min_page_mask == pa_page.?)) {
                 entry.jit_st = st;
                 entry.jit_gen = gen;
             }
         }
     }
 
-    pub fn setDecodedBlockCompiled(self: *Cpu, pc: u64, gen: u32, hint: wasm_jit.CompiledHint) void {
+    pub fn setDecodedBlockCompiled(self: *Cpu, pc: u64, pa_page: ?u64, gen: u32, hint: wasm_jit.CompiledHint) void {
         if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return;
         const cache = self.decoded_cache;
         const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
-            if (entry.tag == pc) {
+            if (entry.tag == pc and (pa_page == null or entry.paddr & ~min_page_mask == pa_page.?)) {
                 entry.jit_st = wasm_jit.jit_st_compiled;
                 entry.jit_gen = gen;
                 entry.jit_hint = hint;
@@ -2601,7 +2614,7 @@ pub const Cpu = struct {
                 if (block.jit_gen != wj.block_gen) {
                     block.jit_gen = wj.block_gen;
                     if (!skip_compiled_check) {
-                        if (wj.findCompiledHint(self, start_pc)) |h| {
+                        if (wj.findCompiledHint(self, start_pc, block.paddr & ~min_page_mask)) |h| {
                             block.jit_st = wasm_jit.jit_st_compiled;
                             block.jit_hint = h;
                         } else {
@@ -5692,14 +5705,22 @@ pub const Cpu = struct {
         if (comptime wasm_jit.enabled) {
             if (!skip_compiled_check) {
                 if (wj_opt) |wj| {
-                    if (wj.findCompiledHint(self, pc)) |h| {
-                        if (out_hint) |hp| hp.* = h;
-                        return null;
+                    if (self.codePhysicalPage(mem, pc)) |pa_page| {
+                        if (wj.findCompiledHint(self, pc, pa_page)) |h| {
+                            if (out_hint) |hp| hp.* = h;
+                            return null;
+                        }
                     }
                 }
             }
         }
-        // Always overwrite a stale `tag == pc` entry in-place before claiming another way!
+        // Always overwrite a stale `tag == pc` entry in-place before claiming
+        // another way, unless it is another address space's code at this PC:
+        // that one is good again after the next switch.
+        if (same_pc_entry) |entry| {
+            const pa_page = self.codePhysicalPage(mem, pc);
+            if (pa_page != null and entry.paddr & ~min_page_mask != pa_page.?) same_pc_entry = null;
+        }
         const victim = same_pc_entry orelse empty orelse blk: {
             const start_way: usize = cache.replacement[set_index] % decoded_block_cache_ways;
             cache.replacement[set_index] = @intCast((start_way + 1) % decoded_block_cache_ways);
@@ -10741,7 +10762,19 @@ pub const Cpu = struct {
     }
 
     pub inline fn activeCacheEpoch(self: *const Cpu) u64 {
-        return if (self.current_el == 0) self.user_cache_epoch else self.cache_epoch;
+        return self.translationEpoch(self.current_el);
+    }
+
+    /// Changes whenever a code address of `el` may translate differently. A
+    /// TTBR0_EL1 write changes only EL0's (flushUserTlb).
+    pub inline fn translationEpoch(self: *const Cpu, el: u2) u64 {
+        return if (el == 0) self.user_cache_epoch else self.cache_epoch;
+    }
+
+    /// For the JITs: a block compiled from `vpage` depends on its translation.
+    pub inline fn noteCompiledCodePage(self: *Cpu, el: u2, vpage: u64) void {
+        self.markDecodedVpage(vpage);
+        if (el != 0 and ((vpage >> 55) & 1) == 0) self.el1_user_code_decoded = true;
     }
 
     /// block_validity = generation and EL. Call after either changes (and on
@@ -10761,8 +10794,14 @@ pub const Cpu = struct {
     }
 
     fn fpSimdAccessTrapped(self: *const Cpu, insn: u32) bool {
-        if (self.current_el != 0 or !isFpSimdInstruction(insn)) return false;
-        return ((self.cpacr_el1 >> 20) & 0x3) != 0x3;
+        return self.el0FpTrapped() and isFpSimdInstruction(insn);
+    }
+
+    /// EL0 runs with CPACR_EL1.FPEN off, as a lazy FP switch leaves it: its
+    /// next FP instruction must trap. The compiled engines do not check, so
+    /// they must not run then.
+    pub inline fn el0FpTrapped(self: *const Cpu) bool {
+        return self.current_el == 0 and ((self.cpacr_el1 >> 20) & 0x3) != 0x3;
     }
 
     fn faultStatus(self: *const Cpu, base: u64) u64 {
@@ -16022,22 +16061,31 @@ pub const Cpu = struct {
 
     /// The registers EL0 may access, with Linux's EL0 controls: NZCV, FPCR,
     /// FPSR and TPIDR_EL0 always; DAIF with SCTLR_EL1.UMA; CTR_EL0 with UCT;
-    /// the virtual counter and its frequency (CNTKCTL_EL1.EL0VCTEN, which
-    /// Linux sets and tinyarm does not model) but not the physical counter or
-    /// the timers. A disabled control traps to EL1 (EC 0x18); every other
+    /// the virtual counter and its frequency always (CNTKCTL_EL1.EL0VCTEN, which
+    /// Linux sets, is kept but not checked: the compiled paths read the counter
+    /// without it); the physical counter and the timers with CNTKCTL_EL1's
+    /// EL0PCTEN, EL0PTEN and EL0VTEN, which Linux clears and a microkernel sets
+    /// for the threads it gives a timer to. A disabled control traps to EL1 (EC 0x18); every other
     /// register is UNDEFINED at EL0. Reading the ID registers is UNDEFINED
     /// too, and the kernel emulates it.
     fn checkEl0SysregAccess(self: *const Cpu, sysreg: u16, write: bool) !void {
         switch (sysreg) {
-            sys_nzcv, sys_dit, sys_fpcr, sys_fpsr, sys_tpidr_el0 => return,
+            sys_nzcv, sys_dit, sys_tpidr_el0 => return,
+            // Part of the FP state that CPACR_EL1.FPEN guards.
+            sys_fpcr, sys_fpsr => return if (self.el0FpTrapped()) error.FpAccessTrap else {},
             sys_tpidrro_el0, sys_dczid_el0, sys_cntfrq_el0, sys_cntvct_el0 => if (!write) return,
             sys_daif => return if ((self.sctlr_el1 & sctlr_uma) != 0) {} else error.SystemAccessTrap,
             sys_ctr_el0 => if (!write) return if ((self.sctlr_el1 & sctlr_uct) != 0) {} else error.SystemAccessTrap,
-            sys_cntpct_el0 => if (!write) return error.SystemAccessTrap,
-            sys_cntp_tval_el0, sys_cntp_ctl_el0, sys_cntp_cval_el0, sys_cntv_tval_el0, sys_cntv_ctl_el0, sys_cntv_cval_el0 => return error.SystemAccessTrap,
+            sys_cntpct_el0 => if (!write) return self.el0Timer(cntkctl_el0pcten),
+            sys_cntp_tval_el0, sys_cntp_ctl_el0, sys_cntp_cval_el0 => return self.el0Timer(cntkctl_el0pten),
+            sys_cntv_tval_el0, sys_cntv_ctl_el0, sys_cntv_cval_el0 => return self.el0Timer(cntkctl_el0vten),
             else => {},
         }
         return error.UnsupportedInstruction;
+    }
+
+    inline fn el0Timer(self: *const Cpu, enable: u64) !void {
+        if (self.cntkctl_el1 & enable == 0) return error.SystemAccessTrap;
     }
 
     /// SYS/SYSL and MSR (immediate) at EL0: cache maintenance by VA to the
@@ -16147,8 +16195,11 @@ pub const Cpu = struct {
             sys_tpidr_el1 => self.tpidr_el1,
             sys_cpacr_el1 => self.cpacr_el1,
             sys_csselr_el1 => self.csselr_el1,
+            sys_cntkctl_el1 => self.cntkctl_el1,
             sys_ctr_el0 => 0x9444_c004,
-            sys_dczid_el0 => 4,
+            // DZP (bit 4) reports a prohibited DC ZVA: C libraries test it and
+            // fall back to stores.
+            sys_dczid_el0 => if (self.current_el == 0 and (self.sctlr_el1 & sctlr_dze) == 0) 0x14 else 4,
             sys_nzcv => self.nzcv,
             sys_daif => self.daif,
             sys_dit => if (self.dit) pstate_dit_bit else 0,
@@ -16175,10 +16226,11 @@ pub const Cpu = struct {
             sys_cntfrq_el0 => boot.arch_timer_freq,
             sys_cntpct_el0 => self.genericTimerCounter(),
             sys_cntvct_el0 => self.genericTimerCounter(),
-            sys_cntp_tval_el0 => self.cntp_tval_el0,
+            // The time left (TimerValue is CompareValue minus the counter).
+            sys_cntp_tval_el0 => (self.cntp_cval_el0 -% self.genericTimerCounter()) & 0xffff_ffff,
             sys_cntp_ctl_el0 => self.timerCtlValue(self.cntp_ctl_el0, self.cntp_cval_el0),
             sys_cntp_cval_el0 => self.cntp_cval_el0,
-            sys_cntv_tval_el0 => self.cntv_tval_el0,
+            sys_cntv_tval_el0 => (self.cntv_cval_el0 -% self.genericTimerCounter()) & 0xffff_ffff,
             sys_cntv_ctl_el0 => self.timerCtlValue(self.cntv_ctl_el0, self.cntv_cval_el0),
             sys_cntv_cval_el0 => self.cntv_cval_el0,
             else => 0,
@@ -16218,6 +16270,7 @@ pub const Cpu = struct {
             sys_tpidr_el1 => self.tpidr_el1 = value,
             sys_cpacr_el1 => self.cpacr_el1 = value,
             sys_csselr_el1 => self.csselr_el1 = value,
+            sys_cntkctl_el1 => self.cntkctl_el1 = value & 0x3ff,
             sys_nzcv => self.nzcv = @truncate(value & (flag_n | flag_z | flag_c | flag_v)),
             sys_daif => {
                 self.noteIrqUnmask(value & 0x3c0);
@@ -17065,6 +17118,7 @@ pub const Cpu = struct {
     fn flushTlb(self: *Cpu) void {
         self.user_block_cached = false;
         self.kernel_ng_cached = false;
+        self.el1_user_code_decoded = false;
         for (&self.tlb_read) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_write) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_execute) |*entry| entry.tag = tlb_invalid_tag;
@@ -17161,13 +17215,13 @@ pub const Cpu = struct {
         }
         if (self.fast_engine) |fe| fe.flushTlbUserPage(va);
         if (comptime wasm_jit.enabled) {
-            if (self.wasm_jit) |wj| wj.flushTlbPage(va);
+            if (self.wasm_jit) |wj| wj.flushTlbPage(va, self.el1_user_code_decoded);
         }
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.flushTlbPage(va);
         }
         if (comptime x86_jit.enabled) {
-            if (self.x86_jit) |xj| xj.flushTlbPage(va);
+            if (self.x86_jit) |xj| xj.flushTlbPage(va, self.el1_user_code_decoded);
         }
         self.tlbi_pages +%= 1;
         if (self.decodedVpageMarked(va)) {
@@ -17267,6 +17321,15 @@ pub const Cpu = struct {
             atomic64.loadU64(&self.code_write_epoch[codeWriteSlot(paddr)], .acquire)
         else
             self.code_write_epoch[codeWriteSlot(paddr)];
+    }
+
+    /// The physical page behind a code address, null if it does not translate.
+    pub fn codePhysicalPage(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) ?u64 {
+        const vtag = self.pageCacheTag(vaddr);
+        if (self.code_cache_vtag == vtag) return self.code_cache_paddr_base;
+        const entry = self.codeCacheEntry(vaddr);
+        if (entry.tag == vtag) return entry.paddr_base;
+        return self.translateExecutePageNoFault(mem, vaddr);
     }
 
     pub fn translateExecutePageNoFault(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) ?u64 {
@@ -23702,6 +23765,237 @@ test "aarch64 el0 cannot use el1 system state" {
     }
 }
 
+test "aarch64 cntkctl_el1 gives el0 the timers one by one" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const cases = [_]struct { insn: u32, enable: u64 }{
+        .{ .insn = 0xd53b_e020, .enable = cntkctl_el0pcten }, // mrs x0, cntpct_el0
+        .{ .insn = 0xd53b_e220, .enable = cntkctl_el0pten }, // mrs x0, cntp_ctl_el0
+        .{ .insn = 0xd51b_e240, .enable = cntkctl_el0pten }, // msr cntp_cval_el0, x0
+        .{ .insn = 0xd53b_e320, .enable = cntkctl_el0vten }, // mrs x0, cntv_ctl_el0
+        .{ .insn = 0xd51b_e300, .enable = cntkctl_el0vten }, // msr cntv_tval_el0, x0
+    };
+    const all = cntkctl_el0pcten | cntkctl_el0pten | cntkctl_el0vten;
+    for (cases) |case| {
+        for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+            for ([_]struct { cntkctl: u64, outcome: El0Outcome }{
+                .{ .cntkctl = case.enable, .outcome = .executes },
+                .{ .cntkctl = all & ~case.enable, .outcome = .trap },
+            }) |setting| {
+                const code = boot.ram_base_addr;
+                writeInsn(fixture.ram, code, case.insn);
+                var cpu = Cpu.init(code, 0);
+                defer cpu.deinit();
+                cpu.aot_enabled = false;
+                cpu.threaded_enabled = engine == .threaded;
+                // As EL1 sets it.
+                cpu.writeSysReg(sys_cntkctl_el1, setting.cntkctl);
+                try std.testing.expectEqual(setting.cntkctl, cpu.readSysReg(sys_cntkctl_el1));
+                cpu.current_el = 0;
+                cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+                if (engine == .step) try cpu.step(&fixture.mem) else try cpu.runFor(&fixture.mem, 1);
+                const trapped = cpu.current_el == 1 and cpu.esr_el1 >> 26 == esr_ec_sys64;
+                const executed = cpu.current_el == 0 and cpu.pc == code + 4;
+                if (switch (setting.outcome) {
+                    .trap => !trapped,
+                    else => !executed,
+                }) {
+                    std.debug.print("0x{x:0>8} ({t}), cntkctl 0x{x}: el {d}, esr 0x{x}\n", .{ case.insn, engine, setting.cntkctl, cpu.current_el, cpu.esr_el1 });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+}
+
+test "aarch64 timer values count down to the compare value" {
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    // The counter is the instruction counter until the host clock starts it.
+    cpu.insn_counter = 1000;
+    cpu.writeSysReg(sys_cntv_tval_el0, 500);
+    cpu.writeSysReg(sys_cntp_tval_el0, 0xffff_ffff); // -1: already due
+    try std.testing.expectEqual(@as(u64, 1500), cpu.readSysReg(sys_cntv_cval_el0));
+    try std.testing.expectEqual(@as(u64, 999), cpu.readSysReg(sys_cntp_cval_el0));
+    cpu.insn_counter = 1200;
+    try std.testing.expectEqual(@as(u64, 300), cpu.readSysReg(sys_cntv_tval_el0));
+    // Past due it goes negative, in 32 bits.
+    cpu.insn_counter = 1501;
+    try std.testing.expectEqual(@as(u64, 0xffff_ffff), cpu.readSysReg(sys_cntv_tval_el0));
+    // A compare value written directly shows in the timer value.
+    cpu.writeSysReg(sys_cntv_cval_el0, 2501);
+    try std.testing.expectEqual(@as(u64, 1000), cpu.readSysReg(sys_cntv_tval_el0));
+}
+
+test "aarch64 dczid_el0 says when el0 may not use dc zva" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+        const allowed = try runAtEl0(&fixture, 0xd53b_00e0, engine, sctlr_dze); // mrs x0, dczid_el0
+        try std.testing.expectEqual(@as(u64, 4), allowed.cpu.regs[0]);
+        const prohibited = try runAtEl0(&fixture, 0xd53b_00e0, engine, 0);
+        try std.testing.expectEqual(@as(u64, 0x14), prohibited.cpu.regs[0]);
+    }
+    var kernel = Cpu.init(boot.ram_base_addr, 0);
+    defer kernel.deinit();
+    try std.testing.expectEqual(@as(u64, 4), kernel.readSysReg(sys_dczid_el0));
+
+    // Compiled code asks SCTLR_EL1 too.
+    const loops = 2000;
+    const program = [_]u32{
+        0xd280_0000 | loops << 5 | 1, // movz x1, #loops
+        0xd53b_00e0, // loop: mrs x0, dczid_el0
+        0x8b00_0042, // add x2, x2, x0
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ffa1, // b.ne loop
+        0x1400_0000, // b .
+    };
+    for (program, 0..) |word, index| writeInsn(fixture.ram, boot.ram_base_addr + index * 4, word);
+    for ([_]struct { sctlr: u64, dczid: u64 }{
+        .{ .sctlr = sctlr_dze, .dczid = 4 },
+        .{ .sctlr = sctlr_dze | sctlr_uct | sctlr_uci, .dczid = 4 },
+        .{ .sctlr = 0, .dczid = 0x14 },
+    }) |case| {
+        var cpu = Cpu.init(boot.ram_base_addr, 0);
+        defer cpu.deinit();
+        cpu.aot_enabled = false;
+        cpu.jit_enabled = true;
+        cpu.current_el = 0;
+        cpu.sctlr_el1 = case.sctlr;
+        cpu.cpacr_el1 = 3 << 20;
+        try cpu.runFor(&fixture.mem, 1 + loops * 4 + 10);
+        try std.testing.expectEqual(loops * case.dczid, cpu.regs[2]);
+        if (comptime arm64_jit.enabled) {
+            const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+            if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+        }
+        if (comptime x86_jit.enabled) {
+            const jit = cpu.x86_jit orelse return error.JitNotUsed;
+            if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+        }
+    }
+}
+
+test "aarch64 fpcr and fpsr trap with the rest of the fp state" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const words = [_]u32{
+        0xd53b_4400, // mrs x0, fpcr
+        0xd51b_4400, // msr fpcr, x0
+        0xd53b_4420, // mrs x0, fpsr
+        0xd51b_4420, // msr fpsr, x0
+    };
+    for (words) |word| {
+        for ([_]El0Engine{ .step, .interpreter, .threaded }) |engine| {
+            for ([_]u64{ 0, 1, 3 }) |fpen| {
+                writeInsn(fixture.ram, code, word);
+                var cpu = Cpu.init(code, 0);
+                defer cpu.deinit();
+                cpu.aot_enabled = false;
+                cpu.threaded_enabled = engine == .threaded;
+                cpu.current_el = 0;
+                cpu.vbar_el1 = boot.ram_base_addr + 0x800;
+                cpu.cpacr_el1 = fpen << 20;
+                if (engine == .step) try cpu.step(&fixture.mem) else try cpu.runFor(&fixture.mem, 1);
+                if (fpen == 3) {
+                    try std.testing.expectEqual(@as(u2, 0), cpu.current_el);
+                    try std.testing.expectEqual(code + 4, cpu.pc);
+                } else {
+                    try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+                    try std.testing.expectEqual(esr_ec_fp_asimd, cpu.esr_el1 >> 26);
+                    try std.testing.expectEqual(code, cpu.elr_el1);
+                }
+            }
+        }
+    }
+}
+
+test "aarch64 fp switched off by the kernel traps in compiled code" {
+    // A lazy FP switch: EL0 runs an FP loop until every engine has compiled
+    // it, then the kernel takes FP away and returns to the same code, all
+    // within one run. An EL0 with interrupts masked matters: unmasking them
+    // ends an engine's chunk, and with it any stale check.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const start = boot.ram_base_addr;
+    const user = start + 0x100;
+    const loops = 5000;
+    const kernel_start = [_]u32{
+        0xd518_104a, // msr cpacr_el1, x10
+        0xd503_3fdf, // isb
+        0xd518_402b, // msr elr_el1, x11
+        0xd518_400d, // msr spsr_el1, x13
+        0xd69f_03e0, // eret
+    };
+    const user_code = [_]u32{
+        0xd280_0000 | loops << 5 | 1, // movz x1, #loops
+        0x1e61_2800, // loop: fadd d0, d0, d1
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ffc1, // b.ne loop
+        0xd400_0001, // svc #0
+    };
+    const vector = [_]u32{
+        0xd538_520c, // mrs x12, esr_el1
+        0xd35a_fd8c, // lsr x12, x12, #26
+        0xf100_559f, // cmp x12, #0x15 (SVC)
+        0x5400_00a1, // b.ne trapped
+        0xd518_105f, // msr cpacr_el1, xzr
+        0xd503_3fdf, // isb
+        0xd518_402e, // msr elr_el1, x14 (the loop)
+        0xd69f_03e0, // eret
+        0x1400_0000, // trapped: b .
+    };
+    for (kernel_start, 0..) |word, index| writeInsn(fixture.ram, start + index * 4, word);
+    for (user_code, 0..) |word, index| writeInsn(fixture.ram, user + index * 4, word);
+    for (vector, 0..) |word, index| writeInsn(fixture.ram, start + 0xc00 + index * 4, word);
+    const Engine = enum { interpreter, threaded, fast, jit };
+    for ([_]Engine{ .interpreter, .threaded, .fast, .jit }) |engine| {
+        // Under a million steps the engines count them exactly.
+        for ([_]struct { steps: u64, spsr: u64 }{
+            .{ .steps = 20_000, .spsr = 0 },
+            .{ .steps = 20_000, .spsr = 0x3c0 },
+            .{ .steps = 1_100_000, .spsr = 0 },
+            .{ .steps = 1_100_000, .spsr = 0x3c0 },
+        }) |run| {
+            var cpu = Cpu.init(start, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine != .interpreter;
+            cpu.fast_enabled = engine == .fast or engine == .jit;
+            cpu.jit_enabled = engine == .jit;
+            cpu.vbar_el1 = start + 0x800;
+            cpu.regs[10] = 3 << 20;
+            cpu.regs[11] = user;
+            cpu.regs[14] = user + 4;
+            cpu.regs[13] = run.spsr;
+            cpu.vregs[1] = @as(u64, @bitCast(@as(f64, 1.0)));
+            try cpu.runFor(&fixture.mem, run.steps);
+            const sum: f64 = @bitCast(@as(u64, @truncate(cpu.vregs[0])));
+            if (cpu.regs[12] != esr_ec_fp_asimd or cpu.elr_el1 != user + 4 or sum != loops) {
+                std.debug.print("{t}, {d} steps, spsr 0x{x}: EC 0x{x}, elr 0x{x}, sum {d}\n", .{ engine, run.steps, run.spsr, cpu.regs[12], cpu.elr_el1, sum });
+                return error.TestUnexpectedResult;
+            }
+            if (comptime arm64_jit.enabled) {
+                if (engine == .jit) {
+                    const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+                    if (jit.isAvailable()) try std.testing.expect(jit.stats.jit_insns > loops);
+                }
+            }
+            if (comptime x86_jit.enabled) {
+                if (engine == .jit) {
+                    const jit = cpu.x86_jit orelse return error.JitNotUsed;
+                    if (jit.isAvailable()) try std.testing.expect(jit.stats.jit_insns > loops);
+                }
+            }
+        }
+    }
+}
+
 test "aarch64 el0 system access traps carry the access in esr" {
     var fixture = try testMemory();
     defer std.testing.allocator.free(fixture.low);
@@ -24239,6 +24533,177 @@ test "aarch64 decoded blocks survive TLB flushes but not remapping" {
     cpu.pc = 0;
     try cpu.runFor(&fixture.mem, 3);
     try std.testing.expectEqual(@as(u64, 2), cpu.regs[0]);
+}
+
+/// Two address spaces for the tests below: page tables at `l1[0]` and `l1[1]`
+/// that map different data at VA 0x2000, and a loop across two pages of code
+/// at VA 0 of which one is the same page in both and the other differs.
+const TwoSpaces = struct {
+    const shared_code: u64 = 0x4000;
+    const own_code = [2]u64{ 0x5000, 0x6000 };
+    const data = [2]u64{ 0x7000, 0x8000 };
+    const l1 = [2]u64{ 0x9000, 0xc000 };
+    const loops = 200;
+    const steps = 3 + loops * 6 + 50;
+    /// The program's first six words end the first page.
+    const entry = 0x1000 - 6 * 4;
+
+    fn map(mem: *memory.MachineMemory, differs: enum { first, second }) !void {
+        const table = pte_valid | pte_table;
+        const page = pte_valid | pte_table | pte_af | pte_ap_unprivileged;
+        for (0..2) |space| {
+            const l2 = l1[space] + 0x1000;
+            const l3 = l1[space] + 0x2000;
+            try mem.writeInt(u64, l1[space], l2 | table);
+            try mem.writeInt(u64, l2, l3 | table);
+            const pages: [2]u64 = if (differs == .first) .{ own_code[space], shared_code } else .{ shared_code, own_code[space] };
+            for (pages, 0..) |code, index| try mem.writeInt(u64, l3 + index * 8, code | page | pte_ap_read_only);
+            try mem.writeInt(u64, l3 + 16, data[space] | page);
+            const nop = 0xd503_201f;
+            const add: u32 = 0x9100_0000 | @as(u32, @intCast(space + 1)) << 10;
+            const program = [_]u32{
+                0xd280_0000 | loops << 5 | 1, // movz x1, #loops
+                0xd280_0000, // movz x0, #0
+                0xd284_0003, // movz x3, #0x2000
+                0xf940_0062, // loop: ldr x2, [x3]
+                0x8b02_0000, // add x0, x0, x2
+                if (differs == .first) add else nop, // add x0, x0, #space + 1
+                if (differs == .first) nop else add,
+                0xf100_0421, // subs x1, x1, #1
+                0x54ff_ff61, // b.ne loop
+                0x1400_0000, // b .
+            };
+            for (program, 0..) |word, index| {
+                const addr = entry + index * 4;
+                try mem.writeInt(u32, pages[addr / 0x1000] + addr % 0x1000, word);
+            }
+            try mem.writeInt(u64, data[space], (space + 1) * 10);
+        }
+    }
+
+    /// What the program leaves in x0.
+    fn result(space: usize) u64 {
+        return loops * ((space + 1) * 10 + space + 1);
+    }
+};
+
+test "aarch64 same-address code of two address spaces across ttbr0 writes" {
+    // Microkernel systems link many servers at one address, and switch between
+    // them with a TTBR0_EL1 write and no TLB invalidation (their ASIDs
+    // differ). Enough loops for the JIT to compile the code.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const Engine = enum { interpreter, threaded, jit };
+    for ([_]Engine{ .interpreter, .threaded, .jit, .interpreter, .threaded, .jit }, 0..) |engine, run| {
+        // A block that crosses a page must be checked for both.
+        if (run % 3 == 0) try TwoSpaces.map(&fixture.mem, if (run == 0) .first else .second);
+        for ([_]u2{ 0, 1 }) |el| {
+            var cpu = Cpu.init(0, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine != .interpreter;
+            cpu.jit_enabled = engine == .jit;
+            cpu.cpacr_el1 = 3 << 20;
+            cpu.tcr_el1 = 25;
+            cpu.sctlr_el1 = sctlr_m;
+            for (0..8) |round| {
+                const space = round % 2;
+                // As the kernel does it: the ASID in the top bits.
+                cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[space] | (@as(u64, space) + 1) << 48);
+                cpu.current_el = el;
+                cpu.refreshBlockValidity();
+                cpu.pc = TwoSpaces.entry;
+                try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+                if (cpu.regs[0] != TwoSpaces.result(space)) {
+                    std.debug.print("{t} at el{d}, round {d}: x0 = {d}, expected {d}\n", .{ engine, el, round, cpu.regs[0], TwoSpaces.result(space) });
+                    return error.TestUnexpectedResult;
+                }
+                try std.testing.expectEqual(el, cpu.current_el);
+            }
+            if (comptime arm64_jit.enabled) {
+                if (engine == .jit) {
+                    const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+                    if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+                }
+            }
+            if (comptime x86_jit.enabled) {
+                if (engine == .jit) {
+                    const jit = cpu.x86_jit orelse return error.JitNotUsed;
+                    if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+                }
+            }
+        }
+    }
+}
+
+test "aarch64 a kernel instruction nobody can take stops the machine with its error" {
+    // Not as a power-off: that would look like a clean end.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    for ([_]struct { word: u32, err: anyerror }{
+        .{ .word = 0xd420_0000, .err = error.Breakpoint }, // brk #0
+        .{ .word = 0x0000_0000, .err = error.UnsupportedInstruction }, // udf #0
+    }) |case| {
+        const program = [_]u32{
+            0xb400_0081, // loop: cbz x1, end
+            0xd100_0421, // sub x1, x1, #1
+            0x9100_0400, // add x0, x0, #1
+            0x17ff_fffd, // b loop
+            case.word, // end:
+        };
+        for (program, 0..) |word, index| writeInsn(fixture.ram, code + index * 4, word);
+        for ([_]bool{ false, true }) |jit| {
+            for ([_]u64{ 100_000, 1_100_000 }) |steps| {
+                var cpu = Cpu.init(code, 0);
+                defer cpu.deinit();
+                cpu.aot_enabled = false;
+                cpu.jit_enabled = jit;
+                cpu.regs[1] = 10_000;
+                try std.testing.expectError(case.err, cpu.runFor(&fixture.mem, steps));
+                try std.testing.expect(!cpu.power_down);
+                try std.testing.expectEqual(@as(u64, 10_000), cpu.regs[0]);
+            }
+        }
+    }
+}
+
+test "aarch64 el1 code at user addresses is followed after a tlb flush" {
+    // Boot code runs at EL1 through TTBR0. After a TLB flush its blocks are
+    // revalidated, not decoded again, and a TTBR0 write must still drop them.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    try TwoSpaces.map(&fixture.mem, .first);
+    var cpu = Cpu.init(TwoSpaces.entry, 0);
+    defer cpu.deinit();
+    cpu.aot_enabled = false;
+    cpu.tcr_el1 = 25;
+    cpu.sctlr_el1 = sctlr_m;
+    cpu.ttbr0_el1 = TwoSpaces.l1[0];
+    try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+    try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
+    try std.testing.expect(cpu.el1_user_code_decoded);
+
+    cpu.flushTlb();
+    try std.testing.expect(!cpu.el1_user_code_decoded);
+    // With nothing decoded there, a switch leaves the kernel's blocks alone.
+    const kernel_epoch = cpu.cache_epoch;
+    cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
+    try std.testing.expectEqual(kernel_epoch, cpu.cache_epoch);
+
+    cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[0]);
+    cpu.pc = TwoSpaces.entry;
+    try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+    try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
+    try std.testing.expect(cpu.el1_user_code_decoded);
+
+    cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
+    cpu.pc = TwoSpaces.entry;
+    try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+    try std.testing.expectEqual(TwoSpaces.result(1), cpu.regs[0]);
 }
 
 test "aarch64 stage1 unaligned access crossing pages translates both pages" {
