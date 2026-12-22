@@ -34,11 +34,24 @@ const gicv3 = @import("gicv3.zig");
 const smp = @import("smp.zig");
 
 const magic = "TASNAP01".*;
+/// Packed sparse RAM snapshot format used on WebAssembly (OPFS files are not
+/// guaranteed sparse on all browser filesystems and Wasm cannot mmap files).
+const sparse_magic = "TASNAP02".*;
 const header_size = 4096;
 /// RAM offset alignment: a multiple of every host page size, so it can be mapped.
 const ram_alignment = 64 * 1024;
+/// Page granularity for packed sparse RAM runs (matches Linux guest 4 KiB pages).
+const sparse_page_size = 4096;
 
-pub const supported = !builtin.target.cpu.arch.isWasm();
+const is_wasm = builtin.target.cpu.arch.isWasm();
+pub const supported = true;
+
+fn hostPath(path: []const u8) []const u8 {
+    if (builtin.target.os.tag != .wasi) return path;
+    if (path.len == 0 or path[0] != '/') return path;
+    const relative = path[1..];
+    return if (relative.len == 0) "." else relative;
+}
 
 const Header = extern struct {
     magic: [8]u8,
@@ -188,8 +201,20 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     const ram = machine.image.ram;
     const ram_offset = std.mem.alignForward(u64, header_size + state.len, ram_alignment);
     stats.ram_bytes = ram.len;
-    const file = try saveOverSource(allocator, io, path, machine.image, state, ram_offset, &stats) orelse fresh: {
-        var fresh = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    const rel_path = hostPath(path);
+    if (comptime is_wasm) {
+        var fresh = try std.Io.Dir.cwd().createFile(io, rel_path, .{ .truncate = true });
+        defer fresh.close(io);
+        const zero: [@sizeOf(Header)]u8 = @splat(0);
+        try fresh.writePositionalAll(io, &zero, 0);
+        try fresh.writePositionalAll(io, state, header_size);
+        try writeRamSparse(io, fresh, ram, ram_offset, &stats);
+        try writeHeader(io, fresh, sparse_magic, pack_identity, ram.len, ram_offset, state.len);
+        stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
+        return stats;
+    }
+    const file = try saveOverSource(allocator, io, rel_path, machine.image, state, ram_offset, &stats) orelse fresh: {
+        var fresh = try std.Io.Dir.cwd().createFile(io, rel_path, .{ .truncate = true });
         errdefer fresh.close(io);
         try fresh.setLength(io, ram_offset + ram.len);
         try fresh.writePositionalAll(io, state, header_size);
@@ -197,14 +222,14 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         break :fresh fresh;
     };
     defer file.close(io);
-    try writeHeader(io, file, pack_identity, ram.len, ram_offset, state.len);
+    try writeHeader(io, file, magic, pack_identity, ram.len, ram_offset, state.len);
     stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
     return stats;
 }
 
-fn writeHeader(io: std.Io, file: std.Io.File, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
+fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
     const header: Header = .{
-        .magic = magic,
+        .magic = file_magic,
         .layout_hash = layout_hash,
         .pack_identity = pack_identity,
         .ram_size = ram_size,
@@ -213,6 +238,60 @@ fn writeHeader(io: std.Io, file: std.Io.File, pack_identity: u64, ram_size: u64,
         .blob_len = blob_len,
     };
     try file.writePositionalAll(io, std.mem.asBytes(&header), 0);
+}
+
+fn writeRamSparse(io: std.Io, file: std.Io.File, ram: []const u8, ram_offset: u64, stats: *SaveStats) !void {
+    var file_pos: u64 = ram_offset;
+    var run_start: ?usize = null;
+    var at: usize = 0;
+    stats.pages_read = ram.len / std.heap.pageSize();
+    while (at < ram.len) : (at += sparse_page_size) {
+        const end = @min(at + sparse_page_size, ram.len);
+        const keep = !isZero(@alignCast(ram[at..end]));
+        if (keep) {
+            if (run_start == null) run_start = at;
+        } else if (run_start) |start| {
+            file_pos = try writeSparseRun(io, file, file_pos, start, ram[start..at], stats);
+            run_start = null;
+        }
+    }
+    if (run_start) |start| {
+        file_pos = try writeSparseRun(io, file, file_pos, start, ram[start..], stats);
+    }
+    const sentinel: [16]u8 = @splat(0);
+    try file.writePositionalAll(io, &sentinel, file_pos);
+    file_pos += sentinel.len;
+    try file.setLength(io, file_pos);
+}
+
+fn writeSparseRun(io: std.Io, file: std.Io.File, file_pos: u64, ram_off: usize, bytes: []const u8, stats: *SaveStats) !u64 {
+    var hdr: [16]u8 = undefined;
+    std.mem.writeInt(u64, hdr[0..8], @intCast(ram_off), .little);
+    std.mem.writeInt(u64, hdr[8..16], @intCast(bytes.len), .little);
+    try file.writePositionalAll(io, &hdr, file_pos);
+    try file.writePositionalAll(io, bytes, file_pos + hdr.len);
+    stats.bytes_written += hdr.len + bytes.len;
+    stats.writes += 2;
+    return file_pos + hdr.len + bytes.len;
+}
+
+fn readRamSparse(io: std.Io, file: std.Io.File, ram_offset: u64, ram: []u8) !void {
+    const file_len = try file.length(io);
+    var file_pos: u64 = ram_offset;
+    while (true) {
+        if (file_pos + 16 > file_len) return error.SnapshotTruncated;
+        var hdr: [16]u8 = undefined;
+        if (try file.readPositionalAll(io, &hdr, file_pos) != hdr.len) return error.SnapshotTruncated;
+        file_pos += hdr.len;
+        const run_off = std.mem.readInt(u64, hdr[0..8], .little);
+        const run_len = std.mem.readInt(u64, hdr[8..16], .little);
+        if (run_off == 0 and run_len == 0) return;
+        if (run_len == 0 or run_off > ram.len or run_len > ram.len - run_off) return error.SnapshotCorrupt;
+        if (file_pos + run_len > file_len) return error.SnapshotTruncated;
+        const dst = ram[@intCast(run_off)..][0..@intCast(run_len)];
+        if (try file.readPositionalAll(io, dst, file_pos) != dst.len) return error.SnapshotTruncated;
+        file_pos += run_len;
+    }
 }
 
 /// mincore bits of a page that is not the file's own: written through the
@@ -331,6 +410,7 @@ fn isZero(bytes: []align(8) const u8) bool {
 pub const Snapshot = struct {
     file: std.Io.File,
     header: Header,
+    is_sparse: bool,
     blob: []u8,
     parts: Parts,
 
@@ -355,18 +435,19 @@ pub const Snapshot = struct {
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8, pack_identity: u64) !Snapshot {
         if (!supported) return error.SnapshotUnsupported;
-        var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+        var file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
         errdefer file.close(io);
         var header: Header = undefined;
         if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
-        if (!std.mem.eql(u8, &header.magic, &magic)) return error.NotASnapshot;
+        const is_sparse = std.mem.eql(u8, &header.magic, &sparse_magic);
+        if (!is_sparse and !std.mem.eql(u8, &header.magic, &magic)) return error.NotASnapshot;
         if (header.layout_hash != layout_hash) return error.SnapshotFromOtherBuild;
         if (header.pack_identity != pack_identity) return error.SnapshotFromOtherPack;
         if (header.ram_offset % ram_alignment != 0) return error.SnapshotCorrupt;
         const blob = try allocator.alloc(u8, std.math.cast(usize, header.blob_len) orelse return error.SnapshotCorrupt);
         errdefer allocator.free(blob);
         if (try file.readPositionalAll(io, blob, header.blob_offset) != blob.len) return error.SnapshotTruncated;
-        return .{ .file = file, .header = header, .blob = blob, .parts = try parse(blob) };
+        return .{ .file = file, .header = header, .is_sparse = is_sparse, .blob = blob, .parts = try parse(blob) };
     }
 
     pub fn close(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io) void {
@@ -396,8 +477,8 @@ pub const Snapshot = struct {
         return parts;
     }
 
-    /// Guest memory: low RAM copied from the snapshot, main RAM mapped
-    /// copy-on-write from the file.
+    /// Guest memory: low RAM copied from the snapshot; main RAM restored from
+    /// packed sparse runs (TASNAP02 / Wasm) or mapped copy-on-write (TASNAP01 native).
     pub fn loadImage(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io) !boot.LoadedImage {
         var layout: boot.Layout = undefined;
         @memcpy(std.mem.asBytes(&layout), self.parts.layout);
@@ -405,8 +486,31 @@ pub const Snapshot = struct {
         const low_ram = try allocator.dupe(u8, self.parts.low_ram);
         errdefer allocator.free(low_ram);
         const ram_len = std.math.cast(usize, self.header.ram_size) orelse return error.SnapshotCorrupt;
+        if (self.is_sparse) {
+            const ram = try boot.allocGuestRam(ram_len);
+            errdefer boot.freeGuestRam(ram);
+            try readRamSparse(io, self.file, self.header.ram_offset, ram);
+            return .{
+                .ram = ram,
+                .low_ram = low_ram,
+                .layout = layout,
+                .ram_mapped = false,
+                .ram_source = null,
+            };
+        }
         if (try self.file.length(io) < self.header.ram_offset + ram_len) return error.SnapshotTruncated;
-        if (comptime !supported) return error.SnapshotUnsupported;
+        if (comptime is_wasm) {
+            const ram = try boot.allocGuestRam(ram_len);
+            errdefer boot.freeGuestRam(ram);
+            if (try self.file.readPositionalAll(io, ram, self.header.ram_offset) != ram.len) return error.SnapshotTruncated;
+            return .{
+                .ram = ram,
+                .low_ram = low_ram,
+                .layout = layout,
+                .ram_mapped = false,
+                .ram_source = null,
+            };
+        }
         const ram = try std.posix.mmap(null, ram_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE }, self.file.handle, self.header.ram_offset);
         return .{
             .ram = ram,
@@ -456,3 +560,33 @@ pub const Snapshot = struct {
         try machine.runtime.readSnapshot(&r);
     }
 };
+
+test "packed sparse RAM roundtrip preserves non-zero runs and holes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var file = try tmp.dir.createFile(io, "sparse.bin", .{ .read = true, .truncate = true });
+    defer file.close(io);
+
+    const ram_len: usize = 128 * 1024;
+    const src = try allocator.alignedAlloc(u8, .@"8", ram_len);
+    defer allocator.free(src);
+    @memset(src, 0);
+    // Run 1: two contiguous 4 KiB pages at offset 4 KiB
+    @memset(src[4096..12288], 0xAB);
+    // Run 2: single byte inside page at 96 KiB
+    src[96 * 1024 + 17] = 0x42;
+
+    var stats: SaveStats = .{};
+    try writeRamSparse(io, file, src, ram_alignment, &stats);
+    try std.testing.expectEqual(@as(u64, 4), stats.writes); // 2 runs * (hdr + data)
+    try std.testing.expectEqual(@as(u64, 2 * 16 + 8192 + 4096), stats.bytes_written);
+
+    const dst = try allocator.alignedAlloc(u8, .@"8", ram_len);
+    defer allocator.free(dst);
+    @memset(dst, 0);
+    try readRamSparse(io, file, ram_alignment, dst);
+    try std.testing.expectEqualSlices(u8, src, dst);
+}

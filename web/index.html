@@ -85,9 +85,33 @@
       .controls {
         padding: 12px;
         display: grid;
-        grid-template-columns: minmax(220px, 1fr) minmax(260px, 2fr) auto;
+        grid-template-columns: minmax(180px, 1fr) minmax(240px, 2fr) auto auto auto;
         gap: 10px;
         align-items: end;
+      }
+
+      select {
+        height: 34px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel-2);
+        color: var(--text);
+        padding: 0 8px;
+        font: inherit;
+      }
+
+      .toggle-check {
+        display: flex !important;
+        align-items: center;
+        gap: 6px;
+        height: 34px;
+        padding: 0 8px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        background: var(--panel-2);
+        color: var(--text) !important;
+        cursor: pointer;
+        user-select: none;
       }
 
       .controls label {
@@ -275,6 +299,20 @@
             value='-console-channel 1 -mount workspace'
           />
         </label>
+        <label>
+          SMP
+          <select id="smpCores">
+            <option value="1">1 core</option>
+            <option value="2">2 cores</option>
+            <option value="4" selected>4 cores</option>
+            <option value="6">6 cores</option>
+            <option value="8">8 cores</option>
+          </select>
+        </label>
+        <label class="toggle-check">
+          <input id="jitEnabled" type="checkbox" checked />
+          JIT
+        </label>
         <div class="buttons">
           <button id="boot" class="primary" disabled>Boot</button>
           <button id="stop" class="danger" disabled>Stop</button>
@@ -317,8 +355,10 @@
         directoryInput: document.getElementById('directoryInput'),
         hostedPack: document.getElementById('hostedPack'),
         isolation: document.getElementById('isolation'),
+        jitEnabled: document.getElementById('jitEnabled'),
         log: document.getElementById('log'),
         pickPack: document.getElementById('pickPack'),
+        smpCores: document.getElementById('smpCores'),
         status: document.getElementById('status'),
         stop: document.getElementById('stop'),
         terminal: document.getElementById('terminal'),
@@ -420,6 +460,7 @@
               env: [],
               packFiles,
               stdinBuffer,
+              jitEnabled: els.jitEnabled.checked,
             },
             transfer,
           );
@@ -505,6 +546,15 @@
         if (configPath && !args.includes('-config') && !args.includes('--config')) {
           args.unshift(configPath);
           args.unshift('-config');
+        }
+        if (!args.includes('-smp') && !args.includes('--smp') && els.smpCores) {
+          const smp = Math.min(Number(els.smpCores.value) || 1, navigator.hardwareConcurrency || 4);
+          if (smp > 1) {
+            args.push('-smp', String(smp));
+          }
+        }
+        if (els.jitEnabled && !els.jitEnabled.checked && !args.includes('-no-jit') && !args.includes('--no-jit')) {
+          args.push('-no-jit');
         }
         const cols = String(state.term?.cols || 80);
         const rows = String(state.term?.rows || 24);

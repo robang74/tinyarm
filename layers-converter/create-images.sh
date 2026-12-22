@@ -23,7 +23,7 @@ CONVERTER_EXTRA_FLAGS=()
 # VM_MEMORY_SIZE_MB, VM_CONFIG_EXTRA (extra pack config entries) and
 # LINUX_LOCALVERSION (the kernel release's suffix) override the Dockerfile
 # defaults when set.
-for arg in VM_MEMORY_SIZE_MB VM_CONFIG_EXTRA LINUX_LOCALVERSION; do
+for arg in VM_MEMORY_SIZE_MB VM_CONFIG_EXTRA LINUX_VERSION LINUX_SHA256 LINUX_LOCALVERSION; do
     if [ -n "${!arg:-}" ]; then
         CONVERTER_EXTRA_FLAGS+=(--build-arg "${arg}=${!arg}")
     fi

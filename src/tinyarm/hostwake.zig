@@ -66,6 +66,7 @@ pub const Waker = struct {
     }
 
     pub fn close(self: *Waker) void {
+        if (!supported) return;
         self.ready.store(false, .release);
         for (self.pipe) |fd| if (fd >= 0) closeFd(fd);
         if (self.kq >= 0) closeFd(self.kq);

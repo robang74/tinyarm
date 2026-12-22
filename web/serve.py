@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     pack_dir: Path | None = None
+    workspace_dir: Path | None = None
 
     def end_headers(self):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
@@ -31,10 +32,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if pack_rel is not None:
             if pack_rel == "manifest.json":
                 return self.send_manifest()
-            return self.send_external_file(pack_rel)
+            return self.send_external_file(self.pack_dir, pack_rel)
+        ws_rel = self.workspace_route()
+        if ws_rel is not None:
+            return self.send_external_file(self.workspace_dir, ws_rel)
         if self.command == "HEAD":
             return super().do_HEAD()
         return super().do_GET()
+
+    def workspace_route(self):
+        path = urllib.parse.urlsplit(self.path).path
+        if path.startswith("/workspace/"):
+            return path.removeprefix("/workspace/")
+        return None
 
     def pack_route(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -61,8 +71,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
-    def send_external_file(self, rel: str):
-        root = self.pack_dir
+    def send_external_file(self, root: Path | None, rel: str):
         if root is None:
             self.send_error(404, "directory not configured")
             return
@@ -97,12 +106,16 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--pack", type=Path)
+    parser.add_argument("--workspace", type=Path)
     args = parser.parse_args()
 
     handler = functools.partial(Handler, directory=str(ROOT))
     Handler.pack_dir = args.pack.resolve() if args.pack else None
+    Handler.workspace_dir = args.workspace.resolve() if args.workspace else None
     if Handler.pack_dir and not Handler.pack_dir.is_dir():
         raise SystemExit(f"pack directory not found: {Handler.pack_dir}")
+    if Handler.workspace_dir and not Handler.workspace_dir.is_dir():
+        raise SystemExit(f"workspace directory not found: {Handler.workspace_dir}")
 
     httpd = http.server.ThreadingHTTPServer((args.host, args.port), handler)
     print(f"http://{args.host}:{args.port}/")

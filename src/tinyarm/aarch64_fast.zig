@@ -1461,7 +1461,7 @@ pub const FastEngine = struct {
     seen_pool_epoch: u32 = 1,
     seen_decoded_epoch: u64 = 0,
     seen_cache_epoch: u64 = 0,
-    allocator: std.mem.Allocator = std.heap.page_allocator,
+    allocator: std.mem.Allocator = undefined,
 
     // Exact-mode private scratch page (lazily allocated only when exact == true)
     exact_scratch: ?*FastPage = null,
@@ -1472,6 +1472,7 @@ pub const FastEngine = struct {
     run_start_insn: u64 = 0,
     poll_count: u32 = 0,
     max_polls: u32 = 0,
+    burst_budget: i32 = 16384,
 
     // Optional profiling (enabled with -Dfast-stats=true; zero cost when false)
     stat_resolves: u64 = 0,
@@ -1701,12 +1702,42 @@ pub const FastEngine = struct {
         self.active_err = null;
         self.active_hooks = hooks;
         self.poll_count = 0;
+        self.burst_budget = 16384;
         // Normal mode: poll every ~2048 backedges/cross-page jumps.
         // Exit back to runForWithHooks after a few polls (or immediately on IRQ/WFI/stop).
         // When AOT blocks are active in hybrid mode, yield slightly sooner so execution
         // re-enters AOT regions promptly once leaving unprofiled/JIT/SIMD code.
         const hybrid_aot = (cpu.aot_enabled and @import("aot_blocks").regions.len > 0) or aarch64_cpu.aot_profile_enabled;
         self.max_polls = if (hybrid_aot) 8 else if (hooks != null) 32 else 256;
+
+        tinyarm_fast_run(&self.state);
+        self.leaveAssembly(cpu);
+        self.syncToCpu(cpu);
+        cpu.insn_counter = self.run_start_insn +% self.state.retired;
+
+        if (self.active_err) |err| return err;
+        return self.state.retired;
+    }
+
+    /// Short Tier-1 burst for `Arm64Jit` cold/startup code: runs at full
+    /// non-exact FastEngine speed for `branch_budget` taken branches/backedges
+    /// (1 poll), then returns cleanly so Tier-2 JIT can sample PC hotness.
+    pub fn runBurst(
+        self: *FastEngine,
+        cpu: *aarch64_cpu.Cpu,
+        mem: *memory.MachineMemory,
+        branch_budget: i32,
+    ) !u64 {
+        if (comptime !enabled) return 0;
+
+        self.run_start_insn = cpu.insn_counter;
+        self.syncFromCpu(cpu, mem, false, 65536, null);
+        self.burst_budget = branch_budget;
+        self.state.budget = branch_budget;
+        self.active_err = null;
+        self.active_hooks = null;
+        self.poll_count = 0;
+        self.max_polls = 1;
 
         tinyarm_fast_run(&self.state);
         self.leaveAssembly(cpu);
@@ -1770,7 +1801,7 @@ pub const FastEngine = struct {
         if (cpu.smpShared()) |shared| {
             s.tlb_req_ptr = &shared.decoded_epoch.raw;
             s.tlb_done = cpu.decoded_epoch;
-            s.irq_sig_ptr = &shared.gic.signal[cpu.cpu_index].raw;
+            s.irq_sig_ptr = &shared.gic.signal[cpu.cpu_index].val.raw;
         } else {
             s.tlb_req_ptr = null;
             s.tlb_done = cpu.decoded_epoch;
@@ -2344,9 +2375,9 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
 
     const was_wfe = state.budget <= -512;
     // Approximate retired instruction count for normal mode (~8 insns per backedge/cross-page)
-    state.retired +%= if (was_wfe) 1024 else 131072;
+    state.retired +%= if (was_wfe) 1024 else @as(u64, @intCast(@max(engine.burst_budget, 1))) * 8;
     cpu.insn_counter = engine.run_start_insn +% state.retired;
-    state.budget = 16384;
+    state.budget = engine.burst_budget;
 
     // Yield immediately if another core requested shared page-pool reclamation.
     if (engine.pool.reclaim_requested.load(.acquire) != 0) return 0;
@@ -2372,7 +2403,7 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
         }
         // Check GICv3 / timer IRQ
         cpu.smpRefreshTimers(shared);
-        if (shared.gic.signal[cpu.cpu_index].load(.acquire) < cpu.icc_pmr_el1 and (state.daif & 0x80) == 0) {
+        if (shared.gic.signal[cpu.cpu_index].val.load(.acquire) < cpu.icc_pmr_el1 and (state.daif & 0x80) == 0) {
             return 0;
         }
     } else if (mem.devices) |bus| {

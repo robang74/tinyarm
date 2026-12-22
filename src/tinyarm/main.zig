@@ -15,6 +15,7 @@ const snapshot = @import("snapshot.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
 const smp = @import("smp.zig");
 const hostwake = @import("hostwake.zig");
+const wasm_allocator = @import("wasm_allocator.zig");
 
 const default_config_path = "/pack/config";
 
@@ -51,6 +52,8 @@ const CliOptions = struct {
     smp_given: bool = false,
     /// Scheduling class of the host threads that run the cores.
     host_qos: smp.HostQos = .default,
+    /// Enable JIT compilation (default true when compiled with JIT support).
+    jit: bool = true,
 };
 
 const DriveRuntime = struct {
@@ -225,7 +228,9 @@ const runtime_hook_interval = 10_000;
 const runtime_idle_wait: ?*const fn (*anyopaque, *aarch64_cpu.Cpu, *memory.MachineMemory, u64) void =
     if (hostwake.supported) virtio_runtime.Runtime.idleWait else null;
 
-pub fn main(init: std.process.Init) !u8 {
+fn mainDefault(init: std.process.Init) !u8 {
+    embed.beginRun();
+    defer embed.endRun();
     if (snapshot_state) |state| {
         try state.resumeFromSnapshot(init);
         return 0;
@@ -233,19 +238,60 @@ pub fn main(init: std.process.Init) !u8 {
     return run(init);
 }
 
+fn mainWasm(minimal: std.process.Init.Minimal) !u8 {
+    embed.beginRun();
+    defer embed.endRun();
+    const gpa = wasm_allocator.allocator;
+    var arena_allocator = std.heap.ArenaAllocator.init(gpa);
+    defer arena_allocator.deinit();
+
+    var threaded: std.Io.Threaded = .init(gpa, .{
+        .argv0 = .init(minimal.args),
+        .environ = minimal.environ,
+    });
+    defer threaded.deinit();
+
+    var environ_map = try minimal.environ.createMap(gpa);
+    defer environ_map.deinit();
+
+    const preopens = try std.process.Preopens.init(arena_allocator.allocator());
+
+    const init: std.process.Init = .{
+        .minimal = minimal,
+        .arena = &arena_allocator,
+        .gpa = gpa,
+        .io = threaded.io(),
+        .environ_map = &environ_map,
+        .preopens = preopens,
+    };
+    if (snapshot_state) |state| {
+        try state.resumeFromSnapshot(init);
+        return 0;
+    }
+    return run(init);
+}
+
+pub const debug = if (builtin.target.cpu.arch.isWasm()) struct {
+    pub fn getDebugInfoAllocator() std.mem.Allocator {
+        return wasm_allocator.allocator;
+    }
+} else struct {};
+
+pub const main = if (builtin.target.cpu.arch.isWasm()) mainWasm else mainDefault;
+
 fn wizerInitialize() callconv(.c) void {
     snapshotInitialize() catch |err| std.debug.panic("wizer.initialize failed: {t}", .{err});
 }
 
 comptime {
-    if (builtin.target.os.tag == .wasi) {
+    if (builtin.target.os.tag == .wasi and !smp.is_wasm_smp) {
         @export(&wizerInitialize, .{ .name = "wizer.initialize" });
     }
 }
 
 fn snapshotInitialize() !void {
     if (snapshot_state != null) return;
-    const allocator = std.heap.wasm_allocator;
+    const allocator = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
     snapshot_threaded = std.Io.Threaded.init(allocator, .{});
     const io = snapshot_threaded.io();
     const state = try SnapshotState.create(allocator, io);
@@ -416,6 +462,15 @@ pub fn run(init: std.process.Init) !u8 {
     cpu.debug_trace_execve = trace_execve_enabled;
     cpu.debug_trace_syscalls = trace_syscalls_enabled;
     cpu.debug_user_trace_enabled = trace_user_enabled;
+    cpu.jit_enabled = options.jit;
+    cpu.jit_stats_enabled = try containsUnemptyEnv(init, "TINYARM_JIT_STATS");
+    cpu.jit_profile_enabled = try containsUnemptyEnv(init, "TINYARM_JIT_PROFILE");
+    if (try optionalEnvAlloc(allocator, init, "TINYARM_JIT_THRESHOLD")) |thr_str| {
+        defer allocator.free(thr_str);
+        if (std.fmt.parseInt(u32, thr_str, 10)) |v| {
+            cpu.jit_threshold = v;
+        } else |_| {}
+    }
     const machine_smp: ?*smp.Shared = if (comptime !smp.enabled) null else if (cores > 1) try smp.Shared.create(allocator, io, cores, &cpu, &mem, &device_bus) else null;
     defer if (machine_smp) |shared| shared.destroy();
     const machine: snapshot.Machine = .{ .cpu = &cpu, .smp = machine_smp, .image = image, .devices = &device_bus, .runtime = &runtime };
@@ -537,6 +592,13 @@ pub fn run(init: std.process.Init) !u8 {
 
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
+    if (try containsUnemptyEnv(init, "TINYARM_JIT_STATS")) {
+        if (machine_smp) |shared| {
+            for (shared.cpus[0..shared.cpu_count]) |c| try c.printJitStats(&stderr.interface);
+        } else {
+            try cpu.printJitStats(&stderr.interface);
+        }
+    }
     if (machine_smp) |shared| {
         if (try containsUnemptyEnv(init, "TINYARM_SMP_STATS")) try shared.printStats(&stderr.interface);
         if (smp_failure_cpu) |index| {
@@ -645,7 +707,7 @@ pub fn run(init: std.process.Init) !u8 {
 fn saveLive(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: snapshot.Machine, identity: u64) !void {
     const stats = try snapshot.save(allocator, io, path, machine, identity);
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    var file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only });
+    var file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
     defer file.close(io);
     try file.sync(io);
     const sync_ns: u64 = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0);
@@ -1169,6 +1231,14 @@ fn parseArgs(allocator: std.mem.Allocator, args: []const [:0]const u8) !CliOptio
             options.direct = true;
             continue;
         }
+        if (std.mem.eql(u8, arg, "--jit") or std.mem.eql(u8, arg, "-jit")) {
+            options.jit = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--no-jit") or std.mem.eql(u8, arg, "-no-jit")) {
+            options.jit = false;
+            continue;
+        }
         if (std.mem.eql(u8, arg, "--snapshot-warmup") or std.mem.eql(u8, arg, "-snapshot-warmup")) {
             i += 1;
             if (i >= args.len) return error.MissingOptionValue;
@@ -1224,6 +1294,7 @@ fn usage(io: std.Io, target: UsageTarget) !void {
         \\                             or what a resumed -snapshot has, which must match -smp)
         \\  -host-qos <class>          host thread class: default, interactive, initiated, utility,
         \\                             background (Darwin: background keeps to efficiency cores)
+        \\  -jit / -no-jit             enable or disable JIT compilation (default: enabled)
         \\
     ;
     switch (target) {

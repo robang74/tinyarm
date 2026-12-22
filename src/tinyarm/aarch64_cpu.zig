@@ -9,6 +9,11 @@ const simd_bypass = @import("aarch64_simd_bypass.zig");
 const fp = @import("aarch64_fp.zig");
 const unallocated = @import("aarch64_unallocated.zig");
 const smp = @import("smp.zig");
+const atomic64 = @import("atomic64.zig");
+const wasm_allocator = @import("wasm_allocator.zig");
+const wasm_jit = @import("wasm_jit/runtime.zig");
+const arm64_jit = @import("arm64_jit/runtime.zig");
+const x86_jit = @import("x86_jit/runtime.zig");
 const hostwake = @import("hostwake.zig");
 const gicv3 = @import("gicv3.zig");
 const fast_engine = @import("aarch64_fast.zig");
@@ -17,7 +22,7 @@ const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
 const flag_c: u32 = 1 << 29;
 const flag_v: u32 = 1 << 28;
-const hot_chunk_limit: u64 = 4096;
+const hot_chunk_limit: u64 = if (builtin.target.cpu.arch.isWasm()) 65536 else 4096;
 const sctlr_m: u64 = 1 << 0;
 // EL0 access controls (Linux sets DZE, UCT and UCI and leaves UMA clear).
 const sctlr_sa: u64 = 1 << 3;
@@ -41,16 +46,28 @@ const tlb_size = 256;
 const tlb_invalid_tag = std.math.maxInt(u64);
 const page_cache_size = 1024;
 const page_fast_slots = if (cpu_profile_options.page_fast_slots_enabled) 2 else 0;
-const decoded_block_cache_sets = if (cpu_profile_options.decode_cache_enabled) 16384 else 1;
-const decoded_block_cache_ways = 2;
+/// On WebAssembly (non-threaded), decode forward-branch superblocks so cold
+/// interpreter loops avoid exiting at every guard branch. When trace-fusion
+/// and insn-profiling are off (default web build), store decoded ops in a
+/// compact variable-length arena (`wasm_op_arena`) so `DecodedBlock` shrinks
+/// from 472 B -> ~88 B, doubling block capacity (65,536 blocks) in less RAM
+/// while growing max superblock length to 48 instructions!
+const wasm_superblocks = builtin.target.cpu.arch.isWasm() and cpu_profile_options.decode_cache_enabled and !cpu_profile_options.threaded_dispatch_enabled;
+const wasm_op_arena = wasm_superblocks and !cpu_profile_options.trace_fusion_enabled and !cpu_profile_options.enabled;
+const wasm_op_arena_size: usize = 524_288;
+const wasm_op_arena_mask: u64 = wasm_op_arena_size - 1;
+const decoded_block_cache_sets = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena) 16384 else 8192;
+const decoded_block_cache_ways = 4;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
 const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 65536 else 1;
 
 inline fn codeWriteSlot(paddr: u64) usize {
     return @intCast((paddr >> page_shift) & (decoded_code_write_slots - 1));
 }
-const decoded_vpage_bits: usize = if (cpu_profile_options.decode_cache_enabled) 1 << 20 else 64;
-const decoded_block_max_insns = if (cpu_profile_options.decode_cache_enabled) 16 else 1;
+const decoded_vpage_sets: usize = if (cpu_profile_options.decode_cache_enabled) 4096 else 1;
+const decoded_vpage_bloom_words: usize = if (cpu_profile_options.decode_cache_enabled) 2048 else 1;
+const decoded_ppage_bits: usize = if (cpu_profile_options.decode_cache_enabled) 32768 else 64;
+const decoded_block_max_insns = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena) 48 else if (wasm_superblocks) 24 else 16;
 /// Physical pages tracked for "holds decoded code": everything below
 /// ram_base plus up to 16 GiB of RAM, one bit per page (~0.6 MiB).
 const decoded_code_page_limit: u64 = if (cpu_profile_options.decode_cache_enabled) (boot.ram_base_addr + (16 << 30)) >> page_shift else 64;
@@ -504,7 +521,13 @@ const DecodedBlock = struct {
     profile_slot: u32 = 0,
     /// Physical address the block was decoded from (see revalidateDecodedBlock).
     paddr: u64 = 0,
-    insns: [decoded_block_max_insns]DecodedInsn = @splat(.{}),
+    /// WasmJit per-block countdown/compiled state (only compiled in wasm_jit builds).
+    jit_st: if (wasm_jit.enabled) u32 else void = if (wasm_jit.enabled) 0 else {},
+    jit_gen: if (wasm_jit.enabled) u32 else void = if (wasm_jit.enabled) 0 else {},
+    jit_hint: if (wasm_jit.enabled) wasm_jit.CompiledHint else void = if (wasm_jit.enabled) .{} else {},
+    /// Compact circular op-ring monotonic sequence number (Wasm only; slot = op_seq & mask).
+    op_seq: if (wasm_op_arena) u64 else void = if (wasm_op_arena) 0 else {},
+    insns: if (wasm_op_arena) [0]DecodedInsn else [decoded_block_max_insns]DecodedInsn = if (wasm_op_arena) .{} else @splat(.{}),
     /// Threaded code for user-scalar blocks: one handler per instruction plus
     /// a block-end handler at index `len`. Unset for other dispatch kinds.
     handlers: [if (threaded_dispatch) decoded_block_max_insns + 1 else 0]ThreadedHandler = undefined,
@@ -553,7 +576,11 @@ const ThreadedHandler = *const fn (cpu: *Cpu, mem: *memory.MachineMemory, block:
 /// callee-saved registers in every prologue and exit (AOT region code exits
 /// in many places), and passes the arguments in registers that survive the
 /// calls a handler makes.
-const handler_cc: std.builtin.CallingConvention = if (builtin.cpu.arch == .aarch64) .{ .aarch64_preserve_none = .{} } else .auto;
+const handler_cc: std.builtin.CallingConvention = switch (builtin.cpu.arch) {
+    .aarch64 => .{ .aarch64_preserve_none = .{} },
+    .x86_64 => .{ .x86_64_preserve_none = .{} },
+    else => .auto,
+};
 
 /// One handler per DecodedKind, indexed by its backing integer. Each is the
 /// user-scalar executor specialized for that kind, ending in a tail call to
@@ -588,12 +615,11 @@ fn threadedHandlerFor(comptime kind: DecodedKind) ThreadedHandler {
 fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) ThreadedHandler {
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
-            const decoded = block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             const terminates = comptime Cpu.decodedKindTerminates(kind);
             // Branches read the fall-through pc (BL) or overwrite it.
             if (terminates) cpu.pc = pc_before +% 4;
-            const may_invalidate = cpu.executeDecodedUserScalar(path, mem, kind, decoded, pc_before) catch |err| {
+            const may_invalidate = cpu.executeDecodedUserScalar(path, false, mem, kind, &block.insns[index], pc_before, null) catch |err| {
                 if (comptime path == .fast) {
                     if (err == error.ThreadedSlowPath) {
                         // A direct call would be inlined, bringing the calls
@@ -606,7 +632,7 @@ fn threadedUserHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath) T
             };
             if (terminates) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, true);
             if (may_invalidate and
-                (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+                (cpu.user_cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
                 cpu.pc = pc_before +% 4;
                 return threadedDone(cpu, &block.links, index + 1, left);
@@ -653,7 +679,7 @@ fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) Thread
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const pc_a = block.tag +% @as(u64, index) * 4;
-            const invalidate_a = cpu.executeDecodedUserScalar(.fast, mem, a, block.insns[index], pc_a) catch |err| {
+            const invalidate_a = cpu.executeDecodedUserScalar(.fast, false, mem, a, &block.insns[index], pc_a, null) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(a)]).*;
                     return @call(.always_tail, full, .{ cpu, mem, block, index, left });
@@ -661,7 +687,7 @@ fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) Thread
                 return threadedFault(cpu, block, err, index, left);
             };
             if (invalidate_a and
-                (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+                (cpu.user_cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
                 cpu.pc = pc_a +% 4;
                 return threadedDone(cpu, &block.links, index + 1, left);
@@ -670,7 +696,7 @@ fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) Thread
             const pc_b = pc_a +% 4;
             const terminates = comptime Cpu.decodedKindTerminates(b);
             if (terminates) cpu.pc = pc_b +% 4;
-            const invalidate_b = cpu.executeDecodedUserScalar(.fast, mem, b, block.insns[index_b], pc_b) catch |err| {
+            const invalidate_b = cpu.executeDecodedUserScalar(.fast, false, mem, b, &block.insns[index_b], pc_b, null) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_full_handler_table[@backingInt(b)]).*;
                     return @call(.always_tail, full, .{ cpu, mem, block, index_b, left });
@@ -679,7 +705,7 @@ fn threadedFusedHandler(comptime a: DecodedKind, comptime b: DecodedKind) Thread
             };
             if (terminates) return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, true);
             if (invalidate_b and
-                (cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
+                (cpu.user_cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch))
             {
                 cpu.pc = pc_b +% 4;
                 return threadedDone(cpu, &block.links, index_b + 1, left);
@@ -725,21 +751,21 @@ fn threadedFusedGeneralHandler(comptime a: DecodedKind, comptime b: DecodedKind)
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
             const pc_a = block.tag +% @as(u64, index) * 4;
             if (writes_pc_a) cpu.pc = pc_a +% 4;
-            cpu.executeDecoded(.fast, mem, a, block.insns[index], pc_a) catch |err| {
+            cpu.executeDecoded(.fast, mem, a, &block.insns[index], pc_a) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_general_full_handler_table[@backingInt(a)]).*;
                     return @call(.always_tail, full, .{ cpu, mem, block, index, left });
                 }
                 return threadedFault(cpu, block, err, index, left);
             };
-            if (checks_a and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
+            if (checks_a and (cpu.power_down or cpu.irq_window or cpu.activeCacheEpoch() != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
                 cpu.pc = pc_a +% 4;
                 return threadedDone(cpu, &block.links, index + 1, left);
             }
             const index_b = index + 1;
             const pc_b = pc_a +% 4;
             if (writes_pc_b) cpu.pc = pc_b +% 4;
-            cpu.executeDecoded(.fast, mem, b, block.insns[index_b], pc_b) catch |err| {
+            cpu.executeDecoded(.fast, mem, b, &block.insns[index_b], pc_b) catch |err| {
                 if (err == error.ThreadedSlowPath) {
                     const full = @as(*const volatile ThreadedHandler, &threaded_general_full_handler_table[@backingInt(b)]).*;
                     return @call(.always_tail, full, .{ cpu, mem, block, index_b, left });
@@ -747,7 +773,7 @@ fn threadedFusedGeneralHandler(comptime a: DecodedKind, comptime b: DecodedKind)
                 return threadedFault(cpu, block, err, index_b, left);
             };
             if (terminates_b) return threadedNextBlock(cpu, mem, &block.links, index_b + 1, left, false);
-            if (checks_b and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
+            if (checks_b and (cpu.power_down or cpu.irq_window or cpu.activeCacheEpoch() != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
                 cpu.pc = pc_b +% 4;
                 return threadedDone(cpu, &block.links, index_b + 1, left);
             }
@@ -786,7 +812,7 @@ fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath
     const checks = comptime Cpu.decodedKindTerminates(kind) or Cpu.decodedKindMayChangeExecState(kind);
     return &struct {
         fn run(cpu: *Cpu, mem: *memory.MachineMemory, block: *const DecodedBlock, index: u8, left: u32) callconv(handler_cc) ThreadedExit {
-            const decoded = block.insns[index];
+            const decoded = &block.insns[index];
             const pc_before = block.tag +% @as(u64, index) * 4;
             if (writes_pc) cpu.pc = pc_before +% 4;
             cpu.executeDecoded(path, mem, kind, decoded, pc_before) catch |err| {
@@ -799,7 +825,7 @@ fn threadedGeneralHandler(comptime kind: DecodedKind, comptime path: Cpu.MemPath
                 return threadedFault(cpu, block, err, index, left);
             };
             if (comptime Cpu.decodedKindTerminates(kind)) return threadedNextBlock(cpu, mem, &block.links, index + 1, left, false);
-            if (checks and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
+            if (checks and (cpu.power_down or cpu.irq_window or cpu.activeCacheEpoch() != block.cache_epoch or cpu.decoded_epoch != block.decoded_epoch)) {
                 cpu.pc = pc_before +% 4;
                 return threadedDone(cpu, &block.links, index + 1, left);
             }
@@ -1012,7 +1038,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             // Only the .fast path is expanded here; anything it
                             // cannot do runs out of line (aotSlowUser), which
                             // keeps region code small.
-                            const may_invalidate = cpu.executeDecodedUserScalar(.fast, mem, kind, decoded, pc_before) catch |err| slow: {
+                            const may_invalidate = cpu.executeDecodedUserScalar(.fast, false, mem, kind, &decoded, pc_before, null) catch |err| slow: {
                                 @branchHint(.cold);
                                 // One call per site for every slow edge: no
                                 // per-edge constant the call would depend on.
@@ -1025,7 +1051,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             // here (fast_store, below).
                             const fast_store = comptime Cpu.decodedKindIsPlainStore(kind);
                             if (!terminates and !fast_store and may_invalidate and
-                                (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
+                                (cpu.user_cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
                                 cpu.pc = pc_before +% 4;
                                 return threadedDone(cpu, &entry.links, i + 1, left);
@@ -1045,13 +1071,13 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                             // block transitions and exits check decoded_epoch.
                             const fast_store = comptime Cpu.decodedKindIsPlainStore(kind);
                             if (writes_pc) cpu.pc = pc_before +% 4;
-                            cpu.executeDecoded(.fast, mem, kind, decoded, pc_before) catch |err| {
+                            cpu.executeDecoded(.fast, mem, kind, &decoded, pc_before) catch |err| {
                                 @branchHint(.cold);
                                 const exit = if (err == error.ThreadedSlowPath) aotSlowGeneral(cpu, mem, site, base, entry, left) else aotSiteFault(cpu, site, base, left, err);
                                 if (@as(u64, @bitCast(exit)) != 0) return exit;
                             };
                             if (!terminates and checks and !fast_store and
-                                (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
+                                (cpu.power_down or cpu.irq_window or cpu.activeCacheEpoch() != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch))
                             {
                                 cpu.pc = pc_before +% 4;
                                 return threadedDone(cpu, &entry.links, i + 1, left);
@@ -1071,7 +1097,7 @@ fn aotRegionBody(comptime el: u2, comptime words: []const u32, comptime entries:
                         if (!standalone and cpu.pc == base +% @as(u64, layout.offsets[next]) * 4) {
                             if (layout.lens[next] + len <= left and
                                 cpu.decoded_epoch == entry.decoded_epoch and
-                                (user or (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.cache_epoch == entry.cache_epoch)))
+                                (user or (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.activeCacheEpoch() == entry.cache_epoch)))
                             {
                                 left -= len;
                                 continue :blocks next;
@@ -1130,14 +1156,14 @@ noinline fn aotSlowUser(cpu: *Cpu, mem: *memory.MachineMemory, site: *const AotS
     cpu.pc = pc_before +% 4;
     const may_invalidate = switch (site.decoded.kind()) {
         inline else => |kind| if (comptime Cpu.decodedKindIsUserScalarHot(kind))
-            cpu.executeDecodedUserScalar(.full, mem, kind, site.decoded, pc_before) catch |full_err| {
+            cpu.executeDecodedUserScalar(.full, false, mem, kind, &site.decoded, pc_before, null) catch |full_err| {
                 return aotFault(cpu, full_err, pc_before, site.decoded.insn, site.index, left);
             }
         else
             unreachable,
     };
     // The checks of the inline path.
-    if (!site.terminates and may_invalidate and (cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch)) {
+    if (!site.terminates and may_invalidate and (cpu.user_cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch)) {
         return threadedDone(cpu, &entry.links, site.index + 1, left);
     }
     return @bitCast(@as(u64, 0));
@@ -1158,11 +1184,11 @@ noinline fn aotSlowGeneral(cpu: *Cpu, mem: *memory.MachineMemory, site: *const A
     // The full path may read the pc.
     cpu.pc = pc_before +% 4;
     switch (site.decoded.kind()) {
-        inline else => |kind| cpu.executeDecoded(.full, mem, kind, site.decoded, pc_before) catch |full_err| {
+        inline else => |kind| cpu.executeDecoded(.full, mem, kind, &site.decoded, pc_before) catch |full_err| {
             return aotFault(cpu, full_err, pc_before, site.decoded.insn, site.index, left);
         },
     }
-    if (!site.terminates and (cpu.power_down or cpu.irq_window or cpu.cache_epoch != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch)) {
+    if (!site.terminates and (cpu.power_down or cpu.irq_window or cpu.activeCacheEpoch() != entry.cache_epoch or cpu.decoded_epoch != entry.decoded_epoch)) {
         return threadedDone(cpu, &entry.links, site.index + 1, left);
     }
     return @bitCast(@as(u64, 0));
@@ -1455,7 +1481,7 @@ pub const AotProfile = struct {
             if (slot == 0) slot = 1;
             const entry = &self.entries[slot];
             if (smp.enabled and shared) {
-                const claimed = @cmpxchgStrong(u64, &entry.hash, 0, hash, .acq_rel, .acquire);
+                const claimed = atomic64.cmpxchgU64(&entry.hash, 0, hash, .acq_rel, .acquire);
                 if (claimed == null) {
                     entry.pc = block.tag;
                     entry.el = block.current_el;
@@ -1500,7 +1526,7 @@ inline fn countAotProfile(cpu: *Cpu, block: *const DecodedBlock) void {
     if (block.profile_slot == 0) return;
     if (cpu.aot_profile) |counts| {
         const count = &counts.entries[block.profile_slot].count;
-        if (cpu.smpShared() != null) _ = @atomicRmw(u64, count, .Add, 1, .monotonic) else count.* += 1;
+        if (cpu.smpShared() != null) _ = atomic64.rmwU64(count, .Add, 1, .monotonic) else count.* += 1;
     }
 }
 
@@ -1563,10 +1589,19 @@ pub const DecodedCacheStorage = struct {
     code_write_epoch: [decoded_code_write_slots]u64 = @splat(0),
     /// Links of the blocks inside AOT regions, which have no DecodedBlock.
     aot_links: [aot_block_count]BlockLinks = @splat(.{}),
-    /// Virtual pages blocks were decoded from, by hash (decodedVpageBit): a
-    /// TLBI for a page whose bit is clear leaves the decoded blocks valid.
-    /// Never cleared but by reset, so a set bit only costs revalidation.
-    code_vpage_bits: [decoded_vpage_bits / 64]u64 = @splat(0),
+    /// Exact 4-way user virtual code-page hash set (+ 2-hash multiplicative Bloom
+    /// overflow fallback): a `TLBI VALE1IS` on a heap/stack/mmap page never aliases
+    /// a 4 GiB-aligned code page, eliminating spurious `user_cache_epoch` bumps!
+    code_vpages: [decoded_vpage_sets][4]u64 = @splat(@splat(0)),
+    code_vpage_bloom: [decoded_vpage_bloom_words]u64 = @splat(0),
+    code_vpage_overflow: bool = false,
+    /// Per-core physical pages decoded into `blocks`, by hash (decodedPpageBit):
+    /// lets `invalidateDecodedPage` / `smpSyncDecodedEpoch` skip bumping
+    /// `block_generation` when unrelated physical pages are zeroed/reused.
+    code_ppage_bits: [decoded_ppage_bits / 64]u64 = @splat(0),
+    /// Compact circular decoded-op ring arena (Wasm only; 16 MiB for 1,048,576 ops).
+    ops: if (wasm_op_arena) [wasm_op_arena_size]DecodedInsn else [0]DecodedInsn = if (wasm_op_arena) undefined else .{},
+    ops_cursor: if (wasm_op_arena) u64 else void = if (wasm_op_arena) wasm_op_arena_size * 2 else {},
 
     /// Resets in place; assigning `.{}` would build a multi-megabyte temporary
     /// on the stack in unoptimized builds.
@@ -1576,7 +1611,13 @@ pub const DecodedCacheStorage = struct {
         @memset(&self.aot_links, .{});
         @memset(&self.replacement, 0);
         @memset(&self.code_write_epoch, 0);
-        @memset(&self.code_vpage_bits, 0);
+        @memset(&self.code_vpages, @splat(0));
+        @memset(&self.code_vpage_bloom, 0);
+        self.code_vpage_overflow = false;
+        @memset(&self.code_ppage_bits, 0);
+        if (comptime wasm_op_arena) {
+            self.ops_cursor = wasm_op_arena_size * 2;
+        }
     }
 };
 
@@ -1613,6 +1654,22 @@ pub const Cpu = struct {
     /// and AOT blocks are not active.
     fast_enabled: bool = fast_engine.enabled,
     fast_engine: ?*fast_engine.FastEngine = null,
+    /// Enable JIT compilation (browser Wasm JIT or native ARM64 JIT when compiled in).
+    jit_enabled: bool = true,
+    /// Optional base instruction-count compile threshold override (0 = default).
+    jit_threshold: u32 = 0,
+    /// Enable detailed JIT wall-time / EL0-EL1 / cache breakdown stats (`TINYARM_JIT_STATS=1`).
+    jit_stats_enabled: bool = false,
+    /// Enable sampled wall-clock phase timers inside `WasmJit` (`TINYARM_JIT_PROFILE=1`).
+    jit_profile_enabled: bool = false,
+    wasm_jit: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else void = if (wasm_jit.enabled) null else {},
+    arm64_jit: if (arm64_jit.enabled) ?*arm64_jit.Arm64Jit else void = if (arm64_jit.enabled) null else {},
+    x86_jit: if (x86_jit.enabled) ?*x86_jit.X86Jit else void = if (x86_jit.enabled) null else {},
+    /// Error-union-free cold-interpreter slow-path sideband (eliminates Wasm `sret`
+    /// shadow-stack frames and fast-path load store->reload spills in `$295`/`$296`!).
+    cold_fault_err: anyerror = error.UnsupportedInstruction,
+    cold_fault_flag: u8 = 0,
+    cold_pair_hi: u64 = 0,
     /// Decoded blocks that got an AOT handler (diagnostics and tests).
     aot_blocks_installed: u64 = 0,
     /// Decoded blocks reused after a translation change (diagnostics, tests).
@@ -1749,6 +1806,9 @@ pub const Cpu = struct {
     code_cache_paddr_base: u64 = 0,
     code_cache_page_ptr: [*]u8 = undefined,
     cache_epoch: u64 = 1,
+    /// Bumped on user-space (TTBR0_EL1) TLB flushes as well as full TLB flushes,
+    /// leaving EL1 kernel `cache_epoch` & blocks hot across `MSR TTBR0_EL1`!
+    user_cache_epoch: u64 = 1,
     code_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
     /// The read and write entries of a slot side by side: one cache line,
     /// and one base offset small enough for a load's immediate.
@@ -1759,6 +1819,9 @@ pub const Cpu = struct {
     /// Bumped with either epoch; combined with the EL into block_validity so a
     /// block's validity is checked with one compare.
     block_generation: u64 = 1,
+    user_block_generation: u64 = 1,
+    el1_user_code_decoded: bool = false,
+    kernel_ng_cached: bool = false,
     block_validity: u64 = 1 << 2,
     decoded_last_non_code_store_page: u64 = tlb_invalid_tag,
     /// Set by initWithAllocator or useDecodedCache. (A static fallback cache
@@ -1811,6 +1874,7 @@ pub const Cpu = struct {
     smp_ic_targets: u64 = 0,
     /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
     smp_timer_levels: u2 = 0,
+    smp_timer_check_insn: u64 = 0,
     smp_wfe_count: u32 = 0,
     /// WFI passes that found a timer due but no interrupt (see the run loop).
     wfi_due_checks: u8 = 0,
@@ -1832,7 +1896,8 @@ pub const Cpu = struct {
     };
 
     pub fn init(kernel_addr: u64, fdt_addr: u64) Cpu {
-        return initWithAllocator(std.heap.page_allocator, kernel_addr, fdt_addr) catch @panic("failed to allocate AArch64 decoded cache");
+        const default_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
+        return initWithAllocator(default_alloc, kernel_addr, fdt_addr) catch @panic("failed to allocate AArch64 decoded cache");
     }
 
     /// Errors threaded code hands back that the run loop acts on. Error values
@@ -1915,6 +1980,13 @@ pub const Cpu = struct {
         const aot_enabled = self.aot_enabled;
         const fast_enabled = self.fast_enabled;
         const fast_eng = self.fast_engine;
+        const jit_enabled = self.jit_enabled;
+        const jit_threshold = self.jit_threshold;
+        const jit_stats_enabled = self.jit_stats_enabled;
+        const jit_profile_enabled = self.jit_profile_enabled;
+        const wasm_jit_ptr = self.wasm_jit;
+        const arm64_jit_ptr = self.arm64_jit;
+        const x86_jit_ptr = self.x86_jit;
         const code_page_bits = self.code_page_bits;
         const code_write_epoch = self.code_write_epoch;
         @memcpy(std.mem.asBytes(self), bytes);
@@ -1931,7 +2003,23 @@ pub const Cpu = struct {
         self.aot_enabled = aot_enabled;
         self.fast_enabled = fast_enabled;
         self.fast_engine = fast_eng;
+        self.jit_enabled = jit_enabled;
+        self.jit_threshold = jit_threshold;
+        self.jit_stats_enabled = jit_stats_enabled;
+        self.jit_profile_enabled = jit_profile_enabled;
+        self.wasm_jit = wasm_jit_ptr;
+        self.arm64_jit = arm64_jit_ptr;
+        self.x86_jit = x86_jit_ptr;
         if (self.fast_engine) |fe| fe.resetCaches();
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.resetAll();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.resetAll();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.resetAll();
+        }
         self.threaded_error = error.Unexpected;
         self.threaded_block = undefined;
         self.threaded_links = undefined;
@@ -1943,6 +2031,8 @@ pub const Cpu = struct {
         self.code_cache_vtag = tlb_invalid_tag;
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
         self.decoded_cache.reset();
+        self.el1_user_code_decoded = false;
+        self.kernel_ng_cached = false;
         self.flushTlb();
         self.bumpDecodedEpoch();
         self.power_down = false;
@@ -1959,6 +2049,24 @@ pub const Cpu = struct {
     }
 
     pub fn deinit(self: *Cpu) void {
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                wj.destroy();
+                self.wasm_jit = null;
+            }
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| {
+                aj.destroy();
+                self.arm64_jit = null;
+            }
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| {
+                xj.destroy();
+                self.x86_jit = null;
+            }
+        }
         if (self.fast_engine) |fe| {
             fe.destroy();
             self.fast_engine = null;
@@ -2076,6 +2184,136 @@ pub const Cpu = struct {
                 continue;
             }
 
+            if (comptime wasm_jit.enabled) {
+                // Always allocate the 16K SoftTLB (`WasmJit.tlb_r`/`tlb_w`) even in `-no-jit`
+                // mode so cold/JIT=0 execution never falls back to the 1024-entry `page_caches`
+                // and atomic per-store `checkStoreCodePage`!
+                if (self.wasm_jit == null and !cpu_profile_options.runtime_profile_enabled and mem.profile == null) {
+                    const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
+                    const created = try wasm_jit.WasmJit.create(self.decoded_cache_allocator orelse fallback_alloc, self.jit_threshold, self.jit_enabled);
+                    created.stats_enabled = self.jit_stats_enabled;
+                    created.profile_enabled = self.jit_profile_enabled;
+                    self.wasm_jit = created;
+                }
+                if (self.jit_enabled and
+                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    !cpu_profile_options.enabled and
+                    !cpu_profile_options.runtime_debug_trace_enabled and
+                    !cpu_profile_options.runtime_profile_enabled and
+                    mem.profile == null and
+                    (hooks == null or hooks.?.interval > 1))
+                {
+                    const wj = self.wasm_jit.?;
+                    if (wj.isAvailable()) {
+                        var jlimit = max_steps - steps;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval > 1 and next_hook_step > steps) {
+                                jlimit = @min(jlimit, next_hook_step - steps);
+                            }
+                        }
+                        jlimit = @min(jlimit, if (self.smpShared() != null) @as(u64, 131072) else @as(u64, 262144));
+                        const ran = try wj.runChunk(self, mem, jlimit);
+                        steps +%= ran;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval <= 1 or steps >= next_hook_step) {
+                                try step_hooks.after_step(step_hooks.context, self, mem);
+                                if (step_hooks.interval > 1) {
+                                    // At JIT speeds (1-6 BIPS), 131K insns is ~25-100us (10-40x finer than
+                                    // Linux's 1ms tick) while cutting WASI JS clock_time_get calls by 13x.
+                                    const jit_step = @max(step_hooks.interval, @as(u64, 131_072));
+                                    while (next_hook_step <= steps) next_hook_step +|= jit_step;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (comptime arm64_jit.enabled) {
+                if (self.jit_enabled and
+                    (max_steps - steps > 96 or self.arm64_jit != null) and
+                    !aot_profile_enabled and
+                    (!self.aot_enabled or aot_blocks.len == 0) and
+                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    (self.fpcr & 0x0000_9f00) == 0 and
+                    !cpu_profile_options.enabled and
+                    !cpu_profile_options.runtime_debug_trace_enabled and
+                    !cpu_profile_options.runtime_profile_enabled and
+                    mem.profile == null and
+                    (hooks == null or hooks.?.interval > 1))
+                {
+                    const aj = self.arm64_jit orelse blk: {
+                        const created = try arm64_jit.Arm64Jit.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                        self.arm64_jit = created;
+                        break :blk created;
+                    };
+                    if (aj.isAvailable()) {
+                        var jlimit = max_steps - steps;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval > 1 and next_hook_step > steps) {
+                                jlimit = @min(jlimit, next_hook_step - steps);
+                            }
+                        }
+                        const exact = (max_steps - steps) < 1_000_000;
+                        jlimit = @min(jlimit, if (self.smpShared() != null) hot_chunk_limit else 65536);
+                        const ran = try aj.runChunk(self, mem, jlimit, exact);
+                        steps +%= ran;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval <= 1 or steps >= next_hook_step) {
+                                try step_hooks.after_step(step_hooks.context, self, mem);
+                                if (step_hooks.interval > 1) {
+                                    while (next_hook_step <= steps) next_hook_step +|= step_hooks.interval;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if (comptime x86_jit.enabled) {
+                if (self.jit_enabled and
+                    (max_steps - steps > 128 or self.x86_jit != null) and
+                    !aot_profile_enabled and
+                    (!self.aot_enabled or aot_blocks.len == 0) and
+                    !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
+                    (self.fpcr & 0x0000_9f00) == 0 and
+                    !cpu_profile_options.enabled and
+                    !cpu_profile_options.runtime_debug_trace_enabled and
+                    !cpu_profile_options.runtime_profile_enabled and
+                    mem.profile == null and
+                    (hooks == null or hooks.?.interval > 1))
+                {
+                    const xj = self.x86_jit orelse blk: {
+                        const created = try x86_jit.X86Jit.create(self.decoded_cache_allocator orelse std.heap.page_allocator);
+                        self.x86_jit = created;
+                        break :blk created;
+                    };
+                    if (xj.isAvailable()) {
+                        var jlimit = max_steps - steps;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval > 1 and next_hook_step > steps) {
+                                jlimit = @min(jlimit, next_hook_step - steps);
+                            }
+                        }
+                        const exact = (max_steps - steps) < 1_000_000;
+                        jlimit = @min(jlimit, if (self.smpShared() != null) @as(u64, 16384) else 65536);
+                        const ran = try xj.runChunk(self, mem, jlimit, exact);
+                        steps +%= ran;
+                        if (hooks) |step_hooks| {
+                            if (step_hooks.interval <= 1 or steps >= next_hook_step) {
+                                try step_hooks.after_step(step_hooks.context, self, mem);
+                                if (step_hooks.interval > 1) {
+                                    while (next_hook_step <= steps) next_hook_step +|= step_hooks.interval;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
             const use_fast = comptime fast_engine.enabled;
             const fast_eligible = use_fast and self.fast_enabled and
                 !(self.current_el == 0 and ((self.cpacr_el1 >> 20) & 3) != 3) and
@@ -2088,7 +2326,8 @@ pub const Cpu = struct {
             if (fast_eligible and !aot_profile_enabled and (!self.aot_enabled or aot_blocks.len == 0)) {
                 const fe = self.fast_engine orelse blk: {
                     const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
-                    const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse std.heap.page_allocator, shared_pool);
+                    const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
+                    const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse fallback_alloc, shared_pool);
                     self.fast_engine = created;
                     break :blk created;
                 };
@@ -2133,7 +2372,8 @@ pub const Cpu = struct {
             if (prefer_fast and !self.power_down and !self.wfi_wait and !self.irq_window and steps < max_steps) {
                 const fe = self.fast_engine orelse blk: {
                     const shared_pool = if (self.smpShared()) |sh| sh.fast_pages else null;
-                    const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse std.heap.page_allocator, shared_pool);
+                    const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
+                    const created = try fast_engine.FastEngine.createWithPool(self.decoded_cache_allocator orelse fallback_alloc, shared_pool);
                     self.fast_engine = created;
                     break :blk created;
                 };
@@ -2170,6 +2410,14 @@ pub const Cpu = struct {
     }
 
     pub inline fn stepInstructionHot(self: *Cpu, mem: *memory.MachineMemory) !void {
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            try self.stepInstructionOnceWasm(mem);
+        } else {
+            try self.stepInstructionInner(mem, false);
+        }
+    }
+
+    noinline fn stepInstructionOnceWasm(self: *Cpu, mem: *memory.MachineMemory) !void {
         try self.stepInstructionInner(mem, false);
     }
 
@@ -2202,7 +2450,77 @@ pub const Cpu = struct {
         self.insn_counter +%= 1;
     }
 
-    fn runDecodedBlockHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prefer_fast: ?*bool) !u64 {
+    pub inline fn hasDecodedPc(self: *const Cpu, pc: u64) bool {
+        if (!cpu_profile_options.decode_cache_enabled) return false;
+        const cache = self.decoded_cache;
+        const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
+        inline for (0..decoded_block_cache_ways) |way| {
+            if (cache.blocks[set_base + way].tag == pc) return true;
+        }
+        return false;
+    }
+
+    pub fn setDecodedBlockJitState(self: *Cpu, pc: u64, st: u32, gen: u32) void {
+        if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return;
+        const cache = self.decoded_cache;
+        const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
+        inline for (0..decoded_block_cache_ways) |way| {
+            const entry = &cache.blocks[set_base + way];
+            if (entry.tag == pc) {
+                entry.jit_st = st;
+                entry.jit_gen = gen;
+            }
+        }
+    }
+
+    pub fn setDecodedBlockCompiled(self: *Cpu, pc: u64, gen: u32, hint: wasm_jit.CompiledHint) void {
+        if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return;
+        const cache = self.decoded_cache;
+        const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
+        inline for (0..decoded_block_cache_ways) |way| {
+            const entry = &cache.blocks[set_base + way];
+            if (entry.tag == pc) {
+                entry.jit_st = wasm_jit.jit_st_compiled;
+                entry.jit_gen = gen;
+                entry.jit_hint = hint;
+            }
+        }
+    }
+
+    /// Execute at most ONE decoded basic block without triggering JIT compilation
+    /// (used to finish a basic block cleanly after a mid-block straddle exit).
+    pub fn runDecodedOneBlockCold(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32) !u64 {
+        return self.runDecodedBlockLoop(mem, max_steps, null, null, null, null, true, false);
+    }
+
+    pub fn runDecodedUntilJit(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        max_steps: u32,
+        wj: *wasm_jit.WasmJit,
+        was_jit_exit: bool,
+    ) !struct { steps: u64, action: wasm_jit.ColdAction, hint: ?wasm_jit.CompiledHint } {
+        var action: wasm_jit.ColdAction = .none;
+        var hint: ?wasm_jit.CompiledHint = null;
+        const steps = try self.runDecodedBlockLoop(mem, max_steps, null, wj, &action, &hint, false, was_jit_exit);
+        return .{ .steps = steps, .action = action, .hint = hint };
+    }
+
+    pub fn runDecodedBlockHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prefer_fast: ?*bool) !u64 {
+        return self.runDecodedBlockLoop(mem, max_steps, prefer_fast, null, null, null, false, false);
+    }
+
+    fn runDecodedBlockLoop(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        max_steps: u32,
+        prefer_fast: ?*bool,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        out_action: ?*wasm_jit.ColdAction,
+        out_hint: ?*?wasm_jit.CompiledHint,
+        single_block: bool,
+        was_jit_exit: bool,
+    ) !u64 {
         @setEvalBranchQuota(10000);
         if (!cpu_profile_options.decode_cache_enabled) return 0;
         if (max_steps == 0) return 0;
@@ -2212,12 +2530,19 @@ pub const Cpu = struct {
         var prev: ?*BlockLinks = null;
         var non_aot_streak: u8 = 0;
         var hw_simd_hits: u8 = 0;
+        var first_iter = true;
         while (total_steps < max_steps and !self.power_down and !self.wfi_wait and !self.irq_window) {
             var block_is_aot = false;
             var block_is_hw_simd = false;
-            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot, &block_is_hw_simd);
-            if (block_steps == 0) break;
+            var jit_stop = false;
+            const skip_compiled_check = first_iter and (comptime wasm_jit.enabled) and wj_opt != null;
+            const boost_first = first_iter and was_jit_exit;
+            first_iter = false;
+            const block_steps = try self.runDecodedBlockOnceHot(mem, max_steps - total_steps, &prev, &block_is_aot, &block_is_hw_simd, wj_opt, out_action, out_hint, &jit_stop, single_block, skip_compiled_check, boost_first);
             total_steps += @intCast(block_steps);
+            if (jit_stop) break;
+            if (block_steps == 0) break;
+            if (single_block) break;
             if (prefer_fast) |pf| {
                 if (block_is_hw_simd) {
                     hw_simd_hits += 1;
@@ -2240,66 +2565,389 @@ pub const Cpu = struct {
         return total_steps;
     }
 
-    inline fn runDecodedBlockOnceHot(self: *Cpu, mem: *memory.MachineMemory, max_steps: u32, prev: *?*BlockLinks, out_is_aot: *bool, out_is_hw_simd: *bool) !u64 {
+    inline fn runDecodedBlockOnceHot(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        max_steps: u32,
+        prev: *?*BlockLinks,
+        out_is_aot: *bool,
+        out_is_hw_simd: *bool,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        out_action: ?*wasm_jit.ColdAction,
+        out_hint: ?*?wasm_jit.CompiledHint,
+        out_jit_stop: *bool,
+        single_block: bool,
+        skip_compiled_check: bool,
+        boost_first: bool,
+    ) !u64 {
         @setEvalBranchQuota(10000);
         const start_pc = self.pc;
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
-            const found = self.decodedBlockFor(mem, start_pc) catch |err| {
+            const maybe_found = self.decodedBlockFor(mem, start_pc, wj_opt, skip_compiled_check, out_hint) catch |err| {
                 prev.* = null;
                 return self.handleDecodedBlockFetchError(mem, start_pc, err);
+            };
+            const found = maybe_found orelse {
+                if (out_action) |act| act.* = .enter_compiled;
+                out_jit_stop.* = true;
+                return 0;
             };
             linkDecodedBlock(prev.*, start_pc, found);
             break :blk found;
         };
+        var jit_charge_block: if (wasm_jit.enabled) ?*DecodedBlock else void = if (wasm_jit.enabled) null else {};
+        if (comptime wasm_jit.enabled) {
+            if (wj_opt) |wj| {
+                if (block.jit_gen != wj.block_gen) {
+                    block.jit_gen = wj.block_gen;
+                    if (!skip_compiled_check) {
+                        if (wj.findCompiledHint(self, start_pc)) |h| {
+                            block.jit_st = wasm_jit.jit_st_compiled;
+                            block.jit_hint = h;
+                        } else {
+                            block.jit_st = wj.cur_threshold;
+                        }
+                    } else {
+                        block.jit_st = wj.cur_threshold;
+                    }
+                }
+                const st = block.jit_st;
+                if (st == wasm_jit.jit_st_compiled) {
+                    if (out_action) |act| act.* = .enter_compiled;
+                    if (out_hint) |hp| hp.* = block.jit_hint;
+                    out_jit_stop.* = true;
+                    return 0;
+                }
+                if (st != wasm_jit.jit_st_never) {
+                    if (st == wasm_jit.jit_st_trigger) {
+                        if (out_action) |act| act.* = .compile_now;
+                        out_jit_stop.* = true;
+                        return 0;
+                    }
+                    if (comptime wasm_superblocks) {
+                        jit_charge_block = block;
+                    } else {
+                        if (st <= block.len) {
+                            block.jit_st = wasm_jit.jit_st_trigger;
+                            if (out_action) |act| act.* = .compile_now;
+                            out_jit_stop.* = true;
+                            return 0;
+                        }
+                        block.jit_st = st - block.len;
+                    }
+                }
+            }
+        }
         prev.* = &block.links;
         out_is_aot.* = if (aot_profile_enabled) block.profile_slot != 0 else block.is_aot;
         out_is_hw_simd.* = block.is_hw_simd;
         countAotProfile(self, block);
         const kernel_fast_ok = !cpu_profile_options.runtime_profile_enabled or mem.profile == null;
-        switch (block.dispatch) {
-            .empty => return 0,
-            .kernel_preempt_helper => if (kernel_fast_ok) {
-                if (self.runKernelPreemptHelperFast(mem, block, max_steps)) |fast_steps| return fast_steps;
-            },
-            .kernel_preempt_wrapper_one_arg => if (kernel_fast_ok) {
-                if (self.runKernelPreemptWrapperFast(
+        var wasm_charged_inline = false;
+        const ran_steps: u64 = switch (block.dispatch) {
+            .empty => 0,
+            .kernel_preempt_helper => if (comptime cpu_profile_options.kernel_helper_fastpath_enabled) (if (kernel_fast_ok)
+                self.runKernelPreemptHelperFast(mem, block, max_steps) orelse try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)
+            else
+                try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)) else try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps),
+            .kernel_preempt_wrapper_one_arg => if (comptime cpu_profile_options.kernel_helper_fastpath_enabled) (if (kernel_fast_ok)
+                self.runKernelPreemptWrapperFast(
                     mem,
                     block,
                     max_steps,
                     hot_kernel_preempt_wrapper_one_arg_insns,
                     hot_kernel_preempt_wrapper_one_arg_ret_pc,
                     hot_kernel_preempt_wrapper_one_arg_steps,
-                )) |fast_steps| return fast_steps;
-            },
-            .kernel_preempt_wrapper_two_arg => if (kernel_fast_ok) {
-                if (self.runKernelPreemptWrapperFast(
+                ) orelse try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)
+            else
+                try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)) else try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps),
+            .kernel_preempt_wrapper_two_arg => if (comptime cpu_profile_options.kernel_helper_fastpath_enabled) (if (kernel_fast_ok)
+                self.runKernelPreemptWrapperFast(
                     mem,
                     block,
                     max_steps,
                     hot_kernel_preempt_wrapper_two_arg_insns,
                     hot_kernel_preempt_wrapper_two_arg_ret_pc,
                     hot_kernel_preempt_wrapper_two_arg_steps,
-                )) |fast_steps| return fast_steps;
-            },
-            .user_scalar => {
+                ) orelse try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)
+            else
+                try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)) else try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps),
+            .user_scalar => blk: {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
-                return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
-            },
-            .trace => {
-                self.recordDecodedBlockTrace(start_pc, block);
-                const trace_steps = try self.runDecodedTraceHot(mem, start_pc, block, max_steps);
-                if (trace_steps != 0) return trace_steps;
-                if (block.exec_kind == .user_scalar) {
-                    return self.runDecodedUserScalarBlockHot(mem, start_pc, block, max_steps);
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (comptime builtin.target.cpu.arch.isWasm()) {
+                    var last_block: *DecodedBlock = block;
+                    var chained_action: wasm_jit.ColdAction = .none;
+                    const r = self.runDecodedUserScalarBlockWasm(mem, start_pc, block, max_steps, wj_opt, !single_block, boost_first, &last_block, if (out_action != null) &chained_action else null, out_hint);
+                    prev.* = &last_block.links;
+                    if (r == std.math.maxInt(u64)) return self.cold_fault_err;
+                    wasm_charged_inline = true;
+                    if (chained_action != .none) {
+                        if (out_action) |act| act.* = chained_action;
+                        out_jit_stop.* = true;
+                    }
+                    break :blk r;
                 }
+                break :blk try self.runDecodedUserScalarBlockNative(mem, start_pc, block, max_steps);
             },
-            .general => {
+            .trace => blk: {
+                if (comptime cpu_profile_options.trace_fusion_enabled) {
+                    self.recordDecodedBlockTrace(start_pc, block);
+                    const trace_steps = try self.runDecodedTraceHot(mem, start_pc, block, max_steps);
+                    if (trace_steps != 0) break :blk trace_steps;
+                }
+                if (block.exec_kind == .user_scalar) {
+                    if (comptime builtin.target.cpu.arch.isWasm()) {
+                        var last_block: *DecodedBlock = block;
+                        var chained_action: wasm_jit.ColdAction = .none;
+                        const r = self.runDecodedUserScalarBlockWasm(mem, start_pc, block, max_steps, wj_opt, !single_block, boost_first, &last_block, if (out_action != null) &chained_action else null, out_hint);
+                        prev.* = &last_block.links;
+                        if (r == std.math.maxInt(u64)) return self.cold_fault_err;
+                        wasm_charged_inline = true;
+                        if (chained_action != .none) {
+                            if (out_action) |act| act.* = chained_action;
+                            out_jit_stop.* = true;
+                        }
+                        break :blk r;
+                    }
+                    break :blk try self.runDecodedUserScalarBlockNative(mem, start_pc, block, max_steps);
+                }
+                break :blk try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps);
+            },
+            .general => blk: {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) return self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (comptime builtin.target.cpu.arch.isWasm()) {
+                    var last_block: *DecodedBlock = block;
+                    var chained_action: wasm_jit.ColdAction = .none;
+                    const r = self.runDecodedGeneralBlockWasm(mem, start_pc, block, max_steps, wj_opt, !single_block, boost_first, &last_block, if (out_action != null) &chained_action else null, out_hint);
+                    prev.* = &last_block.links;
+                    if (r == std.math.maxInt(u64)) return self.cold_fault_err;
+                    wasm_charged_inline = true;
+                    if (chained_action != .none) {
+                        if (out_action) |act| act.* = chained_action;
+                        out_jit_stop.* = true;
+                    }
+                    break :blk r;
+                }
+                break :blk try self.runDecodedGeneralBlockNative(mem, start_pc, block, max_steps);
             },
+        };
+        if (comptime wasm_jit.enabled and wasm_superblocks) {
+            if (!wasm_charged_inline) {
+                if (jit_charge_block) |jb| {
+                    const st = jb.jit_st;
+                    if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
+                        const charge: u32 = @intCast(ran_steps);
+                        jb.jit_st = if (st <= charge) wasm_jit.jit_st_trigger else st - charge;
+                    }
+                }
+            }
         }
+        return ran_steps;
+    }
 
+    inline fn blockInsns(self: *const Cpu, block: *const DecodedBlock) [*]const DecodedInsn {
+        if (comptime wasm_op_arena) {
+            return self.decoded_cache.ops[@intCast(block.op_seq & wasm_op_arena_mask)..].ptr;
+        }
+        return &block.insns;
+    }
+
+    inline fn blockOpsLive(self: *const Cpu, block: *const DecodedBlock) bool {
+        if (comptime !wasm_op_arena) return true;
+        return (self.decoded_cache.ops_cursor -% block.op_seq) <= wasm_op_arena_size;
+    }
+
+    inline fn runDecodedGeneralBlockHot(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *DecodedBlock, max_steps: u32) !u64 {
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            var last_block: *DecodedBlock = block;
+            const r = self.runDecodedGeneralBlockWasm(mem, start_pc, block, max_steps, null, false, false, &last_block, null, null);
+            if (r == std.math.maxInt(u64)) return self.cold_fault_err;
+            return r;
+        }
+        return self.runDecodedGeneralBlockNative(mem, start_pc, block, max_steps);
+    }
+
+    noinline fn runDecodedGeneralBlockWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        start_pc: u64,
+        initial_block: *DecodedBlock,
+        max_steps: u32,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        allow_chain: bool,
+        first_boost: bool,
+        out_last_block: **DecodedBlock,
+        out_action: ?*wasm_jit.ColdAction,
+        out_hint: ?*?wasm_jit.CompiledHint,
+    ) u64 {
+        @setEvalBranchQuota(30000);
+        const loop_max: u32 = @min(max_steps, 4096);
+        const validity = self.block_validity;
+        const min_op_seq: u64 = if (comptime wasm_op_arena) self.decoded_cache.ops_cursor -% wasm_op_arena_size else 0;
+        const block_el = self.current_el;
+        const el_shift: u64 = @as(u64, block_el) << 52;
+        const wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void =
+            if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)
+                if (self.wasm_jit) |wj| &wj.tlb_r else null
+            else {};
+        const wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void =
+            if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)
+                if (self.wasm_jit) |wj| &wj.tlb_w else null
+            else {};
+        var cur_block = initial_block;
+        var cur_pc = start_pc;
+        var total_steps: u32 = 0;
+        var boost = first_boost;
+        defer self.insn_counter +%= total_steps;
+
+        while (true) {
+            const block_cache_epoch = cur_block.cache_epoch;
+            const block_decoded_epoch = cur_block.decoded_epoch;
+            const block_len: u32 = cur_block.len;
+            const rem = loop_max - total_steps;
+            const step_limit: u32 = if (rem < block_len) rem else block_len;
+            const insns = self.blockInsns(cur_block);
+            var steps: u32 = 0;
+            var pc = cur_pc;
+            var did_branch = false;
+
+            while (steps < step_limit and !self.power_down and !self.wfi_wait and !self.irq_window) {
+                const decoded_ptr = &insns[steps];
+                const pc_before = pc;
+                const kind = decoded_ptr.kind();
+
+                pc +%= 4;
+                if (comptime cpu_profile_options.runtime_debug_trace_enabled) {
+                    self.pc = pc;
+                }
+                self.recordDecodedProfile(pc_before, decoded_ptr.*);
+                const rc = self.executeDecodedGeneralWasm(mem, kind, decoded_ptr, pc_before, el_shift, wj_tlb_r, wj_tlb_w);
+                if (rc == 3) {
+                    @branchHint(.unlikely);
+                    self.pc = pc;
+                    total_steps += steps;
+                    out_last_block.* = cur_block;
+                    return self.handleDecodedBlockExecutionErrorWasm(mem, decoded_ptr.insn, pc_before, @as(u64, total_steps));
+                }
+                steps += 1;
+                if (rc == 2) {
+                    did_branch = true;
+                    break;
+                }
+                if (rc == 4) {
+                    // Generic / rare / FP-SIMD already wrote `self.pc = pc` before running;
+                    // exit if PC changed (e.g. ERET) or any execution state / epoch changed.
+                    if (self.pc != pc) {
+                        did_branch = true;
+                        break;
+                    }
+                    if (self.power_down or self.wfi_wait or self.irq_window or
+                        self.current_el != block_el or
+                        self.activeCacheEpoch() != block_cache_epoch or
+                        self.decoded_epoch != block_decoded_epoch)
+                    {
+                        total_steps += steps;
+                        out_last_block.* = cur_block;
+                        return @as(u64, total_steps);
+                    }
+                } else if (rc == 1) {
+                    @branchHint(.unlikely);
+                    if (self.power_down or self.wfi_wait or self.irq_window or
+                        self.current_el != block_el or
+                        self.activeCacheEpoch() != block_cache_epoch or
+                        self.decoded_epoch != block_decoded_epoch)
+                    {
+                        self.pc = pc;
+                        total_steps += steps;
+                        out_last_block.* = cur_block;
+                        return @as(u64, total_steps);
+                    }
+                }
+            }
+            if (!did_branch) self.pc = pc;
+            total_steps += steps;
+
+            const next_pc = self.pc;
+            const self_loop = did_branch and next_pc == cur_pc;
+            const is_boosted = boost;
+            boost = false;
+            if (comptime wasm_jit.enabled and wasm_superblocks) {
+                if (wj_opt) |wj| {
+                    const st = cur_block.jit_st;
+                    if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
+                        const charge: u32 = if (wj.is_webkit)
+                            (if (self_loop) steps else @min(steps, 8))
+                        else if (self_loop)
+                            (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
+                        else if (is_boosted)
+                            steps * 2
+                        else
+                            steps;
+                        if (st <= charge) {
+                            cur_block.jit_st = wasm_jit.jit_st_trigger;
+                            if (self_loop or is_boosted) {
+                                if (out_action) |act| {
+                                    wj.pending_compile_pc = cur_pc;
+                                    act.* = .compile_now;
+                                    out_last_block.* = cur_block;
+                                    return @as(u64, total_steps);
+                                }
+                            }
+                        } else {
+                            cur_block.jit_st = st - charge;
+                        }
+                    }
+                }
+            }
+
+            if (!allow_chain or total_steps >= loop_max or self.power_down or self.wfi_wait or self.irq_window or self.current_el != block_el) {
+                out_last_block.* = cur_block;
+                return @as(u64, total_steps);
+            }
+            if (self_loop) continue;
+
+            const next_opt: ?*DecodedBlock = if (cur_block.links.pc[0] == next_pc)
+                cur_block.links.block[0]
+            else if (cur_block.links.pc[1] == next_pc)
+                cur_block.links.block[1]
+            else
+                null;
+            if (next_opt) |next| {
+                if (next.tag == next_pc and next.validity == validity and next.dispatch == .general and ((comptime !wasm_op_arena) or next.op_seq >= min_op_seq)) {
+                    if (comptime wasm_jit.enabled) {
+                        if (wj_opt) |wj| {
+                            if (next.jit_gen != wj.block_gen) {
+                                out_last_block.* = cur_block;
+                                return @as(u64, total_steps);
+                            }
+                            const nst = next.jit_st;
+                            if (nst == wasm_jit.jit_st_compiled) {
+                                if (out_action) |act| act.* = .enter_compiled;
+                                if (out_hint) |hp| hp.* = next.jit_hint;
+                                out_last_block.* = cur_block;
+                                return @as(u64, total_steps);
+                            }
+                            if (nst == wasm_jit.jit_st_trigger) {
+                                if (out_action) |act| act.* = .compile_now;
+                                out_last_block.* = cur_block;
+                                return @as(u64, total_steps);
+                            }
+                        }
+                    }
+                    cur_block = next;
+                    cur_pc = next_pc;
+                    continue;
+                }
+            }
+            out_last_block.* = cur_block;
+            return @as(u64, total_steps);
+        }
+    }
+
+    noinline fn runDecodedGeneralBlockNative(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock, max_steps: u32) !u64 {
+        @setEvalBranchQuota(30000);
         const block_cache_epoch = block.cache_epoch;
         const block_decoded_epoch = block.decoded_epoch;
         const step_limit: u8 = if (max_steps < @as(u32, block.len)) @intCast(max_steps) else block.len;
@@ -2309,18 +2957,22 @@ pub const Cpu = struct {
         defer self.insn_counter +%= steps;
         var pc = start_pc;
         while (steps < step_limit and !self.power_down and !self.irq_window) {
-            const decoded = block.insns[steps];
+            const decoded_ptr = &block.insns[steps];
             const pc_before = pc;
+            const kind = decoded_ptr.kind();
 
             pc +%= 4;
             self.pc = pc;
-            self.recordDecodedProfile(pc_before, decoded);
-            self.executeDecoded(.full, mem, decoded.kind(), decoded, pc_before) catch |err| {
-                return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
+            self.recordDecodedProfile(pc_before, decoded_ptr.*);
+            self.executeDecoded(.full, mem, kind, decoded_ptr, pc_before) catch |err| {
+                return self.handleDecodedBlockExecutionError(mem, decoded_ptr.insn, pc_before, err, @as(u64, steps));
             };
             steps += 1;
             if (steps == step_limit) return @as(u64, steps);
-            if (self.cache_epoch != block_cache_epoch or self.decoded_epoch != block_decoded_epoch) return @as(u64, steps);
+            if (comptime wasm_superblocks) {
+                if (decodedKindIsCondBranch(kind) and self.pc != pc) return @as(u64, steps);
+            }
+            if (self.activeCacheEpoch() != block_cache_epoch or self.decoded_epoch != block_decoded_epoch) return @as(u64, steps);
         }
         return @as(u64, steps);
     }
@@ -2347,18 +2999,193 @@ pub const Cpu = struct {
                 const last = self.threaded_block;
                 const pc_before = last.tag +% @as(u64, exit.index) * 4;
                 self.pc = pc_before +% 4;
-                return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index], pc_before, self.threadedError(), retired);
+                return self.handleDecodedBlockExecutionError(mem, last.insns[exit.index].insn, pc_before, self.threadedError(), retired);
             },
             .fault_at => {
                 @branchHint(.unlikely);
                 const pc_before = self.threaded_fault_pc;
                 self.pc = pc_before +% 4;
-                return self.handleDecodedBlockExecutionError(mem, .{ .insn = self.threaded_fault_insn }, pc_before, self.threadedError(), retired);
+                return self.handleDecodedBlockExecutionError(mem, self.threaded_fault_insn, pc_before, self.threadedError(), retired);
             },
         }
     }
 
-    inline fn runDecodedUserScalarBlockHot(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock, max_steps: u32) !u64 {
+    noinline fn handleDecodedBlockExecutionErrorWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        insn: u32,
+        pc_before: u64,
+        completed_steps: u64,
+    ) u64 {
+        @branchHint(.unlikely);
+        const err = self.cold_fault_err;
+        self.debug_insn = insn;
+        if (self.tryTakeSyncException(mem, pc_before, err)) {
+            self.insn_counter +%= 1;
+            return completed_steps + 1;
+        }
+        return std.math.maxInt(u64);
+    }
+
+    noinline fn runDecodedUserScalarBlockWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        start_pc: u64,
+        initial_block: *DecodedBlock,
+        max_steps: u32,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        allow_chain: bool,
+        first_boost: bool,
+        out_last_block: **DecodedBlock,
+        out_action: ?*wasm_jit.ColdAction,
+        out_hint: ?*?wasm_jit.CompiledHint,
+    ) u64 {
+        @setEvalBranchQuota(30000);
+        const loop_max: u32 = @min(max_steps, 4096);
+        const validity = self.block_validity;
+        const min_op_seq: u64 = if (comptime wasm_op_arena) self.decoded_cache.ops_cursor -% wasm_op_arena_size else 0;
+        const wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void =
+            if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)
+                if (self.wasm_jit) |wj| &wj.tlb_r else null
+            else {};
+        const wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void =
+            if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)
+                if (self.wasm_jit) |wj| &wj.tlb_w else null
+            else {};
+        var cur_block = initial_block;
+        var cur_pc = start_pc;
+        var total_steps: u32 = 0;
+        var boost = first_boost;
+        defer self.insn_counter +%= total_steps;
+
+        while (true) {
+            const block_cache_epoch = cur_block.cache_epoch;
+            const block_decoded_epoch = cur_block.decoded_epoch;
+            const block_len: u32 = cur_block.len;
+            const rem = loop_max - total_steps;
+            const step_limit: u32 = if (rem < block_len) rem else block_len;
+            const insns = self.blockInsns(cur_block);
+            var steps: u32 = 0;
+            var pc = cur_pc;
+            var did_branch = false;
+
+            while (steps < step_limit) {
+                const decoded_ptr = &insns[steps];
+                const pc_before = pc;
+                const kind = decoded_ptr.kind();
+
+                pc +%= 4;
+                if (comptime cpu_profile_options.runtime_debug_trace_enabled) {
+                    self.pc = pc;
+                }
+                self.recordDecodedProfile(pc_before, decoded_ptr.*);
+                const rc = self.executeDecodedUserScalarWasm(mem, kind, decoded_ptr, pc_before, wj_tlb_r, wj_tlb_w);
+                if (rc == 3) {
+                    @branchHint(.unlikely);
+                    self.pc = pc;
+                    total_steps += steps;
+                    out_last_block.* = cur_block;
+                    return self.handleDecodedBlockExecutionErrorWasm(mem, decoded_ptr.insn, pc_before, @as(u64, total_steps));
+                }
+                steps += 1;
+                if (rc == 2) {
+                    did_branch = true;
+                    break;
+                }
+                if (rc == 1) {
+                    @branchHint(.unlikely);
+                    if (self.user_cache_epoch != block_cache_epoch or self.decoded_epoch != block_decoded_epoch) {
+                        self.pc = pc;
+                        total_steps += steps;
+                        out_last_block.* = cur_block;
+                        return @as(u64, total_steps);
+                    }
+                }
+            }
+            if (!did_branch) self.pc = pc;
+            total_steps += steps;
+
+            const next_pc = self.pc;
+            const self_loop = did_branch and next_pc == cur_pc;
+            const is_boosted = boost;
+            boost = false;
+            if (comptime wasm_jit.enabled and wasm_superblocks) {
+                if (wj_opt) |wj| {
+                    const st = cur_block.jit_st;
+                    if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
+                        const charge: u32 = if (wj.is_webkit)
+                            (if (self_loop) steps else @min(steps, 8))
+                        else if (self_loop)
+                            (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
+                        else if (is_boosted)
+                            steps * 2
+                        else
+                            steps;
+                        if (st <= charge) {
+                            cur_block.jit_st = wasm_jit.jit_st_trigger;
+                            if (self_loop or is_boosted) {
+                                if (out_action) |act| {
+                                    wj.pending_compile_pc = cur_pc;
+                                    act.* = .compile_now;
+                                    out_last_block.* = cur_block;
+                                    return @as(u64, total_steps);
+                                }
+                            }
+                        } else {
+                            cur_block.jit_st = st - charge;
+                        }
+                    }
+                }
+            }
+
+            if (!allow_chain or total_steps >= loop_max) {
+                out_last_block.* = cur_block;
+                return @as(u64, total_steps);
+            }
+            if (self_loop) continue;
+
+            // Direct block-to-block chaining via `BlockLinks` inside the same
+            // zero-shadow-stack Wasm function!
+            const next_opt: ?*DecodedBlock = if (cur_block.links.pc[0] == next_pc)
+                cur_block.links.block[0]
+            else if (cur_block.links.pc[1] == next_pc)
+                cur_block.links.block[1]
+            else
+                null;
+            if (next_opt) |next| {
+                if (next.tag == next_pc and next.validity == validity and next.dispatch == .user_scalar and ((comptime !wasm_op_arena) or next.op_seq >= min_op_seq)) {
+                    if (comptime wasm_jit.enabled) {
+                        if (wj_opt) |wj| {
+                            if (next.jit_gen != wj.block_gen) {
+                                out_last_block.* = cur_block;
+                                return @as(u64, total_steps);
+                            }
+                            const nst = next.jit_st;
+                            if (nst == wasm_jit.jit_st_compiled) {
+                                if (out_action) |act| act.* = .enter_compiled;
+                                if (out_hint) |hp| hp.* = next.jit_hint;
+                                out_last_block.* = cur_block;
+                                return @as(u64, total_steps);
+                            }
+                            if (nst == wasm_jit.jit_st_trigger) {
+                                if (out_action) |act| act.* = .compile_now;
+                                out_last_block.* = cur_block;
+                                return @as(u64, total_steps);
+                            }
+                        }
+                    }
+                    cur_block = next;
+                    cur_pc = next_pc;
+                    continue;
+                }
+            }
+            out_last_block.* = cur_block;
+            return @as(u64, total_steps);
+        }
+    }
+
+    noinline fn runDecodedUserScalarBlockNative(self: *Cpu, mem: *memory.MachineMemory, start_pc: u64, block: *const DecodedBlock, max_steps: u32) !u64 {
+        @setEvalBranchQuota(30000);
         const block_cache_epoch = block.cache_epoch;
         const block_decoded_epoch = block.decoded_epoch;
         const step_limit: u8 = if (max_steps < @as(u32, block.len)) @intCast(max_steps) else block.len;
@@ -2366,19 +3193,31 @@ pub const Cpu = struct {
         defer self.insn_counter +%= steps;
         var pc = start_pc;
         while (steps < step_limit) {
-            const decoded = block.insns[steps];
+            const decoded_ptr = &block.insns[steps];
             const pc_before = pc;
+            const kind = decoded_ptr.kind();
 
             pc +%= 4;
-            self.pc = pc;
-            self.recordDecodedProfile(pc_before, decoded);
-            const may_invalidate_decoded = self.executeDecodedUserScalar(.full, mem, decoded.kind(), decoded, pc_before) catch |err| {
-                return self.handleDecodedBlockExecutionError(mem, decoded, pc_before, err, @as(u64, steps));
+            const is_cond_br = (comptime wasm_superblocks) and decodedKindIsCondBranch(kind);
+            if (steps + 1 == step_limit or is_cond_br or kind == .generic or kind == .generic_inline or
+                cpu_profile_options.runtime_debug_trace_enabled)
+            {
+                self.pc = pc;
+            }
+            self.recordDecodedProfile(pc_before, decoded_ptr.*);
+            const may_invalidate_decoded = self.executeDecodedUserScalar(.full, false, mem, kind, decoded_ptr, pc_before, null) catch |err| {
+                self.pc = pc;
+                return self.handleDecodedBlockExecutionError(mem, decoded_ptr.insn, pc_before, err, @as(u64, steps));
             };
             steps += 1;
             if (steps == step_limit) return @as(u64, steps);
+            if (is_cond_br and self.pc != pc) return @as(u64, steps);
             if (may_invalidate_decoded and
-                (self.cache_epoch != block_cache_epoch or self.decoded_epoch != block_decoded_epoch)) return @as(u64, steps);
+                (self.user_cache_epoch != block_cache_epoch or self.decoded_epoch != block_decoded_epoch))
+            {
+                self.pc = pc;
+                return @as(u64, steps);
+            }
         }
         return @as(u64, steps);
     }
@@ -2395,13 +3234,13 @@ pub const Cpu = struct {
     fn handleDecodedBlockExecutionError(
         self: *Cpu,
         mem: *memory.MachineMemory,
-        decoded: DecodedInsn,
+        insn: u32,
         pc_before: u64,
         err: anyerror,
         completed_steps: u64,
     ) !u64 {
         @branchHint(.unlikely);
-        self.debug_insn = decoded.insn;
+        self.debug_insn = insn;
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
             return completed_steps + 1;
@@ -3009,7 +3848,7 @@ pub const Cpu = struct {
     fn execDecodedTraceStorePair(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execStorePairDecoded(.full, mem, u64, decoded);
+        _ = try self.execStorePairDecoded(.full, false, mem, u64, decoded);
         self.insn_counter +%= 1;
     }
 
@@ -3023,7 +3862,7 @@ pub const Cpu = struct {
     fn execDecodedTraceStoreUnsignedU64(self: *Cpu, mem: *memory.MachineMemory, decoded: DecodedInsn, pc_before: u64) !void {
         self.pc = pc_before +% 4;
         self.recordDecodedProfile(pc_before, decoded);
-        try self.execStoreUnsignedDecoded(.full, mem, u64, decoded);
+        _ = try self.execStoreUnsignedDecoded(.full, false, mem, u64, decoded);
         self.insn_counter +%= 1;
     }
 
@@ -3315,6 +4154,12 @@ pub const Cpu = struct {
     inline fn executeFpSimd(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) !void {
         if (try self.executeFpSimdHead(insn)) return;
         return self.executeTail(mem, insn, pc_before);
+    }
+
+    pub fn execFpSimdDirect(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) bool {
+        @setEvalBranchQuota(100_000);
+        self.executeFpSimd(mem, insn, pc_before) catch return false;
+        return true;
     }
 
     /// The rest of execute: FP/SIMD data processing, then the remaining
@@ -4798,26 +5643,42 @@ pub const Cpu = struct {
         return error.UnsupportedInstruction;
     }
 
-    fn decodedBlockFor(self: *Cpu, mem: *memory.MachineMemory, pc: u64) !*DecodedBlock {
+    fn decodedBlockFor(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        pc: u64,
+        wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque,
+        skip_compiled_check: bool,
+        out_hint: ?*?wasm_jit.CompiledHint,
+    ) !?*DecodedBlock {
         const cache = self.decoded_cache;
+        const min_op_seq: u64 = if (comptime wasm_op_arena) cache.ops_cursor -% wasm_op_arena_size else 0;
         const set_index = decodedBlockSetIndex(pc);
         const set_base = set_index * decoded_block_cache_ways;
         var empty: ?*DecodedBlock = null;
+        var same_pc_entry: ?*DecodedBlock = null;
         var collision = false;
         inline for (0..decoded_block_cache_ways) |way| {
             const entry = &cache.blocks[set_base + way];
-            const write_epoch = if (self.smpShared() != null)
-                @atomicLoad(u64, &self.code_write_epoch[codeWriteSlot(entry.paddr)], .acquire)
-            else
-                self.code_write_epoch[codeWriteSlot(entry.paddr)];
-            if (entry.tag == pc and
-                (entry.validity == self.block_validity or
-                    (entry.current_el == self.current_el and
+            if (entry.tag == pc) {
+                if (entry.validity == self.block_validity and ((comptime !wasm_op_arena) or entry.op_seq >= min_op_seq)) {
+                    if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
+                    return entry;
+                }
+                if (entry.current_el == self.current_el) {
+                    const write_epoch = if (self.smpShared() != null)
+                        atomic64.loadU64(&self.code_write_epoch[codeWriteSlot(entry.paddr)], .acquire)
+                    else
+                        self.code_write_epoch[codeWriteSlot(entry.paddr)];
+                    if (((comptime !wasm_op_arena) or entry.op_seq >= min_op_seq) and
                         write_epoch <= entry.decoded_epoch and
-                        self.revalidateDecodedBlock(mem, entry, pc))))
-            {
-                if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
-                return entry;
+                        self.revalidateDecodedBlock(mem, entry, pc))
+                    {
+                        if (cpu_profile_options.enabled) if (self.insn_profile) |insn_profile| insn_profile.recordDecodedBlock(entry.len, true, false, false);
+                        return entry;
+                    }
+                }
+                if (same_pc_entry == null) same_pc_entry = entry;
             }
             if (entry.tag == tlb_invalid_tag) {
                 if (empty == null) empty = entry;
@@ -4825,10 +5686,57 @@ pub const Cpu = struct {
                 collision = true;
             }
         }
-        const victim = empty orelse blk: {
-            const way: usize = cache.replacement[set_index] % decoded_block_cache_ways;
-            cache.replacement[set_index] = @intCast((way + 1) % decoded_block_cache_ways);
-            break :blk &cache.blocks[set_base + way];
+        // If this PC is already JIT-compiled (e.g. secondary region member or
+        // previously evicted from decoded_blocks), enter JIT directly without
+        // evicting any cold block or running fillDecodedBlock!
+        if (comptime wasm_jit.enabled) {
+            if (!skip_compiled_check) {
+                if (wj_opt) |wj| {
+                    if (wj.findCompiledHint(self, pc)) |h| {
+                        if (out_hint) |hp| hp.* = h;
+                        return null;
+                    }
+                }
+            }
+        }
+        // Always overwrite a stale `tag == pc` entry in-place before claiming another way!
+        const victim = same_pc_entry orelse empty orelse blk: {
+            const start_way: usize = cache.replacement[set_index] % decoded_block_cache_ways;
+            cache.replacement[set_index] = @intCast((start_way + 1) % decoded_block_cache_ways);
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| {
+                    // Prefer evicting already-compiled entries first (WasmJit.blocks
+                    // owns them so they never need decoded_blocks slots!), then stale
+                    // entries, otherwise the cold entry with the LARGEST remaining
+                    // `jit_st` (least progress toward JIT compilation).
+                    var best_way: usize = start_way;
+                    var best_score: u64 = 0;
+                    for (0..decoded_block_cache_ways) |k| {
+                        const w = (start_way + k) % decoded_block_cache_ways;
+                        const e = &cache.blocks[set_base + w];
+                        if (e.jit_gen == wj.block_gen and e.jit_st == wasm_jit.jit_st_compiled) {
+                            best_way = w;
+                            break;
+                        }
+                        var score: u64 = if (e.jit_gen != wj.block_gen)
+                            @as(u64, wj.cur_threshold) + 1
+                        else if (e.jit_st == wasm_jit.jit_st_never)
+                            @as(u64, wj.cur_threshold) + 2
+                        else
+                            e.jit_st;
+                        if (e.current_el == self.current_el and e.validity != self.block_validity) score += (@as(u64, 1) << 32);
+                        if (comptime wasm_op_arena) {
+                            if (e.op_seq < min_op_seq) score += (@as(u64, 1) << 31);
+                        }
+                        if (k == 0 or score > best_score) {
+                            best_score = score;
+                            best_way = w;
+                        }
+                    }
+                    break :blk &cache.blocks[set_base + best_way];
+                }
+            }
+            break :blk &cache.blocks[set_base + start_way];
         };
         const eviction = victim.tag != tlb_invalid_tag;
         self.decoded_fills +%= 1;
@@ -4839,6 +5747,10 @@ pub const Cpu = struct {
     }
 
     fn fillDecodedBlock(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, pc: u64) !void {
+        const prev_tag = block.tag;
+        const prev_paddr = block.paddr;
+        const prev_jit_st = if (comptime wasm_jit.enabled) block.jit_st else {};
+        const prev_jit_gen = if (comptime wasm_jit.enabled) block.jit_gen else {};
         block.tag = tlb_invalid_tag;
         block.len = 0;
         // Before the code is read, so a TLBI for this page from here on
@@ -4846,34 +5758,82 @@ pub const Cpu = struct {
         self.markDecodedVpage(pc);
 
         const vtag = self.pageCacheTag(pc);
+        const shared = self.smpShared();
+        const pre_epoch: u64 = if (shared) |sh| sh.decoded_epoch.load(.acquire) else 0;
+        const pre_pa_base: ?u64 = if (self.code_cache_vtag == vtag)
+            self.code_cache_paddr_base
+        else cc_blk: {
+            const cc = self.codeCacheEntry(pc);
+            break :cc_blk if (cc.tag == vtag) cc.paddr_base else null;
+        };
+        const already_tracked = if (pre_pa_base) |pa| self.isTrackedCodePage(pa) else false;
+
         const page_offset: usize = @intCast(pc & min_page_mask);
         const page_remaining = min_page_size - page_offset;
         const page_insns = page_remaining / @sizeOf(u32);
         const limit = @min(decoded_block_max_insns, page_insns);
         var cursor = pc;
         var len: usize = 0;
-        while (len < limit) : (len += 1) {
-            const insn = self.fetchCodeWord(mem, cursor) catch |err| {
-                if (len == 0) return err;
-                break;
-            };
-            const decoded = decodeInsnPayload(insn);
-            block.insns[len] = decoded;
-            cursor +%= 4;
-            if (decodedKindTerminates(decoded.kind())) {
-                len += 1;
-                break;
+        // Fetch word 0 via full fetchCodeWord (checks alignment, fills code_cache).
+        const first_insn = try self.fetchCodeWord(mem, cursor);
+        const first_decoded = decodeInsnPayload(first_insn);
+
+        var op_seq: u64 = 0;
+        const insns_dst: [*]DecodedInsn = if (comptime wasm_op_arena) blk_arena: {
+            const cache = self.decoded_cache;
+            const off: usize = @intCast(cache.ops_cursor & wasm_op_arena_mask);
+            if (off + limit > wasm_op_arena_size) {
+                cache.ops_cursor += wasm_op_arena_size - off;
+            }
+            op_seq = cache.ops_cursor;
+            break :blk_arena cache.ops[@intCast(op_seq & wasm_op_arena_mask)..].ptr;
+        } else &block.insns;
+
+        insns_dst[0] = first_decoded;
+        len = 1;
+        cursor +%= 4;
+        const first_stops = decodedKindEndsBlock(first_decoded);
+        if (!first_stops and len < limit) {
+            if (self.code_cache_vtag == vtag and !(cpu_profile_options.runtime_profile_enabled and mem.profile != null)) {
+                const page = self.code_cache_page_ptr;
+                var off = page_offset + 4;
+                while (len < limit) : (len += 1) {
+                    const insn = std.mem.readInt(u32, page[off..][0..4], .little);
+                    const decoded = decodeInsnPayload(insn);
+                    insns_dst[len] = decoded;
+                    off += 4;
+                    if (decodedKindEndsBlock(decoded)) {
+                        len += 1;
+                        break;
+                    }
+                }
+            } else {
+                while (len < limit) : (len += 1) {
+                    const insn = self.fetchCodeWord(mem, cursor) catch break;
+                    const decoded = decodeInsnPayload(insn);
+                    insns_dst[len] = decoded;
+                    cursor +%= 4;
+                    if (decodedKindEndsBlock(decoded)) {
+                        len += 1;
+                        break;
+                    }
+                }
             }
         }
+        if (comptime wasm_op_arena) {
+            self.decoded_cache.ops_cursor = op_seq + @as(u64, len);
+            block.op_seq = op_seq;
+        }
 
+        if (self.current_el != 0 and ((pc >> 55) & 1) == 0) self.el1_user_code_decoded = true;
         block.tag = pc;
-        block.cache_epoch = self.cache_epoch;
+        block.cache_epoch = self.activeCacheEpoch();
         block.decoded_epoch = self.decoded_epoch;
         block.validity = self.block_validity;
         block.current_el = self.current_el;
         block.len = @intCast(len);
         block.trace_kind = if (cpu_profile_options.trace_fusion_enabled) classifyDecodedTrace(self.current_el, block) else .none;
-        block.exec_kind = classifyDecodedExec(self.current_el, block);
+        block.exec_kind = classifyDecodedExec(self.current_el, insns_dst, @intCast(len));
         block.dispatch = classifyDecodedDispatch(pc, block);
         block.is_aot = false;
         block.is_hw_simd = false;
@@ -4927,28 +5887,74 @@ pub const Cpu = struct {
             }
         }
         // Only keep blocks whose code page is tracked, so stores invalidate them.
-        if (self.code_cache_vtag != vtag or !self.trackDecodedCodePage(self.code_cache_paddr_base)) {
+        if (self.code_cache_vtag != vtag) {
             block.tag = tlb_invalid_tag;
-        } else if (self.smpShared() != null) {
-            // Another CPU may have stored to the code between the fetch and
-            // the tracking bit: fence and re-verify every word; if any changed,
-            // re-fill so we never execute a torn block.
-            smp.fenceFull();
-            const page = self.code_cache_page_ptr;
-            var changed = false;
-            for (block.insns[0..block.len], 0..) |decoded, i| {
-                const offset = page_offset + i * 4;
-                if (std.mem.readInt(u32, page[offset..][0..4], .little) != decoded.insn) {
-                    changed = true;
-                    break;
+        } else if (shared) |sh| {
+            const pa_base = self.code_cache_paddr_base;
+            const fast_ok = already_tracked and
+                self.isTrackedCodePage(pa_base) and
+                sh.decoded_epoch.load(.acquire) == pre_epoch;
+            if (!fast_ok) {
+                const was_new = self.trackDecodedCodePageWasNew(pa_base);
+                if (!was_new and !self.isTrackedCodePage(pa_base)) {
+                    block.tag = tlb_invalid_tag;
+                } else {
+                    if (comptime wasm_jit.enabled) {
+                        if (was_new) if (self.wasm_jit) |wj| wj.flushWriteTlbIfCached(pa_base);
+                    }
+                    // Another CPU may have stored to the code between the fetch and
+                    // the tracking bit: fence and re-verify every word; if any changed,
+                    // re-fill so we never execute a torn block.
+                    smp.fenceFull();
+                    const page = self.code_cache_page_ptr;
+                    var changed = false;
+                    for (insns_dst[0..block.len], 0..) |decoded, i| {
+                        const offset = page_offset + i * 4;
+                        if (std.mem.readInt(u32, page[offset..][0..4], .little) != decoded.insn) {
+                            changed = true;
+                            break;
+                        }
+                    }
+                    if (changed) {
+                        block.tag = tlb_invalid_tag;
+                        return self.fillDecodedBlock(mem, block, pc);
+                    }
                 }
             }
-            if (changed) {
+            if (block.tag != tlb_invalid_tag) {
+                self.markDecodedPpage(pa_base);
+            }
+        } else {
+            const pa_base = self.code_cache_paddr_base;
+            const was_new = self.trackDecodedCodePageWasNew(pa_base);
+            if (!was_new and !self.isTrackedCodePage(pa_base)) {
                 block.tag = tlb_invalid_tag;
-                return self.fillDecodedBlock(mem, block, pc);
+            } else {
+                if (comptime wasm_jit.enabled) {
+                    if (was_new) if (self.wasm_jit) |wj| wj.flushWriteTlbIfCached(pa_base);
+                }
+                self.markDecodedPpage(pa_base);
             }
         }
-        block.paddr = self.code_cache_paddr_base | (pc & min_page_mask);
+        const new_paddr = self.code_cache_paddr_base | (pc & min_page_mask);
+        block.paddr = new_paddr;
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                if (prev_tag == pc and prev_paddr == new_paddr and prev_jit_gen == wj.block_gen and
+                    prev_jit_st != wasm_jit.jit_st_compiled and prev_jit_st != wasm_jit.jit_st_never and
+                    (prev_jit_st <= wj.cur_threshold or prev_jit_st == wasm_jit.jit_st_trigger))
+                {
+                    block.jit_gen = prev_jit_gen;
+                    block.jit_st = prev_jit_st;
+                } else {
+                    block.jit_gen = wj.block_gen;
+                    block.jit_st = if (wj.isAvailable()) wj.cur_threshold else wasm_jit.jit_st_never;
+                }
+            } else {
+                block.jit_gen = 0;
+                block.jit_st = 0;
+            }
+        }
     }
 
     fn classifyDecodedDispatch(pc: u64, block: *const DecodedBlock) DecodedBlockDispatch {
@@ -4969,7 +5975,7 @@ pub const Cpu = struct {
     }
 
     inline fn decodedBlockValid(self: *const Cpu, block: *const DecodedBlock, pc: u64) bool {
-        return block.tag == pc and block.validity == self.block_validity;
+        return block.tag == pc and block.validity == self.block_validity and self.blockOpsLive(block);
     }
 
     /// Follows `prev`'s successor hints to the block for `pc`, if still valid.
@@ -5202,11 +6208,11 @@ pub const Cpu = struct {
         return .none;
     }
 
-    inline fn classifyDecodedExec(current_el: u2, block: *const DecodedBlock) DecodedExecKind {
+    inline fn classifyDecodedExec(current_el: u2, insns: [*]const DecodedInsn, len: u8) DecodedExecKind {
         if (current_el != 0) return .general;
         var index: usize = 0;
-        while (index < block.len) : (index += 1) {
-            if (!decodedKindIsUserScalarHot(block.insns[index].kind())) return .general;
+        while (index < len) : (index += 1) {
+            if (!decodedKindIsUserScalarHot(insns[index].kind())) return .general;
         }
         return .user_scalar;
     }
@@ -6009,6 +7015,40 @@ pub const Cpu = struct {
         };
     }
 
+    inline fn decodedKindIsCondBranch(kind: DecodedKind) bool {
+        return switch (kind) {
+            .branch_conditional,
+            .branch_conditional_eq,
+            .branch_conditional_ne,
+            .branch_conditional_hs,
+            .branch_conditional_lo,
+            .branch_conditional_hi,
+            .branch_conditional_ls,
+            .branch_compare,
+            .branch_compare_zero32,
+            .branch_compare_nonzero32,
+            .branch_compare_zero64,
+            .branch_compare_nonzero64,
+            .branch_test,
+            => true,
+            else => false,
+        };
+    }
+
+    inline fn decodedKindEndsBlock(decoded: DecodedInsn) bool {
+        const kind = decoded.kind();
+        if (!decodedKindTerminates(kind)) return false;
+        if (comptime wasm_superblocks) {
+            // Superblocks absorb forward conditional branches (guard checks) as
+            // side exits while terminating on backward loop edges so tight loops
+            // re-enter at the loop header and accumulate JIT hotness cleanly.
+            if (decodedKindIsCondBranch(kind) and @as(i64, @bitCast(decoded.op0)) > 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     inline fn decodedKindTerminates(kind: DecodedKind) bool {
         return switch (kind) {
             .generic,
@@ -6246,15 +7286,1346 @@ pub const Cpu = struct {
         };
     }
 
+    noinline fn execRareDecodedColdWasm(self: *Cpu, mem: *memory.MachineMemory, kind: DecodedKind, decoded_ptr: *const DecodedInsn, pc_before: u64) u32 {
+        @setEvalBranchQuota(30000);
+        const decoded = decoded_ptr.*;
+        const insn = decoded.insn;
+        if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) {
+            self.cold_fault_err = error.FpAccessTrap;
+            return 2;
+        }
+        const decoded_epoch_before = self.decoded_epoch;
+        const res: anyerror!void = switch (kind) {
+            .load_store_unsigned => self.execLoadStoreUnsigned(mem, insn),
+            .load_store_indexed => self.execLoadStoreIndexedDecoded(mem, decoded),
+            .load_store_register_offset => self.execLoadStoreRegisterOffset(mem, insn),
+            .load_store_pair => self.execLoadStorePair(mem, insn),
+            .load_literal => self.execLoadLiteral(mem, insn, pc_before),
+            .load_store_exclusive => self.execLoadStoreExclusive(mem, insn),
+            .atomic_memory => self.execAtomicMemory(mem, insn),
+            .sysreg_read => self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
+            .sysreg_write => self.execMsr(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
+            .system_instruction => self.execSystemInstruction(mem, insn),
+            .vector_multiple_structure => self.execVectorMultipleStructure(mem, insn),
+            .vector_single_structure => self.execVectorSingleStructure(mem, insn),
+            .vector_ld1_1 => self.execVectorLd1(mem, insn, 1, false),
+            .vector_ld1_2 => self.execVectorLd1(mem, insn, 2, false),
+            .vector_ld4r => self.execVectorLd4r(mem, insn, false),
+            .vector_ld1r => self.execVectorLd1r(mem, insn),
+            .vector_ld4r_post => self.execVectorLd4r(mem, insn, true),
+            .vector_ld1_1_post => self.execVectorLd1(mem, insn, 1, true),
+            .vector_ld1_2_post => self.execVectorLd1(mem, insn, 2, true),
+            .vector_load_store_unsigned => self.execVectorLoadStoreUnsigned(mem, insn),
+            .vector_load_store_unscaled => self.execVectorLoadStoreUnscaled(mem, insn),
+            .vector_load_store_register_offset => self.execVectorLoadStoreRegisterOffset(mem, insn),
+            .vector_load_store_pair => self.execVectorLoadStorePair(mem, insn),
+            .vector_and => blk: { self.execVectorAnd(insn); break :blk {}; },
+            .vector_bic => blk: { self.execVectorBic(insn); break :blk {}; },
+            .vector_orr => blk: { self.execVectorOrr(insn); break :blk {}; },
+            .vector_orn => blk: { self.execVectorOrn(insn); break :blk {}; },
+            .vector_eor => blk: { self.execVectorEor(insn); break :blk {}; },
+            .vector_bit => blk: { self.execVectorBit(insn); break :blk {}; },
+            .vector_bsl => blk: { self.execVectorBsl(insn); break :blk {}; },
+            .vector_bif => blk: { self.execVectorBif(insn); break :blk {}; },
+            .vector_add => blk: { self.execVectorAddElements(insn); break :blk {}; },
+            .vector_sub => blk: { self.execVectorSubElements(insn); break :blk {}; },
+            .vector_sshl => blk: { self.execVectorShiftByVector(insn, true); break :blk {}; },
+            .vector_ushl => blk: { self.execVectorShiftByVector(insn, false); break :blk {}; },
+            .vector_cmgt => blk: { self.execVectorCompareSigned(insn, false); break :blk {}; },
+            .vector_cmge => blk: { self.execVectorCompareSigned(insn, true); break :blk {}; },
+            .vector_cmhi => blk: { self.execVectorCompareHigher(insn); break :blk {}; },
+            .vector_cmhs => blk: { self.execVectorCompareHigherSame(insn); break :blk {}; },
+            .vector_cmeq => blk: { self.execVectorCompareEqual(insn); break :blk {}; },
+            .vector_dup_general => self.execVectorDup(insn),
+            else => unreachable,
+        };
+        res catch |err| {
+            self.cold_fault_err = err;
+            return 2;
+        };
+        return if (self.decoded_epoch != decoded_epoch_before) 1 else 0;
+    }
+
+    noinline fn execGenericColdWasm(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) u32 {
+        @setEvalBranchQuota(30000);
+        self.execute(mem, insn, pc_before) catch |err| {
+            self.cold_fault_err = err;
+            return 1;
+        };
+        return 0;
+    }
+
+    noinline fn execFpSimdColdWasm(self: *Cpu, mem: *memory.MachineMemory, insn: u32, pc_before: u64) u32 {
+        @setEvalBranchQuota(30000);
+        self.executeFpSimd(mem, insn, pc_before) catch |err| {
+            self.cold_fault_err = err;
+            return 1;
+        };
+        return 0;
+    }
+
+    noinline fn execGeneralPrivColdWasm(self: *Cpu, kind: DecodedKind) u32 {
+        switch (kind) {
+            .psci_call => {
+                self.handlePsciCall() catch |err| {
+                    self.cold_fault_err = err;
+                    return 3;
+                };
+                return 1;
+            },
+            .supervisor_call => {
+                self.cold_fault_err = error.SupervisorCall;
+                return 3;
+            },
+            .breakpoint => {
+                self.cold_fault_err = error.Breakpoint;
+                return 3;
+            },
+            else => unreachable,
+        }
+    }
+
+    inline fn addressBaseAnyElWasm(self: *Cpu, rn: u5, faulted: *bool) u64 {
+        if (rn != 31) return self.regs[rn];
+        const sp = self.currentSp();
+        if ((sp & 0xf) != 0) {
+            @branchHint(.unlikely);
+            const check: u64 = if (self.current_el == 0) sctlr_sa0 else sctlr_sa;
+            if ((self.sctlr_el1 & check) != 0) {
+                self.cold_fault_err = error.SpAlignmentFault;
+                faulted.* = true;
+                return 0;
+            }
+        }
+        return sp;
+    }
+
+    inline fn loadAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        addr: u64,
+        el_shift: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+        faulted: *bool,
+    ) u64 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_r) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, @sizeOf(T)) >> page_shift) | el_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    return std.mem.readInt(T, hptr[0..@sizeOf(T)], .little);
+                }
+            }
+        } else {
+            if (self.readCachedInt(mem, T, addr)) |v| return v;
+        }
+        const v = self.loadSlowWasm(mem, T, addr, .read);
+        if (self.cold_fault_flag != 0) {
+            self.cold_fault_flag = 0;
+            faulted.* = true;
+            return 0;
+        }
+        return v;
+    }
+
+    inline fn storeAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        addr: u64,
+        value: u64,
+        el_shift: u64,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_w) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, @sizeOf(T)) >> page_shift) | el_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..@sizeOf(T)], @truncate(value), .little);
+                    return 0;
+                }
+            }
+        } else {
+            const dec_before = self.decoded_epoch;
+            if (self.writeCachedInt(mem, T, addr, @truncate(value))) {
+                self.recordWatchedStore(T, addr, 0, value);
+                return if (self.decoded_epoch != dec_before) 1 else 0;
+            }
+        }
+        const rc = self.storeSlowWasm(mem, T, addr, value);
+        if (rc == 1) return 3;
+        return if (rc == 2) 1 else 0;
+    }
+
+    inline fn execLoadPairAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        el_shift: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const width: u8 = if (T == u64) 64 else 32;
+        const stride = @sizeOf(T);
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const mode = (decoded.op1 >> 15) & 0x3;
+        var faulted = false;
+        const base = self.addressBaseAnyElWasm(rn, &faulted);
+        if (faulted) return 3;
+        const addr = if (mode == 1) base else base +% decoded.op0;
+        var first: u64 = 0;
+        var second: u64 = 0;
+        var got_pair = false;
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_r) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, stride * 2) >> page_shift) | el_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    first = std.mem.readInt(T, hptr[0..stride], .little);
+                    second = std.mem.readInt(T, hptr[stride..][0..stride], .little);
+                    got_pair = true;
+                }
+            }
+        }
+        if (!got_pair) {
+            const a = self.loadPairSlowWasm(mem, T, addr);
+            const fl = self.cold_fault_flag;
+            if (fl == 0) {
+                first = a;
+                second = self.cold_pair_hi;
+            } else {
+                self.cold_fault_flag = 0;
+                if (fl != 1) return 3;
+                first = self.loadAnyElWasm(mem, T, addr, el_shift, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                second = self.loadAnyElWasm(mem, T, addr +% stride, el_shift, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+            }
+        }
+        self.writeReg(rt, width, first);
+        self.writeReg(rt2, width, second);
+        if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+        return 0;
+    }
+
+    inline fn execStorePairAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        el_shift: u64,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const width: u8 = if (T == u64) 64 else 32;
+        const stride = @sizeOf(T);
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const mode = (decoded.op1 >> 15) & 0x3;
+        var faulted = false;
+        const base = self.addressBaseAnyElWasm(rn, &faulted);
+        if (faulted) return 3;
+        const addr = if (mode == 1) base else base +% decoded.op0;
+        const a = self.readReg(rt, width);
+        const b = self.readReg(rt2, width);
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_w) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, stride * 2) >> page_shift) | el_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..stride], @truncate(a), .little);
+                    std.mem.writeInt(T, hptr[stride..][0..stride], @truncate(b), .little);
+                    if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+                    return 0;
+                }
+            }
+        }
+        const rc = self.storePairSlowWasm(mem, T, addr, a, b);
+        if (rc == 2) return 3;
+        var inv: u32 = if (rc == 3) 1 else 0;
+        if (rc == 0) {
+            const crc = self.storePairCrossWasm(mem, T, addr, a, b);
+            if (crc == 3) return 3;
+            inv = crc;
+        }
+        if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+        return inv;
+    }
+
+    inline fn execLoadUnsignedAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        el_shift: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        var faulted = false;
+        const base = self.addressBaseAnyElWasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.loadAnyElWasm(mem, T, base +% decoded.op0, el_shift, wj_tlb_r, &faulted);
+        if (faulted) return 3;
+        self.writeReg(rt, if (T == u64) 64 else 32, value);
+        return 0;
+    }
+
+    inline fn execStoreUnsignedAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        el_shift: u64,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        var faulted = false;
+        const base = self.addressBaseAnyElWasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.readReg(rt, if (T == u64) 64 else 32);
+        return self.storeAnyElWasm(mem, T, base +% decoded.op0, value, el_shift, wj_tlb_w);
+    }
+
+    inline fn execLoadRegOffAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        el_shift: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const size: u3 = comptime switch (T) {
+            u8 => 0,
+            u16 => 1,
+            u32 => 2,
+            u64 => 3,
+            else => unreachable,
+        };
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
+        const scaled = (decoded.op1 & (1 << 18)) != 0;
+        const index = self.readReg(rm, 64);
+        const extended = switch (option) {
+            2 => index & 0xffff_ffff,
+            6 => signExtend(index & 0xffff_ffff, 32),
+            else => index,
+        };
+        const offset = extended << (if (scaled) size else 0);
+        var faulted = false;
+        const base = self.addressBaseAnyElWasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.loadAnyElWasm(mem, T, base +% offset, el_shift, wj_tlb_r, &faulted);
+        if (faulted) return 3;
+        self.writeReg(rt, if (T == u64) 64 else 32, value);
+        return 0;
+    }
+
+    inline fn execStoreRegOffAnyElWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        el_shift: u64,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const size: u3 = comptime switch (T) {
+            u8 => 0,
+            u16 => 1,
+            u32 => 2,
+            u64 => 3,
+            else => unreachable,
+        };
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
+        const scaled = (decoded.op1 & (1 << 18)) != 0;
+        const index = self.readReg(rm, 64);
+        const extended = switch (option) {
+            2 => index & 0xffff_ffff,
+            6 => signExtend(index & 0xffff_ffff, 32),
+            else => index,
+        };
+        const offset = extended << (if (scaled) size else 0);
+        var faulted = false;
+        const base = self.addressBaseAnyElWasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.readReg(rt, if (T == u64) 64 else 32);
+        return self.storeAnyElWasm(mem, T, base +% offset, value, el_shift, wj_tlb_w);
+    }
+
+    /// Zero-error-union, zero-shadow-stack general (EL0/EL1) executor for Wasm.
+    /// Returns: 0 = ok, 1 = check state/epoch, 2 = branch taken, 3 = fault,
+    ///          4 = generic/rare/fp-simd ran (`self.pc` already set to `pc_before + 4`, check PC + state).
+    inline fn executeDecodedGeneralWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        kind: DecodedKind,
+        decoded_ptr: *const DecodedInsn,
+        pc_before: u64,
+        el_shift: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        @setEvalBranchQuota(30000);
+        const decoded = decoded_ptr.*;
+        const insn = decoded.insn;
+        switch (kind) {
+            .generic, .generic_inline => {
+                self.pc = pc_before +% 4;
+                if (self.execGenericColdWasm(mem, insn, pc_before) != 0) return 3;
+                return 4;
+            },
+            .fp_simd => {
+                self.pc = pc_before +% 4;
+                if (self.execFpSimdColdWasm(mem, insn, pc_before) != 0) return 3;
+                return 4;
+            },
+            .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
+            .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
+            .cmn_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, false),
+            .cmn_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, false),
+            .subs_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, true),
+            .subs_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, true),
+            .adds_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, true),
+            .adds_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, true),
+            .add_imm32 => self.execAddSubImmSpec(decoded, 32, false, false, true),
+            .sub_imm32 => self.execAddSubImmSpec(decoded, 32, true, false, true),
+            .ubfm_shift => self.execBitfieldShiftDecoded(decoded, false),
+            .sbfm_shift => self.execBitfieldShiftDecoded(decoded, true),
+            .and_lsl64 => self.execLogicalLslDecoded(decoded, 64, .@"and"),
+            .orr_lsl64 => self.execLogicalLslDecoded(decoded, 64, .orr),
+            .eor_lsl64 => self.execLogicalLslDecoded(decoded, 64, .eor),
+            .ands_lsl64 => self.execLogicalLslDecoded(decoded, 64, .ands),
+            .and_lsl32 => self.execLogicalLslDecoded(decoded, 32, .@"and"),
+            .orr_lsl32 => self.execLogicalLslDecoded(decoded, 32, .orr),
+            .eor_lsl32 => self.execLogicalLslDecoded(decoded, 32, .eor),
+            .ands_lsl32 => self.execLogicalLslDecoded(decoded, 32, .ands),
+            .mov_const => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                if (rd != 31) self.regs[rd] = decoded.op0;
+            },
+            .movk => self.execMovkDecoded(decoded),
+            .add_lsl64 => self.execAddSubLslDecoded(decoded, 64, false),
+            .sub_lsl64 => self.execAddSubLslDecoded(decoded, 64, true),
+            .sub_lsl32 => self.execAddSubLslDecoded(decoded, 32, true),
+            .subs_reg64 => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+                const lhs = self.readReg(rn, 64);
+                const rhs = self.readReg(rm, 64);
+                const result = lhs -% rhs;
+                self.setSubFlags(lhs, rhs, result, 64);
+                self.writeReg(rd, 64, result);
+            },
+            .add_ext64 => self.execAddSubExt64Decoded(decoded, false),
+            .sub_ext64 => self.execAddSubExt64Decoded(decoded, true),
+            .cond_select => self.execCondSelectDecoded(decoded),
+            .mul_add => self.execMulAddDecoded(decoded),
+            .shift_var => self.execShiftVarDecoded(decoded),
+            .and_imm32 => self.execLogicalImm32Decoded(decoded, .@"and"),
+            .orr_imm32 => self.execLogicalImm32Decoded(decoded, .orr),
+            .eor_imm32 => self.execLogicalImm32Decoded(decoded, .eor),
+            .ands_imm32 => self.execLogicalImm32Decoded(decoded, .ands),
+            .nop => {},
+            .adr => self.execAdrDecoded(decoded, pc_before),
+            .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),
+            .add_imm64 => self.execAddImm64Decoded(decoded),
+            .sub_imm64 => self.execSubImm64Decoded(decoded),
+            .and_imm64 => self.execLogicalImm64Decoded(decoded, .@"and"),
+            .orr_imm64 => self.execLogicalImm64Decoded(decoded, .orr),
+            .eor_imm64 => self.execLogicalImm64Decoded(decoded, .eor),
+            .ands_imm64 => self.execLogicalImm64Decoded(decoded, .ands),
+            .mov_reg32 => self.execMoveRegDecoded(decoded, 32),
+            .mov_reg64 => self.execMoveRegDecoded(decoded, 64),
+            .lsl_imm64 => self.execLslImm64Decoded(decoded),
+            .lsr_imm64 => self.execLsrImm64Decoded(decoded),
+            .asr_imm64 => self.execAsrImm64Decoded(decoded),
+            .sxtb32 => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                self.writeReg(rd, 32, signExtend(self.readReg(rn, 32), 8));
+            },
+            .cmp_shifted32 => self.execCmpShiftedRegDecoded(decoded, 32),
+            .cmp_shifted64 => self.execCmpShiftedRegDecoded(decoded, 64),
+            .add_reg64 => self.execAddReg64Decoded(decoded),
+            .sub_reg64 => self.execSubReg64Decoded(decoded),
+            .adds_reg64 => self.execAddsReg64Decoded(decoded),
+            .add_lsl_reg32 => self.execAddLslReg32Decoded(decoded),
+            .move_wide,
+            .logical_immediate,
+            .bitfield_immediate,
+            .extract_register,
+            .logical_shifted_register,
+            .add_sub_extended_register,
+            .add_sub_shifted_register,
+            .data_processing_register,
+            => return self.execAluColdWasm(kind, decoded_ptr),
+            .str_u8_unsigned => return self.execStoreUnsignedAnyElWasm(mem, u8, decoded, el_shift, wj_tlb_w),
+            .str_u16_unsigned => return self.execStoreUnsignedAnyElWasm(mem, u16, decoded, el_shift, wj_tlb_w),
+            .str_u32_unsigned => return self.execStoreUnsignedAnyElWasm(mem, u32, decoded, el_shift, wj_tlb_w),
+            .str_u64_unsigned => return self.execStoreUnsignedAnyElWasm(mem, u64, decoded, el_shift, wj_tlb_w),
+            .ldr_u8_unsigned => return self.execLoadUnsignedAnyElWasm(mem, u8, decoded, el_shift, wj_tlb_r),
+            .ldr_u16_unsigned => return self.execLoadUnsignedAnyElWasm(mem, u16, decoded, el_shift, wj_tlb_r),
+            .ldr_u32_unsigned => return self.execLoadUnsignedAnyElWasm(mem, u32, decoded, el_shift, wj_tlb_r),
+            .ldr_u64_unsigned => return self.execLoadUnsignedAnyElWasm(mem, u64, decoded, el_shift, wj_tlb_r),
+            .ldr_u64_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseAnyElWasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const val = self.loadAnyElWasm(mem, u64, addr, el_shift, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                self.writeReg(rt, 64, val);
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            },
+            .str_u64_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseAnyElWasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const rc = self.storeAnyElWasm(mem, u64, addr, self.readReg(rt, 64), el_shift, wj_tlb_w);
+                if (rc == 3) return 3;
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+                return rc;
+            },
+            .ldr_u8_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseAnyElWasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const val = self.loadAnyElWasm(mem, u8, addr, el_shift, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                self.writeReg(rt, 32, val);
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            },
+            .ldrsw_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseAnyElWasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const val = self.loadAnyElWasm(mem, u32, addr, el_shift, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                self.writeReg(rt, 64, signExtend(val, 32));
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            },
+            .str_u8_register_offset => return self.execStoreRegOffAnyElWasm(mem, u8, decoded, el_shift, wj_tlb_w),
+            .str_u16_register_offset => return self.execStoreRegOffAnyElWasm(mem, u16, decoded, el_shift, wj_tlb_w),
+            .str_u32_register_offset => return self.execStoreRegOffAnyElWasm(mem, u32, decoded, el_shift, wj_tlb_w),
+            .str_u64_register_offset => return self.execStoreRegOffAnyElWasm(mem, u64, decoded, el_shift, wj_tlb_w),
+            .ldr_u8_register_offset => return self.execLoadRegOffAnyElWasm(mem, u8, decoded, el_shift, wj_tlb_r),
+            .ldr_u16_register_offset => return self.execLoadRegOffAnyElWasm(mem, u16, decoded, el_shift, wj_tlb_r),
+            .ldr_u32_register_offset => return self.execLoadRegOffAnyElWasm(mem, u32, decoded, el_shift, wj_tlb_r),
+            .ldr_u64_register_offset => return self.execLoadRegOffAnyElWasm(mem, u64, decoded, el_shift, wj_tlb_r),
+            .stp_u32 => return self.execStorePairAnyElWasm(mem, u32, decoded, el_shift, wj_tlb_w),
+            .stp_u64 => return self.execStorePairAnyElWasm(mem, u64, decoded, el_shift, wj_tlb_w),
+            .ldp_u32 => return self.execLoadPairAnyElWasm(mem, u32, decoded, el_shift, wj_tlb_r),
+            .ldp_u64 => return self.execLoadPairAnyElWasm(mem, u64, decoded, el_shift, wj_tlb_r),
+            .branch_unconditional => {
+                if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, pc_before +% 4);
+                self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                return 2;
+            },
+            .branch_conditional,
+            .branch_conditional_eq,
+            .branch_conditional_ne,
+            .branch_conditional_hs,
+            .branch_conditional_lo,
+            .branch_conditional_hi,
+            .branch_conditional_ls,
+            => {
+                if (self.branchConditionalDecodedHolds(decoded)) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const width: u8 = if ((decoded.op1 & (1 << 5)) != 0) 64 else 32;
+                const is_nonzero = (decoded.op1 & (1 << 6)) != 0;
+                const value = self.readReg(rt, width);
+                if ((value != 0) == is_nonzero) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_zero32 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 32) == 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_nonzero32 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 32) != 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_zero64 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 64) == 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_nonzero64 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 64) != 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_test => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const bit_index: u6 = @intCast((decoded.op1 >> 5) & 0x3f);
+                const is_nonzero = (decoded.op1 & (1 << 11)) != 0;
+                const bit_set = ((self.readReg(rt, 64) >> bit_index) & 1) != 0;
+                if (bit_set == is_nonzero) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_register, .branch_return => {
+                self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64)));
+                return 2;
+            },
+            .branch_link_register => {
+                const target = self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64));
+                self.writeReg(30, 64, pc_before +% 4);
+                self.branchTo(pc_before, insn, target);
+                return 2;
+            },
+            .wfi => {
+                self.waitHint(insn);
+                return 1;
+            },
+            .clear_exclusive_monitor => self.clearExclusive(),
+            .barrier => {
+                self.execBarrier(insn);
+                return 1;
+            },
+            .psci_call, .supervisor_call, .breakpoint => return self.execGeneralPrivColdWasm(kind),
+            .sysreg_read_sp_el0 => {
+                if (self.current_el == 0) {
+                    self.cold_fault_err = error.UnsupportedInstruction;
+                    return 3;
+                }
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                self.recordDebugSysreg(sys_sp_el0);
+                self.writeReg(rt, 64, self.sp_el0);
+            },
+            .sysreg_read_tpidr_el1 => {
+                if (self.current_el == 0) {
+                    self.cold_fault_err = error.UnsupportedInstruction;
+                    return 3;
+                }
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                self.recordDebugSysreg(sys_tpidr_el1);
+                self.writeReg(rt, 64, self.tpidr_el1);
+            },
+            .load_store_unsigned,
+            .load_store_indexed,
+            .load_store_register_offset,
+            .load_store_pair,
+            .load_literal,
+            .load_store_exclusive,
+            .atomic_memory,
+            .sysreg_read,
+            .sysreg_write,
+            .system_instruction,
+            .vector_multiple_structure,
+            .vector_single_structure,
+            .vector_ld1_1,
+            .vector_ld1_2,
+            .vector_ld4r,
+            .vector_ld1r,
+            .vector_ld4r_post,
+            .vector_ld1_1_post,
+            .vector_ld1_2_post,
+            .vector_load_store_unsigned,
+            .vector_load_store_unscaled,
+            .vector_load_store_register_offset,
+            .vector_load_store_pair,
+            .vector_and,
+            .vector_bic,
+            .vector_orr,
+            .vector_orn,
+            .vector_eor,
+            .vector_bit,
+            .vector_bsl,
+            .vector_bif,
+            .vector_add,
+            .vector_sub,
+            .vector_sshl,
+            .vector_ushl,
+            .vector_cmgt,
+            .vector_cmge,
+            .vector_cmhi,
+            .vector_cmhs,
+            .vector_cmeq,
+            .vector_dup_general,
+            => {
+                self.pc = pc_before +% 4;
+                const rc = self.execRareDecodedColdWasm(mem, kind, decoded_ptr, pc_before);
+                if (rc == 2) return 3;
+                return 4;
+            },
+        }
+        return 0;
+    }
+
+    noinline fn execAluColdWasm(self: *Cpu, kind: DecodedKind, decoded_ptr: *const DecodedInsn) u32 {
+        const decoded = decoded_ptr.*;
+        const insn = decoded.insn;
+        const res: anyerror!void = switch (kind) {
+            .move_wide => self.execMoveWideDecoded(decoded),
+            .logical_immediate => self.execLogicalImmediateDecoded(decoded),
+            .bitfield_immediate => self.execBitfieldImmediate(insn),
+            .extract_register => self.execExtractRegister(insn),
+            .logical_shifted_register => self.execLogicalShiftedRegisterDecoded(decoded),
+            .add_sub_extended_register => self.execAddSubExtendedRegisterDecoded(decoded),
+            .add_sub_shifted_register => self.execAddSubShiftedRegisterDecoded(decoded),
+            .data_processing_register => self.execDataProcessingRegisterDecoded(decoded),
+            else => unreachable,
+        };
+        res catch |err| {
+            self.cold_fault_err = err;
+            return 3;
+        };
+        return 0;
+    }
+
+    noinline fn storePairCrossWasm(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, a: u64, b: u64) u32 {
+        const dec_before = self.decoded_epoch;
+        self.checkCrossPageWrite(mem, addr, @sizeOf(T) * 2) catch |err| {
+            self.cold_fault_err = err;
+            return 3;
+        };
+        self.store(mem, T, addr, a) catch |err| {
+            self.cold_fault_err = err;
+            return 3;
+        };
+        self.store(mem, T, addr +% @sizeOf(T), b) catch |err| {
+            self.cold_fault_err = err;
+            return 3;
+        };
+        return if (self.decoded_epoch != dec_before) 1 else 0;
+    }
+
+    inline fn addressBaseEl0Wasm(self: *Cpu, rn: u5, faulted: *bool) u64 {
+        if (rn != 31) return self.regs[rn];
+        const sp = self.sp_el0;
+        if ((sp & 0xf) != 0 and (self.sctlr_el1 & sctlr_sa0) != 0) {
+            @branchHint(.unlikely);
+            self.cold_fault_err = error.SpAlignmentFault;
+            faulted.* = true;
+            return 0;
+        }
+        return sp;
+    }
+
+    inline fn loadEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        addr: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+        faulted: *bool,
+    ) u64 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_r) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = lastByte(addr, @sizeOf(T)) >> page_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    return std.mem.readInt(T, hptr[0..@sizeOf(T)], .little);
+                }
+            }
+        } else {
+            if (self.readCachedInt(mem, T, addr)) |v| return v;
+        }
+        const v = self.loadSlowWasm(mem, T, addr, .read);
+        if (self.cold_fault_flag != 0) {
+            self.cold_fault_flag = 0;
+            faulted.* = true;
+            return 0;
+        }
+        return v;
+    }
+
+    /// Returns 0 = ok (no code invalidation), 1 = ok (decoded_epoch changed), 3 = fault.
+    inline fn storeEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        addr: u64,
+        value: u64,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_w) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = lastByte(addr, @sizeOf(T)) >> page_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..@sizeOf(T)], @truncate(value), .little);
+                    return 0;
+                }
+            }
+        } else {
+            const dec_before = self.decoded_epoch;
+            if (self.writeCachedInt(mem, T, addr, @truncate(value))) {
+                self.recordWatchedStore(T, addr, 0, value);
+                return if (self.decoded_epoch != dec_before) 1 else 0;
+            }
+        }
+        const rc = self.storeSlowWasm(mem, T, addr, value);
+        if (rc == 1) return 3;
+        return if (rc == 2) 1 else 0;
+    }
+
+    inline fn execLoadPairEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const width: u8 = if (T == u64) 64 else 32;
+        const stride = @sizeOf(T);
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const mode = (decoded.op1 >> 15) & 0x3;
+        var faulted = false;
+        const base = self.addressBaseEl0Wasm(rn, &faulted);
+        if (faulted) return 3;
+        const addr = if (mode == 1) base else base +% decoded.op0;
+        var first: u64 = 0;
+        var second: u64 = 0;
+        var got_pair = false;
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_r) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = lastByte(addr, stride * 2) >> page_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    first = std.mem.readInt(T, hptr[0..stride], .little);
+                    second = std.mem.readInt(T, hptr[stride..][0..stride], .little);
+                    got_pair = true;
+                }
+            }
+        }
+        if (!got_pair) {
+            const a = self.loadPairSlowWasm(mem, T, addr);
+            const fl = self.cold_fault_flag;
+            if (fl == 0) {
+                first = a;
+                second = self.cold_pair_hi;
+            } else {
+                self.cold_fault_flag = 0;
+                if (fl != 1) return 3;
+                first = self.loadEl0Wasm(mem, T, addr, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                second = self.loadEl0Wasm(mem, T, addr +% stride, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+            }
+        }
+        self.writeReg(rt, width, first);
+        self.writeReg(rt2, width, second);
+        if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+        return 0;
+    }
+
+    inline fn execStorePairEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const width: u8 = if (T == u64) 64 else 32;
+        const stride = @sizeOf(T);
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rt2: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const mode = (decoded.op1 >> 15) & 0x3;
+        var faulted = false;
+        const base = self.addressBaseEl0Wasm(rn, &faulted);
+        if (faulted) return 3;
+        const addr = if (mode == 1) base else base +% decoded.op0;
+        const a = self.readReg(rt, width);
+        const b = self.readReg(rt2, width);
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (wj_tlb_w) |tlb| {
+                const entry = &tlb[wasm_jit.tlbIndex(addr)];
+                const tag = lastByte(addr, stride * 2) >> page_shift;
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..stride], @truncate(a), .little);
+                    std.mem.writeInt(T, hptr[stride..][0..stride], @truncate(b), .little);
+                    if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+                    return 0;
+                }
+            }
+        }
+        const rc = self.storePairSlowWasm(mem, T, addr, a, b);
+        if (rc == 2) return 3;
+        var inv: u32 = if (rc == 3) 1 else 0;
+        if (rc == 0) {
+            const crc = self.storePairCrossWasm(mem, T, addr, a, b);
+            if (crc == 3) return 3;
+            inv = crc;
+        }
+        if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+        return inv;
+    }
+
+    inline fn execLoadUnsignedEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        var faulted = false;
+        const base = self.addressBaseEl0Wasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.loadEl0Wasm(mem, T, base +% decoded.op0, wj_tlb_r, &faulted);
+        if (faulted) return 3;
+        self.writeReg(rt, if (T == u64) 64 else 32, value);
+        return 0;
+    }
+
+    inline fn execStoreUnsignedEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        var faulted = false;
+        const base = self.addressBaseEl0Wasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.readReg(rt, if (T == u64) 64 else 32);
+        return self.storeEl0Wasm(mem, T, base +% decoded.op0, value, wj_tlb_w);
+    }
+
+    inline fn execLoadRegOffEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const size: u3 = comptime switch (T) {
+            u8 => 0,
+            u16 => 1,
+            u32 => 2,
+            u64 => 3,
+            else => unreachable,
+        };
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
+        const scaled = (decoded.op1 & (1 << 18)) != 0;
+        const index = self.readReg(rm, 64);
+        const extended = switch (option) {
+            2 => index & 0xffff_ffff,
+            6 => signExtend(index & 0xffff_ffff, 32),
+            else => index,
+        };
+        const offset = extended << (if (scaled) size else 0);
+        var faulted = false;
+        const base = self.addressBaseEl0Wasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.loadEl0Wasm(mem, T, base +% offset, wj_tlb_r, &faulted);
+        if (faulted) return 3;
+        self.writeReg(rt, if (T == u64) 64 else 32, value);
+        return 0;
+    }
+
+    inline fn execStoreRegOffEl0Wasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        comptime T: type,
+        decoded: DecodedInsn,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        const size: u3 = comptime switch (T) {
+            u8 => 0,
+            u16 => 1,
+            u32 => 2,
+            u64 => 3,
+            else => unreachable,
+        };
+        const rt: u5 = @intCast(decoded.op1 & 0x1f);
+        const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+        const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+        const option: u3 = @intCast((decoded.op1 >> 15) & 0x7);
+        const scaled = (decoded.op1 & (1 << 18)) != 0;
+        const index = self.readReg(rm, 64);
+        const extended = switch (option) {
+            2 => index & 0xffff_ffff,
+            6 => signExtend(index & 0xffff_ffff, 32),
+            else => index,
+        };
+        const offset = extended << (if (scaled) size else 0);
+        var faulted = false;
+        const base = self.addressBaseEl0Wasm(rn, &faulted);
+        if (faulted) return 3;
+        const value = self.readReg(rt, if (T == u64) 64 else 32);
+        return self.storeEl0Wasm(mem, T, base +% offset, value, wj_tlb_w);
+    }
+
+    /// Zero-error-union, zero-shadow-stack EL0 user-scalar executor for Wasm.
+    /// Returns: 0 = ok, 1 = ok (may invalidate decoded), 2 = branch taken, 3 = fault (`self.cold_fault_err` set).
+    inline fn executeDecodedUserScalarWasm(
+        self: *Cpu,
+        mem: *memory.MachineMemory,
+        kind: DecodedKind,
+        decoded_ptr: *const DecodedInsn,
+        pc_before: u64,
+        wj_tlb_r: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+        wj_tlb_w: if (wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) ?[*]const wasm_jit.TlbEntry else void,
+    ) u32 {
+        @setEvalBranchQuota(20000);
+        std.debug.assert(self.current_el == 0);
+        const decoded = decoded_ptr.*;
+        const insn = decoded.insn;
+        switch (kind) {
+            .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
+            .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
+            .cmn_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, false),
+            .cmn_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, false),
+            .subs_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, true),
+            .subs_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, true),
+            .adds_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, true),
+            .adds_imm32 => self.execAddSubImmSpec(decoded, 32, false, true, true),
+            .add_imm32 => self.execAddSubImmSpec(decoded, 32, false, false, true),
+            .sub_imm32 => self.execAddSubImmSpec(decoded, 32, true, false, true),
+            .ubfm_shift => self.execBitfieldShiftDecoded(decoded, false),
+            .sbfm_shift => self.execBitfieldShiftDecoded(decoded, true),
+            .and_lsl64 => self.execLogicalLslDecoded(decoded, 64, .@"and"),
+            .orr_lsl64 => self.execLogicalLslDecoded(decoded, 64, .orr),
+            .eor_lsl64 => self.execLogicalLslDecoded(decoded, 64, .eor),
+            .ands_lsl64 => self.execLogicalLslDecoded(decoded, 64, .ands),
+            .and_lsl32 => self.execLogicalLslDecoded(decoded, 32, .@"and"),
+            .orr_lsl32 => self.execLogicalLslDecoded(decoded, 32, .orr),
+            .eor_lsl32 => self.execLogicalLslDecoded(decoded, 32, .eor),
+            .ands_lsl32 => self.execLogicalLslDecoded(decoded, 32, .ands),
+            .mov_const => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                if (rd != 31) self.regs[rd] = decoded.op0;
+            },
+            .movk => self.execMovkDecoded(decoded),
+            .add_lsl64 => self.execAddSubLslDecoded(decoded, 64, false),
+            .sub_lsl64 => self.execAddSubLslDecoded(decoded, 64, true),
+            .sub_lsl32 => self.execAddSubLslDecoded(decoded, 32, true),
+            .subs_reg64 => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const rm: u5 = @intCast((decoded.op1 >> 10) & 0x1f);
+                const lhs = self.readReg(rn, 64);
+                const rhs = self.readReg(rm, 64);
+                const result = lhs -% rhs;
+                self.setSubFlags(lhs, rhs, result, 64);
+                self.writeReg(rd, 64, result);
+            },
+            .add_ext64 => self.execAddSubExt64Decoded(decoded, false),
+            .sub_ext64 => self.execAddSubExt64Decoded(decoded, true),
+            .cond_select => self.execCondSelectDecoded(decoded),
+            .mul_add => self.execMulAddDecoded(decoded),
+            .shift_var => self.execShiftVarDecoded(decoded),
+            .and_imm32 => self.execLogicalImm32Decoded(decoded, .@"and"),
+            .orr_imm32 => self.execLogicalImm32Decoded(decoded, .orr),
+            .eor_imm32 => self.execLogicalImm32Decoded(decoded, .eor),
+            .ands_imm32 => self.execLogicalImm32Decoded(decoded, .ands),
+            .nop => {},
+            .adr => self.execAdrDecoded(decoded, pc_before),
+            .add_sub_immediate => self.execAddSubImmediateDecoded(decoded),
+            .add_imm64 => self.execAddImm64Decoded(decoded),
+            .sub_imm64 => self.execSubImm64Decoded(decoded),
+            .and_imm64 => self.execLogicalImm64Decoded(decoded, .@"and"),
+            .orr_imm64 => self.execLogicalImm64Decoded(decoded, .orr),
+            .eor_imm64 => self.execLogicalImm64Decoded(decoded, .eor),
+            .ands_imm64 => self.execLogicalImm64Decoded(decoded, .ands),
+            .mov_reg32 => self.execMoveRegDecoded(decoded, 32),
+            .mov_reg64 => self.execMoveRegDecoded(decoded, 64),
+            .lsl_imm64 => self.execLslImm64Decoded(decoded),
+            .lsr_imm64 => self.execLsrImm64Decoded(decoded),
+            .asr_imm64 => self.execAsrImm64Decoded(decoded),
+            .sxtb32 => {
+                const rd: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                self.writeReg(rd, 32, signExtend(self.readReg(rn, 32), 8));
+            },
+            .cmp_shifted32 => self.execCmpShiftedRegDecoded(decoded, 32),
+            .cmp_shifted64 => self.execCmpShiftedRegDecoded(decoded, 64),
+            .add_reg64 => self.execAddReg64Decoded(decoded),
+            .sub_reg64 => self.execSubReg64Decoded(decoded),
+            .adds_reg64 => self.execAddsReg64Decoded(decoded),
+            .add_lsl_reg32 => self.execAddLslReg32Decoded(decoded),
+            .move_wide,
+            .logical_immediate,
+            .bitfield_immediate,
+            .extract_register,
+            .logical_shifted_register,
+            .add_sub_extended_register,
+            .add_sub_shifted_register,
+            .data_processing_register,
+            => return self.execAluColdWasm(kind, decoded_ptr),
+            .load_store_unsigned,
+            .load_store_indexed,
+            .load_store_register_offset,
+            .load_store_pair,
+            .load_literal,
+            .load_store_exclusive,
+            .atomic_memory,
+            .sysreg_read,
+            .vector_and,
+            .vector_bic,
+            .vector_orr,
+            .vector_orn,
+            .vector_eor,
+            .vector_bit,
+            .vector_bsl,
+            .vector_bif,
+            .vector_add,
+            .vector_sub,
+            .vector_sshl,
+            .vector_ushl,
+            .vector_cmgt,
+            .vector_cmge,
+            .vector_cmhi,
+            .vector_cmhs,
+            .vector_cmeq,
+            .vector_dup_general,
+            .vector_multiple_structure,
+            .vector_single_structure,
+            .vector_ld1_1,
+            .vector_ld1_2,
+            .vector_ld4r,
+            .vector_ld1r,
+            .vector_ld4r_post,
+            .vector_ld1_1_post,
+            .vector_ld1_2_post,
+            .vector_load_store_unsigned,
+            .vector_load_store_unscaled,
+            .vector_load_store_register_offset,
+            .vector_load_store_pair,
+            => {
+                const rc = self.execRareDecodedColdWasm(mem, kind, decoded_ptr, pc_before);
+                if (rc == 2) return 3;
+                return if (rc != 0) 1 else 0;
+            },
+            .str_u8_unsigned => return self.execStoreUnsignedEl0Wasm(mem, u8, decoded, wj_tlb_w),
+            .str_u16_unsigned => return self.execStoreUnsignedEl0Wasm(mem, u16, decoded, wj_tlb_w),
+            .str_u32_unsigned => return self.execStoreUnsignedEl0Wasm(mem, u32, decoded, wj_tlb_w),
+            .str_u64_unsigned => return self.execStoreUnsignedEl0Wasm(mem, u64, decoded, wj_tlb_w),
+            .ldr_u8_unsigned => return self.execLoadUnsignedEl0Wasm(mem, u8, decoded, wj_tlb_r),
+            .ldr_u16_unsigned => return self.execLoadUnsignedEl0Wasm(mem, u16, decoded, wj_tlb_r),
+            .ldr_u32_unsigned => return self.execLoadUnsignedEl0Wasm(mem, u32, decoded, wj_tlb_r),
+            .ldr_u64_unsigned => return self.execLoadUnsignedEl0Wasm(mem, u64, decoded, wj_tlb_r),
+            .ldr_u64_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseEl0Wasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const val = self.loadEl0Wasm(mem, u64, addr, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                self.writeReg(rt, 64, val);
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            },
+            .str_u64_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseEl0Wasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const rc = self.storeEl0Wasm(mem, u64, addr, self.readReg(rt, 64), wj_tlb_w);
+                if (rc == 3) return 3;
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+                return rc;
+            },
+            .ldr_u8_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseEl0Wasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const val = self.loadEl0Wasm(mem, u8, addr, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                self.writeReg(rt, 32, val);
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            },
+            .ldrsw_indexed => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
+                const mode = (decoded.op1 >> 10) & 0x3;
+                var faulted = false;
+                const base = self.addressBaseEl0Wasm(rn, &faulted);
+                if (faulted) return 3;
+                const addr = if (mode == 1) base else base +% decoded.op0;
+                const val = self.loadEl0Wasm(mem, u32, addr, wj_tlb_r, &faulted);
+                if (faulted) return 3;
+                self.writeReg(rt, 64, signExtend(val, 32));
+                if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            },
+            .str_u8_register_offset => return self.execStoreRegOffEl0Wasm(mem, u8, decoded, wj_tlb_w),
+            .str_u16_register_offset => return self.execStoreRegOffEl0Wasm(mem, u16, decoded, wj_tlb_w),
+            .str_u32_register_offset => return self.execStoreRegOffEl0Wasm(mem, u32, decoded, wj_tlb_w),
+            .str_u64_register_offset => return self.execStoreRegOffEl0Wasm(mem, u64, decoded, wj_tlb_w),
+            .ldr_u8_register_offset => return self.execLoadRegOffEl0Wasm(mem, u8, decoded, wj_tlb_r),
+            .ldr_u16_register_offset => return self.execLoadRegOffEl0Wasm(mem, u16, decoded, wj_tlb_r),
+            .ldr_u32_register_offset => return self.execLoadRegOffEl0Wasm(mem, u32, decoded, wj_tlb_r),
+            .ldr_u64_register_offset => return self.execLoadRegOffEl0Wasm(mem, u64, decoded, wj_tlb_r),
+            .stp_u32 => return self.execStorePairEl0Wasm(mem, u32, decoded, wj_tlb_w),
+            .stp_u64 => return self.execStorePairEl0Wasm(mem, u64, decoded, wj_tlb_w),
+            .ldp_u32 => return self.execLoadPairEl0Wasm(mem, u32, decoded, wj_tlb_r),
+            .ldp_u64 => return self.execLoadPairEl0Wasm(mem, u64, decoded, wj_tlb_r),
+            .branch_unconditional => {
+                if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, pc_before +% 4);
+                self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                return 2;
+            },
+            .branch_conditional,
+            .branch_conditional_eq,
+            .branch_conditional_ne,
+            .branch_conditional_hs,
+            .branch_conditional_lo,
+            .branch_conditional_hi,
+            .branch_conditional_ls,
+            => {
+                if (self.branchConditionalDecodedHolds(decoded)) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const width: u8 = if ((decoded.op1 & (1 << 5)) != 0) 64 else 32;
+                const is_nonzero = (decoded.op1 & (1 << 6)) != 0;
+                const value = self.readReg(rt, width);
+                if ((value != 0) == is_nonzero) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_zero32 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 32) == 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_nonzero32 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 32) != 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_zero64 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 64) == 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_compare_nonzero64 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 64) != 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_test => {
+                const rt: u5 = @intCast(decoded.op1 & 0x1f);
+                const bit_index: u6 = @intCast((decoded.op1 >> 5) & 0x3f);
+                const is_nonzero = (decoded.op1 & (1 << 11)) != 0;
+                const bit_set = ((self.readReg(rt, 64) >> bit_index) & 1) != 0;
+                if (bit_set == is_nonzero) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    return 2;
+                }
+            },
+            .branch_register, .branch_return => {
+                self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64)));
+                return 2;
+            },
+            .branch_link_register => {
+                const target = self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64));
+                self.writeReg(30, 64, pc_before +% 4);
+                self.branchTo(pc_before, insn, target);
+                return 2;
+            },
+            .clear_exclusive_monitor => self.clearExclusive(),
+            .barrier => {
+                const decoded_epoch_before = self.decoded_epoch;
+                self.execBarrier(insn);
+                return if (self.decoded_epoch != decoded_epoch_before) 1 else 0;
+            },
+            .fp_simd => {
+                if (self.execFpSimdColdWasm(mem, insn, pc_before) != 0) return 3;
+                return 1;
+            },
+            else => unreachable,
+        }
+        return 0;
+    }
+
     /// Executes one decoded instruction of any kind. `kind` is
     /// `decoded.kind()`; threaded handlers pass it as a compile-time constant.
-    inline fn executeDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !void {
+    inline fn executeDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded_ptr: *const DecodedInsn, pc_before: u64) !void {
         @setEvalBranchQuota(30000);
+        const decoded = decoded_ptr.*;
         const insn = decoded.insn;
-        if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
+        }
         switch (kind) {
-            .generic, .generic_inline => try self.execute(mem, insn, pc_before),
-            .fp_simd => try self.executeFpSimd(mem, insn, pc_before),
+            .generic, .generic_inline => if (comptime builtin.target.cpu.arch.isWasm()) {
+                if (self.execGenericColdWasm(mem, insn, pc_before) != 0) return self.cold_fault_err;
+            } else {
+                try self.execute(mem, insn, pc_before);
+            },
+            .fp_simd => if (comptime builtin.target.cpu.arch.isWasm()) {
+                if (self.execFpSimdColdWasm(mem, insn, pc_before) != 0) return self.cold_fault_err;
+            } else {
+                try self.executeFpSimd(mem, insn, pc_before);
+            },
             .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
             .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
             .cmn_imm64 => self.execAddSubImmSpec(decoded, 64, false, true, false),
@@ -6335,39 +8706,32 @@ pub const Cpu = struct {
             .adds_reg64 => self.execAddsReg64Decoded(decoded),
             .add_lsl_reg32 => self.execAddLslReg32Decoded(decoded),
             .data_processing_register => try self.execDataProcessingRegisterDecoded(decoded),
-            .load_store_unsigned => try self.execLoadStoreUnsigned(mem, insn),
-            .str_u8_unsigned => try self.execStoreUnsignedDecoded(path, mem, u8, decoded),
-            .str_u16_unsigned => try self.execStoreUnsignedDecoded(path, mem, u16, decoded),
-            .str_u32_unsigned => try self.execStoreUnsignedDecoded(path, mem, u32, decoded),
-            .str_u64_unsigned => try self.execStoreUnsignedDecoded(path, mem, u64, decoded),
+            .str_u8_unsigned => _ = try self.execStoreUnsignedDecoded(path, false, mem, u8, decoded),
+            .str_u16_unsigned => _ = try self.execStoreUnsignedDecoded(path, false, mem, u16, decoded),
+            .str_u32_unsigned => _ = try self.execStoreUnsignedDecoded(path, false, mem, u32, decoded),
+            .str_u64_unsigned => _ = try self.execStoreUnsignedDecoded(path, false, mem, u64, decoded),
             .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(path, mem, u8, decoded),
             .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(path, mem, u16, decoded),
             .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(path, mem, u32, decoded),
             .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(path, mem, u64, decoded),
-            .load_store_indexed => try self.execLoadStoreIndexedDecoded(mem, decoded),
             .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(path, mem, decoded),
-            .str_u64_indexed => try self.execStoreIndexedU64Decoded(path, mem, decoded),
+            .str_u64_indexed => _ = try self.execStoreIndexedU64Decoded(path, false, mem, decoded),
             .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(path, mem, decoded),
             .ldrsw_indexed => try self.execLoadIndexedS32Decoded(path, mem, decoded),
-            .load_store_register_offset => try self.execLoadStoreRegisterOffset(mem, insn),
-            .str_u8_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u8, decoded),
-            .str_u16_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u16, decoded),
-            .str_u32_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u32, decoded),
-            .str_u64_register_offset => try self.execStoreRegisterOffsetDecoded(path, mem, u64, decoded),
+            .str_u8_register_offset => _ = try self.execStoreRegisterOffsetDecoded(path, false, mem, u8, decoded),
+            .str_u16_register_offset => _ = try self.execStoreRegisterOffsetDecoded(path, false, mem, u16, decoded),
+            .str_u32_register_offset => _ = try self.execStoreRegisterOffsetDecoded(path, false, mem, u32, decoded),
+            .str_u64_register_offset => _ = try self.execStoreRegisterOffsetDecoded(path, false, mem, u64, decoded),
             .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u8, decoded),
             .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u16, decoded),
             .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u32, decoded),
             .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u64, decoded),
-            .load_store_pair => try self.execLoadStorePair(mem, insn),
-            .stp_u32 => try self.execStorePairDecoded(path, mem, u32, decoded),
-            .stp_u64 => try self.execStorePairDecoded(path, mem, u64, decoded),
+            .stp_u32 => _ = try self.execStorePairDecoded(path, false, mem, u32, decoded),
+            .stp_u64 => _ = try self.execStorePairDecoded(path, false, mem, u64, decoded),
             .ldp_u32 => try self.execLoadPairDecoded(path, mem, u32, decoded),
             .ldp_u64 => try self.execLoadPairDecoded(path, mem, u64, decoded),
-            .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
-            .load_store_exclusive => try self.execLoadStoreExclusive(mem, insn),
-            .atomic_memory => try self.execAtomicMemory(mem, insn),
             .branch_unconditional => {
-                if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, self.pc);
+                if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, pc_before +% 4);
                 self.branchTo(pc_before, insn, pc_before +% decoded.op0);
             },
             .branch_conditional,
@@ -6399,7 +8763,7 @@ pub const Cpu = struct {
             .branch_register, .branch_return => self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64))),
             .branch_link_register => {
                 const target = self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64));
-                self.writeReg(30, 64, self.pc);
+                self.writeReg(30, 64, pc_before +% 4);
                 self.branchTo(pc_before, insn, target);
             },
             .wfi => self.waitHint(insn),
@@ -6408,7 +8772,6 @@ pub const Cpu = struct {
             .psci_call => try self.handlePsciCall(),
             .supervisor_call => return error.SupervisorCall,
             .breakpoint => return error.Breakpoint,
-            .sysreg_read => try self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
             .sysreg_read_sp_el0 => {
                 if (self.current_el == 0) return error.UnsupportedInstruction;
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
@@ -6421,53 +8784,119 @@ pub const Cpu = struct {
                 self.recordDebugSysreg(sys_tpidr_el1);
                 self.writeReg(rt, 64, self.tpidr_el1);
             },
-            .sysreg_write => try self.execMsr(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
-            .system_instruction => try self.execSystemInstruction(mem, insn),
-            .vector_multiple_structure => try self.execVectorMultipleStructure(mem, insn),
-            .vector_single_structure => try self.execVectorSingleStructure(mem, insn),
-            .vector_ld1_1 => try self.execVectorLd1(mem, insn, 1, false),
-            .vector_ld1_2 => try self.execVectorLd1(mem, insn, 2, false),
-            .vector_ld4r => try self.execVectorLd4r(mem, insn, false),
-            .vector_ld1r => try self.execVectorLd1r(mem, insn),
-            .vector_ld4r_post => try self.execVectorLd4r(mem, insn, true),
-            .vector_ld1_1_post => try self.execVectorLd1(mem, insn, 1, true),
-            .vector_ld1_2_post => try self.execVectorLd1(mem, insn, 2, true),
-            .vector_load_store_unsigned => try self.execVectorLoadStoreUnsigned(mem, insn),
-            .vector_load_store_unscaled => try self.execVectorLoadStoreUnscaled(mem, insn),
-            .vector_load_store_register_offset => try self.execVectorLoadStoreRegisterOffset(mem, insn),
-            .vector_load_store_pair => try self.execVectorLoadStorePair(mem, insn),
-            .vector_and => self.execVectorAnd(insn),
-            .vector_bic => self.execVectorBic(insn),
-            .vector_orr => self.execVectorOrr(insn),
-            .vector_orn => self.execVectorOrn(insn),
-            .vector_eor => self.execVectorEor(insn),
-            .vector_bit => self.execVectorBit(insn),
-            .vector_bsl => self.execVectorBsl(insn),
-            .vector_bif => self.execVectorBif(insn),
-            .vector_add => self.execVectorAddElements(insn),
-            .vector_sub => self.execVectorSubElements(insn),
-            .vector_sshl => self.execVectorShiftByVector(insn, true),
-            .vector_ushl => self.execVectorShiftByVector(insn, false),
-            .vector_cmgt => self.execVectorCompareSigned(insn, false),
-            .vector_cmge => self.execVectorCompareSigned(insn, true),
-            .vector_cmhi => self.execVectorCompareHigher(insn),
-            .vector_cmhs => self.execVectorCompareHigherSame(insn),
-            .vector_cmeq => self.execVectorCompareEqual(insn),
-            .vector_dup_general => try self.execVectorDup(insn),
+            .load_store_unsigned,
+            .load_store_indexed,
+            .load_store_register_offset,
+            .load_store_pair,
+            .load_literal,
+            .load_store_exclusive,
+            .atomic_memory,
+            .sysreg_read,
+            .sysreg_write,
+            .system_instruction,
+            .vector_multiple_structure,
+            .vector_single_structure,
+            .vector_ld1_1,
+            .vector_ld1_2,
+            .vector_ld4r,
+            .vector_ld1r,
+            .vector_ld4r_post,
+            .vector_ld1_1_post,
+            .vector_ld1_2_post,
+            .vector_load_store_unsigned,
+            .vector_load_store_unscaled,
+            .vector_load_store_register_offset,
+            .vector_load_store_pair,
+            .vector_and,
+            .vector_bic,
+            .vector_orr,
+            .vector_orn,
+            .vector_eor,
+            .vector_bit,
+            .vector_bsl,
+            .vector_bif,
+            .vector_add,
+            .vector_sub,
+            .vector_sshl,
+            .vector_ushl,
+            .vector_cmgt,
+            .vector_cmge,
+            .vector_cmhi,
+            .vector_cmhs,
+            .vector_cmeq,
+            .vector_dup_general,
+            => if (comptime builtin.target.cpu.arch.isWasm()) {
+                if (self.execRareDecodedColdWasm(mem, kind, decoded_ptr, pc_before) == 2) return self.cold_fault_err;
+            } else switch (kind) {
+                .load_store_unsigned => try self.execLoadStoreUnsigned(mem, insn),
+                .load_store_indexed => try self.execLoadStoreIndexedDecoded(mem, decoded),
+                .load_store_register_offset => try self.execLoadStoreRegisterOffset(mem, insn),
+                .load_store_pair => try self.execLoadStorePair(mem, insn),
+                .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
+                .load_store_exclusive => try self.execLoadStoreExclusive(mem, insn),
+                .atomic_memory => try self.execAtomicMemory(mem, insn),
+                .sysreg_read => try self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
+                .sysreg_write => try self.execMsr(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
+                .system_instruction => try self.execSystemInstruction(mem, insn),
+                .vector_multiple_structure => try self.execVectorMultipleStructure(mem, insn),
+                .vector_single_structure => try self.execVectorSingleStructure(mem, insn),
+                .vector_ld1_1 => try self.execVectorLd1(mem, insn, 1, false),
+                .vector_ld1_2 => try self.execVectorLd1(mem, insn, 2, false),
+                .vector_ld4r => try self.execVectorLd4r(mem, insn, false),
+                .vector_ld1r => try self.execVectorLd1r(mem, insn),
+                .vector_ld4r_post => try self.execVectorLd4r(mem, insn, true),
+                .vector_ld1_1_post => try self.execVectorLd1(mem, insn, 1, true),
+                .vector_ld1_2_post => try self.execVectorLd1(mem, insn, 2, true),
+                .vector_load_store_unsigned => try self.execVectorLoadStoreUnsigned(mem, insn),
+                .vector_load_store_unscaled => try self.execVectorLoadStoreUnscaled(mem, insn),
+                .vector_load_store_register_offset => try self.execVectorLoadStoreRegisterOffset(mem, insn),
+                .vector_load_store_pair => try self.execVectorLoadStorePair(mem, insn),
+                .vector_and => self.execVectorAnd(insn),
+                .vector_bic => self.execVectorBic(insn),
+                .vector_orr => self.execVectorOrr(insn),
+                .vector_orn => self.execVectorOrn(insn),
+                .vector_eor => self.execVectorEor(insn),
+                .vector_bit => self.execVectorBit(insn),
+                .vector_bsl => self.execVectorBsl(insn),
+                .vector_bif => self.execVectorBif(insn),
+                .vector_add => self.execVectorAddElements(insn),
+                .vector_sub => self.execVectorSubElements(insn),
+                .vector_sshl => self.execVectorShiftByVector(insn, true),
+                .vector_ushl => self.execVectorShiftByVector(insn, false),
+                .vector_cmgt => self.execVectorCompareSigned(insn, false),
+                .vector_cmge => self.execVectorCompareSigned(insn, true),
+                .vector_cmhi => self.execVectorCompareHigher(insn),
+                .vector_cmhs => self.execVectorCompareHigherSame(insn),
+                .vector_cmeq => self.execVectorCompareEqual(insn),
+                .vector_dup_general => try self.execVectorDup(insn),
+                else => unreachable,
+            },
         }
     }
 
     /// Executes one user-scalar instruction. `kind` is `decoded.kind()`; when
     /// the caller passes it as a compile-time constant (threaded handlers),
     /// the switch reduces to that single arm.
-    inline fn executeDecodedUserScalar(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, kind: DecodedKind, decoded: DecodedInsn, pc_before: u64) !bool {
+    inline fn executeDecodedUserScalar(
+        self: *Cpu,
+        comptime path: MemPath,
+        comptime wasm_fast: bool,
+        mem: *memory.MachineMemory,
+        kind: DecodedKind,
+        decoded_ptr: *const DecodedInsn,
+        pc_before: u64,
+        out_branched: ?*bool,
+    ) !bool {
         @setEvalBranchQuota(20000);
         // User-scalar blocks only run at EL0 (classifyDecodedExec) and none of
         // their instructions changes EL, so SP is SP_EL0: optimized builds
         // drop the current_el check from every SP access.
         std.debug.assert(self.current_el == 0);
+        const decoded = decoded_ptr.*;
         const insn = decoded.insn;
-        if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            if (decodedKindIsFpSimd(kind) and self.fpSimdAccessTrapped(insn)) return error.FpAccessTrap;
+        }
         switch (kind) {
             .cmp_imm64 => self.execAddSubImmSpec(decoded, 64, true, true, false),
             .cmp_imm32 => self.execAddSubImmSpec(decoded, 32, true, true, false),
@@ -6549,108 +8978,195 @@ pub const Cpu = struct {
             .adds_reg64 => self.execAddsReg64Decoded(decoded),
             .add_lsl_reg32 => self.execAddLslReg32Decoded(decoded),
             .data_processing_register => try self.execDataProcessingRegisterDecoded(decoded),
-            .load_store_unsigned => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execLoadStoreUnsigned(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
+            .load_store_unsigned,
+            .load_store_indexed,
+            .load_store_register_offset,
+            .load_store_pair,
+            .load_literal,
+            .load_store_exclusive,
+            .atomic_memory,
+            .sysreg_read,
+            .vector_and,
+            .vector_bic,
+            .vector_orr,
+            .vector_orn,
+            .vector_eor,
+            .vector_bit,
+            .vector_bsl,
+            .vector_bif,
+            .vector_add,
+            .vector_sub,
+            .vector_sshl,
+            .vector_ushl,
+            .vector_cmgt,
+            .vector_cmge,
+            .vector_cmhi,
+            .vector_cmhs,
+            .vector_cmeq,
+            .vector_dup_general,
+            .vector_multiple_structure,
+            .vector_single_structure,
+            .vector_ld1_1,
+            .vector_ld1_2,
+            .vector_ld4r,
+            .vector_ld1r,
+            .vector_ld4r_post,
+            .vector_ld1_1_post,
+            .vector_ld1_2_post,
+            .vector_load_store_unsigned,
+            .vector_load_store_unscaled,
+            .vector_load_store_register_offset,
+            .vector_load_store_pair,
+            => if (comptime builtin.target.cpu.arch.isWasm()) {
+                const rc = self.execRareDecodedColdWasm(mem, kind, decoded_ptr, pc_before);
+                if (rc == 2) return self.cold_fault_err;
+                return rc != 0;
+            } else switch (kind) {
+                .load_store_unsigned => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execLoadStoreUnsigned(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .load_store_indexed => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execLoadStoreIndexedDecoded(mem, decoded);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .load_store_register_offset => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execLoadStoreRegisterOffset(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .load_store_pair => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execLoadStorePair(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
+                .load_store_exclusive => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execLoadStoreExclusive(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .atomic_memory => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execAtomicMemory(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .sysreg_read => try self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
+                .vector_and => self.execVectorAnd(insn),
+                .vector_bic => self.execVectorBic(insn),
+                .vector_orr => self.execVectorOrr(insn),
+                .vector_orn => self.execVectorOrn(insn),
+                .vector_eor => self.execVectorEor(insn),
+                .vector_bit => self.execVectorBit(insn),
+                .vector_bsl => self.execVectorBsl(insn),
+                .vector_bif => self.execVectorBif(insn),
+                .vector_add => self.execVectorAddElements(insn),
+                .vector_sub => self.execVectorSubElements(insn),
+                .vector_sshl => self.execVectorShiftByVector(insn, true),
+                .vector_ushl => self.execVectorShiftByVector(insn, false),
+                .vector_cmgt => self.execVectorCompareSigned(insn, false),
+                .vector_cmge => self.execVectorCompareSigned(insn, true),
+                .vector_cmhi => self.execVectorCompareHigher(insn),
+                .vector_cmhs => self.execVectorCompareHigherSame(insn),
+                .vector_cmeq => self.execVectorCompareEqual(insn),
+                .vector_dup_general => try self.execVectorDup(insn),
+                .vector_multiple_structure => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorMultipleStructure(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_single_structure => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorSingleStructure(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld1_1 => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd1(mem, insn, 1, false);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld1_2 => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd1(mem, insn, 2, false);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld4r => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd4r(mem, insn, false);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld1r => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd1r(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld4r_post => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd4r(mem, insn, true);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld1_1_post => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd1(mem, insn, 1, true);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_ld1_2_post => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLd1(mem, insn, 2, true);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_load_store_unsigned => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLoadStoreUnsigned(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_load_store_unscaled => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLoadStoreUnscaled(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_load_store_register_offset => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLoadStoreRegisterOffset(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                .vector_load_store_pair => {
+                    const decoded_epoch_before = self.decoded_epoch;
+                    try self.execVectorLoadStorePair(mem, insn);
+                    return self.decoded_epoch != decoded_epoch_before;
+                },
+                else => unreachable,
             },
-            .str_u8_unsigned => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(path, mem, u8, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u16_unsigned => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(path, mem, u16, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u32_unsigned => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(path, mem, u32, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u64_unsigned => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreUnsignedDecoded(path, mem, u64, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
+            .str_u8_unsigned => return self.execStoreUnsignedDecoded(path, wasm_fast, mem, u8, decoded),
+            .str_u16_unsigned => return self.execStoreUnsignedDecoded(path, wasm_fast, mem, u16, decoded),
+            .str_u32_unsigned => return self.execStoreUnsignedDecoded(path, wasm_fast, mem, u32, decoded),
+            .str_u64_unsigned => return self.execStoreUnsignedDecoded(path, wasm_fast, mem, u64, decoded),
             .ldr_u8_unsigned => try self.execLoadUnsignedDecoded(path, mem, u8, decoded),
             .ldr_u16_unsigned => try self.execLoadUnsignedDecoded(path, mem, u16, decoded),
             .ldr_u32_unsigned => try self.execLoadUnsignedDecoded(path, mem, u32, decoded),
             .ldr_u64_unsigned => try self.execLoadUnsignedDecoded(path, mem, u64, decoded),
-            .load_store_indexed => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execLoadStoreIndexedDecoded(mem, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
             .ldr_u64_indexed => try self.execLoadIndexedU64Decoded(path, mem, decoded),
-            .str_u64_indexed => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreIndexedU64Decoded(path, mem, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
+            .str_u64_indexed => return self.execStoreIndexedU64Decoded(path, wasm_fast, mem, decoded),
             .ldr_u8_indexed => try self.execLoadIndexedU8Decoded(path, mem, decoded),
             .ldrsw_indexed => try self.execLoadIndexedS32Decoded(path, mem, decoded),
-            .load_store_register_offset => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execLoadStoreRegisterOffset(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u8_register_offset => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(path, mem, u8, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u16_register_offset => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(path, mem, u16, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u32_register_offset => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(path, mem, u32, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .str_u64_register_offset => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStoreRegisterOffsetDecoded(path, mem, u64, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
+            .str_u8_register_offset => return self.execStoreRegisterOffsetDecoded(path, wasm_fast, mem, u8, decoded),
+            .str_u16_register_offset => return self.execStoreRegisterOffsetDecoded(path, wasm_fast, mem, u16, decoded),
+            .str_u32_register_offset => return self.execStoreRegisterOffsetDecoded(path, wasm_fast, mem, u32, decoded),
+            .str_u64_register_offset => return self.execStoreRegisterOffsetDecoded(path, wasm_fast, mem, u64, decoded),
             .ldr_u8_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u8, decoded),
             .ldr_u16_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u16, decoded),
             .ldr_u32_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u32, decoded),
             .ldr_u64_register_offset => try self.execLoadRegisterOffsetDecoded(path, mem, u64, decoded),
-            .load_store_pair => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execLoadStorePair(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .stp_u32 => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStorePairDecoded(path, mem, u32, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .stp_u64 => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execStorePairDecoded(path, mem, u64, decoded);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
+            .stp_u32 => return self.execStorePairDecoded(path, wasm_fast, mem, u32, decoded),
+            .stp_u64 => return self.execStorePairDecoded(path, wasm_fast, mem, u64, decoded),
             .ldp_u32 => try self.execLoadPairDecoded(path, mem, u32, decoded),
             .ldp_u64 => try self.execLoadPairDecoded(path, mem, u64, decoded),
-            .load_literal => try self.execLoadLiteral(mem, insn, pc_before),
-            .load_store_exclusive => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execLoadStoreExclusive(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .atomic_memory => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execAtomicMemory(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
             .branch_unconditional => {
-                if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, self.pc);
+                if ((decoded.op1 & 1) != 0) self.writeReg(30, 64, if (comptime wasm_fast) pc_before +% 4 else self.pc);
                 self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                if (comptime wasm_fast) out_branched.?.* = true;
             },
             .branch_conditional,
             .branch_conditional_eq,
@@ -6659,30 +9175,65 @@ pub const Cpu = struct {
             .branch_conditional_lo,
             .branch_conditional_hi,
             .branch_conditional_ls,
-            => self.execBranchConditionalDecoded(decoded, pc_before),
+            => {
+                if (self.branchConditionalDecodedHolds(decoded)) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
+            },
             .branch_compare => {
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
                 const width: u8 = if ((decoded.op1 & (1 << 5)) != 0) 64 else 32;
                 const is_nonzero = (decoded.op1 & (1 << 6)) != 0;
                 const value = self.readReg(rt, width);
-                if ((value != 0) == is_nonzero) self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                if ((value != 0) == is_nonzero) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
             },
-            .branch_compare_zero32 => self.execBranchCompareDecoded(decoded, pc_before, 32, false),
-            .branch_compare_nonzero32 => self.execBranchCompareDecoded(decoded, pc_before, 32, true),
-            .branch_compare_zero64 => self.execBranchCompareDecoded(decoded, pc_before, 64, false),
-            .branch_compare_nonzero64 => self.execBranchCompareDecoded(decoded, pc_before, 64, true),
+            .branch_compare_zero32 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 32) == 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
+            },
+            .branch_compare_nonzero32 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 32) != 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
+            },
+            .branch_compare_zero64 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 64) == 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
+            },
+            .branch_compare_nonzero64 => {
+                if (self.readReg(@intCast(decoded.op1 & 0x1f), 64) != 0) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
+            },
             .branch_test => {
                 const rt: u5 = @intCast(decoded.op1 & 0x1f);
                 const bit_index: u6 = @intCast((decoded.op1 >> 5) & 0x3f);
                 const is_nonzero = (decoded.op1 & (1 << 11)) != 0;
                 const bit_set = ((self.readReg(rt, 64) >> bit_index) & 1) != 0;
-                if (bit_set == is_nonzero) self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                if (bit_set == is_nonzero) {
+                    self.branchTo(pc_before, insn, pc_before +% decoded.op0);
+                    if (comptime wasm_fast) out_branched.?.* = true;
+                }
             },
-            .branch_register, .branch_return => self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64))),
+            .branch_register, .branch_return => {
+                self.branchTo(pc_before, insn, self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64)));
+                if (comptime wasm_fast) out_branched.?.* = true;
+            },
             .branch_link_register => {
                 const target = self.branchTarget(self.readReg(@intCast(decoded.op1 & 0x1f), 64));
-                self.writeReg(30, 64, self.pc);
+                self.writeReg(30, 64, if (comptime wasm_fast) pc_before +% 4 else self.pc);
                 self.branchTo(pc_before, insn, target);
+                if (comptime wasm_fast) out_branched.?.* = true;
             },
             .clear_exclusive_monitor => self.clearExclusive(),
             .barrier => {
@@ -6694,92 +9245,12 @@ pub const Cpu = struct {
             .fp_simd => {
                 // FP/SIMD data processing cannot write memory or system state;
                 // the epoch check only guards that reasoning.
-                try self.executeFpSimd(mem, insn, pc_before);
+                if (comptime builtin.target.cpu.arch.isWasm()) {
+                    if (self.execFpSimdColdWasm(mem, insn, pc_before) != 0) return self.cold_fault_err;
+                } else {
+                    try self.executeFpSimd(mem, insn, pc_before);
+                }
                 return true;
-            },
-            .vector_and => self.execVectorAnd(insn),
-            .vector_bic => self.execVectorBic(insn),
-            .vector_orr => self.execVectorOrr(insn),
-            .vector_orn => self.execVectorOrn(insn),
-            .vector_eor => self.execVectorEor(insn),
-            .vector_bit => self.execVectorBit(insn),
-            .vector_bsl => self.execVectorBsl(insn),
-            .vector_bif => self.execVectorBif(insn),
-            .vector_add => self.execVectorAddElements(insn),
-            .vector_sub => self.execVectorSubElements(insn),
-            .vector_sshl => self.execVectorShiftByVector(insn, true),
-            .vector_ushl => self.execVectorShiftByVector(insn, false),
-            .vector_cmgt => self.execVectorCompareSigned(insn, false),
-            .vector_cmge => self.execVectorCompareSigned(insn, true),
-            .vector_cmhi => self.execVectorCompareHigher(insn),
-            .vector_cmhs => self.execVectorCompareHigherSame(insn),
-            .vector_cmeq => self.execVectorCompareEqual(insn),
-            .vector_dup_general => try self.execVectorDup(insn),
-            .sysreg_read => try self.execMrs(@intCast(decoded.op1 & 0x1f), @intCast(decoded.op0)),
-            .vector_multiple_structure => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorMultipleStructure(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_single_structure => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorSingleStructure(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld1_1 => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd1(mem, insn, 1, false);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld1_2 => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd1(mem, insn, 2, false);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld4r => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd4r(mem, insn, false);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld1r => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd1r(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld4r_post => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd4r(mem, insn, true);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld1_1_post => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd1(mem, insn, 1, true);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_ld1_2_post => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLd1(mem, insn, 2, true);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_load_store_unsigned => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLoadStoreUnsigned(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_load_store_unscaled => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLoadStoreUnscaled(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_load_store_register_offset => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLoadStoreRegisterOffset(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
-            },
-            .vector_load_store_pair => {
-                const decoded_epoch_before = self.decoded_epoch;
-                try self.execVectorLoadStorePair(mem, insn);
-                return self.decoded_epoch != decoded_epoch_before;
             },
             else => unreachable,
         }
@@ -7199,7 +9670,7 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn execStoreUnsignedDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execStoreUnsignedDecoded(self: *Cpu, comptime path: MemPath, comptime wasm_fast: bool, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !bool {
         const size: u6 = comptime switch (T) {
             u8 => 0,
             u16 => 1,
@@ -7212,7 +9683,7 @@ pub const Cpu = struct {
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const addr = (try self.addressBaseVia(path, rn)) +% decoded.op0;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
-        try self.storeVia(path, mem, T, addr, value);
+        return self.storeViaInv(path, wasm_fast, mem, T, addr, value);
     }
 
     inline fn execLoadUnsignedDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
@@ -7231,7 +9702,7 @@ pub const Cpu = struct {
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
 
-    inline fn execStoreRegisterOffsetDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execStoreRegisterOffsetDecoded(self: *Cpu, comptime path: MemPath, comptime wasm_fast: bool, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !bool {
         const size: u3 = comptime switch (T) {
             u8 => 0,
             u16 => 1,
@@ -7254,7 +9725,7 @@ pub const Cpu = struct {
         const offset = extended << (if (scaled) size else 0);
         const addr = (try self.addressBaseVia(path, rn)) +% offset;
         const value = self.readReg(rt, if (T == u64) 64 else 32);
-        try self.storeVia(path, mem, T, addr, value);
+        return self.storeViaInv(path, wasm_fast, mem, T, addr, value);
     }
 
     inline fn execLoadRegisterOffsetDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
@@ -7283,7 +9754,7 @@ pub const Cpu = struct {
         self.writeReg(rt, if (T == u64) 64 else 32, value);
     }
 
-    inline fn execStorePairDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
+    inline fn execStorePairDecoded(self: *Cpu, comptime path: MemPath, comptime wasm_fast: bool, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !bool {
         const width: u8 = if (T == u64) 64 else 32;
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
@@ -7304,22 +9775,49 @@ pub const Cpu = struct {
             const paddr = entry.paddr_base + offset;
             const a = self.readReg(rt, width);
             const b = self.readReg(rt2, width);
+            const dec_before = self.decoded_epoch;
             std.mem.writeInt(T, page[offset..][0..stride], @truncate(a), .little);
             std.mem.writeInt(T, page[offset + stride ..][0..stride], @truncate(b), .little);
             if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
             self.invalidateDecodedForStore(paddr);
             self.recordWatchedStore(T, addr, paddr, a);
             self.recordWatchedStore(T, addr +% stride, paddr + stride, b);
-            return;
+            return self.decoded_epoch != dec_before;
         }
         const a = self.readReg(rt, width);
         const b = self.readReg(rt2, width);
+        if (comptime wasm_fast and wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            const stride = @sizeOf(T);
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_w[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, stride * 2) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..stride], @truncate(a), .little);
+                    std.mem.writeInt(T, hptr[stride..][0..stride], @truncate(b), .little);
+                    if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+                    return false;
+                }
+            }
+            const rc = self.storePairSlowWasm(mem, T, addr, a, b);
+            if (rc == 2) return self.cold_fault_err;
+            var inv = (rc == 3);
+            if (rc == 0) {
+                try self.checkCrossPageWrite(mem, addr, stride * 2);
+                inv = (try self.storeViaInv(path, true, mem, T, addr, a)) or
+                    (try self.storeViaInv(path, true, mem, T, addr +% stride, b));
+            }
+            if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+            return inv;
+        }
+        const dec_before = self.decoded_epoch;
         if (!try self.storePairFast(path, mem, T, addr, a, b)) {
             try self.checkCrossPageWrite(mem, addr, @sizeOf(T) * 2);
             try self.storeVia(path, mem, T, addr, a);
             try self.storeVia(path, mem, T, addr +% @sizeOf(T), b);
         }
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+        return self.decoded_epoch != dec_before;
     }
 
     inline fn execLoadPairDecoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, decoded: DecodedInsn) !void {
@@ -7754,7 +10252,7 @@ pub const Cpu = struct {
     fn hasPendingIrq(self: *Cpu, mem: *memory.MachineMemory) bool {
         if (self.smpShared()) |shared| {
             self.smpRefreshTimers(shared);
-            return shared.gic.signal[self.cpu_index].load(.seq_cst) < self.icc_pmr_el1;
+            return shared.gic.signal[self.cpu_index].val.load(.seq_cst) < self.icc_pmr_el1;
         }
         const bus = mem.devices orelse return false;
         self.refreshTimerInterrupts(bus);
@@ -7854,7 +10352,28 @@ pub const Cpu = struct {
 
         if (op0 == 1 and crn == 8) {
             const xt = self.readReg(rt, 64);
-            if (self.tlbiUserPage(op1, crm, op2, xt)) |va| self.flushTlbUserPage(va) else self.flushTlb();
+            const is_std_tlbi = op1 == 0 and (crm == 1 or crm == 3 or crm == 7);
+            const asid_scoped = is_std_tlbi and (op2 == 1 or op2 == 2 or op2 == 5);
+            const user_va = (op2 == 2) or (((xt >> 43) & 1) == 0);
+            if (asid_scoped and user_va and !self.kernel_ng_cached and (self.tcr_el1 & (1 << 22)) == 0) {
+                const asid_mask: u64 = if ((self.tcr_el1 >> 36) & 1 != 0) 0xffff else 0xff;
+                const req_asid = (xt >> 48) & asid_mask;
+                const cur_asid = (self.ttbr0_el1 >> 48) & asid_mask;
+                if (req_asid != cur_asid) {
+                    // This core's user TLBs only ever hold entries for `cur_asid`
+                    // (flushed on every `MSR TTBR0_EL1`), so skip local flush!
+                } else if (op2 == 2) {
+                    self.flushUserTlb();
+                } else if (self.tlbiUserPage(op1, crm, op2, xt)) |va| {
+                    self.flushTlbUserPage(va);
+                } else {
+                    self.flushUserTlb();
+                }
+            } else if (self.tlbiUserPage(op1, crm, op2, xt)) |va| {
+                self.flushTlbUserPage(va);
+            } else {
+                self.flushTlb();
+            }
             if (self.smpShared()) |shared| self.smpBroadcastTlbi(shared, op1, crm, op2, xt);
             return;
         }
@@ -7929,6 +10448,17 @@ pub const Cpu = struct {
 
     inline fn zeroCacheBlockFast(self: *Cpu, mem: *memory.MachineMemory, base: u64) !bool {
         const block_size: usize = 64;
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_w[wasm_jit.tlbIndex(base)];
+                const tag = (lastByte(base, block_size) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(base)) +% entry.delta);
+                    @memset(hptr[0..block_size], 0);
+                    return true;
+                }
+            }
+        }
         if (accessCrossesMinPage(base, block_size)) return false;
 
         const paddr = self.translateAddress(mem, base, .write) catch |err| {
@@ -7937,14 +10467,17 @@ pub const Cpu = struct {
             return err;
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
-        const entry: PageCacheEntry = .{
-            .tag = self.pageCacheTag(base),
-            .paddr_base = paddr & ~min_page_mask,
-            .page_ptr = page_ptr,
-            .epoch = self.cache_epoch,
-        };
-        self.writeCacheEntry(base).* = entry;
-        self.rememberWriteFastEntry(entry);
+        const pa_base = paddr & ~min_page_mask;
+        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+            const entry: PageCacheEntry = .{
+                .tag = self.pageCacheTag(base),
+                .paddr_base = pa_base,
+                .page_ptr = page_ptr,
+                .epoch = self.cache_epoch,
+            };
+            self.writeCacheEntry(base).* = entry;
+            self.rememberWriteFastEntry(entry);
+        }
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             var count_offset: u64 = 0;
             while (count_offset < block_size) : (count_offset += @sizeOf(u64)) {
@@ -7954,6 +10487,13 @@ pub const Cpu = struct {
         const offset: usize = @intCast(paddr & min_page_mask);
         @memset(page_ptr[offset..][0..block_size], 0);
         self.invalidateDecodedForStore(paddr);
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                if (!self.isTrackedCodePage(pa_base)) {
+                    wj.fillTlbW(base & ~min_page_mask, pa_base, self.current_el, page_ptr);
+                }
+            }
+        }
         self.recordWatchedStore(u64, base, paddr, 0);
         self.recordWatchedStore(u64, base +% (block_size - @sizeOf(u64)), paddr +% (block_size - @sizeOf(u64)), 0);
         return true;
@@ -8055,7 +10595,7 @@ pub const Cpu = struct {
         if (cpu_profile_options.runtime_debug_trace_enabled and from_el0 and syndrome.ec == esr_ec_svc64 and self.debug_trace_execve) {
             self.debugTraceExecve(mem);
         }
-        if (from_el0 and syndrome.ec != esr_ec_svc64) {
+        if (cpu_profile_options.runtime_debug_trace_enabled and from_el0 and syndrome.ec != esr_ec_svc64) {
             self.debug_lower_sync_count +|= 1;
             self.debug_last_lower_sync_pc = syndrome.elr;
             self.debug_last_lower_sync_insn = self.debug_insn;
@@ -8200,10 +10740,15 @@ pub const Cpu = struct {
         self.refreshBlockValidity();
     }
 
+    pub inline fn activeCacheEpoch(self: *const Cpu) u64 {
+        return if (self.current_el == 0) self.user_cache_epoch else self.cache_epoch;
+    }
+
     /// block_validity = generation and EL. Call after either changes (and on
     /// run entry, since tests and loaders may set current_el directly).
     inline fn refreshBlockValidity(self: *Cpu) void {
-        self.block_validity = (self.block_generation << 2) | self.current_el;
+        const gen = if (self.current_el == 0) self.user_block_generation else self.block_generation;
+        self.block_validity = (gen << 2) | self.current_el;
     }
 
     /// Page-cache tag: the virtual page with the exception level in its low
@@ -8957,7 +11502,7 @@ pub const Cpu = struct {
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
 
-    inline fn execStoreIndexedU64Decoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
+    inline fn execStoreIndexedU64Decoded(self: *Cpu, comptime path: MemPath, comptime wasm_fast: bool, mem: *memory.MachineMemory, decoded: DecodedInsn) !bool {
         const rt: u5 = @intCast(decoded.op1 & 0x1f);
         const rn: u5 = @intCast((decoded.op1 >> 5) & 0x1f);
         const mode = (decoded.op1 >> 10) & 0x3;
@@ -8972,14 +11517,16 @@ pub const Cpu = struct {
             const page = entry.page_ptr;
             const paddr = entry.paddr_base + offset;
             const value = self.readReg(rt, 64);
+            const dec_before = self.decoded_epoch;
             std.mem.writeInt(u64, page[offset..][0..8], value, .little);
             if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
             self.invalidateDecodedForStore(paddr);
             self.recordWatchedStore(u64, addr, paddr, value);
-            return;
+            return self.decoded_epoch != dec_before;
         }
-        try self.storeVia(path, mem, u64, addr, self.readReg(rt, 64));
+        const inv = try self.storeViaInv(path, wasm_fast, mem, u64, addr, self.readReg(rt, 64));
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
+        return inv;
     }
 
     inline fn execLoadIndexedU8Decoded(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, decoded: DecodedInsn) !void {
@@ -11035,6 +13582,30 @@ pub const Cpu = struct {
         return false;
     }
 
+    /// Direct crypto execution helper for WASM JIT (AES + SHA1/SHA256).
+    /// Caller guarantees `insn` is a valid AES/SHA encoding and `vregs` holds inputs.
+    pub fn execCryptoFast(self: *Cpu, insn: u32) void {
+        _ = self.tryExecuteCrypto(insn) catch {};
+    }
+
+    pub fn execFloatEstFast(self: *Cpu, insn: u32) void {
+        if ((insn & 0xbfbf_fc00) == 0x0ea1_d800) {
+            self.execFloatEstimate(insn, .recip, false) catch {};
+        } else if ((insn & 0xbfbf_fc00) == 0x2ea1_d800) {
+            self.execFloatEstimate(insn, .rsqrt, false) catch {};
+        } else if ((insn & 0xffbf_fc00) == 0x5ea1_d800) {
+            self.execFloatEstimate(insn, .recip, true) catch {};
+        } else if ((insn & 0xffbf_fc00) == 0x7ea1_d800) {
+            self.execFloatEstimate(insn, .rsqrt, true) catch {};
+        } else if ((insn & 0xffbf_fc00) == 0x5ea1_f800) {
+            self.execFloatEstimate(insn, .exponent, true) catch {};
+        }
+    }
+
+    pub inline fn readGenericTimerCounter(self: *Cpu) u64 {
+        return self.genericTimerCounter();
+    }
+
     /// FEAT_SHA512 (SHA512H/H2/SU0/SU1) and FEAT_SHA3 (EOR3, BCAX, RAX1,
     /// XAR). Returns false for anything else in the 0xce space.
     fn tryExecuteCryptoSha512Sha3(self: *Cpu, insn: u32) !bool {
@@ -13035,6 +15606,31 @@ pub const Cpu = struct {
     }
 
     fn loadVector128(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u128 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_r[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, 16) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    return readVector128(hptr[0..16]);
+                }
+            }
+            if (!accessCrossesMinPage(addr, 16)) {
+                const paddr = self.translateAddress(mem, addr, .read) catch |err| {
+                    self.debug_fault_addr = addr;
+                    self.debug_fault_access = .read;
+                    return err;
+                };
+                if (mem.physicalPagePtr(paddr)) |page_ptr| {
+                    if (self.wasm_jit) |wj| wj.fillTlbR(addr & ~min_page_mask, self.current_el, page_ptr);
+                    const offset: usize = @intCast(paddr & min_page_mask);
+                    return readVector128(page_ptr[offset..][0..16]);
+                }
+            }
+            const lo = try self.load(mem, u64, addr, .read);
+            const hi = try self.load(mem, u64, addr +% 8, .read);
+            return @as(u128, lo) | (@as(u128, hi) << 64);
+        }
         if (!accessCrossesMinPage(addr, 16)) {
             const vtag = self.pageCacheTag(addr);
             if (self.readFastCacheEntry(vtag)) |entry| {
@@ -13089,6 +15685,32 @@ pub const Cpu = struct {
     }
 
     fn loadVectorPair128(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !?[2]u128 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_r[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, 32) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    return .{
+                        readVector128(hptr[0..16]),
+                        readVector128(hptr[16..32]),
+                    };
+                }
+            }
+            if (accessCrossesMinPage(addr, 32)) return null;
+            const paddr = self.translateAddress(mem, addr, .read) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = .read;
+                return err;
+            };
+            const page_ptr = mem.physicalPagePtr(paddr) orelse return null;
+            if (self.wasm_jit) |wj| wj.fillTlbR(addr & ~min_page_mask, self.current_el, page_ptr);
+            const offset: usize = @intCast(paddr & min_page_mask);
+            return .{
+                readVector128(page_ptr[offset..][0..16]),
+                readVector128(page_ptr[offset + 16 ..][0..16]),
+            };
+        }
         if (accessCrossesMinPage(addr, 32)) return null;
 
         const vtag = self.pageCacheTag(addr);
@@ -13154,6 +15776,40 @@ pub const Cpu = struct {
     }
 
     fn storeVector128(self: *Cpu, mem: *memory.MachineMemory, addr: u64, value: u128) !void {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_w[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, 16) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    writeVector128(hptr[0..16], value);
+                    return;
+                }
+            }
+            if (!accessCrossesMinPage(addr, 16)) {
+                const paddr = self.translateAddress(mem, addr, .write) catch |err| {
+                    self.debug_fault_addr = addr;
+                    self.debug_fault_access = .write;
+                    return err;
+                };
+                if (mem.physicalPagePtr(paddr)) |page_ptr| {
+                    const pa_base = paddr & ~min_page_mask;
+                    const offset: usize = @intCast(paddr & min_page_mask);
+                    writeVector128(page_ptr[offset..][0..16], value);
+                    self.invalidateDecodedForStore(paddr);
+                    if (self.wasm_jit) |wj| {
+                        if (!self.isTrackedCodePage(pa_base)) {
+                            wj.fillTlbW(addr & ~min_page_mask, pa_base, self.current_el, page_ptr);
+                        }
+                    }
+                    return;
+                }
+            }
+            try self.checkCrossPageWrite(mem, addr, 16);
+            try self.store(mem, u64, addr, @truncate(value));
+            try self.store(mem, u64, addr +% 8, @truncate(value >> 64));
+            return;
+        }
         if (!accessCrossesMinPage(addr, 16)) {
             const vtag = self.pageCacheTag(addr);
             if (self.writeFastCacheEntry(vtag)) |entry| {
@@ -13220,6 +15876,36 @@ pub const Cpu = struct {
     }
 
     fn storeVectorPair128(self: *Cpu, mem: *memory.MachineMemory, addr: u64, first: u128, second: u128) !bool {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_w[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, 32) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    writeVector128(hptr[0..16], first);
+                    writeVector128(hptr[16..32], second);
+                    return true;
+                }
+            }
+            if (accessCrossesMinPage(addr, 32)) return false;
+            const paddr = self.translateAddress(mem, addr, .write) catch |err| {
+                self.debug_fault_addr = addr;
+                self.debug_fault_access = .write;
+                return err;
+            };
+            const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
+            const pa_base = paddr & ~min_page_mask;
+            const offset: usize = @intCast(paddr & min_page_mask);
+            writeVector128(page_ptr[offset..][0..16], first);
+            writeVector128(page_ptr[offset + 16 ..][0..16], second);
+            self.invalidateDecodedForStore(paddr);
+            if (self.wasm_jit) |wj| {
+                if (!self.isTrackedCodePage(pa_base)) {
+                    wj.fillTlbW(addr & ~min_page_mask, pa_base, self.current_el, page_ptr);
+                }
+            }
+            return true;
+        }
         if (accessCrossesMinPage(addr, 32)) return false;
 
         const vtag = self.pageCacheTag(addr);
@@ -13509,7 +16195,7 @@ pub const Cpu = struct {
                 self.sctlr_el1 = value;
             },
             sys_ttbr0_el1 => {
-                if (self.ttbr0_el1 != value) self.flushTlb();
+                if (self.ttbr0_el1 != value) self.flushUserTlb();
                 self.ttbr0_el1 = value;
                 self.smpPublishAsid();
             },
@@ -13588,7 +16274,13 @@ pub const Cpu = struct {
         const elapsed_ns: u128 = @intCast(elapsed_ns_signed);
         const elapsed_ticks = (elapsed_ns * boot.arch_timer_freq) / std.time.ns_per_s;
         const capped_elapsed: u64 = @intCast(@min(elapsed_ticks, std.math.maxInt(u64)));
-        return self.timer_start_insn +| capped_elapsed;
+        const raw_ticks = self.timer_start_insn +| capped_elapsed;
+        if (self.smpShared()) |shared| {
+            const prev = shared.timer_max_ticks.load(.monotonic);
+            if (raw_ticks <= prev) return prev;
+            return @max(raw_ticks, shared.timer_max_ticks.fetchMax(raw_ticks, .monotonic));
+        }
+        return raw_ticks;
     }
 
     inline fn fetchCodeWord(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u32 {
@@ -13675,13 +16367,87 @@ pub const Cpu = struct {
         self.recordWatchedStore(T, addr, 0, value);
     }
 
+    /// Store returning whether `decoded_epoch` changed. On Wasm fast hits
+    /// (`tlb_w` excludes tracked code pages), returns `false` with zero
+    /// `decoded_epoch` loads!
+    inline fn storeViaInv(self: *Cpu, comptime path: MemPath, comptime wasm_fast: bool, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) !bool {
+        if (comptime wasm_fast and path == .full and wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.writeCachedInt(mem, T, addr, @truncate(value))) return false;
+            const rc = self.storeSlowWasm(mem, T, addr, value);
+            if (rc == 1) return self.cold_fault_err;
+            return rc == 2;
+        }
+        const dec_before = self.decoded_epoch;
+        try self.storeVia(path, mem, T, addr, value);
+        return self.decoded_epoch != dec_before;
+    }
+
+    noinline fn takeColdFault(self: *Cpu) anyerror {
+        @branchHint(.unlikely);
+        self.cold_fault_flag = 0;
+        return self.cold_fault_err;
+    }
+
+    noinline fn loadSlowWasm(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, access: memory.Access) u64 {
+        return self.loadSlow(mem, T, addr, access) catch |err| {
+            self.cold_fault_err = err;
+            self.cold_fault_flag = 1;
+            return 0;
+        };
+    }
+
+    /// Returns 0 = ok (no code invalidation), 1 = fault, 2 = ok (decoded_epoch changed).
+    noinline fn storeSlowWasm(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) u32 {
+        const dec_before = self.decoded_epoch;
+        self.storeSlow(mem, T, addr, value) catch |err| {
+            self.cold_fault_err = err;
+            return 1;
+        };
+        return if (self.decoded_epoch != dec_before) 2 else 0;
+    }
+
+    noinline fn loadPairSlowWasm(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) u64 {
+        const maybe = self.loadPairSlow(mem, T, addr) catch |err| {
+            self.cold_fault_err = err;
+            self.cold_fault_flag = 2;
+            return 0;
+        };
+        if (maybe) |pair| {
+            self.cold_pair_hi = pair[1];
+            self.cold_fault_flag = 0;
+            return pair[0];
+        }
+        self.cold_fault_flag = 1;
+        return 0;
+    }
+
+    /// Returns 0 = cross-page (false), 1 = ok (no code invalidation), 2 = fault, 3 = ok (decoded_epoch changed).
+    noinline fn storePairSlowWasm(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, a: u64, b: u64) u32 {
+        const dec_before = self.decoded_epoch;
+        const ok = self.storePairSlow(mem, T, addr, a, b) catch |err| {
+            self.cold_fault_err = err;
+            return 2;
+        };
+        if (!ok) return 0;
+        return if (self.decoded_epoch != dec_before) 3 else 1;
+    }
+
     inline fn load(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, access: memory.Access) !u64 {
+        if (access == .read) {
+            if (self.readCachedInt(mem, T, addr)) |value| return value;
+        }
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            const v = self.loadSlowWasm(mem, T, addr, access);
+            if (self.cold_fault_flag != 0) return self.takeColdFault();
+            return v;
+        }
+        return self.loadSlow(mem, T, addr, access);
+    }
+
+    noinline fn loadSlow(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, access: memory.Access) !u64 {
         if (accessCrossesMinPage(addr, @sizeOf(T))) {
             @branchHint(.unlikely);
             return self.loadCrossPage(mem, T, addr, access);
-        }
-        if (access == .read) {
-            if (self.readCachedInt(mem, T, addr)) |value| return value;
         }
         const paddr = self.translateAddress(mem, addr, access) catch |err| {
             self.debug_fault_addr = addr;
@@ -13690,14 +16456,21 @@ pub const Cpu = struct {
         };
         if (access == .read) {
             if (mem.physicalPagePtr(paddr)) |page_ptr| {
-                const entry: PageCacheEntry = .{
-                    .tag = self.pageCacheTag(addr),
-                    .paddr_base = paddr & ~min_page_mask,
-                    .page_ptr = page_ptr,
-                    .epoch = self.cache_epoch,
-                };
-                self.readCacheEntry(addr).* = entry;
-                self.rememberReadFastEntry(entry);
+                if (comptime wasm_jit.enabled) {
+                    if (self.wasm_jit) |wj| {
+                        wj.fillTlbR(addr & ~min_page_mask, self.current_el, page_ptr);
+                    }
+                }
+                if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+                    const entry: PageCacheEntry = .{
+                        .tag = self.pageCacheTag(addr),
+                        .paddr_base = paddr & ~min_page_mask,
+                        .page_ptr = page_ptr,
+                        .epoch = self.cache_epoch,
+                    };
+                    self.readCacheEntry(addr).* = entry;
+                    self.rememberReadFastEntry(entry);
+                }
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
                     mem.countPhysicalAccess(paddr, .read);
@@ -13734,13 +16507,21 @@ pub const Cpu = struct {
     }
 
     inline fn store(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) !void {
-        if (accessCrossesMinPage(addr, @sizeOf(T))) {
-            @branchHint(.unlikely);
-            return self.storeCrossPage(mem, T, addr, value);
-        }
         if (self.writeCachedInt(mem, T, addr, @truncate(value))) {
             self.recordWatchedStore(T, addr, 0, value);
             return;
+        }
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            if (self.storeSlowWasm(mem, T, addr, value) == 1) return self.cold_fault_err;
+            return;
+        }
+        return self.storeSlow(mem, T, addr, value);
+    }
+
+    noinline fn storeSlow(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: u64) !void {
+        if (accessCrossesMinPage(addr, @sizeOf(T))) {
+            @branchHint(.unlikely);
+            return self.storeCrossPage(mem, T, addr, value);
         }
         const paddr = self.translateAddress(mem, addr, .write) catch |err| {
             self.debug_fault_addr = addr;
@@ -13748,14 +16529,17 @@ pub const Cpu = struct {
             return err;
         };
         if (mem.physicalPagePtr(paddr)) |page_ptr| {
-            const entry: PageCacheEntry = .{
-                .tag = self.pageCacheTag(addr),
-                .paddr_base = paddr & ~min_page_mask,
-                .page_ptr = page_ptr,
-                .epoch = self.cache_epoch,
-            };
-            self.writeCacheEntry(addr).* = entry;
-            self.rememberWriteFastEntry(entry);
+            const pa_base = paddr & ~min_page_mask;
+            if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+                const entry: PageCacheEntry = .{
+                    .tag = self.pageCacheTag(addr),
+                    .paddr_base = pa_base,
+                    .page_ptr = page_ptr,
+                    .epoch = self.cache_epoch,
+                };
+                self.writeCacheEntry(addr).* = entry;
+                self.rememberWriteFastEntry(entry);
+            }
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
                 mem.countPhysicalAccess(paddr, .write);
@@ -13763,6 +16547,13 @@ pub const Cpu = struct {
             const offset: usize = @intCast(paddr & min_page_mask);
             std.mem.writeInt(T, page_ptr[offset..][0..@sizeOf(T)], @truncate(value), .little);
             self.invalidateDecodedForStore(paddr);
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| {
+                    if (!self.isTrackedCodePage(pa_base)) {
+                        wj.fillTlbW(addr & ~min_page_mask, pa_base, self.current_el, page_ptr);
+                    }
+                }
+            }
             self.recordWatchedStore(T, addr, paddr, value);
             return;
         }
@@ -13820,6 +16611,26 @@ pub const Cpu = struct {
 
     inline fn loadPairFast(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64) !?[2]u64 {
         const stride = @sizeOf(T);
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_r[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, stride * 2) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    return .{
+                        std.mem.readInt(T, hptr[0..stride], .little),
+                        std.mem.readInt(T, hptr[stride..][0..stride], .little),
+                    };
+                }
+            }
+            if (path == .fast) return error.ThreadedSlowPath;
+            const a = self.loadPairSlowWasm(mem, T, addr);
+            const fl = self.cold_fault_flag;
+            if (fl == 0) return .{ a, self.cold_pair_hi };
+            self.cold_fault_flag = 0;
+            if (fl == 1) return null;
+            return self.cold_fault_err;
+        }
         if (accessCrossesMinPage(addr, stride * 2)) return null;
 
         const vtag = self.pageCacheTag(addr);
@@ -13853,20 +16664,41 @@ pub const Cpu = struct {
         }
 
         if (path == .fast) return error.ThreadedSlowPath;
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            const a = self.loadPairSlowWasm(mem, T, addr);
+            const fl = self.cold_fault_flag;
+            if (fl == 0) return .{ a, self.cold_pair_hi };
+            self.cold_fault_flag = 0;
+            if (fl == 1) return null;
+            return self.cold_fault_err;
+        }
+        return self.loadPairSlow(mem, T, addr);
+    }
+
+    noinline fn loadPairSlow(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) !?[2]u64 {
+        const stride = @sizeOf(T);
+        if (accessCrossesMinPage(addr, stride * 2)) return null;
         const paddr = self.translateAddress(mem, addr, .read) catch |err| {
             self.debug_fault_addr = addr;
             self.debug_fault_access = .read;
             return err;
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return null;
-        const new_entry: PageCacheEntry = .{
-            .tag = self.pageCacheTag(addr),
-            .paddr_base = paddr & ~min_page_mask,
-            .page_ptr = page_ptr,
-            .epoch = self.cache_epoch,
-        };
-        self.readCacheEntry(addr).* = new_entry;
-        self.rememberReadFastEntry(new_entry);
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                wj.fillTlbR(addr & ~min_page_mask, self.current_el, page_ptr);
+            }
+        }
+        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+            const new_entry: PageCacheEntry = .{
+                .tag = self.pageCacheTag(addr),
+                .paddr_base = paddr & ~min_page_mask,
+                .page_ptr = page_ptr,
+                .epoch = self.cache_epoch,
+            };
+            self.readCacheEntry(addr).* = new_entry;
+            self.rememberReadFastEntry(new_entry);
+        }
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
             mem.countPhysicalAccess(paddr, .read);
@@ -13881,6 +16713,22 @@ pub const Cpu = struct {
 
     inline fn storePairFast(self: *Cpu, comptime path: MemPath, mem: *memory.MachineMemory, comptime T: type, addr: u64, a: u64, b: u64) !bool {
         const stride = @sizeOf(T);
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_w[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, stride * 2) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..stride], @truncate(a), .little);
+                    std.mem.writeInt(T, hptr[stride..][0..stride], @truncate(b), .little);
+                    return true;
+                }
+            }
+            if (path == .fast) return error.ThreadedSlowPath;
+            const rc = self.storePairSlowWasm(mem, T, addr, a, b);
+            if (rc == 2) return self.cold_fault_err;
+            return rc != 0;
+        }
         if (accessCrossesMinPage(addr, stride * 2)) return false;
 
         const vtag = self.pageCacheTag(addr);
@@ -13918,20 +16766,34 @@ pub const Cpu = struct {
         }
 
         if (path == .fast) return error.ThreadedSlowPath;
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            const rc = self.storePairSlowWasm(mem, T, addr, a, b);
+            if (rc == 2) return self.cold_fault_err;
+            return rc != 0;
+        }
+        return self.storePairSlow(mem, T, addr, a, b);
+    }
+
+    noinline fn storePairSlow(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, a: u64, b: u64) !bool {
+        const stride = @sizeOf(T);
+        if (accessCrossesMinPage(addr, stride * 2)) return false;
         const paddr = self.translateAddress(mem, addr, .write) catch |err| {
             self.debug_fault_addr = addr;
             self.debug_fault_access = .write;
             return err;
         };
         const page_ptr = mem.physicalPagePtr(paddr) orelse return false;
-        const new_entry: PageCacheEntry = .{
-            .tag = self.pageCacheTag(addr),
-            .paddr_base = paddr & ~min_page_mask,
-            .page_ptr = page_ptr,
-            .epoch = self.cache_epoch,
-        };
-        self.writeCacheEntry(addr).* = new_entry;
-        self.rememberWriteFastEntry(new_entry);
+        const pa_base = paddr & ~min_page_mask;
+        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+            const new_entry: PageCacheEntry = .{
+                .tag = self.pageCacheTag(addr),
+                .paddr_base = pa_base,
+                .page_ptr = page_ptr,
+                .epoch = self.cache_epoch,
+            };
+            self.writeCacheEntry(addr).* = new_entry;
+            self.rememberWriteFastEntry(new_entry);
+        }
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
             mem.countPhysicalAccess(paddr, .write);
@@ -13941,6 +16803,13 @@ pub const Cpu = struct {
         std.mem.writeInt(T, page_ptr[offset..][0..stride], @truncate(a), .little);
         std.mem.writeInt(T, page_ptr[offset + stride ..][0..stride], @truncate(b), .little);
         self.invalidateDecodedForStore(paddr);
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                if (!self.isTrackedCodePage(pa_base)) {
+                    wj.fillTlbW(addr & ~min_page_mask, pa_base, self.current_el, page_ptr);
+                }
+            }
+        }
         self.recordWatchedStore(T, addr, paddr, a);
         self.recordWatchedStore(T, addr +% stride, paddr + stride, b);
         return true;
@@ -13949,6 +16818,17 @@ pub const Cpu = struct {
     /// A page cache hit for an access of T at addr, or null (also for an
     /// access that crosses a page: see lastByte).
     inline fn readCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) ?u64 {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_r[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, @sizeOf(T)) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]const u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    return std.mem.readInt(T, hptr[0..@sizeOf(T)], .little);
+                }
+            }
+            return null;
+        }
         // The fast slots are not indexed by page: they need the crossing check.
         if (if (accessCrossesMinPage(addr, @sizeOf(T))) null else self.readFastCacheEntry(self.pageCacheTag(addr))) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
@@ -13975,6 +16855,18 @@ pub const Cpu = struct {
     }
 
     inline fn writeCachedInt(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64, value: T) bool {
+        if (comptime wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled) {
+            if (self.wasm_jit) |wj| {
+                const entry = &wj.tlb_w[wasm_jit.tlbIndex(addr)];
+                const tag = (lastByte(addr, @sizeOf(T)) >> page_shift) | (@as(u64, self.current_el) << 52);
+                if (entry.tag == tag) {
+                    const hptr: [*]u8 = @ptrFromInt(@as(u32, @truncate(addr)) +% entry.delta);
+                    std.mem.writeInt(T, hptr[0..@sizeOf(T)], value, .little);
+                    return true;
+                }
+            }
+            return false;
+        }
         if (if (accessCrossesMinPage(addr, @sizeOf(T))) null else self.writeFastCacheEntry(self.pageCacheTag(addr))) |entry| {
             const paddr = entry.paddr_base + (addr & min_page_mask);
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
@@ -14133,6 +17025,7 @@ pub const Cpu = struct {
             {
                 try self.markAccessFlag(mem, desc_addr, &desc);
                 try self.checkDescriptorPermissions(desc, access);
+                if (params.select == 1 and (desc & (1 << 11)) != 0) self.kernel_ng_cached = true;
                 const result_page_shift: u6 = @intCast(params.stride * (4 - level) + 3);
                 const offset_mask = maskForBits(result_page_shift);
                 const paddr = (desc & desc_addr_mask) | (vaddr & offset_mask);
@@ -14171,10 +17064,63 @@ pub const Cpu = struct {
 
     fn flushTlb(self: *Cpu) void {
         self.user_block_cached = false;
+        self.kernel_ng_cached = false;
         for (&self.tlb_read) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_write) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_execute) |*entry| entry.tag = tlb_invalid_tag;
         self.bumpPageCacheEpoch();
+    }
+
+    /// Flush ONLY user (`TTBR0_EL1`, VA[55] == 0) TLB & code-cache entries on
+    /// `MSR TTBR0_EL1`, leaving ALL kernel (`VA[55] == 1`) TLB, SoftTLB, xfer,
+    /// and decoded-block entries hot across context switches / `fork` / `execve`!
+    fn flushUserTlb(self: *Cpu) void {
+        if (self.el1_user_code_decoded) {
+            self.flushTlb();
+            return;
+        }
+        self.user_block_cached = false;
+        inline for (.{ &self.tlb_read, &self.tlb_write, &self.tlb_execute }) |tlb| {
+            for (tlb) |*entry| {
+                if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) {
+                    entry.tag = tlb_invalid_tag;
+                }
+            }
+        }
+        self.user_cache_epoch +%= 1;
+        if (self.user_cache_epoch == 0) self.user_cache_epoch = 1;
+        for (&self.code_cache) |*entry| {
+            if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) {
+                entry.tag = tlb_invalid_tag;
+            }
+        }
+        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+            for (&self.page_caches) |*slot| {
+                if (slot.read.tag != tlb_invalid_tag and ((slot.read.tag >> 55) & 1) == 0) slot.read.tag = tlb_invalid_tag;
+                if (slot.write.tag != tlb_invalid_tag and ((slot.write.tag >> 55) & 1) == 0) slot.write.tag = tlb_invalid_tag;
+            }
+            for (&self.read_fast_cache) |*entry| {
+                if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) entry.tag = tlb_invalid_tag;
+            }
+            for (&self.write_fast_cache) |*entry| {
+                if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) entry.tag = tlb_invalid_tag;
+            }
+        }
+        if (self.code_cache_vtag != tlb_invalid_tag and ((self.code_cache_vtag >> 55) & 1) == 0) {
+            self.code_cache_vtag = tlb_invalid_tag;
+        }
+        if (self.fast_engine) |fe| fe.flushTlb();
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.flushUserTlb();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.flushTlb();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.flushTlb();
+        }
+        self.user_block_generation +%= 1;
+        self.refreshBlockValidity();
     }
 
     /// The page of a TLBI that flushTlbUserPage can handle: VAE1, VAAE1, VALE1
@@ -14194,41 +17140,102 @@ pub const Cpu = struct {
     /// have come from that page.
     fn flushTlbUserPage(self: *Cpu, va: u64) void {
         const va_bits: u64 = 0x00ff_ffff_ffff_ffff;
-        inline for (.{ &self.tlb_read, &self.tlb_write, &self.tlb_execute }) |tlb| {
-            for (tlb) |*entry| {
-                if (entry.tag != tlb_invalid_tag and ((entry.tag ^ va) & va_bits & ~entry.mask) == 0) entry.tag = tlb_invalid_tag;
-            }
+        // All callers guarantee `VA[55] == 0` and `!self.user_block_cached`, so every
+        // cached user entry is a 4 KiB page sitting at its direct-mapped slot.
+        const tlb_idx: usize = @intCast((va >> page_shift) & (tlb_size - 1));
+        inline for (.{ &self.tlb_read[tlb_idx], &self.tlb_write[tlb_idx], &self.tlb_execute[tlb_idx] }) |entry| {
+            if (entry.tag != tlb_invalid_tag and ((entry.tag ^ va) & va_bits & ~entry.mask) == 0) entry.tag = tlb_invalid_tag;
         }
         // The page caches are indexed by VA[21:12] alone (tags and ELs share
         // the slot), and the fast slots and the code cache hold any page.
         const slot: usize = @intCast((va >> page_shift) & (page_cache_size - 1));
-        self.page_caches[slot].read.tag = tlb_invalid_tag;
-        self.page_caches[slot].write.tag = tlb_invalid_tag;
+        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+            self.page_caches[slot].read.tag = tlb_invalid_tag;
+            self.page_caches[slot].write.tag = tlb_invalid_tag;
+            for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
+            for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
+        }
         self.code_cache[slot].tag = tlb_invalid_tag;
-        for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
-        for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
-        self.invalidateCodeCache();
+        if (self.code_cache_vtag != tlb_invalid_tag and ((self.code_cache_vtag ^ va) & va_bits) == 0) {
+            self.invalidateCodeCache();
+        }
         if (self.fast_engine) |fe| fe.flushTlbUserPage(va);
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.flushTlbPage(va);
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.flushTlbPage(va);
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.flushTlbPage(va);
+        }
         self.tlbi_pages +%= 1;
         if (self.decodedVpageMarked(va)) {
-            self.block_generation +%= 1;
+            self.user_cache_epoch +%= 1;
+            if (self.user_cache_epoch == 0) self.user_cache_epoch = 1;
+            self.user_block_generation +%= 1;
+            if (self.el1_user_code_decoded) {
+                self.cache_epoch +%= 1;
+                if (self.cache_epoch == 0) self.cache_epoch = 1;
+                self.block_generation +%= 1;
+            }
             self.refreshBlockValidity();
         }
     }
 
-    inline fn decodedVpageBit(va: u64) usize {
+    pub inline fn markDecodedVpage(self: *Cpu, va: u64) void {
+        if (((va >> 55) & 1) != 0) return; // `decodedVpageMarked` is user-only (`flushTlbUserPage`).
         const vpage = (va & 0x00ff_ffff_ffff_ffff) >> page_shift;
-        return @intCast((vpage ^ (vpage >> 20) ^ (vpage >> 40)) & (decoded_vpage_bits - 1));
-    }
-
-    inline fn markDecodedVpage(self: *Cpu, va: u64) void {
-        const bit = decodedVpageBit(va);
-        self.decoded_cache.code_vpage_bits[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+        const key = vpage | (@as(u64, 1) << 63);
+        const h1 = vpage *% 0x9e37_79b9_7f4a_7c15;
+        const set_idx: usize = if (comptime decoded_vpage_sets > 1) @intCast(h1 >> 52) else 0;
+        const set = &self.decoded_cache.code_vpages[set_idx];
+        inline for (0..4) |w| {
+            if (set[w] == key) return;
+            if (set[w] == 0) {
+                set[w] = key;
+                return;
+            }
+        }
+        const mask: usize = (decoded_vpage_bloom_words * 64) - 1;
+        const b1: usize = @intCast((h1 >> 35) & mask);
+        const b2: usize = @intCast(((vpage *% 0xbf58_476d_1ce4_e5b9) >> 35) & mask);
+        self.decoded_cache.code_vpage_bloom[b1 >> 6] |= @as(u64, 1) << @intCast(b1 & 63);
+        self.decoded_cache.code_vpage_bloom[b2 >> 6] |= @as(u64, 1) << @intCast(b2 & 63);
+        self.decoded_cache.code_vpage_overflow = true;
     }
 
     inline fn decodedVpageMarked(self: *const Cpu, va: u64) bool {
-        const bit = decodedVpageBit(va);
-        return self.decoded_cache.code_vpage_bits[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
+        const vpage = (va & 0x00ff_ffff_ffff_ffff) >> page_shift;
+        const key = vpage | (@as(u64, 1) << 63);
+        const h1 = vpage *% 0x9e37_79b9_7f4a_7c15;
+        const set_idx: usize = if (comptime decoded_vpage_sets > 1) @intCast(h1 >> 52) else 0;
+        const set = &self.decoded_cache.code_vpages[set_idx];
+        inline for (0..4) |w| {
+            if (set[w] == key) return true;
+            if (set[w] == 0) return false;
+        }
+        if (!self.decoded_cache.code_vpage_overflow) return false;
+        const mask: usize = (decoded_vpage_bloom_words * 64) - 1;
+        const b1: usize = @intCast((h1 >> 35) & mask);
+        const b2: usize = @intCast(((vpage *% 0xbf58_476d_1ce4_e5b9) >> 35) & mask);
+        return (self.decoded_cache.code_vpage_bloom[b1 >> 6] & (@as(u64, 1) << @intCast(b1 & 63))) != 0 and
+            (self.decoded_cache.code_vpage_bloom[b2 >> 6] & (@as(u64, 1) << @intCast(b2 & 63))) != 0;
+    }
+
+    inline fn decodedPpageBit(pa: u64) usize {
+        const pfn = pa >> page_shift;
+        return @intCast((pfn ^ (pfn >> 15)) & (decoded_ppage_bits - 1));
+    }
+
+    inline fn markDecodedPpage(self: *Cpu, pa: u64) void {
+        const bit = decodedPpageBit(pa);
+        self.decoded_cache.code_ppage_bits[bit / 64] |= @as(u64, 1) << @intCast(bit % 64);
+    }
+
+    inline fn decodedPpageMarked(self: *const Cpu, pa: u64) bool {
+        const bit = decodedPpageBit(pa);
+        return self.decoded_cache.code_ppage_bits[bit / 64] & (@as(u64, 1) << @intCast(bit % 64)) != 0;
     }
 
     /// Invalidates cached translations. Decoded blocks survive: one decoded
@@ -14237,10 +17244,72 @@ pub const Cpu = struct {
     inline fn bumpPageCacheEpoch(self: *Cpu) void {
         self.cache_epoch +%= 1;
         if (self.cache_epoch == 0) self.cache_epoch = 1;
+        self.user_cache_epoch +%= 1;
+        if (self.user_cache_epoch == 0) self.user_cache_epoch = 1;
         self.clearPageCaches();
         self.invalidateCodeCache();
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.flushTlb();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.flushTlb();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.flushTlb();
+        }
         self.block_generation +%= 1;
+        self.user_block_generation +%= 1;
         self.refreshBlockValidity();
+    }
+
+    pub fn codeWriteEpochFor(self: *const Cpu, paddr: u64) u64 {
+        return if (self.smpShared() != null)
+            atomic64.loadU64(&self.code_write_epoch[codeWriteSlot(paddr)], .acquire)
+        else
+            self.code_write_epoch[codeWriteSlot(paddr)];
+    }
+
+    pub fn translateExecutePageNoFault(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) ?u64 {
+        const paddr = self.translateAddress(mem, vaddr, .execute) catch return null;
+        return paddr & ~min_page_mask;
+    }
+
+    pub fn fetchCodeWordNoFault(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64) ?struct { insn: u32, paddr_base: u64 } {
+        const word = self.fetchCodeWord(mem, vaddr) catch return null;
+        return .{ .insn = word, .paddr_base = self.code_cache_paddr_base };
+    }
+
+    pub fn translateDataPageFast(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) ?[*]u8 {
+        const paddr = self.translateAddress(mem, vaddr, access) catch return null;
+        return mem.physicalPagePtr(paddr);
+    }
+
+    pub fn translateDataPageFastWithPaddr(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) ?struct { host_page: [*]u8, paddr_base: u64 } {
+        const paddr = self.translateAddress(mem, vaddr, access) catch return null;
+        const page = mem.physicalPagePtr(paddr) orelse return null;
+        return .{ .host_page = page, .paddr_base = paddr & ~min_page_mask };
+    }
+
+    pub fn jitLoad(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) !u64 {
+        return self.load(mem, T, addr, .read);
+    }
+
+    pub fn jitLoadU128(self: *Cpu, mem: *memory.MachineMemory, addr: u64) !u128 {
+        const lo = try self.load(mem, u64, addr, .read);
+        const hi = try self.load(mem, u64, addr +% 8, .read);
+        return (@as(u128, hi) << 64) | lo;
+    }
+
+    pub fn printJitStats(self: *const Cpu, writer: *std.Io.Writer) !void {
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| try wj.printStats(self, writer);
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| try aj.printStats(self.cpu_index, writer);
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| try xj.printStats(self.cpu_index, writer);
+        }
     }
 
     /// A block decoded under an older translation epoch is still correct if
@@ -14249,9 +17318,10 @@ pub const Cpu = struct {
     /// the code-page bitmap and decoded_epoch. Faults are left to the refill.
     fn revalidateDecodedBlock(self: *Cpu, mem: *memory.MachineMemory, block: *DecodedBlock, pc: u64) bool {
         const word = self.fetchCodeWord(mem, pc) catch return false;
-        if (word != block.insns[0].insn) return false;
+        if (word != self.blockInsns(block)[0].insn) return false;
         if ((self.code_cache_paddr_base | (pc & min_page_mask)) != block.paddr) return false;
-        block.cache_epoch = self.cache_epoch;
+        if (self.current_el != 0 and ((pc >> 55) & 1) == 0) self.el1_user_code_decoded = true;
+        block.cache_epoch = self.activeCacheEpoch();
         block.decoded_epoch = self.decoded_epoch;
         block.validity = self.block_validity;
         self.decoded_revalidations +%= 1;
@@ -14261,12 +17331,14 @@ pub const Cpu = struct {
     /// Drops every page cache entry (pageCacheTag).
     noinline fn clearPageCaches(self: *Cpu) void {
         for (&self.code_cache) |*entry| entry.tag = tlb_invalid_tag;
-        for (&self.page_caches) |*slot| {
-            slot.read.tag = tlb_invalid_tag;
-            slot.write.tag = tlb_invalid_tag;
+        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+            for (&self.page_caches) |*slot| {
+                slot.read.tag = tlb_invalid_tag;
+                slot.write.tag = tlb_invalid_tag;
+            }
+            for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
+            for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
         }
-        for (&self.read_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
-        for (&self.write_fast_cache) |*entry| entry.tag = tlb_invalid_tag;
     }
 
     fn invalidateCodeCache(self: *Cpu) void {
@@ -14285,11 +17357,33 @@ pub const Cpu = struct {
             // Other CPUs clear bits concurrently. Set before the caller
             // re-reads the code (fillDecodedBlock), so a store either lands
             // before that read or sees the bit.
-            _ = @atomicRmw(u64, word, .Or, bit, .seq_cst);
+            _ = atomic64.rmwU64(word, .Or, bit, .seq_cst);
         } else {
             word.* |= bit;
         }
         return true;
+    }
+
+    /// Like `trackDecodedCodePage`, but returns `true` ONLY when the bit
+    /// transitioned `0 -> 1` (so callers only flush `tlb_w` for genuinely new
+    /// code pages instead of flushing on every compile/revalidation!).
+    pub inline fn trackDecodedCodePageWasNew(self: *Cpu, paddr_base: u64) bool {
+        const page = paddr_base >> page_shift;
+        if (page >= decoded_code_page_limit) return false;
+        const word = &self.code_page_bits[@intCast(page / 64)];
+        const bit = @as(u64, 1) << @intCast(page % 64);
+        if (self.smpShared() != null) {
+            if ((atomic64.loadU64(word, .acquire) & bit) != 0) return false;
+            const prev = atomic64.rmwU64(word, .Or, bit, .seq_cst);
+            if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            return (prev & bit) == 0;
+        } else {
+            const prev = word.*;
+            if ((prev & bit) != 0) return false;
+            word.* = prev | bit;
+            if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            return true;
+        }
     }
 
     pub inline fn isTrackedCodePage(self: *const Cpu, paddr_base: u64) bool {
@@ -14298,7 +17392,7 @@ pub const Cpu = struct {
         const word = &self.code_page_bits[@intCast(page / 64)];
         const bit = @as(u64, 1) << @intCast(page % 64);
         if (self.smpShared() != null) {
-            return (@atomicLoad(u64, word, .acquire) & bit) != 0;
+            return (atomic64.loadU64(word, .acquire) & bit) != 0;
         }
         return (word.* & bit) != 0;
     }
@@ -14318,9 +17412,9 @@ pub const Cpu = struct {
         const word = &self.code_page_bits[@intCast(page / 64)];
         const bit = @as(u64, 1) << @intCast(page % 64);
         if (self.smpShared() != null) {
-            if (@atomicLoad(u64, word, .acquire) & bit == 0) return;
+            if (atomic64.loadU64(word, .acquire) & bit == 0) return;
             // Only the CPU that clears the bit invalidates.
-            if (@atomicRmw(u64, word, .And, ~bit, .seq_cst) & bit == 0) return;
+            if (atomic64.rmwU64(word, .And, ~bit, .seq_cst) & bit == 0) return;
         } else {
             if (word.* & bit == 0) {
                 self.decoded_last_non_code_store_page = paddr & ~min_page_mask;
@@ -14337,33 +17431,65 @@ pub const Cpu = struct {
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
         const pa_page = paddr & ~min_page_mask;
         if (self.smpShared()) |shared| {
-            // Allocate epoch FIRST, update code_write_epoch and unlink from
-            // SharedFastPagePool BEFORE publishing shared.decoded_epoch, so no
-            // reader can sync the new epoch and still hit a stale FastPage.
+            // Allocate epoch FIRST, update code_write_epoch, code_inv_ring, and unlink
+            // from SharedFastPagePool BEFORE publishing shared.decoded_epoch, so no
+            // reader can sync the new epoch and still hit stale code.
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            _ = @atomicRmw(u64, &self.code_write_epoch[codeWriteSlot(paddr)], .Max, new_epoch, .seq_cst);
+            _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(paddr)], .Max, new_epoch, .seq_cst);
+            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
+            ring_entry.pa_page.store(pa_page, .release);
+            ring_entry.epoch.store(new_epoch, .seq_cst);
             if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            shared.signalPollOthers(self.cpu_index, smp.poll_code);
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
-            self.block_generation +%= 1;
-            self.refreshBlockValidity();
+            if (self.decodedPpageMarked(pa_page)) {
+                self.block_generation +%= 1;
+                self.user_block_generation +%= 1;
+                self.refreshBlockValidity();
+            }
             if (self.fast_engine) |fe| {
                 fe.bumpExecGen();
                 fe.seen_decoded_epoch = self.decoded_epoch;
                 fe.state.tlb_done = self.decoded_epoch;
+            }
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| wj.invalidateCodePage(pa_page);
+            }
+            if (comptime arm64_jit.enabled) {
+                if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {
                 per.code_done.store(self.decoded_epoch, .seq_cst);
             }
         } else {
-            self.bumpDecodedEpoch();
+            self.decoded_last_non_code_store_page = tlb_invalid_tag;
+            self.decoded_epoch +%= 1;
+            if (self.decoded_epoch == 0) self.decoded_epoch = 1;
             self.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
+            if (self.decodedPpageMarked(pa_page)) {
+                self.block_generation +%= 1;
+                self.user_block_generation +%= 1;
+                self.refreshBlockValidity();
+            }
             if (self.fast_engine) |fe| {
                 fe.invalidateCodePage(pa_page);
                 fe.seen_decoded_epoch = self.decoded_epoch;
                 fe.state.tlb_done = self.decoded_epoch;
+            }
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| wj.invalidateCodePage(pa_page);
+            }
+            if (comptime arm64_jit.enabled) {
+                if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
         }
     }
@@ -14372,7 +17498,11 @@ pub const Cpu = struct {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
         if (self.smpShared()) |shared| {
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
+            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
+            ring_entry.pa_page.store(std.math.maxInt(u64), .release);
+            ring_entry.epoch.store(new_epoch, .seq_cst);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            shared.signalPollOthers(self.cpu_index, smp.poll_code);
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {
@@ -14383,6 +17513,7 @@ pub const Cpu = struct {
             if (self.decoded_epoch == 0) self.decoded_epoch = 1;
         }
         self.block_generation +%= 1;
+        self.user_block_generation +%= 1;
         self.refreshBlockValidity();
     }
 
@@ -14424,9 +17555,9 @@ pub const Cpu = struct {
             // Another core (the kernel) may be changing the descriptor: set
             // AF only if it is still the one walked, else walk again.
             if (mem.physicalPagePtr(desc_addr)) |page| {
-                const ptr: *u64 = @ptrCast(@alignCast(page + (desc_addr & min_page_mask)));
+                const ptr: *u64 = @ptrCast(@alignCast(page + @as(usize, @intCast(desc_addr & min_page_mask))));
                 mem.countMmuAdUpdate();
-                if (@cmpxchgStrong(u64, ptr, desc.*, desc.* | pte_af, .seq_cst, .seq_cst) != null) return error.DescriptorChanged;
+                if (atomic64.cmpxchgU64(ptr, desc.*, desc.* | pte_af, .seq_cst, .seq_cst) != null) return error.DescriptorChanged;
                 desc.* |= pte_af;
                 return;
             }
@@ -14479,11 +17610,24 @@ pub const Cpu = struct {
         self.threaded_enabled = boot_cpu.threaded_enabled;
         self.aot_enabled = boot_cpu.aot_enabled;
         self.fast_enabled = boot_cpu.fast_enabled;
+        self.jit_enabled = boot_cpu.jit_enabled;
+        self.jit_threshold = boot_cpu.jit_threshold;
+        self.jit_stats_enabled = boot_cpu.jit_stats_enabled;
+        self.jit_profile_enabled = boot_cpu.jit_profile_enabled;
         // AOT block profiling (-Daot-profile): all cores count into one table.
         self.aot_profile = boot_cpu.aot_profile;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
         shared.per_cpu[index].code_done.store(self.decoded_epoch, .seq_cst);
         if (self.fast_engine) |fe| fe.resetCaches();
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.resetAll();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.resetAll();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.resetAll();
+        }
         self.bumpPageCacheEpoch();
     }
 
@@ -14512,6 +17656,13 @@ pub const Cpu = struct {
             .aot_enabled = self.aot_enabled,
             .fast_enabled = self.fast_enabled,
             .fast_engine = self.fast_engine,
+            .jit_enabled = self.jit_enabled,
+            .jit_threshold = self.jit_threshold,
+            .jit_stats_enabled = self.jit_stats_enabled,
+            .jit_profile_enabled = self.jit_profile_enabled,
+            .wasm_jit = self.wasm_jit,
+            .arm64_jit = self.arm64_jit,
+            .x86_jit = self.x86_jit,
             .aot_profile = self.aot_profile,
             .insn_profile = self.insn_profile,
             .insn_counter = self.insn_counter,
@@ -14523,7 +17674,9 @@ pub const Cpu = struct {
             // Blocks and page cache entries of an earlier power-on carry
             // older values, so these must only grow.
             .block_generation = self.block_generation,
+            .user_block_generation = self.user_block_generation,
             .cache_epoch = self.cache_epoch,
+            .user_cache_epoch = self.user_cache_epoch,
         };
         self.* = .{};
         inline for (@typeInfo(@TypeOf(saved)).@"struct".field_names) |name| @field(self, name) = @field(saved, name);
@@ -14532,6 +17685,15 @@ pub const Cpu = struct {
         self.regs[0] = context;
         self.decoded_epoch = shared.decoded_epoch.load(.seq_cst);
         if (self.fast_engine) |fe| fe.resetCaches();
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.resetAll();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.resetAll();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.resetAll();
+        }
         self.bumpPageCacheEpoch();
         // One clock for the machine: the boot core's.
         self.timer_started = boot_cpu.timer_started;
@@ -14548,9 +17710,13 @@ pub const Cpu = struct {
     }
 
     /// Between chunks: TLB requests, code other cores changed, machine stop,
-    /// power-off.
+    /// power-off. Zero atomic RMWs on the common clean path!
     fn smpService(self: *Cpu, hooks: ?StepHooks) !void {
         const shared = self.smpShared().?;
+        const per = &shared.per_cpu[self.cpu_index];
+        if ((per.poll_flags.load(.monotonic) & smp.poll_stop) != 0) {
+            _ = per.poll_flags.fetchAnd(~smp.poll_stop, .seq_cst);
+        }
         self.smpServiceTlb();
         self.smpSyncDecodedEpoch();
         // The page another core may since have decoded code from.
@@ -14573,7 +17739,10 @@ pub const Cpu = struct {
     pub fn smpServiceTlb(self: *Cpu) void {
         const shared = self.smpShared().?;
         const per = &shared.per_cpu[self.cpu_index];
-        const request = per.tlb_request.load(.seq_cst);
+        if ((per.poll_flags.load(.acquire) & smp.poll_tlb) != 0) {
+            _ = per.poll_flags.fetchAnd(~smp.poll_tlb, .seq_cst);
+        }
+        const request = per.tlb_request.load(.acquire);
         if (request == self.smp_tlb_done) return;
         // The pages queued for this core since the last service; a full
         // flush when one is missing (overwritten, or not yet written by a
@@ -14604,17 +17773,68 @@ pub const Cpu = struct {
     /// its stale exec_cache + RAS.
     pub fn smpSyncDecodedEpoch(self: *Cpu) void {
         const shared = self.smpShared().?;
-        const epoch = shared.decoded_epoch.load(.seq_cst);
         const per = &shared.per_cpu[self.cpu_index];
+        if ((per.poll_flags.load(.acquire) & smp.poll_code) != 0) {
+            _ = per.poll_flags.fetchAnd(~smp.poll_code, .seq_cst);
+        }
+        const epoch = shared.decoded_epoch.load(.acquire);
         if (epoch != self.decoded_epoch) {
+            const prev_epoch = self.decoded_epoch;
             self.decoded_epoch = epoch;
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
-            self.block_generation +%= 1;
-            self.refreshBlockValidity();
+
+            // Try targeted per-page filtering via `shared.code_inv_ring` when the
+            // delta fits in the ring and every ring slot matches its exact epoch.
+            var full_flush = true;
+            var hit_decoded = false;
+            var pages: [smp.code_inv_ring_size]u64 = undefined;
+            var page_count: usize = 0;
+            if (epoch > prev_epoch and (epoch - prev_epoch) <= smp.code_inv_ring_size) {
+                full_flush = false;
+                var e: u64 = prev_epoch + 1;
+                while (e <= epoch) : (e += 1) {
+                    const entry = &shared.code_inv_ring[@intCast(e & (smp.code_inv_ring_size - 1))];
+                    if (entry.epoch.load(.acquire) != e) {
+                        full_flush = true;
+                        break;
+                    }
+                    const pa = entry.pa_page.load(.acquire);
+                    if (entry.epoch.load(.acquire) != e or pa == std.math.maxInt(u64)) {
+                        full_flush = true;
+                        break;
+                    }
+                    if (self.decodedPpageMarked(pa)) hit_decoded = true;
+                    pages[page_count] = pa;
+                    page_count += 1;
+                }
+            }
+
+            if (full_flush or hit_decoded) {
+                self.block_generation +%= 1;
+                self.user_block_generation +%= 1;
+                self.refreshBlockValidity();
+            }
             if (self.fast_engine) |fe| {
                 fe.bumpExecGen();
                 fe.seen_decoded_epoch = epoch;
                 fe.state.tlb_done = epoch;
+            }
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| {
+                    if (full_flush) {
+                        wj.invalidateCode();
+                    } else {
+                        for (pages[0..page_count]) |pa| {
+                            wj.invalidateCodePage(pa);
+                        }
+                    }
+                }
+            }
+            if (comptime arm64_jit.enabled) {
+                if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
         }
         if (per.code_done.load(.monotonic) < epoch) {
@@ -14623,9 +17843,18 @@ pub const Cpu = struct {
     }
 
     fn smpTryTakeIrq(self: *Cpu, shared: *smp.Shared) bool {
-        self.smpRefreshTimers(shared);
+        if (comptime builtin.target.cpu.arch.isWasm()) {
+            // Throttle WASI `clock_time_get` bridge calls to every ~262K insns (~80 us
+            // at 3 BIPS, >10x finer than Linux's 1 ms tick; immediate while timer pending).
+            if (self.smp_timer_levels != 0 or (self.insn_counter -% self.smp_timer_check_insn) >= 262_144) {
+                self.smp_timer_check_insn = self.insn_counter;
+                self.smpRefreshTimers(shared);
+            }
+        } else {
+            self.smpRefreshTimers(shared);
+        }
         if (self.vbar_el1 == 0 or (self.daif & 0x80) != 0) return false;
-        if (shared.gic.signal[self.cpu_index].load(.monotonic) >= self.icc_pmr_el1) return false;
+        if (shared.gic.signal[self.cpu_index].val.load(.monotonic) >= self.icc_pmr_el1) return false;
         const vector_offset: u64 = if (self.current_el == 0) 0x480 else 0x280;
         self.elr_el1 = self.pc;
         self.spsr_el1 = self.currentPstate();
@@ -14641,8 +17870,14 @@ pub const Cpu = struct {
 
     /// The generic timers drive this core's PPIs; the GIC only hears changes.
     pub fn smpRefreshTimers(self: *Cpu, shared: *smp.Shared) void {
-        const levels: u2 = @as(u2, @intFromBool(self.timerDue(self.cntp_ctl_el0, self.cntp_cval_el0))) |
-            (@as(u2, @intFromBool(self.timerDue(self.cntv_ctl_el0, self.cntv_cval_el0))) << 1);
+        const p_en = (self.cntp_ctl_el0 & 0x3) == 0x1;
+        const v_en = (self.cntv_ctl_el0 & 0x3) == 0x1;
+        var levels: u2 = 0;
+        if (p_en or v_en) {
+            const now = self.genericTimerCounter();
+            if (p_en and now >= self.cntp_cval_el0) levels |= 1;
+            if (v_en and now >= self.cntv_cval_el0) levels |= 2;
+        }
         const changed = levels ^ self.smp_timer_levels;
         if (changed == 0) return;
         self.smp_timer_levels = levels;
@@ -14656,7 +17891,7 @@ pub const Cpu = struct {
     inline fn waitHint(self: *Cpu, insn: u32) void {
         if (self.smpShared() != null and insn == 0xd503_205f) {
             self.smp_wfe_count +%= 1;
-            if (self.smp_wfe_count % 128 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if (self.smp_wfe_count % 128 == 0) smp.yield() else std.atomic.spinLoopHint();
             return;
         }
         self.wfi_wait = true;
@@ -14735,16 +17970,27 @@ pub const Cpu = struct {
     fn smpInvalidateAllDecoded(self: *Cpu) void {
         if (self.smpShared()) |shared| {
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            for (self.code_write_epoch) |*slot| _ = @atomicRmw(u64, slot, .Max, new_epoch, .seq_cst);
+            for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, new_epoch, .seq_cst);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
+            shared.signalPollOthers(self.cpu_index, smp.poll_code);
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.block_generation +%= 1;
+            self.user_block_generation +%= 1;
             self.refreshBlockValidity();
             if (self.fast_engine) |fe| {
                 fe.bumpExecGen();
                 fe.seen_decoded_epoch = self.decoded_epoch;
                 fe.state.tlb_done = self.decoded_epoch;
+            }
+            if (comptime wasm_jit.enabled) {
+                if (self.wasm_jit) |wj| wj.invalidateCode();
+            }
+            if (comptime arm64_jit.enabled) {
+                if (self.arm64_jit) |aj| aj.invalidateCode();
+            }
+            if (comptime x86_jit.enabled) {
+                if (self.x86_jit) |xj| xj.invalidateCode();
             }
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {
@@ -14769,8 +18015,8 @@ pub const Cpu = struct {
         if (page < decoded_code_page_limit) {
             const word = &self.code_page_bits[@intCast(page / 64)];
             const bit = @as(u64, 1) << @intCast(page % 64);
-            if (@atomicLoad(u64, word, .acquire) & bit != 0) {
-                _ = @atomicRmw(u64, word, .And, ~bit, .seq_cst);
+            if (atomic64.loadU64(word, .acquire) & bit != 0) {
+                _ = atomic64.rmwU64(word, .And, ~bit, .seq_cst);
             }
         }
         // Unconditionally allocate a fresh epoch, unlink `pa_page`, publish
@@ -14851,6 +18097,9 @@ pub const Cpu = struct {
             inline else => |s| blk: {
                 const T = @Int(.unsigned, @as(u16, 8) << s);
                 const ptr: *T = @ptrCast(@alignCast(target.ptr));
+                if (T == u64) {
+                    break :blk atomic64.cmpxchgU64(ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
+                }
                 break :blk @cmpxchgStrong(T, ptr, @truncate(expected), @truncate(new), .seq_cst, .seq_cst) orelse @as(T, @truncate(expected));
             },
         };
@@ -14899,8 +18148,8 @@ pub const Cpu = struct {
 
     /// Whether the interrupt controller signals an IRQ to this core now
     /// (timer levels as of the last refresh).
-    fn irqPendingNow(self: *const Cpu) bool {
-        if (self.smpShared()) |shared| return shared.gic.signal[self.cpu_index].load(.monotonic) < self.icc_pmr_el1;
+    pub fn irqPendingNow(self: *const Cpu) bool {
+        if (self.smpShared()) |shared| return shared.gic.signal[self.cpu_index].val.load(.monotonic) < self.icc_pmr_el1;
         const bus = self.irq_bus orelse return false;
         return self.icc_pmr_el1 > @as(u64, gic_default_irq_priority) and bus.hasPendingGicIrq();
     }
@@ -15154,7 +18403,16 @@ fn smpAtomicRmw(target: Cpu.SmpAtomicTarget, size: u2, opc: ?u3, source: u64) u6
             const I = @Int(.signed, bits);
             const ptr: *U = @ptrCast(@alignCast(target.ptr));
             const src: U = @truncate(source);
-            const old: U = if (opc) |op| switch (op) {
+            const old: U = if (U == u64) (if (opc) |op| switch (op) {
+                0 => atomic64.rmwU64(ptr, .Add, src, .seq_cst),
+                1 => atomic64.rmwU64(ptr, .And, ~src, .seq_cst),
+                2 => atomic64.rmwU64(ptr, .Xor, src, .seq_cst),
+                3 => atomic64.rmwU64(ptr, .Or, src, .seq_cst),
+                4 => @bitCast(atomic64.rmwI64(@ptrCast(ptr), .Max, @bitCast(src), .seq_cst)),
+                5 => @bitCast(atomic64.rmwI64(@ptrCast(ptr), .Min, @bitCast(src), .seq_cst)),
+                6 => atomic64.rmwU64(ptr, .Max, src, .seq_cst),
+                7 => atomic64.rmwU64(ptr, .Min, src, .seq_cst),
+            } else atomic64.rmwU64(ptr, .Xchg, src, .seq_cst)) else (if (opc) |op| switch (op) {
                 0 => @atomicRmw(U, ptr, .Add, src, .seq_cst),
                 1 => @atomicRmw(U, ptr, .And, ~src, .seq_cst),
                 2 => @atomicRmw(U, ptr, .Xor, src, .seq_cst),
@@ -15163,7 +18421,7 @@ fn smpAtomicRmw(target: Cpu.SmpAtomicTarget, size: u2, opc: ?u3, source: u64) u6
                 5 => @bitCast(@atomicRmw(I, @as(*I, @ptrCast(ptr)), .Min, @bitCast(src), .seq_cst)),
                 6 => @atomicRmw(U, ptr, .Max, src, .seq_cst),
                 7 => @atomicRmw(U, ptr, .Min, src, .seq_cst),
-            } else @atomicRmw(U, ptr, .Xchg, src, .seq_cst);
+            } else @atomicRmw(U, ptr, .Xchg, src, .seq_cst));
             return old;
         },
     }
@@ -15191,11 +18449,11 @@ fn smpCasPair(target: Cpu.SmpAtomicTarget, wide: bool, expected_lo: u64, expecte
         while (lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
         defer lock.store(0, .release);
         const ptr: *[2]u64 = @ptrCast(@alignCast(target.ptr));
-        const old_lo = @atomicLoad(u64, &ptr[0], .seq_cst);
-        const old_hi = @atomicLoad(u64, &ptr[1], .seq_cst);
+        const old_lo = atomic64.loadU64(&ptr[0], .seq_cst);
+        const old_hi = atomic64.loadU64(&ptr[1], .seq_cst);
         if (old_lo == expected_lo and old_hi == expected_hi) {
-            @atomicStore(u64, &ptr[0], new_lo, .seq_cst);
-            @atomicStore(u64, &ptr[1], new_hi, .seq_cst);
+            atomic64.storeU64(&ptr[0], new_lo, .seq_cst);
+            atomic64.storeU64(&ptr[1], new_hi, .seq_cst);
         }
         return .{ old_lo, old_hi };
     }
@@ -15213,7 +18471,7 @@ fn smpCasPair(target: Cpu.SmpAtomicTarget, wide: bool, expected_lo: u64, expecte
     const ptr: *u64 = @ptrCast(@alignCast(target.ptr));
     const expected = (expected_hi << 32) | (expected_lo & 0xffff_ffff);
     const new = (new_hi << 32) | (new_lo & 0xffff_ffff);
-    const old = @cmpxchgStrong(u64, ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
+    const old = atomic64.cmpxchgU64(ptr, expected, new, .seq_cst, .seq_cst) orelse expected;
     return .{ old & 0xffff_ffff, old >> 32 };
 }
 
@@ -15266,7 +18524,7 @@ fn signBit(width: u8) u64 {
 }
 
 fn crc32Update(accumulator: u32, value: u64, bytes: u4, reflected_poly: u32) u32 {
-    const table = if (reflected_poly == 0x82f6_3b78) &crc32c_table else &crc32_table;
+    const table = if (reflected_poly == 0x82f6_3b78) &crc32c_s8_table[0] else &crc32_s8_table[0];
     var crc = accumulator;
     const count: usize = @intCast(bytes);
     for (0..count) |index| {
@@ -15276,19 +18534,25 @@ fn crc32Update(accumulator: u32, value: u64, bytes: u4, reflected_poly: u32) u32
     return crc;
 }
 
-fn crc32Table(comptime reflected_poly: u32) [256]u32 {
-    @setEvalBranchQuota(10_000);
-    var table: [256]u32 = undefined;
-    for (&table, 0..) |*entry, i| {
-        var crc: u32 = i;
+fn crc32S8Table(comptime reflected_poly: u32) [8][256]u32 {
+    @setEvalBranchQuota(40_000);
+    var t: [8][256]u32 = undefined;
+    for (&t[0], 0..) |*entry, i| {
+        var crc: u32 = @intCast(i);
         for (0..8) |_| crc = (crc >> 1) ^ if ((crc & 1) != 0) reflected_poly else 0;
         entry.* = crc;
     }
-    return table;
+    for (1..8) |s| {
+        for (0..256) |i| {
+            const prev = t[s - 1][i];
+            t[s][i] = (prev >> 8) ^ t[0][prev & 0xff];
+        }
+    }
+    return t;
 }
 
-const crc32_table = crc32Table(0xedb8_8320);
-const crc32c_table = crc32Table(0x82f6_3b78);
+pub const crc32_s8_table = crc32S8Table(0xedb8_8320);
+pub const crc32c_s8_table = crc32S8Table(0x82f6_3b78);
 
 inline fn signExtend(value: u64, bits: u7) u64 {
     if (bits == 64) return value;
@@ -15591,6 +18855,18 @@ fn aesSbox(comptime inverse: bool) [256]u8 {
 
 const aes_sbox = aesSbox(false);
 const aes_inv_sbox = aesSbox(true);
+pub const aes_sbox_table = aes_sbox;
+pub const aes_inv_sbox_table = aes_inv_sbox;
+
+/// 256-entry exact ARMv8 RecipEstimate lookup table (`recipEstimate(256 + i) & 0xff`).
+pub const recip_est_table: [256]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [256]u8 = undefined;
+    for (0..256) |i| {
+        t[i] = @truncate(recipEstimate(256 + @as(u32, @intCast(i))) & 0xff);
+    }
+    break :blk t;
+};
 
 /// The state's byte i is row i % 4 of column i / 4; ShiftRows rotates row r
 /// left by r columns.
@@ -15610,18 +18886,22 @@ fn aesSubBytes(state: u128, box: *const [256]u8) u128 {
     return @bitCast(bytes);
 }
 
+inline fn aesXtime4(v: @Vector(4, u32)) @Vector(4, u32) {
+    const hi = (v >> @splat(7)) & @as(@Vector(4, u32), @splat(0x0101_0101));
+    return ((v & @as(@Vector(4, u32), @splat(0x7f7f_7f7f))) << @splat(1)) ^ (hi * @as(@Vector(4, u32), @splat(0x1b)));
+}
+
+inline fn aesRotr4(v: @Vector(4, u32), comptime k: u5) @Vector(4, u32) {
+    return (v >> @splat(k)) | (v << @splat(@as(u5, @intCast(32 - @as(u6, k)))));
+}
+
 fn aesMixColumns(state: u128, inverse: bool) u128 {
-    const in: [16]u8 = @bitCast(state);
-    const coeffs: [4]u8 = if (inverse) .{ 14, 11, 13, 9 } else .{ 2, 3, 1, 1 };
-    var out: [16]u8 = undefined;
-    for (0..4) |col| {
-        for (0..4) |row| {
-            var acc: u8 = 0;
-            for (0..4) |k| acc ^= gfMultiply(coeffs[(k + 4 - row) % 4], in[col * 4 + k]);
-            out[col * 4 + row] = acc;
-        }
+    var x: @Vector(4, u32) = @bitCast(state);
+    if (inverse) {
+        x ^= aesXtime4(aesXtime4(x ^ aesRotr4(x, 16)));
     }
-    return @bitCast(out);
+    const r1 = aesRotr4(x, 8);
+    return @bitCast(aesXtime4(x ^ r1) ^ r1 ^ aesRotr4(x, 16) ^ aesRotr4(x, 24));
 }
 
 fn lane32(value: u128, index: u7) u32 {
@@ -21225,7 +24505,7 @@ test "aarch64 pre-decoded vector forms match the full decoder" {
         fast.vregs = full.vregs;
         fast.regs = full.regs;
         const full_result = full.execute(&fixture.mem, insn, boot.ram_base_addr);
-        const fast_result = fast.executeDecoded(.full, &fixture.mem, decoded.kind(), decoded, boot.ram_base_addr);
+        const fast_result = fast.executeDecoded(.full, &fixture.mem, decoded.kind(), &decoded, boot.ram_base_addr);
         if (full_result) |_| {
             try fast_result;
         } else |err| try std.testing.expectError(err, fast_result);

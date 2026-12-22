@@ -29,11 +29,82 @@ const memory = @import("memory.zig");
 const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
 const hostwake = @import("hostwake.zig");
+const atomic64 = @import("atomic64.zig");
 
 pub const max_cpus = gicv3.max_cpus;
+pub const code_inv_ring_size: usize = 64;
 
-/// Multi-core machines need host threads and 64-bit atomics (not wasm32).
-pub const enabled = !builtin.single_threaded and !builtin.target.cpu.arch.isWasm();
+pub const CodeInvEntry = struct {
+    epoch: atomic64.Value = .init(0),
+    pa_page: atomic64.Value = .init(0),
+};
+
+/// Multi-core machines run on host threads (native OS threads, or Web Workers
+/// sharing linear memory when built as multi-threaded wasm32).
+pub const is_wasm_smp = builtin.target.cpu.arch.isWasm() and !builtin.single_threaded;
+pub const enabled = !builtin.single_threaded;
+
+pub inline fn yield() void {
+    if (comptime is_wasm_smp) {
+        _ = std.os.wasi.sched_yield();
+    } else {
+        std.Thread.yield() catch {};
+    }
+}
+
+const WasmThread = struct {
+    shared: *Shared,
+    cpu_index: u32,
+    stack_buf: []align(16) u8,
+    stack_top: usize,
+    tls_buf: []align(16) u8,
+    done: std.atomic.Value(u32) = .init(0),
+};
+
+const wasm_smp_host = if (is_wasm_smp) struct {
+    extern "tinyarm_host" fn tinyarm_wasm_spawn_cpu(cpu_index: u32, arg: usize, stack_top: usize) i32;
+    extern fn __wasm_init_tls(mem: [*]u8) void;
+
+    inline fn tlsSize() u32 {
+        return asm volatile (
+            \\ .globaltype __tls_size, i32, immutable
+            \\ global.get __tls_size
+            \\ local.set %[ret]
+            : [ret] "=r" (-> u32),
+        );
+    }
+
+    inline fn tlsAlign() u32 {
+        return asm (
+            \\ .globaltype __tls_align, i32, immutable
+            \\ global.get __tls_align
+            \\ local.set %[ret]
+            : [ret] "=r" (-> u32),
+        );
+    }
+
+    fn cpuEntry(arg: usize) callconv(.c) void {
+        const wt: *WasmThread = @ptrFromInt(arg);
+        if (wt.tls_buf.len > 0) {
+            __wasm_init_tls(wt.tls_buf.ptr);
+        }
+        cpuThread(wt.shared, wt.cpu_index);
+        wt.done.store(1, .seq_cst);
+        asm volatile (
+            \\ local.get %[ptr]
+            \\ i32.const 1
+            \\ memory.atomic.notify 0
+            \\ drop
+            :
+            : [ptr] "r" (&wt.done.raw),
+            : .{ .memory = true }
+        );
+    }
+
+    comptime {
+        @export(&cpuEntry, .{ .name = "tinyarm_wasm_cpu_entry" });
+    }
+} else struct {};
 
 pub const PowerState = enum(u32) { off, on_pending, on };
 
@@ -59,31 +130,39 @@ pub const HostQos = enum {
 /// State of one emulated core that the other cores read. Fields the owner alone writes are plain;
 /// the atomics are read by other cores.
 /// Pages a core keeps queued for TLBIs by VA from other cores; more between
-/// two services make it flush everything.
-pub const tlb_page_slots = 64;
+/// two services make it flush everything. 512 covers 2 MiB munmap batches
+/// without triggering full 32K TLB + xfer flushes on peer cores!
+pub const tlb_page_slots = 512;
 const full_flush_page = std.math.maxInt(u64);
 
+pub const poll_stop: u32 = 1 << 0;
+pub const poll_tlb: u32 = 1 << 1;
+pub const poll_code: u32 = 1 << 2;
+
 pub const PerCpu = struct {
+    /// Single cache-line-isolated SMP poll word checked by compiled Wasm JIT
+    /// back-edges (replaces 3 cross-core atomic loads on stop/epoch/tlb_req).
+    poll_flags: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
     power: std.atomic.Value(PowerState) = .init(.off),
     /// 1 while the core runs guest code and so may use its translations. A core
     /// that is not running acts on TLB requests before it runs again.
     running: std.atomic.Value(u32) = .init(0),
     /// TLB shootdown generations: the highest one asked of this core, and the
     /// highest it has acted on.
-    tlb_request: std.atomic.Value(u64) = .init(0),
-    tlb_done: std.atomic.Value(u64) = .init(0),
+    tlb_request: atomic64.Value = .init(0),
+    tlb_done: atomic64.Value = .init(0),
     /// Highest decoded-code epoch this core has synced (cleared stale exec_cache /
     /// RAS / decoded blocks up to). Waited on by DSB after IC IVAU / IC IALLUIS.
-    code_done: std.atomic.Value(u64) = .init(1),
+    code_done: atomic64.Value = .init(1),
     /// TLBIs by VA for this core: a ring of user pages in the order of this
     /// core's own sequence (tlb_seq). A slot holds its sequence number once
     /// the page in it is complete; full_flush_page asks for a full flush.
-    tlb_seq: std.atomic.Value(u64) = .init(0),
-    tlb_page: [tlb_page_slots]std.atomic.Value(u64) = @splat(.init(0)),
-    tlb_page_seq: [tlb_page_slots]std.atomic.Value(u64) = @splat(.init(0)),
+    tlb_seq: atomic64.Value = .init(0),
+    tlb_page: [tlb_page_slots]atomic64.Value = @splat(.init(0)),
+    tlb_page_seq: [tlb_page_slots]atomic64.Value = @splat(.init(0)),
 
     /// TTBR0_EL1's ASID: a TLBI for another ASID's user addresses skips it.
-    asid: std.atomic.Value(u64) = .init(0),
+    asid: atomic64.Value = .init(0),
     /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
     /// the boot core waits on hostwake's global waker instead.
     waker: hostwake.Waker = .{},
@@ -94,7 +173,8 @@ pub const PerCpu = struct {
     /// CPU_ON arguments, published by `power` = on_pending.
     entry: u64 = 0,
     context: u64 = 0,
-    thread: ?std.Thread = null,
+    thread: if (is_wasm_smp) void else ?std.Thread = if (is_wasm_smp) {} else null,
+    wasm_thread: if (is_wasm_smp) ?*WasmThread else void = if (is_wasm_smp) null else {},
     stats: Stats = .{},
     /// Keeps the next core's atomics off this one's cache lines.
     _pad: [std.atomic.cache_line]u8 = undefined,
@@ -149,7 +229,7 @@ pub const Shared = struct {
     failure_mutex: std.Io.Mutex = .init,
     failure: ?anyerror = null,
     failed_cpu: u32 = 0,
-    tlb_generation: std.atomic.Value(u64) = .init(0),
+    tlb_generation: atomic64.Value = .init(0),
     /// Snapshots: the boot core stops the others between chunks
     /// (pauseOthers) while it saves the machine.
     pause_requested: std.atomic.Value(bool) = .init(false),
@@ -158,11 +238,19 @@ pub const Shared = struct {
     /// `decoded_epoch_alloc` allocates the next epoch before `code_write_epoch`
     /// and `fast_pages` are invalidated; `decoded_epoch` is published only after
     /// both are updated so no reader can sync an epoch and still hit stale code.
-    decoded_epoch_alloc: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(1),
-    decoded_epoch: std.atomic.Value(u64) align(std.atomic.cache_line) = .init(1),
+    decoded_epoch_alloc: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    decoded_epoch: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    /// Lock-free ring of recently invalidated physical code pages indexed by
+    /// `new_epoch & (code_inv_ring_size - 1)` (`maxInt(u64)` = full flush).
+    /// Lets `smpSyncDecodedEpoch` filter unrelated page zeroes via per-core
+    /// Bloom filters instead of wiping `xfer` and invalidating all decoded blocks.
+    code_inv_ring: [code_inv_ring_size]CodeInvEntry = @splat(.{}),
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
+    /// Shared monotonic floor for CNTVCT_EL0 across all SMP cores so cross-core
+    /// migration never observes a backwards timer tick under browser timer jitter.
+    timer_max_ticks: atomic64.Value align(std.atomic.cache_line) = .init(0),
 
     /// Builds the machine around the boot core, which keeps its own storage
     /// (and so its place on the caller's stack).
@@ -207,6 +295,7 @@ pub const Shared = struct {
             const cpu = try allocator.create(aarch64_cpu.Cpu);
             errdefer allocator.destroy(cpu);
             cpu.* = try aarch64_cpu.Cpu.initWithAllocator(allocator, 0, 0);
+            cpu.jit_enabled = boot_cpu.jit_enabled;
             self.cpus[created] = cpu;
         }
         for (self.cpus[0..cpu_count], 0..) |cpu, index| cpu.attachSmp(self, @intCast(index));
@@ -223,6 +312,33 @@ pub const Shared = struct {
     /// Starts the threads of the secondary cores (powered off until CPU_ON).
     pub fn start(self: *Shared) !void {
         applyHostQos(self.host_qos);
+        if (comptime is_wasm_smp) {
+            for (1..self.cpu_count) |index| {
+                const stack_size: usize = 1 << 20;
+                const stack_buf = try self.allocator.alignedAlloc(u8, .@"16", stack_size);
+                errdefer self.allocator.free(stack_buf);
+                const tls_size: usize = wasm_smp_host.tlsSize();
+                const tls_buf: []align(16) u8 = if (tls_size > 0)
+                    try self.allocator.alignedAlloc(u8, .@"16", std.mem.alignForward(usize, tls_size, @max(16, wasm_smp_host.tlsAlign())))
+                else
+                    &.{};
+                errdefer if (tls_buf.len > 0) self.allocator.free(tls_buf);
+                const wt = try self.allocator.create(WasmThread);
+                errdefer self.allocator.destroy(wt);
+                const stack_top = std.mem.alignBackward(usize, @intFromPtr(stack_buf.ptr) + stack_buf.len, 16);
+                wt.* = .{
+                    .shared = self,
+                    .cpu_index = @intCast(index),
+                    .stack_buf = stack_buf,
+                    .stack_top = stack_top,
+                    .tls_buf = tls_buf,
+                };
+                self.per_cpu[index].wasm_thread = wt;
+                const rc = wasm_smp_host.tinyarm_wasm_spawn_cpu(@intCast(index), @intFromPtr(wt), stack_top);
+                if (rc < 0) return error.SystemResources;
+            }
+            return;
+        }
         for (1..self.cpu_count) |index| {
             self.per_cpu[index].thread = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, cpuThread, .{ self, @as(u32, @intCast(index)) });
         }
@@ -231,7 +347,25 @@ pub const Shared = struct {
     /// Stops every core and waits for their threads.
     pub fn stopAll(self: *Shared) void {
         self.stop.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
         for (0..self.cpu_count) |index| self.kick(@intCast(index));
+        if (comptime is_wasm_smp) {
+            for (self.per_cpu[1..]) |*per| {
+                if (per.wasm_thread) |wt| {
+                    var waited: u32 = 0;
+                    while (wt.done.load(.seq_cst) == 0 and waited < 50) : (waited += 1) {
+                        self.io.futexWaitTimeout(u32, &wt.done.raw, 0, .{ .duration = .{ .raw = .fromNanoseconds(100 * std.time.ns_per_ms), .clock = .awake } }) catch {};
+                    }
+                    if (wt.done.load(.seq_cst) != 0) {
+                        if (wt.tls_buf.len > 0) self.allocator.free(wt.tls_buf);
+                        self.allocator.free(wt.stack_buf);
+                        self.allocator.destroy(wt);
+                    }
+                    per.wasm_thread = null;
+                }
+            }
+            return;
+        }
         for (self.per_cpu[1..]) |*per| {
             if (per.thread) |thread| thread.join();
             per.thread = null;
@@ -274,7 +408,18 @@ pub const Shared = struct {
     /// stopAll without joining (from a core thread).
     fn stopAll0(self: *Shared) void {
         self.stop.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
         for (0..self.cpu_count) |index| self.kick(@intCast(index));
+    }
+
+    pub inline fn signalPollAll(self: *Shared, bits: u32) void {
+        for (self.per_cpu) |*per| _ = per.poll_flags.fetchOr(bits, .seq_cst);
+    }
+
+    pub inline fn signalPollOthers(self: *Shared, from: u32, bits: u32) void {
+        for (self.per_cpu, 0..) |*per, index| {
+            if (index != from) _ = per.poll_flags.fetchOr(bits, .seq_cst);
+        }
     }
 
     /// Wakes core `index` if it sleeps (WFI, power-off).
@@ -286,7 +431,11 @@ pub const Shared = struct {
             // input); power-off, and cores without a waker, on the futex.
             if (index == 0) {
                 hostwake.kick();
-                if (per.power.load(.acquire) != .on) self.io.futexWake(u32, &per.wake.raw, 1);
+                if (comptime is_wasm_smp) {
+                    self.io.futexWake(u32, &per.wake.raw, 1);
+                } else if (per.power.load(.acquire) != .on) {
+                    self.io.futexWake(u32, &per.wake.raw, 1);
+                }
             } else if (per.power.load(.acquire) == .on and per.waker.ready.load(.acquire)) {
                 per.waker.kick();
             } else {
@@ -374,12 +523,13 @@ pub const Shared = struct {
     /// off, so the boot core can save the machine. resumeOthers undoes it.
     pub fn pauseOthers(self: *Shared) void {
         self.pause_requested.store(true, .seq_cst);
+        self.signalPollAll(poll_stop);
         for (1..self.cpu_count) |index| self.kick(@intCast(index));
         for (self.per_cpu[1..]) |*per| {
             var spins: u32 = 0;
             while (per.paused.load(.seq_cst) == 0 and per.power.load(.seq_cst) != .off and !self.stop.load(.seq_cst)) {
                 spins += 1;
-                if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+                if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
             }
         }
     }
@@ -429,6 +579,7 @@ pub const Shared = struct {
             cpu.smpPublishAsid();
             if (index == 0) continue;
             // One machine clock: the boot core's.
+            self.timer_max_ticks.store(0, .monotonic);
             cpu.timer_started = boot_cpu.timer_started;
             cpu.timer_start_ns = boot_cpu.timer_start_ns;
             cpu.timer_start_insn = boot_cpu.timer_start_insn;
@@ -457,7 +608,8 @@ pub const Shared = struct {
         // Seq-cst loads after the store above: whoever changes these and
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
-            self.gic.signal[cpu.cpu_index].load(.seq_cst) >= cpu.icc_pmr_el1 and
+            !self.pause_requested.load(.seq_cst) and
+            self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
         if (nothing_pending) {
             // The boot core waits through its hooks, which also end the wait
@@ -468,7 +620,11 @@ pub const Shared = struct {
                 var fds: [1]std.posix.pollfd = undefined;
                 per.waker.wait(max_ns, &fds);
             } else {
-                self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(max_ns), .clock = .awake } }) catch {};
+                const wait_ns = if (comptime is_wasm_smp)
+                    (if (cpu.cpu_index == 0) @min(max_ns, 5 * std.time.ns_per_ms) else max_ns)
+                else
+                    max_ns;
+                self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } }) catch {};
             }
             per.stats.wfi_sleeps += 1;
         }
@@ -509,6 +665,7 @@ pub const Shared = struct {
             }
             per.queueTlbPage(page orelse full_flush_page);
             _ = per.tlb_request.fetchMax(generation, .seq_cst);
+            _ = per.poll_flags.fetchOr(poll_tlb, .seq_cst);
             targets |= @as(u64, 1) << @intCast(index);
         }
         return .{ .generation = generation, .targets = targets };
@@ -542,7 +699,7 @@ pub const Shared = struct {
             cpu.smpServiceTlb();
             cpu.smpSyncDecodedEpoch();
             spins += 1;
-            if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
         }
         if (wait_began) |begin| {
             const per = &self.per_cpu[cpu.cpu_index];
@@ -573,7 +730,7 @@ pub const Shared = struct {
             cpu.smpServiceTlb();
             cpu.smpSyncDecodedEpoch();
             spins += 1;
-            if (spins % 64 == 0) std.Thread.yield() catch {} else std.atomic.spinLoopHint();
+            if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
         }
     }
 
@@ -634,7 +791,7 @@ pub const Shared = struct {
                 cpu.current_el,
                 cpu.daif,
                 cpu.icc_pmr_el1,
-                self.gic.signal[index].load(.monotonic),
+                self.gic.signal[index].val.load(.monotonic),
                 cpu.insn_counter,
                 @as(f64, @floatFromInt(cpu.insn_counter)) / @max(1.0, (busy / 100.0) * @as(f64, @floatFromInt(wall_ns)) / 1e3),
                 busy,
@@ -727,6 +884,9 @@ pub inline fn fenceFull() void {
     switch (builtin.target.cpu.arch) {
         .aarch64 => asm volatile ("dmb ish" ::: .{ .memory = true }),
         .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .wasm32, .wasm64 => if (comptime !builtin.single_threaded) {
+            asm volatile ("atomic.fence" ::: .{ .memory = true });
+        },
         else => {
             var dummy: u32 = 0;
             _ = @atomicRmw(u32, &dummy, .Add, 0, .seq_cst);
