@@ -1,286 +1,116 @@
-# TinyARM
+<h1 align="center">TinyARM</h1>
 
-TinyARM is a lightweight AArch64 emulator in Zig with virtio, 9p, networking,
-image-converter, benchmark, and browser demo tooling for the current AArch64
-path.
+<p align="center">
+  <b>An AArch64 emulator built to be the fastest and the most correct.</b><br>
+  Lightweight, embeddable, written in Zig.
+</p>
 
-## Build
+<p align="center">
+  <a href="https://microterm.dev/"><b>Try it in your browser</b></a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#embed-it">Embed it</a> ·
+  <a href="docs/GUIDE.md">Guide</a> ·
+  <a href="https://trylle.com/xlab/tinyarm/releases">Releases</a>
+</p>
 
-```sh
-make
-```
+<p align="center">
+  Made by <a href="https://x.com/its_xlab">@its_xlab</a>
+</p>
 
-This writes:
+TinyARM boots unmodified ARM64 Linux on macOS, Linux, iOS and in the browser.
 
-- `zig-out/bin/tinyarm`
-- `zig-out/bin/splitimg-zig`
-- `zig-out/bin/build_filelist-zig`
+- **Fast.** JIT compilers for ARM64, x86-64 and WebAssembly, and up to 64 cores.
+- **Correct.** Fuzzed against AWS Graviton4 with no unexpected differences.
+- **Lightweight.** A 5.6 MB binary, or 0.5 MB of gzipped WebAssembly. No
+  third-party Zig packages.
+- **Quick to start.** Boots Linux, runs a command and exits in 0.47 s on an M1
+  Max, or 0.30 s from a snapshot.
+- **Embeddable.** One static library, one C header.
 
-## Embedding
+## Fast
 
-`zig build lib` produces `zig-out/lib/libtinyarm.a` and
-`zig-out/include/tinyarm.h`. The library exposes the CLI as one C function,
-`tinyarm_main(argc, argv, envp)`, which runs a VM to completion and returns
-the exit status instead of exiting the host process. Cross-compile it with `-Dtarget`, e.g. `-Dtarget=aarch64-ios` (defaults to
-`-Dcpu=apple_a15` for iOS devices; pass `-Dcpu=...` to override).
+<p align="center">
+  <img src="docs/assets/geekbench-unkernel.svg" width="820" alt="Geekbench 6 in the browser, higher is better. Single-core: TinyARM 257, unkernel 160. Multi-core with 8 cores: TinyARM 1,097, unkernel 638.">
+</p>
 
-## Multi-core
+In the browser, TinyARM beats [unkernel](https://github.com/pithings/unkernel)
+and its [kwemu](https://github.com/pithings/unkernel/tree/main/src/emu) CPU
+emulator in all 16 Geekbench 6 workloads, on one core and on eight. See the
+results for [TinyARM](https://browser.geekbench.com/v6/cpu/19624954) and
+[unkernel](https://browser.geekbench.com/v6/cpu/19625031), and the
+[full table](https://trylle.com/xlab/tinyarm/releases/tag/v1.6.0).
 
-By default tinyarm emulates one core on one host thread. `-smp N` emulates a
-chip with N cores (up to 64), each on its own host thread, sharing guest RAM;
-the guest sees one socket with N cores. Embedders pass the same flag in
-`tinyarm_main`'s argv.
+## Correct
 
-```sh
-tinyarm -smp 10 -config pack/config -- nproc
-```
+<p align="center">
+  <img src="docs/assets/graviton4.svg" width="820" alt="Tests generated from Arm's A64 specification run on an AWS Graviton4 CPU and on TinyARM. Result: 0 unexpected differences across 6.8 million instructions and 500,000 instruction streams.">
+</p>
 
-A multi-core machine gets a GICv3 (GICv2 addresses at most 8 cores), PSCI
-CPU_ON/CPU_OFF (CPU hotplug works) and per-core timers. Guest atomics, both
-LSE and exclusive load/store loops, run as host atomics, and barriers as host
-barriers. Broadcast TLB invalidations reach the other cores, and code that
-one core writes is seen by the others after an ISB, as on hardware.
-Snapshots need a single-core machine.
+We fuzz TinyARM against AWS Graviton CPUs, using the method of the
+[Examiner paper](https://arxiv.org/abs/2105.14273) (ASPLOS 2022). Random
+instructions mostly miss the interesting cases, so the tests are generated from
+Arm's own machine-readable specification. TinyARM passes on ARM64, on x86-64 and
+in the browser, with and without the JIT.
 
-- `-host-qos interactive|initiated|default|utility|background` sets the Darwin
-  QoS class of the core threads. iOS and macOS offer no CPU affinity, so this
-  is the only control over performance and efficiency cores: `background`
-  keeps threads on the efficiency cores, and the higher classes prefer the
-  performance cores.
-- `TINYARM_SMP_STATS=1` prints per-core statistics at exit: instructions,
-  busy time, interrupts, TLB shootdowns and waits, and which host CPUs ran
-  each core's thread; a `-Druntime-profile=true` build adds the decoded-block
-  cache refills and how many of them evicted another block.
+Expected differences are behavior Arm leaves open, CPU features TinyARM does not
+offer, and the floating-point exception flags (`FPSR`), which it does not model.
+See the [full results](https://trylle.com/xlab/tinyarm/releases/tag/v1.7.1) and
+[how the fuzzer works](docs/isa-diff/README.md).
 
-`guest-probes/smp-torture.c` (built by `guest-probes/build-smp-torture.sh`)
-checks the guest-visible guarantees: atomics, memory ordering, TLB
-shootdown, cross-modifying code and fork under load. `smp-stress.sh` runs
-stress-ng with `--verify`, and `smp-bench.sh` runs thread-scaling
-benchmarks. `TINYARM_SMP=N` runs the acceptance gates multi-core.
+## Quick start
 
-## Guests other than Linux
-
-`machine: "virt"` in the config is QEMU `virt`'s memory map with a GICv3, PL011
-UARTs, a clock and virtio-mmio disks, NICs and entropy, for guests with their
-own loader such as seL4 systems. Framebuffers in guest RAM are described to the
-host, which reads the pixels in place. See [docs/VIRT.md](docs/VIRT.md).
-
-## Image Packs
-
-Build the AArch64 microterm image pack:
+You need [Zig 0.17.0](https://ziglang.org/download/), and Docker to build the
+guest image.
 
 ```sh
-make microterm-pack-aarch64
+make                          # builds zig-out/bin/tinyarm
+make microterm-pack-aarch64   # Alpine with a Linux 7.4 kernel
+
+zig-out/bin/tinyarm -config zig-out/layers/aarch64/pack/config \
+  -entrypoint /bin/uname -- -a
 ```
 
-The default source image is `docker.direct/aarch64/alpine/microterm`.
-The default kernel is stock Linux 7.4, built from the kernel.org release
-tarball with `layers-converter/assets/config/tinyarm/linux_arm64_config`
-(patches, if any, in `layers-converter/assets/patches/linux/`).
+Add `-smp 4` for four cores, or run `make web-serve` for the browser version. The
+[guide](docs/GUIDE.md) covers configuration, shared folders, terminals, snapshots
+and WASI.
 
-The pack includes a TinyARM config at `pack/config`:
+## Embed it
 
-```text
-machine: "aarch64"
-kernel: "bzImage"
-drive0: { file: "rootfs.bin" }
+`zig build lib` writes `libtinyarm.a` and `tinyarm.h` to `zig-out`. This is a
+complete program that boots Linux:
+
+```c
+#include <stdio.h>
+#include "tinyarm.h"
+
+static void on_output(void *ctx, int channel, const uint8_t *data, size_t len) {
+    fwrite(data, 1, len, stdout);
+}
+
+int main(void) {
+    const char *argv[] = {"tinyarm", "-config",
+                          "zig-out/layers/aarch64/pack/config",
+                          "-entrypoint", "/bin/uname", "--", "-a", NULL};
+    tinyarm_set_console_output(on_output, NULL);
+    return tinyarm_main(7, argv, NULL);
+}
 ```
-
-Relative paths resolve against the config file's directory, so a pack can be
-used in place (`tinyarm -config path/to/pack/config`) or mounted at `/pack`.
-
-### Consoles and ports
-
-The guest's byte streams to the host are channels (`include/tinyarm.h`):
-
-- `consoles: N` (default 8, at most 16): single-port virtio consoles,
-  `/dev/hvc0`.. in the guest, channels 0..N-1. hvc0 is the kernel console.
-  Stock Linux has 8 hvc lines, so more than 8 needs a patched kernel.
-- `ports: N` (default 0, at most 64): a multiport virtio console whose ports
-  the host adds and removes while the guest runs (`tinyarm_port_open`,
-  `tinyarm_port_close`, or `O` and `C` MTMUX frames on stdin), channels
-  `64 + n`. In the guest a port is `/dev/vportXpN`, found by name in
-  `/sys/class/virtio-ports/*/name`; a terminal runs a shell on a pty and
-  copies its bytes to and from the port. Ports appear in the VM's devtmpfs,
-  so they need the runc-free direct path (or a devtmpfs `/dev`).
-
-```text
-consoles: 3,
-ports: 64,
-```
-
-### 9p shares
-
-The guest mounts three 9p shares from the VM's working directory: `wasi0`
-(the host root), `wasi1` (`./pack`) and `wasi2` (`./workspace`, at
-`/workspace` when the directory exists). `fsN` in the config sets how share
-`wasiN` presents ownership and permissions:
-
-```text
-fs2: { uid: 1000, gid: 1000, security_model: "mapped" }
-```
-
-- `attach` (the default): every file shows as owned by whichever guest user
-  asks. The guest kernel caches one owner per file, so after root has looked
-  at a file an unprivileged user sees it as root's (and gets `EACCES`).
-  Modes set on the workspace are kept in `.tinyarm-9p-meta/`.
-- `mapped`: files are owned by `uid`:`gid`, except those the guest made
-  someone else's: created by another user, or chowned. That, and modes the
-  host permissions cannot carry (bits the host user must keep: read and write,
-  plus search on directories; setuid, setgid, sticky), live in the host file's
-  `user.tinyarm.attr` extended attribute (16 bytes; like QEMU's
-  `security_model=mapped-xattr`). Host files stay readable and writable by the
-  host user, so the host can read and change what the guest makes. On a host
-  without extended attributes the default owner and the host permissions show.
-- `none`: files are always owned by `uid`:`gid`; chown is accepted and has no
-  effect. Modes are the host permissions (with the host user's read and write
-  bits).
-
-Giving only `uid`/`gid` selects `mapped`. Under `mapped` and `none` the
-`attach` model's mode file is folded into the host files on first use and
-removed. Share options are host policy, not machine state: they are left out
-of a snapshot's pack identity, so a snapshot resumes under different ones.
-
-## WASI Web Demo
-
-Build a deployable browser bundle:
 
 ```sh
-make web
+cc vm.c -Izig-out/include zig-out/lib/libtinyarm.a -o vm
 ```
 
-This rebuilds:
+For iOS, add `-Dtarget=aarch64-ios`. TinyARM also runs seL4 and bare-metal guests
+on a QEMU-compatible [`virt` machine](docs/VIRT.md).
 
-- `zig-out/layers/aarch64/pack` from `docker.direct/aarch64/alpine/microterm`
-- `zig-out/web/tinyarm.wasm` from this repo
+## Background
 
-It also copies the pack into `zig-out/web/pack` with a static manifest, so
-`zig-out/web` can be served as a standalone demo directory. Start the localhost
-server with COOP/COEP headers for live terminal input:
+Development started in April 2026 and has sped up a lot lately, thanks to
+Google's Gemini 4 Neon. Thanks also to two projects that set a great example:
+[unkernel](https://github.com/pithings/unkernel) and
+[Swipterm](https://github.com/swipt-automation/Swipterm).
 
-```sh
-make web-serve
-```
-
-Then open `http://127.0.0.1:8000/`. `make wasm-serve` is an alias for the full
-web demo serve path. Use `HOST=0.0.0.0 PORT=8080 make web-serve` to bind a
-different address, or override `MICROTERM_AARCH64_IMAGE` for an alternate
-image. `DOCKER_BUILDX_NETWORK` defaults to `host` and can be overridden if your
-Docker setup needs a different Buildx network mode.
-
-This demo intentionally does not enable wsproxy or guest networking.
-
-Build only the Wasmtime-oriented WASI artifact:
-
-```sh
-make wasmtime-wasi
-```
-
-This writes `zig-out/wasmtime/tinyarm.wasm`. The WASI build targets
-`wasm32-wasi` with WebAssembly `simd128` and `ReleaseFast` enabled by default.
-The Wasmtime gates require a `wasmtime` CLI on `PATH`, or
-`WASMTIME=/path/to/wasmtime`.
-
-### WASI networking fd layout
-
-TinyARM has two network adapter families:
-
-- Native TinyARM uses `wsproxy`/`layers-net` directly, for example
-  `-net wsproxy=127.0.0.1:8888`. The `socket=listenfd=<fd>` backend is WASI
-  only and is not available in the native binary.
-- Browser-style WASI hosts should keep the preopened pack filesystem at fd `3`
-  and pass the network listener as fd `4`, then run TinyARM with
-  `--net=socket=listenfd=4`.
-- Wasmtime's legacy WASI listen-fd support (`-S preview2=false -S listenfd=y`)
-  follows the systemd convention and exposes the inherited listener at fd `3`.
-  In that mode, run TinyARM with `--net=socket=listenfd=3`; TinyARM shifts its
-  WASI cwd/preopen access to fd `4` so `/pack/config`, `/pack/bzImage`, and
-  `/pack/rootfs.bin` still resolve through the `--dir ...::.` preopen.
-
-This fd split is intentional: it preserves browser compatibility while making
-the same WASI socket backend usable under Wasmtime.
-
-## Acceptance Gates
-
-AArch64 through TinyARM:
-
-```sh
-make acceptance-aarch64
-```
-
-AArch64 through the TinyARM WASI artifact under Wasmtime:
-
-```sh
-make acceptance-aarch64-wasmtime
-```
-
-The npm/curl userland regression gate needs `wsproxy run` listening on
-`localhost:8888` unless `TINYARM_NET` is overridden. It is also part of the
-aggregate `make acceptance` target:
-
-```sh
-make acceptance-aarch64-userland-tools
-```
-
-The Bun host-binary regression gate downloads Bun's installer metadata on the
-host, fetches the AArch64 musl release artifact, mounts the extracted binary as
-guest `/workspace/bun`, copies it to `/usr/bin/bun` with `sudo`, and runs it.
-It is also part of the aggregate `make acceptance` target:
-
-```sh
-make acceptance-aarch64-bun-host-binary
-```
-
-The `virt` machine, with a guest without an OS (no image pack needed):
-
-```sh
-make acceptance-virt
-```
-
-A workspace share owned by uid 1000 (`mapped`), used as that user after root
-(mkdir, create, chmod, rename, rm, symlinks, `git init` and commit), with the
-results checked on the host:
-
-```sh
-make acceptance-aarch64-workspace
-```
-
-Node benchmark:
-
-```sh
-make microterm-bench-tinyarm
-```
-
-Native Bun benchmark:
-
-```sh
-make microterm-bench-tinyarm-bun
-```
-
-Node benchmark through Wasmtime:
-
-```sh
-make microterm-bench-tinyarm-wasmtime
-```
-
-## Performance
-
-`docs/PERFORMANCE.md` records the optimization work: how it was measured on
-an iPhone, what worked (dense AOT regions, `preserve_none` handlers,
-superinstructions, page-cache changes), what did not, and where to continue.
-
-## Current CPU Status
-
-`src/tinyarm/aarch64_cpu.zig` implements the A64 decoder coverage needed by the
-current microterm Linux path, including integer immediates/register ops,
-branches, bitfield/extract aliases, conditional select/compare, indexed and
-exclusive load/store forms, selected EL1 system registers, ERET, permissive
-stage-1 4 KiB translation, and PSCI HVC calls.
-
-The current AArch64 pack boots Linux `7.0.3` through the TinyARM acceptance
-gate. Broader ARMv8 instruction coverage, GIC behavior, and device support are
-still intentionally scoped to the current microterm workload and, on the
-`virt` machine, to what [docs/VIRT.md](docs/VIRT.md) lists.
+To build, test and benchmark TinyARM, see [DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## License
 
