@@ -1331,7 +1331,7 @@ test "smp mutual concurrent IC IVAU + DSB ISH never deadlocks" {
     try runSmpMutualIcDsbTest(false);
 }
 
-test "a core forgets its other address spaces once for a TLBI, whether it was asked or only told" {
+test "a core keeps no address space that a TLBI of another core may still be for" {
     if (comptime !enabled) return error.SkipZigTest;
     const allocator = std.testing.allocator;
     const ram_base = @import("boot.zig").ram_base_addr;
@@ -1348,29 +1348,39 @@ test "a core forgets its other address spaces once for a TLBI, whether it was as
             return asid << 48 | asid << 12;
         }
     }.ttbr;
-    const epoch = struct {
-        fn epoch(of: *const aarch64_cpu.Cpu, asid: u16) u64 {
+    const kept = struct {
+        fn kept(of: *const aarch64_cpu.Cpu, asid: u16) bool {
             for (of.user_spaces) |space| {
-                if (space.asid == asid and space.cache_epoch != 0) return space.cache_epoch;
+                if (space.asid == asid and space.cache_epoch == of.cache_epoch) return true;
             }
-            return 0;
+            return false;
         }
-    }.epoch;
+    }.kept;
 
     for (1..4) |asid| _ = cpu.writeTtbr0Fast(ttbr(asid));
-    try std.testing.expectEqual(cpu.cache_epoch, epoch(&cpu, 1));
+    try std.testing.expect(kept(&cpu, 1));
 
-    // Asked, as it runs ASID 3: what it keeps goes when it answers, and only then.
-    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, ram_base);
+    // Asked for the whole ASID, as it runs it: what it keeps goes when it answers,
+    // and only then.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
     cpu.smpServiceTlb();
-    try std.testing.expectEqual(0, epoch(&cpu, 1));
+    try std.testing.expect(!kept(&cpu, 1));
     _ = cpu.writeTtbr0Fast(ttbr(4));
-    try std.testing.expectEqual(cpu.cache_epoch, epoch(&cpu, 3));
+    try std.testing.expect(kept(&cpu, 3));
 
     // Told, as it runs ASID 4: they go at the next switch.
     _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
     cpu.smpServiceTlb();
-    try std.testing.expectEqual(cpu.cache_epoch, epoch(&cpu, 3));
+    try std.testing.expect(kept(&cpu, 3));
     _ = cpu.writeTtbr0Fast(ttbr(5));
-    try std.testing.expectEqual(0, epoch(&cpu, 3));
+    try std.testing.expect(!kept(&cpu, 3));
+
+    // Asked for one page of ASID 5, while the other core has counted a TLBI for
+    // another page and not yet looked which ASID runs here. It finds ASID 6, and
+    // does not ask: so ASID 5 may not be kept.
+    _ = shared.requestTlbFlush(1, .{ .asid = 5 }, ram_base);
+    _ = shared.per_cpu[0].tlbi_skipped.fetchAdd(1, .seq_cst);
+    cpu.smpServiceTlb();
+    _ = cpu.writeTtbr0Fast(ttbr(6));
+    try std.testing.expect(!kept(&cpu, 5));
 }

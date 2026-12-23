@@ -18248,8 +18248,6 @@ pub const Cpu = struct {
         }
         const request = per.tlb_request.load(.acquire);
         if (request == self.smp_tlb_done) return;
-        // Read first: what is counted by now is dealt with below, where all spaces
-        // that are kept go.
         const skipped = per.tlbi_skipped.load(.seq_cst);
         // The pages queued for this core since the last service; a full
         // flush when one is missing (overwritten, or not yet written by a
@@ -18268,8 +18266,13 @@ pub const Cpu = struct {
             }
             self.flushTlbUserPage(page);
         }
-        if (full) self.flushTlb() else self.forgetUserSpaces(null);
-        self.smp_tlbi_skipped = skipped;
+        if (full) {
+            self.flushTlb();
+            // No space has anything left that a TLBI counted by then was for. After
+            // single pages the current one may: another core can have counted its
+            // TLBI, and not yet looked at our ASID to ask for the page.
+            self.smp_tlbi_skipped = skipped;
+        } else self.forgetUserSpaces(null);
         self.smp_tlb_seq_done = seq;
         self.smp_tlb_done = request;
         per.tlb_done.store(request, .seq_cst);
