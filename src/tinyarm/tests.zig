@@ -18,6 +18,7 @@ test {
     _ = @import("network.zig");
     _ = @import("ninep.zig");
     _ = @import("simd.zig");
+    _ = @import("soft_tlb.zig");
     _ = @import("virtio_queue.zig");
     _ = @import("virtio_runtime.zig");
     _ = @import("gicv3.zig");
@@ -25,4 +26,6 @@ test {
     _ = @import("hostwake.zig");
     _ = @import("virt.zig");
     _ = @import("machine_info.zig");
+    _ = @import("wasm_jit/compiler.zig");
+    _ = @import("wasm_jit/runtime.zig");
 }

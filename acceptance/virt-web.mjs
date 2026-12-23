@@ -4,7 +4,7 @@
 //
 //   node virt-web.mjs DIR WEB [FLAG...]
 //
-// DIR holds guest.bin, remap.bin, hello.bin, disk.img and both configs.
+// DIR holds the guests (*.bin), hello.bin, disk.img and the configs.
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {Worker} from 'node:worker_threads';
@@ -130,7 +130,7 @@ function check(name, ok, seen) {
 
 const files = ['guest.bin', 'hello.bin', 'disk.img', 'readonly.img'];
 let picture;
-const [guest, stopped, remap] = await Promise.all([
+const [guest, stopped, remap, loops, crossing, ...spaces] = await Promise.all([
   run('config', files, machine => {
     const {word, long} = infoAt(machine);
     const bytes = new Uint8Array(machine.memory.buffer);
@@ -142,6 +142,10 @@ const [guest, stopped, remap] = await Promise.all([
   }),
   run('config', files, requestStop),
   run('remap-config', ['remap.bin']),
+  run('loops-config', ['loops.bin']),
+  run('crossing-config', ['crossing.bin']),
+  run('spaces1-config', ['spaces.bin']),
+  run('spaces2-config', ['spaces.bin']),
 ]);
 
 if (guest.status !== 0) console.log(guest.errors.trim() || `ended with status ${guest.status}`);
@@ -159,5 +163,10 @@ check('the framebuffer, seen from the page', JSON.stringify(picture) === JSON.st
 check('power-off ends the VM', guest.status === 0, guest.status);
 check('the stop byte ends the VM', stopped.status === 78 && !stopped.text[0].includes('answer='), stopped.status);
 check('hot pages of code and data are followed when they are remapped', remap.text[0] === ' before=186a0 after=30d40 before=186a0 after=30d40\n', remap.text[0]);
+check(`copy and fill loops (${loops.text[0].trim()} went wrong)`, loops.text[0] === 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n', loops.text[0]);
+check(`loads and stores across pages (${crossing.text[0].trim()})`, crossing.text[0] === 'loops=28c crossings=many faults=some wrong=0\n', crossing.text[0]);
+for (const [i, {text}] of spaces.entries()) {
+  check(`address spaces that come back (${text[0].trim()})`, text[0] === `cores=${i + 1} faults=some wrong=0\n`, text[0]);
+}
 console.log(failed.length ? `TINYARM_VIRT_WEB_FAIL: ${failed.join(', ')}` : 'TINYARM_VIRT_WEB_OK');
 process.exit(failed.length ? 1 : 0);

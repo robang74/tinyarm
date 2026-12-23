@@ -2836,6 +2836,10 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
             b.i64Load(3, if (is_ttbr1) off_cpu_ttbr1_el1 else off_cpu_ttbr0_el1);
             b.i64Ne();
             b.if_(.void);
+            // How long the space that is left ran decides how much is kept of it.
+            b.localGet(EmitCtx.p_jit);
+            b.localGet(EmitCtx.p_budget);
+            b.i32Store(2, off_jit_live_budget);
             b.localGet(EmitCtx.p_cpu);
             b.localGet(EmitCtx.p_mem);
             b.localGet(EmitCtx.l_t64_0);
@@ -2948,6 +2952,8 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     }
     if ((insn & 0xffff_ffe0) == 0xd51b_4400) { // MSR FPCR, Xt
         const rt_reg: u5 = @truncate(insn & 0x1f);
+        // Only one of the two ways through writes the pending flags to `l_nzcv`.
+        const saved_fl = ctx.saveFlags();
         ctx.getX(rt_reg);
         b.u64Const(0x07c0_0000);
         b.i64And();
@@ -2965,6 +2971,7 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
         b.else_();
         ctx.emitFallbackStep(pc, insn);
         b.end();
+        ctx.restoreFlags(saved_fl);
         return;
     }
     if ((insn & 0xffff_ffe0) == 0xd51b_4420) { // MSR FPSR, Xt
@@ -5194,6 +5201,7 @@ fn emitClusterFunc(
                 ctx.deferred_loop_state = .materialized;
                 ctx.deferred_loop_imm = null;
             }
+            emitByteLoopFastPath(ctx, blk, all_blocks, entries, cl_info, cur_cluster);
             const had_bulk_c = blk.taken_bb == @as(i16, @intCast(gbi)) and ctx.flag_state == .materialized and
                 emitBulkMemSelfLoopFastPath(ctx, blk, entries[blk.insn_start .. blk.insn_start + blk.insn_len], false);
             const saved_ism_c = ctx.inline_slow_mem;
@@ -5546,6 +5554,7 @@ fn emitClusterNatural(
                 ctx.deferred_loop_state = .materialized;
                 ctx.deferred_loop_imm = null;
             }
+            emitByteLoopFastPath(ctx, blk, all_blocks, entries, cl_info, cur_cluster);
             const had_bulk_n0 = blk.taken_bb == @as(i16, @intCast(gbi)) and !defer_plan.use_deferred and
                 emitBulkMemSelfLoopFastPath(ctx, blk, entries[blk.insn_start .. blk.insn_start + blk.insn_len], false);
             const saved_ism_n0 = ctx.inline_slow_mem;
@@ -5576,6 +5585,7 @@ fn emitClusterNatural(
                 ctx.deferred_loop_state = .materialized;
                 ctx.deferred_loop_imm = null;
             }
+            emitByteLoopFastPath(ctx, blk, all_blocks, entries, cl_info, cur_cluster);
             const had_bulk_np = blk.taken_bb == @as(i16, @intCast(gbi)) and ctx.flag_state == .materialized and
                 emitBulkMemSelfLoopFastPath(ctx, blk, entries[blk.insn_start .. blk.insn_start + blk.insn_len], false);
             const saved_ism_np = ctx.inline_slow_mem;
@@ -6192,6 +6202,232 @@ fn emitMemCopySelfLoopFastPath(
     }
 }
 
+/// The plain `memset` and `memcpy` of a freestanding C or Rust program, a byte a
+/// round (VioletOS has them in each of its services):
+///   head: cmp xEnd, xIdx; b.eq out
+///         [ldrb wT, [xSrc, xIdx];] strb wT, [xDst, xIdx]; add xIdx, xIdx, #1; b head
+/// Before the comparison, whole pieces of pages by `memory.fill` or `memory.copy`.
+/// The instructions do what is left, and what cannot be done here.
+fn emitByteLoopFastPath(ctx: *EmitCtx, head: *const Block, all_blocks: []const Block, entries: []const InsnEntry, cl_info: *const ClusterInfo, cur_cluster: usize) void {
+    if (head.insn_len != 2 or head.term != .branch_cond or head.cond != 0 or head.fall_bb < 0) return;
+    const latch_bb: usize = @intCast(head.fall_bb);
+    const latch = &all_blocks[latch_bb];
+    if (latch.term != .branch_uncond or latch.taken_pc != head.pc or cl_info.cl_of[latch_bb] != cur_cluster) return;
+    const top = entries[head.insn_start .. head.insn_start + head.insn_len];
+    const body = entries[latch.insn_start .. latch.insn_start + latch.insn_len];
+    if (body.len != 3 and body.len != 4) return;
+    for (top) |e| if (e.kind != .normal) return;
+    for (body) |e| if (e.kind != .normal) return;
+
+    const copies = body.len == 4;
+    const cmp = top[0].word;
+    const strb = body[body.len - 3].word;
+    const add = body[body.len - 2].word;
+    if ((cmp & 0xffe0_fc1f) != 0xeb00_001f or (strb & 0xffe0_fc00) != 0x3820_6800) return;
+    const r_end: u5 = @truncate(cmp >> 5);
+    const r_idx: u5 = @truncate(cmp >> 16);
+    const r_val: u5 = @truncate(strb);
+    const r_dst: u5 = @truncate(strb >> 5);
+    if (@as(u5, @truncate(strb >> 16)) != r_idx or add != (0x9100_0400 | (@as(u32, r_idx) << 5) | r_idx)) return;
+    if (r_end == 31 or r_idx == 31 or r_dst == 31 or r_idx == r_end or r_idx == r_dst or r_idx == r_val) return;
+    var r_src: u5 = 31;
+    if (copies) {
+        const ldrb = body[0].word;
+        r_src = @truncate(ldrb >> 5);
+        if ((ldrb & 0xffe0_fc00) != 0x3860_6800 or @as(u5, @truncate(ldrb >> 16)) != r_idx or @as(u5, @truncate(ldrb)) != r_val) return;
+        if (r_val == 31 or r_src == 31 or r_src == r_idx or r_val == r_src or r_val == r_dst or r_val == r_end) return;
+    }
+    const insns_per_byte: i32 = @intCast(head.exec_len + latch.exec_len);
+
+    const b = &ctx.buf;
+    b.block(.void);
+    const fb_nest = b.nest;
+    b.loop(.void);
+    const fast_nest = b.nest;
+
+    // l_t64_0 = the bytes to go, at least 16. Below 2 GiB, so that the last CMP left
+    // N and Z clear.
+    ctx.getX(r_end);
+    ctx.getX(r_idx);
+    b.i64Sub();
+    b.localTee(EmitCtx.l_t64_0);
+    b.u64Const(16);
+    b.i64Sub();
+    b.u64Const(0x7fff_ffef);
+    b.i64GtU();
+    emitFastPathBusy(ctx, 16 * insns_per_byte);
+    b.i32Or();
+    b.brIf(b.nest - fb_nest);
+
+    // l_t32_0 = the bytes to do at once
+    b.localGet(EmitCtx.l_t64_0);
+    b.i32WrapI64();
+    b.localSet(EmitCtx.l_t32_0);
+    ctx.getX(r_dst);
+    ctx.getX(r_idx);
+    b.i64Add();
+    b.localSet(EmitCtx.l_t64_3);
+    emitClampToPage(ctx, EmitCtx.l_t64_3, 0);
+    if (copies) {
+        ctx.getX(r_src);
+        ctx.getX(r_idx);
+        b.i64Add();
+        b.localSet(EmitCtx.l_t64_2);
+        emitClampToPage(ctx, EmitCtx.l_t64_2, 0);
+    }
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(insns_per_byte);
+    b.i32DivU();
+    emitClampTo(ctx);
+
+    b.localGet(EmitCtx.l_t64_3);
+    b.localSet(EmitCtx.l_va);
+    emitFastPathTlbLookupOrFill(ctx, true, fb_nest);
+    b.localSet(EmitCtx.l_hoist_ptr0 + 1); // where the bytes go
+    if (copies) {
+        b.localGet(EmitCtx.l_t64_2);
+        b.localSet(EmitCtx.l_va);
+        emitFastPathTlbLookupOrFill(ctx, false, fb_nest);
+        b.localSet(EmitCtx.l_hoist_ptr0);
+        b.localGet(EmitCtx.l_t32_0);
+        b.localSet(EmitCtx.l_t32_1);
+        emitFastPathNoOverlap(ctx, fb_nest);
+        b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+        b.localGet(EmitCtx.l_hoist_ptr0);
+        b.localGet(EmitCtx.l_t32_0);
+        b.memoryCopy();
+        b.localGet(EmitCtx.l_hoist_ptr0);
+        b.localGet(EmitCtx.l_t32_0);
+        b.i32Add();
+        b.i32Const(1);
+        b.i32Sub();
+        b.i64Load8U(0);
+        ctx.setX(r_val);
+    } else {
+        b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+        if (r_val == 31) {
+            b.i32Const(0);
+        } else {
+            ctx.getX(r_val);
+            b.i32WrapI64();
+        }
+        b.localGet(EmitCtx.l_t32_0);
+        b.memoryFill();
+    }
+
+    ctx.getX(r_idx);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i64ExtendI32U();
+    b.i64Add();
+    ctx.setX(r_idx);
+
+    // C and V of the last CMP, which was with the index before: between the two may
+    // be 0 (no C) or the end of the positive numbers (V).
+    ctx.getX(r_end);
+    ctx.getX(r_idx);
+    b.i64Const(1);
+    b.i64Sub();
+    b.localTee(EmitCtx.l_t64_0);
+    b.i64GeU();
+    b.i32Const(29);
+    b.i32Shl();
+    ctx.getX(r_end);
+    b.localGet(EmitCtx.l_t64_0);
+    b.i64Const(-1);
+    b.i64Xor();
+    b.i64And();
+    b.i64Const(63);
+    b.i64ShrU();
+    b.i32WrapI64();
+    b.i32Const(28);
+    b.i32Shl();
+    b.i32Or();
+    b.localSet(EmitCtx.l_nzcv);
+    emitFastPathRoundsDone(ctx, insns_per_byte, head.pc);
+    b.br(b.nest - fast_nest);
+    b.end(); // $fast
+    b.end(); // $fallback
+}
+
+/// Pushes whether a fast path has to leave its work to the plain loop: too little
+/// budget, or another core wants this one's attention.
+fn emitFastPathBusy(ctx: *EmitCtx, min_budget: i32) void {
+    const b = &ctx.buf;
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(min_budget);
+    b.i32LtS();
+    if (ctx.smp_active) {
+        b.localGet(EmitCtx.p_jit);
+        b.i32Load(2, off_jit_smp_poll_ptr);
+        b.i32AtomicLoad(2, 0);
+        b.i32Or();
+    }
+}
+
+/// l_t32_0 = min(l_t32_0, the value on the stack).
+fn emitClampTo(ctx: *EmitCtx) void {
+    const b = &ctx.buf;
+    b.localTee(EmitCtx.l_t32_1);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32LtU();
+    b.if_(.void);
+    b.localGet(EmitCtx.l_t32_1);
+    b.localSet(EmitCtx.l_t32_0);
+    b.end();
+}
+
+/// l_t32_0 = at most the rounds of 1 << `shift` bytes that the page of the address
+/// in `va_local` has from there on.
+fn emitClampToPage(ctx: *EmitCtx, va_local: u32, shift: i32) void {
+    const b = &ctx.buf;
+    b.i32Const(4096);
+    b.localGet(va_local);
+    b.i32WrapI64();
+    b.i32Const(0xfff);
+    b.i32And();
+    b.i32Sub();
+    if (shift != 0) {
+        b.i32Const(shift);
+        b.i32ShrU();
+    }
+    emitClampTo(ctx);
+}
+
+/// Leaves for $fallback if the l_t32_1 bytes at l_hoist_ptr0 and at
+/// l_hoist_ptr0 + 1 have any in common: a loop then reads what it wrote.
+fn emitFastPathNoOverlap(ctx: *EmitCtx, fb_nest: u32) void {
+    const b = &ctx.buf;
+    inline for (.{ .{ 0, 1 }, .{ 1, 0 } }) |pair| {
+        b.localGet(EmitCtx.l_hoist_ptr0 + pair[0]);
+        b.localGet(EmitCtx.l_hoist_ptr0 + pair[1]);
+        b.i32Sub();
+        b.localGet(EmitCtx.l_t32_1);
+        b.i32LtU();
+    }
+    b.i32Or();
+    b.brIf(b.nest - fb_nest);
+}
+
+/// After l_t32_0 rounds: the budget, and out at `loop_pc` once that is used up.
+fn emitFastPathRoundsDone(ctx: *EmitCtx, insns_per_round: i32, loop_pc: u64) void {
+    const b = &ctx.buf;
+    b.localGet(EmitCtx.p_budget);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32Const(insns_per_round);
+    b.i32Mul();
+    b.i32Sub();
+    b.localTee(EmitCtx.p_budget);
+    b.i32Const(0);
+    b.i32LeS();
+    b.if_(.void);
+    b.u64Const(loop_pc);
+    b.localSet(EmitCtx.l_npc);
+    b.u32Const(if (ctx.smp_active) rt.ExitReason.smp_event else rt.ExitReason.budget);
+    b.localSet(EmitCtx.l_exit_reason);
+    b.br(b.nest - ctx.exit_base);
+    b.end();
+}
+
 /// Peek a standard 4-instruction AArch64 PLT stub (`adrp x16; ldr x17, [x16, #off];
 /// add x16, x16, #off; br x17`) and return its currently resolved GOT target PC.
 fn resolvePltGotTarget(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, stub_pc: u64) ?u64 {
@@ -6521,6 +6757,7 @@ fn emitPipelined64GprCopyFastPath(
 /// - Pattern 8: Linux `__arch_copy_to_user` 64-byte `STTR`/`LDP` loop
 /// - Pattern 9: Linux `copy_page` 4 KiB 128-byte `STNP`/`LDP` loop
 /// - Pattern 10: Linux kernel `memcpy` forward 64-byte `STP`/`LDP X` loop
+/// - Pattern 11: VioletOS picture copies, 32-byte `LDP X`/`STP X` loop
 /// When `dry_run == true`, only tests whether a pattern matches without emitting Wasm.
 fn emitBulkMemSelfLoopFastPath(
     ctx: *EmitCtx,
@@ -7484,7 +7721,138 @@ fn emitBulkMemSelfLoopFastPath(
         }
     }
 
+    // Pattern 11: 32 bytes a round by general registers, counted down by one, as
+    // VioletOS copies pictures (4.6 MB, twice for each one an app presents):
+    //   [prfm;] ldp xA, xB, [xS], #16; ldp xC, xD, [xS], #16
+    //   stp xA, xB, [xD], #16; stp xC, xD, [xD], #16; subs rN, rN, #1; b.ne self
+    const copy = if (body.len == 6 and (body[0].word & 0xffc0_0000) == 0xf980_0000) body[1..] else body;
+    if (copy.len == 5 and blk.term == .branch_cond and blk.cond == 1 and (copy[4].word & 0x7fff_fc00) == 0x7100_0400) {
+        const r_src: u5 = @truncate(copy[0].word >> 5);
+        const r_dst: u5 = @truncate(copy[2].word >> 5);
+        const r_cnt: u5 = @truncate(copy[4].word);
+        const cnt64 = copy[4].word >> 31 != 0;
+        var data: [4]u5 = undefined;
+        var used: u32 = 1 << 31;
+        var ok = @as(u5, @truncate(copy[4].word >> 5)) == r_cnt;
+        for (0..2) |half| {
+            data[half * 2] = @truncate(copy[half].word);
+            data[half * 2 + 1] = @truncate(copy[half].word >> 10);
+            const regs = copy[half].word & 0x7c1f;
+            ok = ok and copy[half].word == (0xa8c1_0000 | (@as(u32, r_src) << 5) | regs) and
+                copy[half + 2].word == (0xa881_0000 | (@as(u32, r_dst) << 5) | regs);
+        }
+        for ([_]u5{ r_src, r_dst, r_cnt } ++ data) |r| {
+            const bit = @as(u32, 1) << r;
+            ok = ok and used & bit == 0;
+            used |= bit;
+        }
+        if (ok) {
+            if (!dry_run) emitPairCopyFastPath(ctx, blk, r_dst, r_src, r_cnt, cnt64, data);
+            return true;
+        }
+    }
+
     return false;
+}
+
+/// Pattern 11 of emitBulkMemSelfLoopFastPath. Leaves the last round, and those
+/// that cross a page, to the loop.
+fn emitPairCopyFastPath(ctx: *EmitCtx, blk: *const Block, r_dst: u5, r_src: u5, r_cnt: u5, cnt64: bool, data: [4]u5) void {
+    const insns_per_round: i32 = @intCast(blk.exec_len);
+    const b = &ctx.buf;
+    b.block(.void);
+    const fb_nest = b.nest;
+    b.loop(.void);
+    const fast_nest = b.nest;
+
+    // l_t64_0 = the rounds before the last: at least 2, and few enough for SUBS
+    // to leave the flags of a small positive number.
+    ctx.getX(r_cnt);
+    if (!cnt64) {
+        b.u64Const(0xffff_ffff);
+        b.i64And();
+    }
+    b.u64Const(1);
+    b.i64Sub();
+    b.localTee(EmitCtx.l_t64_0);
+    b.u64Const(2);
+    b.i64Sub();
+    b.u64Const(0x7fff_fffc);
+    b.i64GtU();
+    emitFastPathBusy(ctx, 2 * insns_per_round);
+    b.i32Or();
+    b.brIf(b.nest - fb_nest);
+
+    // l_t32_0 = the rounds to do at once, l_t32_1 their bytes
+    b.localGet(EmitCtx.l_t64_0);
+    b.i32WrapI64();
+    b.localSet(EmitCtx.l_t32_0);
+    ctx.getX(r_src);
+    b.localSet(EmitCtx.l_t64_2);
+    emitClampToPage(ctx, EmitCtx.l_t64_2, 5);
+    ctx.getX(r_dst);
+    b.localSet(EmitCtx.l_t64_3);
+    emitClampToPage(ctx, EmitCtx.l_t64_3, 5);
+    b.localGet(EmitCtx.p_budget);
+    b.i32Const(insns_per_round);
+    b.i32DivU();
+    emitClampTo(ctx);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32Const(2);
+    b.i32LtU();
+    b.brIf(b.nest - fb_nest);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i32Const(5);
+    b.i32Shl();
+    b.localSet(EmitCtx.l_t32_1);
+
+    b.localGet(EmitCtx.l_t64_2);
+    b.localSet(EmitCtx.l_va);
+    emitFastPathTlbLookupOrFill(ctx, false, fb_nest);
+    b.localSet(EmitCtx.l_hoist_ptr0);
+    b.localGet(EmitCtx.l_t64_3);
+    b.localSet(EmitCtx.l_va);
+    emitFastPathTlbLookupOrFill(ctx, true, fb_nest);
+    b.localSet(EmitCtx.l_hoist_ptr0 + 1);
+    emitFastPathNoOverlap(ctx, fb_nest);
+
+    b.localGet(EmitCtx.l_hoist_ptr0 + 1);
+    b.localGet(EmitCtx.l_hoist_ptr0);
+    b.localGet(EmitCtx.l_t32_1);
+    b.memoryCopy();
+
+    // What the last of these rounds had in its registers
+    b.localGet(EmitCtx.l_hoist_ptr0);
+    b.localGet(EmitCtx.l_t32_1);
+    b.i32Add();
+    b.i32Const(32);
+    b.i32Sub();
+    b.localSet(EmitCtx.l_t32_2);
+    inline for (0..4) |i| {
+        b.localGet(EmitCtx.l_t32_2);
+        b.i64Load(3, i * 8);
+        ctx.setX(data[i]);
+    }
+    inline for (.{ r_src, r_dst }) |r| {
+        ctx.getX(r);
+        b.localGet(EmitCtx.l_t32_1);
+        b.i64ExtendI32U();
+        b.i64Add();
+        ctx.setX(r);
+    }
+    b.localGet(EmitCtx.l_t64_0);
+    b.localGet(EmitCtx.l_t32_0);
+    b.i64ExtendI32U();
+    b.i64Sub();
+    b.u64Const(1);
+    b.i64Add();
+    ctx.setX(r_cnt);
+    b.u32Const(0x2000_0000);
+    b.localSet(EmitCtx.l_nzcv);
+    emitFastPathRoundsDone(ctx, insns_per_round, blk.pc);
+    b.br(b.nest - fast_nest);
+    b.end(); // $fast
+    b.end(); // $fallback
 }
 
 fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry, cl_info: *const ClusterInfo, cur_cluster: usize) void {
@@ -8294,4 +8662,146 @@ fn emitBlockTerminatorMulti(
             emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
         },
     }
+}
+
+fn testContext(storage: []u8) EmitCtx {
+    return .{
+        .buf = W.Buf.init(storage),
+        .el = 0,
+        .sa_enabled = true,
+        .has_simd = true,
+        .has_tail_call = true,
+        .has_relaxed_fma = true,
+        .has_wide_mul = true,
+        .smp_active = false,
+        .helpers = .{},
+    };
+}
+
+test "MSR FPCR leaves flags pending: the way through that keeps the mode does not write them" {
+    var storage: [4096]u8 = undefined;
+    var ctx = testContext(&storage);
+    ctx.writes_nzcv = true;
+    for ([_]EmitCtx.FlagSnapshot{
+        .{ .state = .sub64, .imm = 7, .def_state = .materialized, .def_imm = null },
+        .{ .state = .ccmp_add32, .imm = null, .ccmp_def = 5, .def_state = .materialized, .def_imm = null },
+        .{ .state = .materialized, .imm = null, .def_state = .logic64, .def_imm = null },
+    }) |pending| {
+        ctx.restoreFlags(pending);
+        emitInsn(&ctx, 0x1000, 0xd51b_4400); // msr fpcr, x0
+        try std.testing.expectEqual(pending, ctx.saveFlags());
+    }
+    try std.testing.expect(!ctx.buf.overflow);
+}
+
+/// What the code of a vector FP instruction leaves in local 0, from what is in locals 1 and 2.
+/// Null when it leaves the instruction to the interpreter.
+fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
+    var storage: [4096]u8 = undefined;
+    var ctx = testContext(&storage);
+    for (0..3) |v| ctx.v_loc[v] = @intCast(v);
+    ctx.v_tmp0 = 3;
+    ctx.v_tmp1 = 4;
+    emitInsn(&ctx, 0x1000, insn);
+    try std.testing.expect(!ctx.buf.overflow);
+
+    const S = @Vector(4, f32);
+    const D = @Vector(2, f64);
+    var locals = [_]u128{ 0, rn, rm, 0, 0 };
+    var stack: [8]u128 = undefined;
+    var sp: usize = 0;
+    var code: std.Io.Reader = .fixed(ctx.buf.slice());
+    while (true) switch (try code.takeByte()) {
+        0x20 => { // local.get
+            stack[sp] = locals[try code.takeByte()];
+            sp += 1;
+        },
+        0x21 => { // local.set
+            sp -= 1;
+            locals[try code.takeByte()] = stack[sp];
+        },
+        0x22 => locals[try code.takeByte()] = stack[sp - 1], // local.tee
+        0x04 => { // if
+            _ = try code.takeByte();
+            sp -= 1;
+            if (stack[sp] == 0) return null;
+        },
+        0x05 => return locals[0], // else
+        0xfd => {
+            const op = try code.takeLeb128(u32);
+            if (op == 0x0c) { // v128.const
+                stack[sp] = try code.takeInt(u128, .little);
+                sp += 1;
+                continue;
+            }
+            if (op == 0xa3 or op == 0xc3) { // i32x4.all_true, i64x2.all_true
+                const lanes: u128 = stack[sp - 1];
+                stack[sp - 1] = @intFromBool(if (op == 0xa3)
+                    @reduce(.And, @as(@Vector(4, u32), @bitCast(lanes)) != @as(@Vector(4, u32), @splat(0)))
+                else
+                    @reduce(.And, @as(@Vector(2, u64), @bitCast(lanes)) != @as(@Vector(2, u64), @splat(0))));
+                continue;
+            }
+            const operands: usize = if (op == 0x106 or op == 0x108) 3 else 2;
+            sp -= operands;
+            const a = stack[sp];
+            const b = stack[sp + 1];
+            const s: [2]S = .{ @bitCast(a), @bitCast(b) };
+            const d: [2]D = .{ @bitCast(a), @bitCast(b) };
+            stack[sp] = switch (op) {
+                0x41 => @bitCast(@as(@Vector(4, i32), @intCast(-@as(@Vector(4, i2), @intFromBool(s[0] == s[1]))))),
+                0x47 => @bitCast(@as(@Vector(2, i64), @intCast(-@as(@Vector(2, i2), @intFromBool(d[0] == d[1]))))),
+                0xe5 => @bitCast(s[0] - s[1]),
+                0xe6 => @bitCast(s[0] * s[1]),
+                0xf1 => @bitCast(d[0] - d[1]),
+                0xf2 => @bitCast(d[0] * d[1]),
+                0x106 => @bitCast(@mulAdd(S, -s[0], s[1], @bitCast(stack[sp + 2]))),
+                0x108 => @bitCast(@mulAdd(D, -d[0], d[1], @bitCast(stack[sp + 2]))),
+                else => return error.UnknownSimdOp,
+            };
+            sp += 1;
+        },
+        else => return error.UnknownOp,
+    };
+}
+
+test "FRSQRTS rounds after halving: 3 - a*b may overflow where its half does not" {
+    const vec4s = 0x4ea2_fc20; // frsqrts v0.4s, v1.4s, v2.4s
+    const vec2d = 0x4ee2_fc20; // frsqrts v0.2d, v1.2d, v2.2d
+    const s = struct {
+        fn s(lanes: [4]f32) u128 {
+            return @bitCast(lanes);
+        }
+    }.s;
+    const d = struct {
+        fn d(lanes: [2]f64) u128 {
+            return @bitCast(lanes);
+        }
+    }.d;
+    try std.testing.expectEqual(s(.{ 0.5, 1.5, 0, -0x1p126 }), try testRunVecFp(vec4s, s(.{ 2, 0, 1, 0x1p126 }), s(.{ 1, 9, 3, 2 })));
+    try std.testing.expectEqual(d(.{ 0.5, -0x1p1022 }), try testRunVecFp(vec2d, d(.{ 2, 0x1p1022 }), d(.{ 1, 2 })));
+    // -0x1p127 and -0x1p1023, which the interpreter finds; not an infinity.
+    try std.testing.expectEqual(null, try testRunVecFp(vec4s, s(.{ 2, 0, 1, 0x1p127 }), s(.{ 1, 9, 3, 2 })));
+    try std.testing.expectEqual(null, try testRunVecFp(vec2d, d(.{ 2, 0x1p1023 }), d(.{ 1, 2 })));
+}
+
+test "FCVTN2 finds Vd in its local on both ways through, after SHA-1 code left it in scalars" {
+    var storage: [2][4096]u8 = undefined;
+    var code: [2][]const u8 = undefined;
+    for (&storage, &code, 0..) |*buf, *slice, written| {
+        var ctx = testContext(buf);
+        ctx.v_loc[5] = 0;
+        ctx.v_loc[6] = 1;
+        ctx.v_tmp0 = 2;
+        ctx.v_tmp1 = 3;
+        ctx.sha1_sc_base = 4;
+        ctx.sha1_sc_reg[0] = 5;
+        ctx.sha1_sc_dirty = 1;
+        if (written == 1) ctx.flushAllSha1Scalar();
+        emitInsn(&ctx, 0x1000, 0x4e61_68c5); // fcvtn2 v5.4s, v6.2d
+        try std.testing.expectEqual(0, ctx.sha1_sc_dirty);
+        try std.testing.expect(!ctx.buf.overflow);
+        slice.* = ctx.buf.slice();
+    }
+    try std.testing.expectEqualSlices(u8, code[1], code[0]);
 }

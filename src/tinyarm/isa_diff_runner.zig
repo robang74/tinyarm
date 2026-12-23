@@ -313,6 +313,7 @@ const Worker = struct {
         cpu.decoded_epoch = s;
         cpu.block_generation = s;
         cpu.user_block_generation = s;
+        cpu.user_epoch_last = s;
         cpu.block_validity = s << 2;
         if (!reuse_wasm_code) {
             self.decoded_cache.code_write_epoch[@intCast(((boot.ram_base_addr + code_off) >> 12) & 0xffff)] = s;

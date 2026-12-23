@@ -1,6 +1,12 @@
 name: CI
 
-on: [push, pull_request]
+# A commit of a pull request is tested once, by that. For a branch without one:
+# workflow_dispatch.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
 
 env:
   ZIG_VERSION: 0.17.0
@@ -18,12 +24,19 @@ jobs:
           - label: aarch64, ubuntu-latest-arm
             runner: ubuntu-latest-arm
             arch: aarch64
+            build: true
             test_flags: ""
+          # The library ships as ReleaseFast: the golden tables must hold there too.
+          - label: aarch64 fast, ubuntu-latest-arm
+            runner: ubuntu-latest-arm
+            arch: aarch64
+            test_flags: -Dtest-optimize=fast
           # Zig's own x86_64 backend (Debug) cannot do the tail calls of the
           # threaded interpreter; test an LLVM build with safety checks.
           - label: x86_64 safe, ubuntu-latest
             runner: ubuntu-latest
             arch: x86_64
+            build: true
             test_flags: -Dtest-optimize=safe
           # Baseline x86_64 (no FMA, SSE4.1 or F16C): fused multiply-add,
           # rounding and half-precision conversion are compiler_rt calls
@@ -35,21 +48,28 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Zig
+      # The download takes a minute on a good day and a quarter of an hour on a bad one.
+      - name: Get Zig from the cache
+        id: zig
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ matrix.arch }}-linux
+      - name: Download Zig
+        if: steps.zig.outputs.cache-hit != 'true'
         run: |
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
+          mkdir -p ~/zig
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/zig-${{ matrix.arch }}-linux-${ZIG_VERSION}.tar.xz" | tar -xJ --strip-components=1 -C ~/zig
+      - run: echo "$HOME/zig" >> "$GITHUB_PATH"
       - run: zig version
       - name: Build
+        if: matrix.build
         run: zig build
       - name: Build the embeddable library
+        if: matrix.build
         run: zig build lib
       - name: Unit, golden instruction and differential tests
         run: zig build test ${{ matrix.test_flags }}
-      # The library ships as ReleaseFast: the golden tables must hold there too.
-      - name: Tests, optimized like the shipped library
-        if: matrix.arch == 'aarch64'
-        run: zig build test -Dtest-optimize=fast
 
   init:
     name: init (ubuntu-latest)

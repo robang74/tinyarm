@@ -5,11 +5,12 @@
 //! runtime) as before; the others start powered off and run once the guest
 //! turns them on with PSCI CPU_ON. What the cores must agree on lives here:
 //!
-//! - TLB maintenance. TLBs are per core (and flushed on every TTBR change, so
-//!   they only hold the current ASID's user entries). A broadcast TLBI asks
-//!   the other cores that may hold the entries to flush; the issuer's next DSB
-//!   waits until each has, or is not running guest code (sleeping, parked,
-//!   off). Every core acts on requests between chunks of instructions.
+//! - TLB maintenance. TLBs are per core. A broadcast TLBI asks the other cores
+//!   that may use the entries to flush; the issuer's next DSB waits until each
+//!   has, or is not running guest code (sleeping, parked, off). Every core acts
+//!   on requests between chunks of instructions. A core whose current ASID is
+//!   another one uses none of them, but may keep them for when it comes back
+//!   (Cpu.switchUserSpace): it is only told (tlbi_skipped), and nobody waits.
 //! - Decoded code. The bitmap of physical pages that hold decoded blocks and
 //!   the per-page write epochs are shared, and decoded epochs come from one
 //!   counter, so a store on any core to code any core decoded makes those blocks
@@ -164,6 +165,11 @@ pub const PerCpu = struct {
 
     /// TTBR0_EL1's ASID: a TLBI for another ASID's user addresses skips it.
     asid: atomic64.Value = .init(0),
+    /// TLBIs for one ASID that other cores broadcast. After a skipped one the core
+    /// may no longer use what it keeps of address spaces that are not current.
+    tlbi_skipped: atomic64.Value = .init(0),
+    /// 1 once the core has cached a global mapping of a user address.
+    user_global: std.atomic.Value(u32) = .init(0),
     /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
     /// the boot core waits on hostwake's global waker instead.
     waker: hostwake.Waker = .{},
@@ -677,7 +683,14 @@ pub const Shared = struct {
             if (index == from) continue;
             switch (scope) {
                 .all => {},
-                .asid => |asid| if (per.asid.load(.seq_cst) != asid) continue,
+                .asid => |asid| {
+                    // First, so that a core which changes to this ASID now is
+                    // either asked below or sees the count (switchUserSpace).
+                    _ = per.tlbi_skipped.fetchAdd(1, .seq_cst);
+                    // By address it is for global mappings too, whatever the ASID.
+                    const global = page != null and per.user_global.load(.seq_cst) != 0;
+                    if (per.asid.load(.seq_cst) != asid and !global) continue;
+                },
             }
             per.queueTlbPage(page orelse full_flush_page);
             _ = per.tlb_request.fetchMax(generation, .seq_cst);
@@ -1316,4 +1329,58 @@ test "smp cross-core JIT publication into hot page without reader ISB (IC IALLUI
 test "smp mutual concurrent IC IVAU + DSB ISH never deadlocks" {
     try runSmpMutualIcDsbTest(true);
     try runSmpMutualIcDsbTest(false);
+}
+
+test "a core keeps no address space that a TLBI of another core may still be for" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const ram_base = @import("boot.zig").ram_base_addr;
+    const ram = try allocator.alignedAlloc(u8, .@"16", 0x10000);
+    defer allocator.free(ram);
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{ .low_ram = &.{}, .ram = ram, .devices = &bus };
+    var cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, ram_base, 0);
+    defer cpu.deinit();
+    const shared = try Shared.create(allocator, std.testing.io, 2, &cpu, &mem, &bus);
+    defer shared.destroy();
+    const ttbr = struct {
+        fn ttbr(asid: u64) u64 {
+            return asid << 48 | asid << 12;
+        }
+    }.ttbr;
+    const kept = struct {
+        fn kept(of: *const aarch64_cpu.Cpu, asid: u16) bool {
+            for (of.user_spaces) |space| {
+                if (space.asid == asid and space.cache_epoch == of.cache_epoch) return true;
+            }
+            return false;
+        }
+    }.kept;
+
+    for (1..4) |asid| _ = cpu.writeTtbr0Fast(ttbr(asid));
+    try std.testing.expect(kept(&cpu, 1));
+
+    // Asked for the whole ASID, as it runs it: what it keeps goes when it answers,
+    // and only then.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
+    cpu.smpServiceTlb();
+    try std.testing.expect(!kept(&cpu, 1));
+    _ = cpu.writeTtbr0Fast(ttbr(4));
+    try std.testing.expect(kept(&cpu, 3));
+
+    // Told, as it runs ASID 4: they go at the next switch.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
+    cpu.smpServiceTlb();
+    try std.testing.expect(kept(&cpu, 3));
+    _ = cpu.writeTtbr0Fast(ttbr(5));
+    try std.testing.expect(!kept(&cpu, 3));
+
+    // Asked for one page of ASID 5, while the other core has counted a TLBI for
+    // another page and not yet looked which ASID runs here. It finds ASID 6, and
+    // does not ask: so ASID 5 may not be kept.
+    _ = shared.requestTlbFlush(1, .{ .asid = 5 }, ram_base);
+    _ = shared.per_cpu[0].tlbi_skipped.fetchAdd(1, .seq_cst);
+    cpu.smpServiceTlb();
+    _ = cpu.writeTtbr0Fast(ttbr(6));
+    try std.testing.expect(!kept(&cpu, 5));
 }

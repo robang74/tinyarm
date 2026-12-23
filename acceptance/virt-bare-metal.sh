@@ -2,9 +2,12 @@
 # Runs a guest without an OS (virt-guest/guest.zig) on the `virt` machine and
 # checks what it reports and what the host finds in its RAM and on its disk:
 # images and words in RAM, four cores, both UARTs, the RTC, the virtio
-# transports, entropy, disks, a framebuffer, power-off (docs/VIRT.md). A second
-# guest (remap.S) changes pages of code and data that the JIT has in use.
-# With the web build in zig-out/web and node, runs both guests on it too
+# transports, entropy, disks, a framebuffer, power-off (docs/VIRT.md). Others are
+# for what the JITs take shortcuts in: remap.S changes pages of code and data that
+# are in use, loops.zig has the copy and fill loops that the web build shortens,
+# crossing.zig loads and stores of up to 64 bytes across pages, and spaces.zig
+# goes round more address spaces than are kept, on one core and on two.
+# With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
 #   TINYARM_FLAGS="-no-jit"  more flags for tinyarm
@@ -18,10 +21,17 @@ ZIG=${ZIG:-zig}
 dir=$(mktemp -d "${TMPDIR:-/tmp}/tinyarm-virt.XXXXXX")
 trap 'rm -rf "$dir"' EXIT HUP INT TERM
 
-"$ZIG" build-exe "$SCRIPT_DIR/virt-guest/guest.zig" -target aarch64-freestanding-none \
-  -mcpu generic+strict_align-neon -O ReleaseSmall -T "$SCRIPT_DIR/virt-guest/guest.ld" \
-  -femit-bin="$dir/guest.elf" --cache-dir "$dir/cache"
-"$ZIG" objcopy -O binary "$dir/guest.elf" "$dir/guest.bin"
+# guest NAME [LINKER SCRIPT]: NAME.zig as NAME.bin
+guest() {
+  "$ZIG" build-exe "$SCRIPT_DIR/virt-guest/$1.zig" -target aarch64-freestanding-none \
+    -mcpu generic+strict_align-neon -O ReleaseSmall -T "$SCRIPT_DIR/virt-guest/${2:-guest.ld}" \
+    -femit-bin="$dir/$1.elf" --cache-dir "$dir/cache"
+  "$ZIG" objcopy -O binary "$dir/$1.elf" "$dir/$1.bin"
+}
+guest guest
+guest loops
+guest crossing
+guest spaces spaces.ld
 printf 'hello' > "$dir/hello.bin"
 "$ZIG" cc -target aarch64-freestanding-none -nostdlib -Wl,-T,"$SCRIPT_DIR/virt-guest/guest.ld" \
   "$SCRIPT_DIR/virt-guest/remap.S" -o "$dir/remap.elf"
@@ -46,11 +56,13 @@ with open(path('config'), 'w') as config:
     drive1: { file: "readonly.img", readonly: true, slot: 28 },
     rng: { slot: 30 },
 }''')
-with open(path('remap-config'), 'w') as config:
-    config.write('''{
-    version: 1, machine: "virt", memory_size: 64, entry: 0x40080000,
-    images: [{ file: "remap.bin", addr: 0x40080000 }],
-}''')
+for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('loops', 'loops', 128, 1), ('crossing', 'crossing', 128, 1),
+                                  ('spaces1', 'spaces', 128, 1), ('spaces2', 'spaces', 128, 2)):
+    with open(path(name + '-config'), 'w') as config:
+        config.write(f'''{{
+    version: 1, machine: "virt", memory_size: {memory}, cpus: {cpus}, entry: 0x40080000,
+    images: [{{ file: "{guest}.bin", addr: 0x40080000 }}],
+}}''')
 started = time.time()
 vm = subprocess.Popen([binary, *flags, '-config', path('config'), '-ram-file', path('ram')],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -101,9 +113,17 @@ with open(path('ram'), 'rb') as ram:
 expected = b''.join(b''.join(struct.pack('<I', x * 4 << 16 | y * 8 << 8 | 0x55) for x in range(64)) + bytes(32) for y in range(32))
 check('the framebuffer, seen by another process', pixels == expected and frame == 1)
 check('power-off ends the VM', status == 0)
-remap = subprocess.run([binary, *flags, '-config', path('remap-config')], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
-calls = b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', remap.stdout)).decode()
-check('hot pages of code and data are followed when they are remapped', calls == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
+def output(config):
+    ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+    return b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', ran.stdout)).decode()
+check('hot pages of code and data are followed when they are remapped', output('remap-config') == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
+loops = output('loops-config')
+check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n')
+crossing = output('crossing-config')
+check(f'loads and stores across pages ({crossing.strip()})', crossing == 'loops=28c crossings=many faults=some wrong=0\n')
+for cores in 1, 2:
+    spaces = output(f'spaces{cores}-config')
+    check(f'address spaces that come back ({spaces.strip()})', spaces == f'cores={cores} faults=some wrong=0\n')
 print('TINYARM_VIRT_OK' if not failed else 'TINYARM_VIRT_FAIL: ' + ', '.join(failed))
 sys.exit(bool(failed))
 PY
