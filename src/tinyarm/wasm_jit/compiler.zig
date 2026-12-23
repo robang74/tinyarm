@@ -41,6 +41,8 @@ const off_cpu_dit: u32 = @offsetOf(aarch64_cpu.Cpu, "dit");
 const off_cpu_current_el: u32 = @offsetOf(aarch64_cpu.Cpu, "current_el");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
 const off_cpu_sctlr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
+const off_cpu_ttbr0_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "ttbr0_el1");
+const off_cpu_ttbr1_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "ttbr1_el1");
 const off_cpu_tcr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tcr_el1");
 const off_cpu_vbar_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "vbar_el1");
 const off_cpu_elr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "elr_el1");
@@ -83,6 +85,7 @@ const off_jit_smp_stop_ptr: u32 = @offsetOf(rt.WasmJit, "smp_stop_ptr");
 const off_jit_smp_poll_ptr: u32 = @offsetOf(rt.WasmJit, "smp_poll_ptr");
 const off_jit_up_irq_pending: u32 = @offsetOf(rt.WasmJit, "up_irq_pending");
 const off_jit_cur_el: u32 = @offsetOf(rt.WasmJit, "cur_el");
+const off_jit_live_budget: u32 = @offsetOf(rt.WasmJit, "live_budget");
 const off_jit_seen_epoch: u32 = @offsetOf(rt.WasmJit, "seen_epoch");
 const off_jit_seen_tlb_req: u32 = @offsetOf(rt.WasmJit, "seen_tlb_req");
 const off_jit_last_ic_vpage: u32 = @offsetOf(rt.WasmJit, "last_ic_vpage");
@@ -922,12 +925,35 @@ pub const EmitCtx = struct {
         const b = &self.buf;
         switch (base) {
             .sub64 => switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); },
-                1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); },
-                2 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GeU(); },
-                3 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LtU(); },
-                4 => { b.localGet(l_fl_r); b.i64Const(0); b.i64LtS(); },
-                5 => { b.localGet(l_fl_r); b.i64Const(0); b.i64GeS(); },
+                0 => {
+                    b.localGet(l_fl_r);
+                    b.i64Eqz();
+                },
+                1 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
+                2 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64GeU();
+                },
+                3 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64LtU();
+                },
+                4 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64LtS();
+                },
+                5 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64GeS();
+                },
                 6, 7 => { // VS/VC: ((a ^ b) & (a ^ r)) <s 0 / >=s 0
                     pushFlagA64(b, true, imm);
                     b.localTee(l_t64_2);
@@ -940,21 +966,70 @@ pub const EmitCtx = struct {
                     b.i64Const(0);
                     if (cond == 6) b.i64LtS() else b.i64GeS();
                 },
-                8 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GtU(); },
-                9 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LeU(); },
-                10 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GeS(); },
-                11 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LtS(); },
-                12 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64GtS(); },
-                13 => { pushFlagA64(b, true, imm); pushFlagB64(b, imm); b.i64LeS(); },
+                8 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64GtU();
+                },
+                9 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64LeU();
+                },
+                10 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64GeS();
+                },
+                11 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64LtS();
+                },
+                12 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64GtS();
+                },
+                13 => {
+                    pushFlagA64(b, true, imm);
+                    pushFlagB64(b, imm);
+                    b.i64LeS();
+                },
                 else => b.i32Const(1),
             },
             .sub32 => switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); },
-                1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); },
-                2 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GeU(); },
-                3 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LtU(); },
-                4 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32LtS(); },
-                5 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32GeS(); },
+                0 => {
+                    b.localGet(l_fl_r);
+                    b.i64Eqz();
+                },
+                1 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
+                2 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32GeU();
+                },
+                3 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32LtU();
+                },
+                4 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32LtS();
+                },
+                5 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32GeS();
+                },
                 6, 7 => {
                     pushFlagA32(b, true, imm);
                     b.localTee(l_t32_1);
@@ -968,21 +1043,68 @@ pub const EmitCtx = struct {
                     b.i32Const(0);
                     if (cond == 6) b.i32LtS() else b.i32GeS();
                 },
-                8 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GtU(); },
-                9 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LeU(); },
-                10 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GeS(); },
-                11 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LtS(); },
-                12 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32GtS(); },
-                13 => { pushFlagA32(b, true, imm); pushFlagB32(b, imm); b.i32LeS(); },
+                8 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32GtU();
+                },
+                9 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32LeU();
+                },
+                10 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32GeS();
+                },
+                11 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32LtS();
+                },
+                12 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32GtS();
+                },
+                13 => {
+                    pushFlagA32(b, true, imm);
+                    pushFlagB32(b, imm);
+                    b.i32LeS();
+                },
                 else => b.i32Const(1),
             },
             .add64 => switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); },
-                1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); },
-                2 => { b.localGet(l_fl_r); pushFlagA64(b, false, imm); b.i64LtU(); }, // CS: r <u a
-                3 => { b.localGet(l_fl_r); pushFlagA64(b, false, imm); b.i64GeU(); }, // CC: r >=u a
-                4 => { b.localGet(l_fl_r); b.i64Const(0); b.i64LtS(); },
-                5 => { b.localGet(l_fl_r); b.i64Const(0); b.i64GeS(); },
+                0 => {
+                    b.localGet(l_fl_r);
+                    b.i64Eqz();
+                },
+                1 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
+                2 => {
+                    b.localGet(l_fl_r);
+                    pushFlagA64(b, false, imm);
+                    b.i64LtU();
+                }, // CS: r <u a
+                3 => {
+                    b.localGet(l_fl_r);
+                    pushFlagA64(b, false, imm);
+                    b.i64GeU();
+                }, // CC: r >=u a
+                4 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64LtS();
+                },
+                5 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64GeS();
+                },
                 6, 7 => { // VS/VC: ((a ^ r) & (b ^ r)) <s 0 / >=s 0
                     pushFlagA64(b, false, imm);
                     b.localGet(l_fl_r);
@@ -1040,12 +1162,39 @@ pub const EmitCtx = struct {
                 else => b.i32Const(1),
             },
             .add32 => switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); },
-                1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); },
-                2 => { b.localGet(l_fl_r); b.i32WrapI64(); pushFlagA32(b, false, imm); b.i32LtU(); },
-                3 => { b.localGet(l_fl_r); b.i32WrapI64(); pushFlagA32(b, false, imm); b.i32GeU(); },
-                4 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32LtS(); },
-                5 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32GeS(); },
+                0 => {
+                    b.localGet(l_fl_r);
+                    b.i64Eqz();
+                },
+                1 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
+                2 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    pushFlagA32(b, false, imm);
+                    b.i32LtU();
+                },
+                3 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    pushFlagA32(b, false, imm);
+                    b.i32GeU();
+                },
+                4 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32LtS();
+                },
+                5 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32GeS();
+                },
                 6, 7 => {
                     b.localGet(l_fl_r);
                     b.i32WrapI64();
@@ -1109,25 +1258,75 @@ pub const EmitCtx = struct {
                 else => b.i32Const(1),
             },
             .logic64 => switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); },
-                1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); },
+                0 => {
+                    b.localGet(l_fl_r);
+                    b.i64Eqz();
+                },
+                1 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
                 2, 6, 8 => b.i32Const(0), // C=0, V=0
                 3, 7, 9 => b.i32Const(1),
-                4, 11 => { b.localGet(l_fl_r); b.i64Const(0); b.i64LtS(); },
-                5, 10 => { b.localGet(l_fl_r); b.i64Const(0); b.i64GeS(); },
-                12 => { b.localGet(l_fl_r); b.i64Const(0); b.i64GtS(); },
-                13 => { b.localGet(l_fl_r); b.i64Const(0); b.i64LeS(); },
+                4, 11 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64LtS();
+                },
+                5, 10 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64GeS();
+                },
+                12 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64GtS();
+                },
+                13 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64LeS();
+                },
                 else => b.i32Const(1),
             },
             .logic32 => switch (cond) {
-                0 => { b.localGet(l_fl_r); b.i64Eqz(); },
-                1 => { b.localGet(l_fl_r); b.i64Const(0); b.i64Ne(); },
+                0 => {
+                    b.localGet(l_fl_r);
+                    b.i64Eqz();
+                },
+                1 => {
+                    b.localGet(l_fl_r);
+                    b.i64Const(0);
+                    b.i64Ne();
+                },
                 2, 6, 8 => b.i32Const(0),
                 3, 7, 9 => b.i32Const(1),
-                4, 11 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32LtS(); },
-                5, 10 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32GeS(); },
-                12 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32GtS(); },
-                13 => { b.localGet(l_fl_r); b.i32WrapI64(); b.i32Const(0); b.i32LeS(); },
+                4, 11 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32LtS();
+                },
+                5, 10 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32GeS();
+                },
+                12 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32GtS();
+                },
+                13 => {
+                    b.localGet(l_fl_r);
+                    b.i32WrapI64();
+                    b.i32Const(0);
+                    b.i32LeS();
+                },
                 else => b.i32Const(1),
             },
             else => unreachable,
@@ -1586,6 +1785,7 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, uci_enabled: bool, smp_active: bool) s
         // Inline cache/sys ops (never change PC or control flow on fast path):
         if ((insn & 0xffff_ffe0) == 0xd50b_7420 or // DC ZVA
             (insn & 0xffff_ffe0) == 0xd51b_4200 or // MSR NZCV, Xt
+            (insn & 0xffff_ffe0) == 0xd51b_4400 or // MSR FPCR, Xt (EL0 & EL1)
             (insn & 0xffff_ffe0) == 0xd51b_4420 or // MSR FPSR, Xt (EL0 & EL1)
             (insn & 0xffff_f0ff) == 0xd503_405f or // MSR DIT, #imm (EL0 & EL1)
             (insn & 0xffff_ffe0) == 0xd51b_42a0 or // MSR DIT, Xt (EL0 & EL1)
@@ -1594,6 +1794,7 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, uci_enabled: bool, smp_active: bool) s
                 (insn & 0xffff_f0ff) == 0xd503_40ff or // MSR DAIFClr, #imm
                 (insn & 0xffff_ffe0) == 0xd51b_4220 or // MSR DAIF, Xt
                 (insn & 0xffff_ffe0) == 0xd51b_d060 or // MSR TPIDRRO_EL0, Xt
+                (insn & 0xffff_ffe0) == 0xd518_2000 or // MSR TTBR0_EL1, Xt (SW_TTBR0_PAN)
                 (insn & 0xffff_ffe0) == 0xd518_4020 or // MSR ELR_EL1, Xt
                 (insn & 0xffff_ffe0) == 0xd518_4000 or // MSR SPSR_EL1, Xt
                 (insn & 0xffff_ffe0) == 0xd518_5200 or // MSR ESR_EL1, Xt
@@ -2531,62 +2732,146 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     if (ctx.el >= 1) {
         if ((insn & 0xffff_ffe0) == 0xd538_4020) { // MRS Xt, ELR_EL1
             const rd: u5 = @truncate(insn & 0x1f);
-            if (rd != 31) { b.localGet(EmitCtx.p_cpu); b.i64Load(3, off_cpu_elr_el1); ctx.setX(rd); }
+            if (rd != 31) {
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_elr_el1);
+                ctx.setX(rd);
+            }
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd518_4020) { // MSR ELR_EL1, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_elr_el1);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_elr_el1);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd538_4000) { // MRS Xt, SPSR_EL1
             const rd: u5 = @truncate(insn & 0x1f);
-            if (rd != 31) { b.localGet(EmitCtx.p_cpu); b.i64Load(3, off_cpu_spsr_el1); ctx.setX(rd); }
+            if (rd != 31) {
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_spsr_el1);
+                ctx.setX(rd);
+            }
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd518_4000) { // MSR SPSR_EL1, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_spsr_el1);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_spsr_el1);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd538_5200) { // MRS Xt, ESR_EL1
             const rd: u5 = @truncate(insn & 0x1f);
-            if (rd != 31) { b.localGet(EmitCtx.p_cpu); b.i64Load(3, off_cpu_esr_el1); ctx.setX(rd); }
+            if (rd != 31) {
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_esr_el1);
+                ctx.setX(rd);
+            }
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd518_5200) { // MSR ESR_EL1, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_esr_el1);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_esr_el1);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd538_6000) { // MRS Xt, FAR_EL1
             const rd: u5 = @truncate(insn & 0x1f);
-            if (rd != 31) { b.localGet(EmitCtx.p_cpu); b.i64Load(3, off_cpu_far_el1); ctx.setX(rd); }
+            if (rd != 31) {
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_far_el1);
+                ctx.setX(rd);
+            }
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd518_6000) { // MSR FAR_EL1, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_far_el1);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_far_el1);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd518_4100) { // MSR SP_EL0, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_sp_el0);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_sp_el0);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd518_d080) { // MSR TPIDR_EL1, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_tpidr_el1);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_tpidr_el1);
+            return;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_2000) { // MRS Xt, TTBR0_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_ttbr0_el1);
+                ctx.setX(rd);
+            }
+            return;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_2020) { // MRS Xt, TTBR1_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                b.localGet(EmitCtx.p_cpu);
+                b.i64Load(3, off_cpu_ttbr1_el1);
+                ctx.setX(rd);
+            }
+            return;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_2000) { // MSR TTBR0_EL1, Xt (Linux SW_TTBR0_PAN!)
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            ctx.getX(rt_reg);
+            b.localTee(EmitCtx.l_t64_0);
+            b.localGet(EmitCtx.p_cpu);
+            b.i64Load(3, off_cpu_ttbr0_el1);
+            b.i64Ne();
+            b.if_(.void);
+            b.localGet(EmitCtx.p_cpu);
+            b.localGet(EmitCtx.p_mem);
+            b.localGet(EmitCtx.l_t64_0);
+            b.i32Const(0);
+            b.u32Const(ctx.helpers.write_ttbr0);
+            b.callIndirect(W.TypeIdx.step_one);
+            b.if_(.void);
+            // Rare boot case (`el1_user_code_decoded`): full TLB flushed, exit cleanly at pc + 4.
+            ctx.emitEnsureFlagsMaterializedCold();
+            ctx.emitSpillRegsOnly();
+            b.localGet(EmitCtx.p_cpu);
+            b.u64Const(pc +% 4);
+            b.i64Store(3, off_cpu_pc);
+            b.localGet(EmitCtx.p_jit);
+            b.i32Const(rt.ExitReason.fallback_exit);
+            b.i32Store(2, off_jit_exit_reason);
+            b.localGet(EmitCtx.p_budget);
+            b.i32Const(1);
+            b.i32Sub();
+            b.return_();
+            b.end();
+            b.end();
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd51b_e340) { // MSR CNTV_CVAL_EL0, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getX(rt_reg); b.i64Store(3, off_cpu_cntv_cval_el0);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getX(rt_reg);
+            b.i64Store(3, off_cpu_cntv_cval_el0);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd51b_e320) { // MSR CNTV_CTL_EL0, Xt
             const rt_reg: u5 = @truncate(insn & 0x1f);
-            b.localGet(EmitCtx.p_cpu); ctx.getW(rt_reg); b.i32Const(3); b.i32And(); b.i32Store(2, off_cpu_cntv_ctl_el0);
+            b.localGet(EmitCtx.p_cpu);
+            ctx.getW(rt_reg);
+            b.i32Const(3);
+            b.i32And();
+            b.i32Store(2, off_cpu_cntv_ctl_el0);
             return;
         }
         if ((insn & 0xffff_ffe0) == 0xd53b_e320) { // MRS Xt, CNTV_CTL_EL0
@@ -2601,6 +2886,9 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
                 b.i32Const(1);
                 b.i32Eq();
                 b.if_(.void);
+                b.localGet(EmitCtx.p_jit);
+                b.localGet(EmitCtx.p_budget);
+                b.i32Store(2, off_jit_live_budget);
                 b.localGet(EmitCtx.p_cpu);
                 b.u32Const(ctx.helpers.read_cntvct);
                 b.callIndirect(W.TypeIdx.read_u64);
@@ -2621,6 +2909,9 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     }
     if ((insn & 0xffff_ffe0) == 0xd53b_e040 or (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd53b_e020)) { // MRS Xt, CNTVCT_EL0 / CNTPCT_EL0
         const rd: u5 = @truncate(insn & 0x1f);
+        b.localGet(EmitCtx.p_jit);
+        b.localGet(EmitCtx.p_budget);
+        b.i32Store(2, off_jit_live_budget);
         b.localGet(EmitCtx.p_cpu);
         b.u32Const(ctx.helpers.read_cntvct);
         b.callIndirect(W.TypeIdx.read_u64);
@@ -2651,6 +2942,27 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
             b.i64Load(3, off_cpu_fpcr);
             ctx.setX(rd);
         }
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd51b_4400) { // MSR FPCR, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        ctx.getX(rt_reg);
+        b.u64Const(0x07c0_0000);
+        b.i64And();
+        b.localTee(EmitCtx.l_t64_0);
+        b.localGet(EmitCtx.p_cpu);
+        b.i64Load(3, off_cpu_fpcr);
+        b.i64Xor();
+        b.u64Const((3 << 22) | (1 << 24)); // RMode | FZ (baked into mode_bits)
+        b.i64And();
+        b.i64Eqz();
+        b.if_(.void);
+        b.localGet(EmitCtx.p_cpu);
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Store(3, off_cpu_fpcr);
+        b.else_();
+        ctx.emitFallbackStep(pc, insn);
+        b.end();
         return;
     }
     if ((insn & 0xffff_ffe0) == 0xd51b_4420) { // MSR FPSR, Xt
@@ -4069,7 +4381,7 @@ pub fn compileRegion(
             if (max_e) |e_pos| {
                 var ok = (e_pos - h) <= 12;
                 if (ok and e_pos > h) {
-                    for (h + 1 .. e_pos + 1) |p| {
+                    for (h + 1..e_pos + 1) |p| {
                         const gbi = cl_order[c][p];
                         if (gbi == 0 or !single_pred_fwd[gbi] or ind_info.is_call_ret[gbi] or ind_info.is_seed_entry[gbi]) {
                             ok = false;
@@ -4097,7 +4409,7 @@ pub fn compileRegion(
                     }
                 }
                 if (ok and e_pos > h) {
-                    inner_chk: for (h .. e_pos + 1) |p| {
+                    inner_chk: for (h..e_pos + 1) |p| {
                         const sblk = &blocks[cl_order[c][p]];
                         inline for (.{ sblk.taken_bb, sblk.fall_bb }) |tbb| {
                             if (tbb >= 0) {
@@ -4115,7 +4427,7 @@ pub fn compileRegion(
                 }
                 if (ok) {
                     cl_inner[c].end_of[h] = @intCast(e_pos);
-                    for (h + 1 .. e_pos + 1) |p| cl_inner[c].is_body[p] = true;
+                    for (h + 1..e_pos + 1) |p| cl_inner[c].is_body[p] = true;
                     h = e_pos + 1;
                     continue;
                 }
@@ -6994,7 +7306,7 @@ fn emitBulkMemSelfLoopFastPath(
             var dregs: [16]u5 = undefined;
             var ok = r_dst < 31 and r_src < 31 and r_dst != r_src and
                 ((body[17].word == want_add_dst and body[18].word == want_add_src) or
-                (body[17].word == want_add_src and body[18].word == want_add_dst));
+                    (body[17].word == want_add_src and body[18].word == want_add_dst));
             var seen_mask: u32 = (@as(u32, 1) << r_dst) | (@as(u32, 1) << r_src) | (@as(u32, 1) << 31);
             for (0..8) |g| {
                 if (!ok) break;

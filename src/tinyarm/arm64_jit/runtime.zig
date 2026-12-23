@@ -311,6 +311,44 @@ pub const Arm64Jit = struct {
         self.bumpXferGen();
     }
 
+    pub fn flushUserTlb(self: *Arm64Jit) void {
+        self.stats.tlb_flushes += 1;
+        inline for (0..2) |bank| {
+            if (self.dirty_overflow[bank]) {
+                for (&self.tlb[bank]) |*e| e.tag = tlb_invalid_tag;
+                self.dirty_overflow[bank] = false;
+                self.dirty_len[bank] = 0;
+            } else {
+                for (self.dirty[bank][0..self.dirty_len[bank]]) |idx| {
+                    self.tlb[bank][idx].tag = tlb_invalid_tag;
+                }
+                self.dirty_len[bank] = 0;
+            }
+        }
+        inline for (2..4) |bank| {
+            if (self.dirty_overflow[bank]) {
+                for (&self.tlb[bank]) |*e| {
+                    if (e.tag != tlb_invalid_tag and ((e.tag >> 43) & 1) == 0) e.tag = tlb_invalid_tag;
+                }
+            } else {
+                var kept: u32 = 0;
+                for (self.dirty[bank][0..self.dirty_len[bank]]) |idx| {
+                    const tag = self.tlb[bank][idx].tag;
+                    if (tag != tlb_invalid_tag) {
+                        if (((tag >> 43) & 1) == 0) {
+                            self.tlb[bank][idx].tag = tlb_invalid_tag;
+                        } else {
+                            self.dirty[bank][kept] = idx;
+                            kept += 1;
+                        }
+                    }
+                }
+                self.dirty_len[bank] = kept;
+            }
+        }
+        self.bumpXferGen();
+    }
+
     pub fn flushTlbPage(self: *Arm64Jit, vpage: u64) void {
         const idx: usize = @intCast((vpage >> 12) & tlb_mask);
         inline for (0..4) |bank| {
@@ -746,7 +784,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64J
         !cpu.irq_window and
         cpu.current_el == el_before and
         cpu.cache_epoch == cache_before and
-        cpu.user_cache_epoch == user_cache_before and
+        (el_before != 0 or cpu.user_cache_epoch == user_cache_before) and
         cpu.decoded_epoch == dec_before)
     {
         return 0;

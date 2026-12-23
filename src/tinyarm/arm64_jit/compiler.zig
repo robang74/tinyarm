@@ -35,6 +35,8 @@ const off_cpu_sp: u32 = @offsetOf(aarch64_cpu.Cpu, "sp");
 const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
 const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
 const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
+const off_cpu_ttbr0_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "ttbr0_el1");
+const off_cpu_ttbr1_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "ttbr1_el1");
 const off_cpu_tpidr_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el0");
 const off_cpu_tpidrro_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidrro_el0");
 const off_cpu_tpidr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el1");
@@ -1947,6 +1949,24 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
         if (rd != 31) {
             const hd = ctx.dstX(rd, r_tmp0);
             ctx.cb.ldr64(hd, r_cpu, off_cpu_vbar_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_2000) { // MRS Xt, TTBR0_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_ttbr0_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_2020) { // MRS Xt, TTBR1_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_ttbr1_el1);
             ctx.commitX(rd, r_tmp0);
         }
         return;

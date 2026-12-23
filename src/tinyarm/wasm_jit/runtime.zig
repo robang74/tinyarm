@@ -242,6 +242,7 @@ pub const HelperIndices = extern struct {
     float_est: u32 = 0,
     ic_ivau: u32 = 0,
     read_cntvct: u32 = 0,
+    write_ttbr0: u32 = 0,
     aes_sbox_ptr: u32 = 0,
     aes_inv_sbox_ptr: u32 = 0,
     recip_est_ptr: u32 = 0,
@@ -348,9 +349,15 @@ const host_api = if (enabled) struct {
     extern "tinyarm_host" fn tinyarm_jit_compile(wasm_ptr: [*]const u8, wasm_len: u32, table_slot: u32) i32;
     extern "tinyarm_host" fn tinyarm_jit_free(table_slot: u32) void;
 } else struct {
-    fn tinyarm_jit_caps() u32 { return 0; }
-    fn tinyarm_jit_init_slots(_: u32) i32 { return -1; }
-    fn tinyarm_jit_compile(_: [*]const u8, _: u32, _: u32) i32 { return -1; }
+    fn tinyarm_jit_caps() u32 {
+        return 0;
+    }
+    fn tinyarm_jit_init_slots(_: u32) i32 {
+        return -1;
+    }
+    fn tinyarm_jit_compile(_: [*]const u8, _: u32, _: u32) i32 {
+        return -1;
+    }
     fn tinyarm_jit_free(_: u32) void {}
 };
 
@@ -528,6 +535,8 @@ pub const WasmJit = extern struct {
     smp_poll_ptr: u32 = 0,
     up_irq_pending: u32 = 0,
     cur_el: u32 = 0,
+    entry_budget: i32 = 0,
+    live_budget: i32 = 0,
     last_mode_bits: u8 = 0xff,
     _pad_hdr: [3]u8 = @splat(0),
     temp_v128: [32]u8 align(16) = @splat(0),
@@ -675,6 +684,7 @@ pub const WasmJit = extern struct {
                 .float_est = @intCast(@intFromPtr(&helperFloatEst)),
                 .ic_ivau = @intCast(@intFromPtr(&helperIcIvau)),
                 .read_cntvct = @intCast(@intFromPtr(&helperReadCntvct)),
+                .write_ttbr0 = @intCast(@intFromPtr(&helperWriteTtbr0)),
                 .aes_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_sbox_table)),
                 .aes_inv_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_inv_sbox_table)),
                 .recip_est_ptr = @intCast(@intFromPtr(&aarch64_cpu.recip_est_table)),
@@ -701,6 +711,12 @@ pub const WasmJit = extern struct {
 
     pub inline fn isAvailable(self: *const WasmJit) bool {
         return (self.caps & cap_enabled) != 0 and self.slot_count > 0;
+    }
+
+    pub inline fn inFlightInstructions(self: *const WasmJit) u64 {
+        if (self.entry_budget <= 0) return 0;
+        const rem = self.live_budget & 0x00ff_ffff;
+        return if (self.entry_budget > rem) @intCast(self.entry_budget - rem) else 0;
     }
 
     /// Engines with a fixed per-process executable pool (WebKit JSC and Firefox
@@ -1818,8 +1834,11 @@ pub const WasmJit = extern struct {
                 self.stats.jit_entries += 1;
 
                 const func: RegionFn = @ptrFromInt(target.table_idx);
+                self.entry_budget = rem;
+                self.live_budget = rem;
                 const t_j0 = if (do_sample) nowNs() else 0;
                 const left = func(cpu, mem, self, arg_budget);
+                self.entry_budget = 0;
                 const dt_j_ns: u64 = if (do_sample) (nowNs() -| t_j0) * 256 else 0;
                 if (do_sample) self.stats.t_jit_ns += dt_j_ns;
                 const ran: u64 = @intCast(@max(rem - left, 0));
@@ -1838,7 +1857,9 @@ pub const WasmJit = extern struct {
                 }
                 if (self.exit_reason >= ExitReason.tlb_miss_r and self.exit_reason <= ExitReason.tlb_miss_coal_w) {
                     const t_tf0 = if (do_sample) nowNs() else 0;
-                    defer if (do_sample) { self.stats.t_tlb_flt_ns += (nowNs() -| t_tf0) * 256; };
+                    defer if (do_sample) {
+                        self.stats.t_tlb_flt_ns += (nowNs() -| t_tf0) * 256;
+                    };
                     self.stats.exits_tlb_miss += 1;
                     if (self.profile_enabled) {
                         self.slots[target.slot_offset].prof_tlb_exits +|= 1;
@@ -2373,7 +2394,9 @@ pub const WasmJit = extern struct {
 
         var b_sorted = self.stats.budget_hist;
         std.mem.sort(PcHistEntry, &b_sorted, {}, struct {
-            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool { return a.count > b.count; }
+            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool {
+                return a.count > b.count;
+            }
         }.gt);
         var bp: usize = 0;
         for (b_sorted) |e| {
@@ -2386,7 +2409,9 @@ pub const WasmJit = extern struct {
 
         var f_sorted = self.stats.fault_hist;
         std.mem.sort(PcHistEntry, &f_sorted, {}, struct {
-            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool { return a.count > b.count; }
+            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool {
+                return a.count > b.count;
+            }
         }.gt);
         var fp: usize = 0;
         for (f_sorted) |e| {
@@ -2398,7 +2423,9 @@ pub const WasmJit = extern struct {
         if (fp > 0) try writer.writeByte('\n');
         var br_sorted = self.stats.br_hist;
         std.mem.sort(PcHistEntry, &br_sorted, {}, struct {
-            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool { return a.count > b.count; }
+            fn gt(_: void, a: PcHistEntry, b: PcHistEntry) bool {
+                return a.count > b.count;
+            }
         }.gt);
         var brp: usize = 0;
         for (br_sorted) |e| {
@@ -2530,7 +2557,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, ins
         !cpu.irq_window and
         cpu.current_el == el_before and
         cpu.cache_epoch == cache_before and
-        cpu.user_cache_epoch == user_cache_before and
+        (el_before != 0 or cpu.user_cache_epoch == user_cache_before) and
         cpu.decoded_epoch == dec_before and
         cpu.fpcr == fpcr_before and
         cpu.sctlr_el1 == sctlr_before)
@@ -2585,6 +2612,10 @@ fn helperFloatEst(cpu: *aarch64_cpu.Cpu, insn: u32) callconv(.c) void {
 
 fn helperReadCntvct(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
     return cpu.readGenericTimerCounter();
+}
+
+fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory, val: u64, _: u32) callconv(.c) i32 {
+    return @intFromBool(cpu.writeTtbr0Fast(val));
 }
 
 fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64) callconv(.c) i32 {

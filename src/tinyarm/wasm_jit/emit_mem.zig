@@ -520,9 +520,9 @@ pub fn findClusterRgHoists(
 
 inline fn isNonMmuMsr(insn: u32, el: u2) bool {
     const m = insn & 0xffff_ffe0;
-    if (m == 0xd51b_d040 or m == 0xd51b_d060 or m == 0xd51b_4200 or m == 0xd51b_4220) return true; // TPIDR_EL0, TPIDRRO_EL0, NZCV, DAIF
+    if (m == 0xd51b_d040 or m == 0xd51b_d060 or m == 0xd51b_4200 or m == 0xd51b_4220 or m == 0xd51b_4400 or m == 0xd51b_4420) return true; // TPIDR_EL0, TPIDRRO_EL0, NZCV, DAIF, FPCR, FPSR
     if ((insn & 0xffff_f0ff) == 0xd503_40df or (insn & 0xffff_f0ff) == 0xd503_40ff) return true; // DAIFSet, DAIFClr
-    if (el >= 1 and (m == 0xd518_4100 or m == 0xd518_d080 or m == 0xd510_0240)) return true; // SP_EL0, TPIDR_EL1, MDSCR_EL1
+    if (el >= 1 and (m == 0xd518_4000 or m == 0xd518_4020 or m == 0xd518_4100 or m == 0xd518_5200 or m == 0xd518_6000 or m == 0xd518_d080 or m == 0xd510_0240)) return true; // SPSR_EL1, ELR_EL1, SP_EL0, ESR_EL1, FAR_EL1, TPIDR_EL1, MDSCR_EL1
     return false;
 }
 

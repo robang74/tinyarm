@@ -1924,6 +1924,11 @@ pub const Cpu = struct {
     timer_start_ns: i96 = 0,
     timer_last_ns: i96 = 0,
     timer_start_insn: u64 = 0,
+    timer_quantum_ticks: u64 = 1250,
+    timer_base_ticks: u64 = 0,
+    timer_base_insns: u64 = 0,
+    timer_sub_reads: u32 = 0,
+    timer_local_max_ticks: u64 = 0,
     /// Host clock for counter reads between run-loop hooks (set by
     /// updateTimer). Without it the counter only advances at hooks, every
     /// 10K instructions, and guest code timing a short interval reads zero.
@@ -2135,6 +2140,8 @@ pub const Cpu = struct {
         const delta = now_ns - self.timer_last_ns;
         self.timer_start_ns += delta;
         self.timer_last_ns = now_ns;
+        self.timer_base_ticks = 0;
+        self.timer_sub_reads = 0;
     }
 
     pub fn deinit(self: *Cpu) void {
@@ -2210,8 +2217,29 @@ pub const Cpu = struct {
             self.timer_started = true;
             self.timer_start_ns = now_ns;
             self.timer_start_insn = self.insn_counter;
+            self.timer_base_ticks = self.insn_counter;
+            self.timer_base_insns = self.insn_counter;
+            self.timer_sub_reads = 0;
+            self.timer_local_max_ticks = self.insn_counter;
         }
         self.timer_last_ns = now_ns;
+    }
+
+    pub inline fn liveRetiredInstructions(self: *const Cpu) u64 {
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| {
+                return self.insn_counter +| wj.inFlightInstructions();
+            }
+        }
+        return self.insn_counter;
+    }
+
+    pub fn writeTtbr0Fast(self: *Cpu, value: u64) bool {
+        const cache_before = self.cache_epoch;
+        if (self.ttbr0_el1 != value) self.flushUserTlb();
+        self.ttbr0_el1 = value;
+        self.smpPublishAsid();
+        return self.cache_epoch != cache_before;
     }
 
     pub fn hostTimerFastParams(self: *const Cpu) ?HostTimerFastParams {
@@ -16483,6 +16511,80 @@ pub const Cpu = struct {
         if (comptime builtin.target.cpu.arch == .aarch64) {
             if (has_io) return raw_ticks;
         }
+        // Browser WebAssembly clocks (`performance.now()`) are quantized by
+        // Spectre mitigations (e.g. 5 us in Chromium, 20 us = exact 1,250 x 16 ns
+        // ticks in WebKit/Safari). Interpolate smoothly across retired guest
+        // instructions within `[base_ticks, base_ticks + quantum_ticks - 1]` so
+        // macro-time never drifts ahead of the next real host quantum while
+        // sub-quantum timer loops (`uckaos` / `umkaos32`) observe monotonic
+        // execution-path variance instead of 99.7% zero deltas or `dff == 0` livelocks.
+        if (comptime builtin.target.cpu.arch == .wasm32) {
+            if (has_io) {
+                const live_insns = self.liveRetiredInstructions();
+                if (raw_ticks > self.timer_base_ticks) {
+                    if (self.timer_base_ticks != 0) {
+                        const q_step = raw_ticks - self.timer_base_ticks;
+                        if (q_step >= 16 and q_step <= 62_500) {
+                            self.timer_quantum_ticks = q_step;
+                        }
+                    }
+                    self.timer_base_ticks = raw_ticks;
+                    self.timer_base_insns = live_insns;
+                    self.timer_sub_reads = 0;
+                } else {
+                    self.timer_sub_reads +|= 1;
+                }
+                const cap = self.timer_quantum_ticks -| 1;
+                var interp_ticks = self.timer_base_ticks;
+                if (cap > 0) {
+                    const delta_insns = live_insns -| self.timer_base_insns;
+                    const est = (delta_insns >> 4) +| @as(u64, self.timer_sub_reads);
+                    const half = cap >> 1;
+                    const sub = if (est <= half)
+                        est
+                    else
+                        @min(cap, half +| ((est - half) >> 2));
+                    interp_ticks +|= sub;
+                }
+                const ceiling = self.timer_base_ticks +| cap;
+                if (self.smpShared()) |shared| {
+                    const prev = shared.timer_max_ticks.load(.monotonic);
+                    if (raw_ticks > prev) {
+                        const res = @max(raw_ticks, shared.timer_max_ticks.fetchMax(raw_ticks, .monotonic));
+                        self.timer_local_max_ticks = res;
+                        return res;
+                    }
+                    if (prev > self.timer_local_max_ticks and interp_ticks <= prev +| 32) {
+                        self.timer_local_max_ticks = prev;
+                        return prev;
+                    }
+                    if (interp_ticks > prev) {
+                        const res = @max(interp_ticks, shared.timer_max_ticks.fetchMax(interp_ticks, .monotonic));
+                        self.timer_local_max_ticks = res;
+                        return res;
+                    }
+                    if (prev < ceiling) {
+                        const bump = prev + 1;
+                        if (shared.timer_max_ticks.cmpxchgStrong(prev, bump, .monotonic, .monotonic)) |actual| {
+                            self.timer_local_max_ticks = actual;
+                            return actual;
+                        }
+                        self.timer_local_max_ticks = bump;
+                        return bump;
+                    }
+                    self.timer_local_max_ticks = prev;
+                    return prev;
+                }
+                if (interp_ticks <= self.timer_local_max_ticks) {
+                    if (self.timer_local_max_ticks < ceiling) {
+                        self.timer_local_max_ticks += 1;
+                    }
+                    return self.timer_local_max_ticks;
+                }
+                self.timer_local_max_ticks = interp_ticks;
+                return interp_ticks;
+            }
+        }
         if (self.smpShared()) |shared| {
             const prev = shared.timer_max_ticks.load(.monotonic);
             if (raw_ticks <= prev) return prev;
@@ -17323,10 +17425,10 @@ pub const Cpu = struct {
             if (self.wasm_jit) |wj| wj.flushUserTlb();
         }
         if (comptime arm64_jit.enabled) {
-            if (self.arm64_jit) |aj| aj.flushTlb();
+            if (self.arm64_jit) |aj| aj.flushUserTlb();
         }
         if (comptime x86_jit.enabled) {
-            if (self.x86_jit) |xj| xj.flushTlb();
+            if (self.x86_jit) |xj| xj.flushUserTlb();
         }
         self.user_block_generation +%= 1;
         self.refreshBlockValidity();
@@ -17918,6 +18020,11 @@ pub const Cpu = struct {
         self.timer_start_ns = boot_cpu.timer_start_ns;
         self.timer_start_insn = boot_cpu.timer_start_insn;
         self.timer_last_ns = boot_cpu.timer_last_ns;
+        self.timer_quantum_ticks = boot_cpu.timer_quantum_ticks;
+        self.timer_base_ticks = boot_cpu.timer_base_ticks;
+        self.timer_base_insns = 0;
+        self.timer_sub_reads = 0;
+        self.timer_local_max_ticks = boot_cpu.timer_local_max_ticks;
         self.timer_io = boot_cpu.timer_io orelse shared.io;
         const per = &shared.per_cpu[self.cpu_index];
         self.smp_tlb_done = per.tlb_request.load(.seq_cst);
@@ -25957,5 +26064,79 @@ test "aarch64 page-crossing faulting pair and vector loads/stores leave zero par
                 try std.testing.expectEqual(@as(u8, 0xa5), byte);
             }
         }
+    }
+}
+
+test "EL1 SW_TTBR0_PAN MSR TTBR0_EL1, MRS TTBR1_EL1, and MSR FPCR preserve kernel TLB" {
+    const allocator = std.testing.allocator;
+    const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
+    defer allocator.free(low);
+    const ram = try allocator.alignedAlloc(u8, .@"16", 32 * 1024);
+    defer allocator.free(ram);
+    @memset(low, 0);
+    @memset(ram, 0);
+    var mem: memory.MachineMemory = .{ .low_ram = low, .ram = ram };
+
+    const l1 = boot.ram_base_addr + 0x1000;
+    const l2 = boot.ram_base_addr + 0x2000;
+    const l3 = boot.ram_base_addr + 0x3000;
+    const code_pa = boot.ram_base_addr + 0x4000;
+    const code_va: u64 = 0xffff_ff80_0000_0000; // TTBR1 high kernel VA (VA[55] == 1, T1SZ = 25)
+    const attrs = pte_valid | pte_table | pte_af;
+    try mem.writeInt(u64, l1, l2 | attrs);
+    try mem.writeInt(u64, l2, l3 | attrs);
+    try mem.writeInt(u64, l3, code_pa | attrs | pte_ap_read_only);
+
+    // Loop 128 times so native JIT compiles the EL1 block containing MRS TTBR1_EL1,
+    // MSR TTBR0_EL1 (toggling ASID / reserved zero page like Linux SW_TTBR0_PAN),
+    // and MSR FPCR.
+    const prog = [_]u32{
+        0xd280_1004, // mov x4, #128
+        0xd538_2021, // loop: mrs x1, ttbr1_el1
+        0xd518_2001, // msr ttbr0_el1, x1
+        0xd538_2002, // mrs x2, ttbr0_el1
+        0xd518_2003, // msr ttbr0_el1, x3
+        0xd51b_4405, // msr fpcr, x5
+        0xf100_0484, // subs x4, x4, #1
+        0x54ff_ff41, // b.ne loop
+        0xd503_207f, // wfi
+    };
+    for (prog, 0..) |w, idx| {
+        try mem.writeInt(u32, code_pa + idx * 4, w);
+    }
+
+    const wfi_hooks: Cpu.StepHooks = .{
+        .context = undefined,
+        .after_step = struct {
+            fn stop(_: *anyopaque, cpu: *Cpu, _: *memory.MachineMemory) anyerror!void {
+                if (cpu.wfi_wait) cpu.power_down = true;
+            }
+        }.stop,
+        .interval = std.math.maxInt(u64),
+    };
+
+    for ([_]bool{ false, true }) |use_jit| {
+        var cpu = Cpu.init(code_va, 0);
+        defer cpu.deinit();
+        cpu.aot_enabled = false;
+        cpu.jit_enabled = use_jit;
+        cpu.current_el = 1;
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.ttbr0_el1 = 0x0001_0000_4000_7000;
+        cpu.ttbr1_el1 = l1;
+        cpu.tcr_el1 = 25 | (@as(u64, 25) << 16);
+        cpu.sctlr_el1 = sctlr_m;
+        cpu.regs[3] = 0x0002_0000_4000_6000;
+        cpu.regs[5] = 0; // FPCR default RMode=RN, FZ=0
+
+        const cache_epoch_before = cpu.cache_epoch;
+        const user_epoch_before = cpu.user_cache_epoch;
+        try cpu.runForWithHooks(&mem, 100_000, wfi_hooks);
+
+        try std.testing.expectEqual(l1, cpu.regs[1]);
+        try std.testing.expectEqual(l1, cpu.regs[2]);
+        try std.testing.expectEqual(@as(u64, 0x0002_0000_4000_6000), cpu.ttbr0_el1);
+        try std.testing.expectEqual(cache_epoch_before, cpu.cache_epoch);
+        try std.testing.expect(cpu.user_cache_epoch != user_epoch_before);
     }
 }

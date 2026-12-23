@@ -76,6 +76,7 @@ pub const HelperPtrs = extern struct {
     tlb_fill: usize = 0,
     crc32_ieee: usize = 0,
     fp_simd: usize = 0,
+    read_cntvct: usize = 0,
 };
 
 pub const OpHistEntry = struct {
@@ -220,6 +221,7 @@ pub const X86Jit = struct {
                 .tlb_fill = @intFromPtr(&helperTlbFill),
                 .crc32_ieee = @intFromPtr(&helperCrc32Ieee),
                 .fp_simd = @intFromPtr(&helperFpSimd),
+                .read_cntvct = @intFromPtr(&helperReadCntvct),
             };
             self.emitTrampoline();
             self.available = true;
@@ -313,6 +315,44 @@ pub const X86Jit = struct {
             }
         }
         self.bumpXferGenBoth();
+    }
+
+    pub fn flushUserTlb(self: *X86Jit) void {
+        self.stats.tlb_flushes += 1;
+        inline for (0..2) |bank| {
+            if (self.dirty_overflow[bank]) {
+                for (&self.tlb[bank]) |*e| e.tag = tlb_invalid_tag;
+                self.dirty_overflow[bank] = false;
+                self.dirty_len[bank] = 0;
+            } else {
+                for (self.dirty[bank][0..self.dirty_len[bank]]) |idx| {
+                    self.tlb[bank][idx].tag = tlb_invalid_tag;
+                }
+                self.dirty_len[bank] = 0;
+            }
+        }
+        inline for (2..4) |bank| {
+            if (self.dirty_overflow[bank]) {
+                for (&self.tlb[bank]) |*e| {
+                    if (e.tag != tlb_invalid_tag and ((e.tag >> 43) & 1) == 0) e.tag = tlb_invalid_tag;
+                }
+            } else {
+                var kept: u32 = 0;
+                for (self.dirty[bank][0..self.dirty_len[bank]]) |idx| {
+                    const tag = self.tlb[bank][idx].tag;
+                    if (tag != tlb_invalid_tag) {
+                        if (((tag >> 43) & 1) == 0) {
+                            self.tlb[bank][idx].tag = tlb_invalid_tag;
+                        } else {
+                            self.dirty[bank][kept] = idx;
+                            kept += 1;
+                        }
+                    }
+                }
+                self.dirty_len[bank] = kept;
+            }
+        }
+        self.bumpXferGenEl0();
     }
 
     pub fn flushTlbPage(self: *X86Jit, vpage: u64, el1_user_code: bool) void {
@@ -498,8 +538,12 @@ pub const X86Jit = struct {
         enc.CodeRegion.beginWrite();
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, el0_sys_ok, fpcr_fz, start_ptr, avail_bytes) orelse {
             enc.CodeRegion.endWrite(start_ptr, 0);
-            self.stats.compiles_fail += 1;
-            self.hot_counts[hidx] = 0;
+            if (avail_bytes >= 131072) {
+                self.hot_counts[hidx] = 0xffff;
+            } else {
+                self.stats.compiles_fail += 1;
+                self.hot_counts[hidx] = 0;
+            }
             return null;
         };
         const aligned_bytes = std.mem.alignForward(usize, compile_res.code_bytes, 16);
@@ -740,7 +784,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *X86Jit
         !cpu.irq_window and
         cpu.current_el == el_before and
         cpu.cache_epoch == cache_before and
-        cpu.user_cache_epoch == user_cache_before and
+        (el_before != 0 or cpu.user_cache_epoch == user_cache_before) and
         cpu.decoded_epoch == dec_before)
     {
         return 0;
@@ -760,6 +804,10 @@ fn helperFpSimd(cpu: *aarch64_cpu.Cpu, jit: *X86Jit, pc: u64, insn: u32) callcon
         return 0;
     }
     return helperStepOne(cpu, mem, jit, pc, insn);
+}
+
+fn helperReadCntvct(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
+    return cpu.readGenericTimerCounter();
 }
 
 fn helperLoadSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *X86Jit, addr: u64, meta: u64) callconv(.c) u64 {

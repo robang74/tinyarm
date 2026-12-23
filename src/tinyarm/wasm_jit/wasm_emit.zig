@@ -210,6 +210,7 @@ pub const Buf = struct {
     // ---- Memory loads / stores ----------------------------------------------
 
     inline fn memArg(self: *Buf, align_log2: u32, offset: u32) void {
+        @setEvalBranchQuota(100_000);
         self.u32Leb(align_log2);
         self.u32Leb(offset);
     }

@@ -34,6 +34,13 @@ pub const off_cpu_sp: u32 = @offsetOf(aarch64_cpu.Cpu, "sp");
 pub const off_cpu_nzcv: u32 = @offsetOf(aarch64_cpu.Cpu, "nzcv");
 pub const off_cpu_sp_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "sp_el0");
 pub const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
+pub const off_cpu_ttbr0_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "ttbr0_el1");
+pub const off_cpu_ttbr1_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "ttbr1_el1");
+pub const off_cpu_vbar_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "vbar_el1");
+pub const off_cpu_spsr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "spsr_el1");
+pub const off_cpu_elr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "elr_el1");
+pub const off_cpu_esr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "esr_el1");
+pub const off_cpu_far_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "far_el1");
 pub const off_cpu_tpidr_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el0");
 pub const off_cpu_tpidrro_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidrro_el0");
 pub const off_cpu_tpidr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el1");
@@ -1435,6 +1442,142 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32, next_insn_opt: ?u32) u2 {
         }
         return 1;
     }
+    if ((insn & 0xffff_ffe0) == 0xd53b_e040 or (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd53b_e020)) { // MRS Xt, CNTVCT_EL0 / CNTPCT_EL0
+        ctx.flushLiveFlags();
+        ctx.callSpillSub();
+        ctx.cb.subImm(true, R.rsp, 8);
+        ctx.cb.movReg64(R.rdi, r_cpu);
+        ctx.cb.callMem(r_jit, @intCast(off_jit_helpers + @offsetOf(rt.HelperPtrs, "read_cntvct")));
+        ctx.cb.addImm(true, R.rsp, 8);
+        ctx.cb.push64(R.rax);
+        ctx.callReloadSub();
+        ctx.cb.pop64(R.rax);
+        ctx.live_flags = .synced_mem;
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, R.rax);
+            ctx.cb.movReg64(hd, R.rax);
+            ctx.commitX(rd, R.rax);
+        }
+        return 1;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd51b_d040) { // MSR TPIDR_EL0, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, R.rax);
+        ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_tpidr_el0));
+        return 1;
+    }
+    if (ctx.el >= 1) {
+        if ((insn & 0xffff_f0ff) == 0xd503_40df) { // MSR DAIFSet, #imm4 (masking never triggers IRQ window)
+            const imm4: u32 = (insn >> 8) & 0xf;
+            if (imm4 != 0) {
+                ctx.clobberFlags();
+                ctx.cb.ldr64(R.rax, r_cpu, @intCast(off_cpu_daif));
+                ctx.cb.orImm(true, R.rax, @intCast(imm4 << 6));
+                ctx.cb.str64(R.rax, r_cpu, @intCast(off_cpu_daif));
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_4020) { // MRS Xt, ELR_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_elr_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_4020) { // MSR ELR_EL1, Xt
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            const ht = ctx.loadX(rt_reg, R.rax);
+            ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_elr_el1));
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_4000) { // MRS Xt, SPSR_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_spsr_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_4000) { // MSR SPSR_EL1, Xt
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            const ht = ctx.loadX(rt_reg, R.rax);
+            ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_spsr_el1));
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_5200) { // MRS Xt, ESR_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_esr_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_5200) { // MSR ESR_EL1, Xt
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            const ht = ctx.loadX(rt_reg, R.rax);
+            ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_esr_el1));
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_6000) { // MRS Xt, FAR_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_far_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_6000) { // MSR FAR_EL1, Xt
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            const ht = ctx.loadX(rt_reg, R.rax);
+            ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_far_el1));
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_c000) { // MRS Xt, VBAR_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_vbar_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_4100) { // MSR SP_EL0, Xt
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            const ht = ctx.loadX(rt_reg, R.rax);
+            ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_sp_el0));
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd518_d080) { // MSR TPIDR_EL1, Xt
+            const rt_reg: u5 = @truncate(insn & 0x1f);
+            const ht = ctx.loadX(rt_reg, R.rax);
+            ctx.cb.str64(ht, r_cpu, @intCast(off_cpu_tpidr_el1));
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_2000) { // MRS Xt, TTBR0_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_ttbr0_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+        if ((insn & 0xffff_ffe0) == 0xd538_2020) { // MRS Xt, TTBR1_EL1
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                const hd = ctx.dstX(rd, R.rax);
+                ctx.cb.ldr64(hd, r_cpu, @intCast(off_cpu_ttbr1_el1));
+                ctx.commitX(rd, R.rax);
+            }
+            return 1;
+        }
+    }
 
     if (emit_alu.tryEmitAlu(ctx, pc, insn)) return 1;
     const fp_consumed = emit_fp_simd.tryEmitFpSimd(ctx, pc, insn, next_insn_opt);
@@ -1494,7 +1637,14 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
             (el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7420) or
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd508_7620) or
             (!smp_active and el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7520) or
-            (insn & 0xffff_ffe0) == 0xd51b_4200)
+            (insn & 0xffff_ffe0) == 0xd51b_4200 or
+            (insn & 0xffff_ffe0) == 0xd51b_d040 or
+            (el >= 1 and ((insn & 0xffff_ffe0) == 0xd518_4020 or
+                (insn & 0xffff_ffe0) == 0xd518_4000 or
+                (insn & 0xffff_ffe0) == 0xd518_5200 or
+                (insn & 0xffff_ffe0) == 0xd518_6000 or
+                (insn & 0xffff_ffe0) == 0xd518_4100 or
+                (insn & 0xffff_ffe0) == 0xd518_d080)))
         {
             return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
         }
