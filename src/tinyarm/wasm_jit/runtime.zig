@@ -2837,3 +2837,47 @@ test "spidermonkeySlotsForSmp scales process executable pool budget across SMP c
     try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(64));
     try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(256));
 }
+
+test "a user address space gets back what it had, but no stores to code and no transfers to old code" {
+    const testing = std.testing;
+    const jit = try WasmJit.create(testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    var cpu = aarch64_cpu.Cpu.init(0, 0);
+    defer cpu.deinit();
+    var host_page: [4096]u8 = undefined;
+    const data: u64 = 0x40_1000;
+    const code: u64 = 0x40_2000;
+    const kernel: u64 = 0xffff_ff80_0000_3000;
+    const code_pa: u64 = 0x4500_2000;
+    const has = struct {
+        fn has(table: anytype, vpage: u64) bool {
+            return (table[tlbIndex(vpage)].tag ^ (vpage >> 12)) << 12 == 0;
+        }
+    }.has;
+
+    jit.fillTlbW(data, 0x4500_1000, 0, &host_page);
+    jit.fillTlbW(code, code_pa, 0, &host_page);
+    jit.fillTlbW(kernel, 0x4500_3000, 1, &host_page);
+    const transfers = jit.xfer_gen_el0;
+
+    // A space that is not known starts with nothing but the kernel's.
+    jit.switchUserSpace(&cpu, 0, 1, false, 0);
+    for ([_]u64{ data, code }) |vpage| try testing.expect(!has(&jit.tlb_r, vpage) and !has(&jit.tlb_w, vpage));
+    try testing.expect(has(&jit.tlb_r, kernel) and has(&jit.tlb_w, kernel));
+    const others = jit.xfer_gen_el0;
+    try testing.expect(others != transfers);
+
+    // Meanwhile one of the first space's pages became code.
+    try testing.expect(cpu.trackDecodedCodePage(code_pa));
+    jit.switchUserSpace(&cpu, 1, 0, true, 0);
+    try testing.expect(has(&jit.tlb_r, data) and has(&jit.tlb_w, data));
+    try testing.expect(has(&jit.tlb_r, code) and !has(&jit.tlb_w, code));
+    try testing.expectEqual(transfers, jit.xfer_gen_el0);
+
+    // New code ends the transfers of the spaces that are away too.
+    @memset(&jit.xfer_ppages, std.math.maxInt(u64));
+    jit.invalidateCodePage(code_pa);
+    const newer = jit.xfer_gen_el0;
+    jit.switchUserSpace(&cpu, 0, 1, true, 0);
+    for ([_]u32{ transfers, others, newer }) |old| try testing.expect(jit.xfer_gen_el0 != old);
+}

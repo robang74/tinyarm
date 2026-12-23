@@ -232,8 +232,16 @@ fn barrier() void {
     asm volatile ("dsb ish\nisb");
 }
 
-fn invalidateCode() void {
-    if (cores > 1 or below(2) == 0) asm volatile ("ic ialluis") else asm volatile ("ic iallu");
+/// After a write to the code of `page`.
+fn invalidateCode(page: u64) void {
+    switch (below(6)) {
+        0 => asm volatile ("ic ialluis"),
+        1 => if (cores > 1) asm volatile ("ic ialluis") else asm volatile ("ic iallu"),
+        else => asm volatile ("dc cvau, %[x]\ndsb ish\nic ivau, %[x]"
+            :
+            : [x] "r" (high + pages + page * page_size + code_offset),
+        ),
+    }
     barrier();
 }
 
@@ -383,7 +391,7 @@ fn change() void {
         7 => {
             const page = below(code_pages);
             at(u32, pages + page * page_size + code_offset).* = number(page, @intCast(below(1 << 16)));
-            invalidateCode();
+            invalidateCode(page);
         },
         8 => {
             const page = below(page_count);
@@ -494,7 +502,7 @@ fn takeStep(core: *Core) void {
         var poke: Run = .{ .x = .{ region + poke_slot * page_size, number(code.page, @intCast(below(1 << 16))), 1 + below(3), 0, 0, 0 } };
         runUser(&poke, region + poke_entry);
         if (poke.esr >> 26 != svc) wrong += 1;
-        invalidateCode();
+        invalidateCode(code.page);
     }
     var run: Run = .{ .x = .{
         region + data_slot * page_size,
@@ -544,7 +552,10 @@ export fn guestMain(id: u64) void {
             words[page] = below(1 << 50);
             at(u64, base + word_offset).* = words[page];
             at(u32, base + code_offset).* = number(page, @intCast(below(1 << 16)));
-            at(u32, base + code_offset + 4).* = 0xd65f_03c0; // ret
+            // Every other function writes its link register, and so is none that the
+            // JIT makes part of the program's own code.
+            const rest = [_]u32{ 0xaa1e_03ea, 0xaa0a_03fe, 0xd65f_03c0 }; // mov x10, x30; mov x30, x10; ret
+            for (rest[if (page % 2 == 0) 0 else 2..], 1..) |word, i| at(u32, base + code_offset + i * 4).* = word;
         }
         const code_pa = @intFromPtr(&program) - high;
         const global = randomMapping(global_slot);
@@ -561,7 +572,8 @@ export fn guestMain(id: u64) void {
             new.slots[global_slot] = global;
             entry(index, global_slot).* = descriptor(global_slot, global);
         }
-        invalidateCode();
+        asm volatile ("ic ialluis");
+        barrier();
         const started = asm volatile ("hvc #0"
             : [ret] "={x0}" (-> u64),
             : [function] "{x0}" (@as(u64, 0xc400_0003)), // PSCI CPU_ON
