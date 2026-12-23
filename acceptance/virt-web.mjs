@@ -163,7 +163,7 @@ check('the framebuffer, seen from the page', JSON.stringify(picture) === JSON.st
 check('power-off ends the VM', guest.status === 0, guest.status);
 check('the stop byte ends the VM', stopped.status === 78 && !stopped.text[0].includes('answer='), stopped.status);
 check('hot pages of code and data are followed when they are remapped', remap.text[0] === ' before=186a0 after=30d40 before=186a0 after=30d40\n', remap.text[0]);
-check(`copy and fill loops (${loops.text[0].trim()} went wrong)`, loops.text[0] === 'pairs64=0 pairs32=0 copy=0 fill=0 \n', loops.text[0]);
+check(`copy and fill loops (${loops.text[0].trim()} went wrong)`, loops.text[0] === 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n', loops.text[0]);
 check(`loads and stores across pages (${crossing.text[0].trim()})`, crossing.text[0] === 'loops=28c crossings=many faults=some wrong=0\n', crossing.text[0]);
 for (const [i, {text}] of spaces.entries()) {
   check(`address spaces that come back (${text[0].trim()})`, text[0] === `cores=${i + 1} faults=some wrong=0\n`, text[0]);

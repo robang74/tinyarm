@@ -6245,8 +6245,8 @@ fn emitByteLoopFastPath(ctx: *EmitCtx, head: *const Block, all_blocks: []const B
     b.loop(.void);
     const fast_nest = b.nest;
 
-    // l_t64_0 = the bytes to go, at least 16. Below 2 GiB, so that the flags of the
-    // last CMP are those of a small positive difference.
+    // l_t64_0 = the bytes to go, at least 16. Below 2 GiB, so that the last CMP left
+    // N and Z clear.
     ctx.getX(r_end);
     ctx.getX(r_idx);
     b.i64Sub();
@@ -6320,6 +6320,29 @@ fn emitByteLoopFastPath(ctx: *EmitCtx, head: *const Block, all_blocks: []const B
     b.i64ExtendI32U();
     b.i64Add();
     ctx.setX(r_idx);
+
+    // C and V of the last CMP, which was with the index before: between the two may
+    // be 0 (no C) or the end of the positive numbers (V).
+    ctx.getX(r_end);
+    ctx.getX(r_idx);
+    b.i64Const(1);
+    b.i64Sub();
+    b.localTee(EmitCtx.l_t64_0);
+    b.i64GeU();
+    b.i32Const(29);
+    b.i32Shl();
+    ctx.getX(r_end);
+    b.localGet(EmitCtx.l_t64_0);
+    b.i64Const(-1);
+    b.i64Xor();
+    b.i64And();
+    b.i64Const(63);
+    b.i64ShrU();
+    b.i32WrapI64();
+    b.i32Const(28);
+    b.i32Shl();
+    b.i32Or();
+    b.localSet(EmitCtx.l_nzcv);
     emitFastPathRoundsDone(ctx, insns_per_byte, head.pc);
     b.br(b.nest - fast_nest);
     b.end(); // $fast
@@ -6385,13 +6408,9 @@ fn emitFastPathNoOverlap(ctx: *EmitCtx, fb_nest: u32) void {
     b.brIf(b.nest - fb_nest);
 }
 
-/// After l_t32_0 rounds, the last of which left the flags of a comparison with a
-/// smaller, positive number: NZCV and the budget, and out at `loop_pc` once that
-/// is used up.
+/// After l_t32_0 rounds: the budget, and out at `loop_pc` once that is used up.
 fn emitFastPathRoundsDone(ctx: *EmitCtx, insns_per_round: i32, loop_pc: u64) void {
     const b = &ctx.buf;
-    b.u32Const(0x2000_0000);
-    b.localSet(EmitCtx.l_nzcv);
     b.localGet(EmitCtx.p_budget);
     b.localGet(EmitCtx.l_t32_0);
     b.i32Const(insns_per_round);
@@ -7828,6 +7847,8 @@ fn emitPairCopyFastPath(ctx: *EmitCtx, blk: *const Block, r_dst: u5, r_src: u5, 
     b.u64Const(1);
     b.i64Add();
     ctx.setX(r_cnt);
+    b.u32Const(0x2000_0000);
+    b.localSet(EmitCtx.l_nzcv);
     emitFastPathRoundsDone(ctx, insns_per_round, blk.pc);
     b.br(b.nest - fast_nest);
     b.end(); // $fast

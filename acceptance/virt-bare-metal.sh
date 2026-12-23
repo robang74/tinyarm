@@ -118,7 +118,7 @@ def output(config):
     return b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', ran.stdout)).decode()
 check('hot pages of code and data are followed when they are remapped', output('remap-config') == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
 loops = output('loops-config')
-check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 \n')
+check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n')
 crossing = output('crossing-config')
 check(f'loads and stores across pages ({crossing.strip()})', crossing == 'loops=28c crossings=many faults=some wrong=0\n')
 for cores in 1, 2:
