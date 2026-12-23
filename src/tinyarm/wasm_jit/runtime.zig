@@ -571,7 +571,8 @@ pub const WasmJit = extern struct {
     live_budget: i32 = 0,
     last_mode_bits: u8 = 0xff,
     _pad_hdr: [3]u8 = @splat(0),
-    temp_v128: [32]u8 align(16) = @splat(0),
+    /// Where what crosses a page is put together: LDP Q (32 bytes) and LD1..LD4, ST1..ST4 (64).
+    temp_v128: [64]u8 align(16) = @splat(0),
 
     /// Split 16K read + 16K write SoftTLBs placed right after the hot header so
     /// `off_tlb_r < 256` fits in ARM64 imm12 and 2-byte LEB128!
@@ -1898,13 +1899,14 @@ pub const WasmJit = extern struct {
                             const is_unsc = (mf_word & 0x3b20_0000) == 0x3800_0000 and ((mf_word >> 10) & 3) != 2;
                             const is_rego = (mf_word & 0x3b20_0c00) == 0x3820_0800;
                             const is_pair = (mf_word & 0x3a00_0000) == 0x2800_0000;
-                            const m_leaf = is_uimm or is_unsc or is_rego or is_pair;
+                            const is_struct = (mf_word & 0xbf00_0000) == 0x0c00_0000;
+                            const m_leaf = is_uimm or is_unsc or is_rego or is_pair or is_struct;
+                            const streams = (m_icnt <= 18 or (ms.is_self_loop and m_icnt <= 36)) and
+                                ran < (if (ms.is_self_loop) @as(u64, 2048) else @as(u64, 256));
                             // 1. Tiny pure-streaming loops (`<= 18` insns) and 1-block streaming
                             //    self-loops (`is_self_loop and <= 36` insns, e.g. ZSTD row-hash):
                             //    promote whole slot while keeping multi-block Clang/CPython DAGs pure-leaf!
-                            if ((m_icnt <= 18 or (ms.is_self_loop and m_icnt <= 36)) and
-                                ran < (if (ms.is_self_loop) @as(u64, 2048) else @as(u64, 256)) and m_leaf)
-                            {
+                            if (streams and m_leaf) {
                                 ms.tlb_misses +|= 1;
                                 if (ms.tlb_misses >= 256) {
                                     if (ms.paddr_count > 0) {
@@ -1913,13 +1915,15 @@ pub const WasmJit = extern struct {
                                     self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, true);
                                     self.syncSmpPointers(cpu);
                                 }
-                            } else if (m_icnt > 18 and (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1) and (is_pair or is_uimm or is_unsc) and
+                            } else if (!streams and (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1 or is_coal) and (is_pair or is_uimm or is_unsc or is_struct) and
                                 (miss_va & 0xfff) <= (if (cpu.current_el == 1) @as(u64, 4096 - 16) else @as(u64, 4096 - 32)) and
                                 ms.tlb_fill_pc_count < ms.tlb_fill_pcs.len)
                             {
-                                // 2. Larger streaming vector loops (SHA-1 `ldp q`) and hot EL1
-                                //    exception/kernel paths (`el0t_64_sync`): 4-slot Misra-Gries
-                                //    top-K tracker (`>= 64` misses) promotes multiple alternating PCs!
+                                // 2. Larger streaming vector loops (SHA-1 `ldp q`), hot EL1
+                                //    exception/kernel paths (`el0t_64_sync`) and the head of a
+                                //    coalesced group (the first round of a copy of a page):
+                                //    4-slot Misra-Gries top-K tracker (`>= 64` misses) promotes
+                                //    multiple alternating PCs!
                                 var matched_k: ?usize = null;
                                 var empty_k: ?usize = null;
                                 for (0..4) |tk| {
@@ -1944,10 +1948,8 @@ pub const WasmJit = extern struct {
                                         if (!already) {
                                             ms.tlb_fill_pcs[ms.tlb_fill_pc_count] = fault_pc;
                                             ms.tlb_fill_pc_count += 1;
-                                            if (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1) {
-                                                if (mf_fetched) |fw| {
-                                                    recordSharedTlbFillPaddr(fw.paddr_base | (fault_pc & 0xfff));
-                                                }
+                                            if (mf_fetched) |fw| {
+                                                recordSharedTlbFillPaddr(fw.paddr_base | (fault_pc & 0xfff));
                                             }
                                             self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false);
                                             self.syncSmpPointers(cpu);
@@ -1998,7 +2000,7 @@ pub const WasmJit = extern struct {
                                 const is_ls_unsc = (f_word & 0x3b20_0000) == 0x3800_0000 and ((f_word >> 10) & 3) != 2;
                                 const is_ls_rego = (f_word & 0x3b20_0c00) == 0x3820_0800;
                                 const is_pair_ls = (f_word & 0x3a00_0000) == 0x2800_0000;
-                                const ld_multi_bytes: u32 = if ((f_word & 0xbf40_0000) == 0x0c40_0000) blk_lm: {
+                                const struct_bytes: u32 = if ((f_word & 0xbf00_0000) == 0x0c00_0000) blk_lm: {
                                     const mq = ((f_word >> 30) & 1) != 0;
                                     const mop: u4 = @truncate((f_word >> 12) & 0xf);
                                     const mn: u32 = switch (mop) {
@@ -2008,12 +2010,11 @@ pub const WasmJit = extern struct {
                                         0b0010, 0b0000 => 4,
                                         else => 0,
                                     };
-                                    const tb = mn * (if (mq) @as(u32, 16) else 8);
-                                    break :blk_lm if (tb <= 32) tb else 0;
+                                    break :blk_lm mn * (if (mq) @as(u32, 16) else 8);
                                 } else 0;
-                                const is_leaf_straddle = is_ls_uimm or is_ls_unsc or is_ls_rego or is_pair_ls or (ld_multi_bytes != 0);
+                                const is_leaf_straddle = is_ls_uimm or is_ls_unsc or is_ls_rego or is_pair_ls or (struct_bytes != 0);
                                 const acc_bytes: u32 = blk_ab: {
-                                    if (ld_multi_bytes != 0) break :blk_ab ld_multi_bytes;
+                                    if (struct_bytes != 0) break :blk_ab struct_bytes;
                                     const f_vec = ((f_word >> 26) & 1) != 0;
                                     if (is_pair_ls) {
                                         const opc: u2 = @truncate((f_word >> 30) & 3);
@@ -2035,7 +2036,7 @@ pub const WasmJit = extern struct {
                                     // Peel `fault_pc` into `no_coal_pcs` (10-op normal pure-leaf load/store!)
                                     // WITHOUT emitting 80-op 2-page straddle codegen or polluting
                                     // `shared_straddle_paddrs` with aligned struct loads!
-                                    if (ran < 512) {
+                                    if (ran < 4096) {
                                         s.faults +|= 1;
                                         if (s.faults >= 128) {
                                             var promoted_pc = false;
@@ -2064,7 +2065,7 @@ pub const WasmJit = extern struct {
                                         }
                                     }
                                 } else if (was_cached and !is_coal and !s.inline_slow_mem) {
-                                    // Record ONLY genuinely page-straddling scalar/vector/LD1..LD4 PCs
+                                    // Record ONLY genuinely page-straddling scalar/vector/LD1..LD4/ST1..ST4 PCs
                                     // (`>= 16` true straddles -> 2-page pure-leaf straddle + cross-core hint).
                                     if (is_leaf_straddle and is_true_straddle and s.straddle_pc_count < s.straddle_pcs.len) {
                                         s.straddles +|= 1;

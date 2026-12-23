@@ -2036,19 +2036,20 @@ fn emitVecLeafStraddle(
     b.end();
 }
 
-/// 100% pure-leaf `l_hptr` resolver for 8..32B multi-structure loads (`LD1`..`LD4`,
-/// e.g. `ZSTD_row_getMatchMask`'s `ld2 { v0.8h, v1.8h }, [x10]`) crossing 4 KiB pages:
-/// fast in-page path computes `l_hptr` directly; 2-page straddle copies `bytes` into
-/// `jit.temp_v128` via `memory.copy` and points `l_hptr` at `jit.temp_v128`!
-fn emitLoadMultiLeafStraddleHptr(ctx: *EmitCtx, pc: u64, bytes: u32) void {
+/// Resolves `l_hptr` for a multi-structure load or store (`LD1`..`LD4`, `ST1`..`ST4`,
+/// 8..64 bytes) at an address that has crossed a 4 KiB page before (`isStraddlePc`). In one
+/// page it is the host address. Across two, a load finds its bytes collected in
+/// `jit.temp_v128`; a store is written there, and `emitStructStraddleStoreEnd` takes it to
+/// the two pages. Both pages are looked up before anything is read or written, and where
+/// misses are frequent (`useInlineSlowMem`) also filled in here.
+fn emitStructStraddleHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) void {
     const b = &ctx.buf;
-    emitTlbProbe(ctx, false, bytes);
+    const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
+    std.debug.assert(bytes <= @sizeOf(@FieldType(rt.WasmJit, "temp_v128")));
+    emitTlbProbe(ctx, is_write, bytes);
     b.if_(.void);
-    emitComputeHptr(ctx, false);
+    emitComputeHptr(ctx, is_write);
     b.else_();
-    b.localGet(EmitCtx.l_va);
-    b.localSet(EmitCtx.l_t64_3);
-
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
     b.i32Const(0xfff);
@@ -2065,76 +2066,119 @@ fn emitLoadMultiLeafStraddleHptr(ctx: *EmitCtx, pc: u64, bytes: u32) void {
     b.i32And();
     b.i32Eqz();
     b.if_(.void);
-    ctx.emitTlbMissExit(pc, false, false);
+    // One page, or the last and the first of all.
+    emitFillOrMissExit(ctx, pc, is_write);
+    emitTlbProbeMiss(ctx, is_write, bytes);
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
+    emitComputeHptr(ctx, is_write);
+    b.else_();
 
     // Probe page 1 -> host_page_1 in l_hptr
-    emitTlbProbeMiss(ctx, false, 1);
+    emitTlbProbeMiss(ctx, is_write, 1);
     b.if_(.void);
-    ctx.emitTlbMissExit(pc, false, false);
+    emitFillOrMissExit(ctx, pc, is_write);
     b.end();
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
     b.u32Const(0xffff_f000);
     b.i32And();
     b.localGet(EmitCtx.l_tlbe);
-    b.i32Load(2, off_tlb_r + 8);
+    b.i32Load(2, tlb_off + 8);
     b.i32Add();
     b.localSet(EmitCtx.l_hptr);
 
     // Probe page 2 -> host_page_2 in l_t32_2
     b.localGet(EmitCtx.l_t64_2);
     b.localSet(EmitCtx.l_va);
-    emitTlbProbeMiss(ctx, false, 1);
+    emitTlbProbeMiss(ctx, is_write, 1);
     b.if_(.void);
-    ctx.emitTlbMissExit(pc, false, false);
+    emitFillOrMissExit(ctx, pc, is_write);
     b.end();
     b.localGet(EmitCtx.l_va);
     b.i32WrapI64();
     b.u32Const(0xffff_f000);
     b.i32And();
     b.localGet(EmitCtx.l_tlbe);
-    b.i32Load(2, off_tlb_r + 8);
+    b.i32Load(2, tlb_off + 8);
     b.i32Add();
     b.localSet(EmitCtx.l_t32_2);
 
-    // Restore original l_va for post-index writeback
-    b.localGet(EmitCtx.l_t64_3);
-    b.localSet(EmitCtx.l_va);
-
-    // ptr1 = host_page_1 + off -> l_hptr; n1 = 4096 - off -> l_t32_3; n2 = bytes - n1 -> l_t32_1
+    // ptr1 = host_page_1 + off -> l_tlbe; n1 = 4096 - off -> l_t32_3; n2 = bytes - n1 -> l_t32_1
     b.localGet(EmitCtx.l_hptr);
     b.localGet(EmitCtx.l_t32_1);
     b.i32Add();
-    b.localSet(EmitCtx.l_hptr);
+    b.localSet(EmitCtx.l_tlbe);
 
     b.i32Const(4096);
     b.localGet(EmitCtx.l_t32_1);
     b.i32Sub();
-    b.localTee(EmitCtx.l_t32_3);
+    b.localSet(EmitCtx.l_t32_3);
     b.u32Const(bytes);
     b.localGet(EmitCtx.l_t32_3);
     b.i32Sub();
     b.localSet(EmitCtx.l_t32_1);
-    b.drop();
 
     b.localGet(EmitCtx.p_jit);
     b.u32Const(off_temp_v128);
     b.i32Add();
-    b.localTee(EmitCtx.l_tlbe);
+    b.localSet(EmitCtx.l_hptr);
+    if (!is_write) {
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_tlbe);
+        b.localGet(EmitCtx.l_t32_3);
+        b.memoryCopy();
+
+        b.localGet(EmitCtx.l_hptr);
+        b.localGet(EmitCtx.l_t32_3);
+        b.i32Add();
+        b.localGet(EmitCtx.l_t32_2);
+        b.localGet(EmitCtx.l_t32_1);
+        b.memoryCopy();
+    }
+    b.end();
+    b.end();
+}
+
+/// After a probe that missed: the entry of `l_va`'s page is filled in here if `pc` misses
+/// often, and `l_tlbe` stays its address. Else, and if there is none, this leaves.
+fn emitFillOrMissExit(ctx: *EmitCtx, pc: u64, is_write: bool) void {
+    if (!ctx.useInlineSlowMem(pc)) return ctx.emitTlbMissExit(pc, is_write, false);
+    const b = &ctx.buf;
+    b.localGet(EmitCtx.p_cpu);
+    b.localGet(EmitCtx.p_mem);
+    b.localGet(EmitCtx.p_jit);
+    b.localGet(EmitCtx.l_va);
+    b.i32Const(@intFromBool(is_write));
+    b.u32Const(ctx.helpers.fill_tlb);
+    b.callIndirect(W.TypeIdx.fill_tlb);
+    b.i32Eqz();
+    b.if_(.void);
+    ctx.emitTlbMissExit(pc, is_write, false);
+    b.end();
+}
+
+/// After a store through `emitStructStraddleHptr`: when it went to `jit.temp_v128`, its bytes
+/// go to the two pages. The store itself leaves `l_tlbe` and `l_t32_1..3` alone.
+fn emitStructStraddleStoreEnd(ctx: *EmitCtx) void {
+    const b = &ctx.buf;
+    b.localGet(EmitCtx.l_hptr);
+    b.localGet(EmitCtx.p_jit);
+    b.u32Const(off_temp_v128);
+    b.i32Add();
+    b.i32Eq();
+    b.if_(.void);
+    b.localGet(EmitCtx.l_tlbe);
     b.localGet(EmitCtx.l_hptr);
     b.localGet(EmitCtx.l_t32_3);
     b.memoryCopy();
-
-    b.localGet(EmitCtx.l_tlbe);
+    b.localGet(EmitCtx.l_t32_2);
+    b.localGet(EmitCtx.l_hptr);
     b.localGet(EmitCtx.l_t32_3);
     b.i32Add();
-    b.localGet(EmitCtx.l_t32_2);
     b.localGet(EmitCtx.l_t32_1);
     b.memoryCopy();
-
-    b.localGet(EmitCtx.l_tlbe);
-    b.localSet(EmitCtx.l_hptr);
     b.end();
 }
 
@@ -3590,8 +3634,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         emitSpAlignCheck(ctx, pc, rn);
         ctx.getXOrSp(rn);
         b.localSet(EmitCtx.l_va);
-        if (is_load and total_bytes <= 32 and !ctx.inline_slow_mem and ctx.isStraddlePc(pc)) {
-            emitLoadMultiLeafStraddleHptr(ctx, pc, total_bytes);
+        const straddles = ctx.useInlineSlowMem(pc) or ctx.isStraddlePc(pc);
+        if (straddles) {
+            emitStructStraddleHptr(ctx, pc, !is_load, total_bytes);
         } else {
             emitEnsureTlbAndHptr(ctx, pc, !is_load, total_bytes);
         }
@@ -3949,6 +3994,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 }
             },
         }
+        if (straddles and !is_load) emitStructStraddleStoreEnd(ctx);
         if (post) {
             ctx.getXOrSp(rn);
             if (rm == 31) b.u64Const(total_bytes) else ctx.getX(rm);
