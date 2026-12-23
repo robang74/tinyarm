@@ -617,6 +617,7 @@ FAST_OP(msr_daif)
 FAST_OP(msr_sp_el0)
 FAST_OP(msr_tpidr_el1)
 FAST_OP(mrs_cntvct)
+FAST_OP(mrs_cntpct)
 
 /* V2: Saturating & scalar AdvSIMD */
 FAST_V7(vsqadd)

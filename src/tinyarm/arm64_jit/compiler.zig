@@ -15,6 +15,7 @@
 //! - Native `b`/`b.cond`/`cbz`/`cbnz`/`tbz`/`tbnz` for internal CFG edges and
 //!   direct native `br x16` inter-region chaining via the 2-way 2048-set `Xfer` cache.
 const std = @import("std");
+const cpu_profile_options = @import("cpu_profile_options");
 const enc = @import("enc.zig");
 const rt = @import("runtime.zig");
 const aarch64_cpu = @import("../aarch64_cpu.zig");
@@ -37,11 +38,23 @@ const off_cpu_sctlr: u32 = @offsetOf(aarch64_cpu.Cpu, "sctlr_el1");
 const off_cpu_tpidr_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el0");
 const off_cpu_tpidrro_el0: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidrro_el0");
 const off_cpu_tpidr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tpidr_el1");
+const off_cpu_vbar_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "vbar_el1");
+const off_cpu_spsr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "spsr_el1");
+const off_cpu_elr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "elr_el1");
+const off_cpu_esr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "esr_el1");
+const off_cpu_far_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "far_el1");
+const off_cpu_cpacr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "cpacr_el1");
+const off_cpu_icc_pmr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "icc_pmr_el1");
 const off_cpu_fpcr: u32 = @offsetOf(aarch64_cpu.Cpu, "fpcr");
 const off_cpu_fpsr: u32 = @offsetOf(aarch64_cpu.Cpu, "fpsr");
 const off_cpu_vregs: u32 = @offsetOf(aarch64_cpu.Cpu, "vregs");
 const off_cpu_daif: u32 = @offsetOf(aarch64_cpu.Cpu, "daif");
+const off_cpu_dit: u32 = @offsetOf(aarch64_cpu.Cpu, "dit");
+const off_cpu_current_el: u32 = @offsetOf(aarch64_cpu.Cpu, "current_el");
 const off_cpu_tcr_el1: u32 = @offsetOf(aarch64_cpu.Cpu, "tcr_el1");
+const off_cpu_block_generation: u32 = @offsetOf(aarch64_cpu.Cpu, "block_generation");
+const off_cpu_user_block_generation: u32 = @offsetOf(aarch64_cpu.Cpu, "user_block_generation");
+const off_cpu_block_validity: u32 = @offsetOf(aarch64_cpu.Cpu, "block_validity");
 const off_cpu_exclusive_valid: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_valid");
 const off_cpu_exclusive_addr: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_addr");
 const off_cpu_exclusive_size: u32 = @offsetOf(aarch64_cpu.Cpu, "exclusive_size");
@@ -54,14 +67,25 @@ const off_jit_exit_pc: u32 = @offsetOf(rt.Arm64Jit, "exit_pc");
 const off_jit_exit_reason: u32 = @offsetOf(rt.Arm64Jit, "exit_reason");
 const off_jit_faulted: u32 = @offsetOf(rt.Arm64Jit, "faulted");
 const off_jit_xfer_gen: u32 = @offsetOf(rt.Arm64Jit, "xfer_gen");
+const off_jit_cur_el: u32 = @offsetOf(rt.Arm64Jit, "cur_el");
 const off_jit_mem_ptr: u32 = @offsetOf(rt.Arm64Jit, "mem_ptr");
+const off_jit_timer_bias_ns: u32 = @offsetOf(rt.Arm64Jit, "timer_bias_ns");
+const off_jit_timer_start_insn: u32 = @offsetOf(rt.Arm64Jit, "timer_start_insn");
 const off_jit_helpers: u32 = @offsetOf(rt.Arm64Jit, "helpers");
 const off_jit_temp_v128: u32 = @offsetOf(rt.Arm64Jit, "temp_v128");
 const off_jit_smp_epoch_ptr: u32 = @offsetOf(rt.Arm64Jit, "smp_epoch_ptr");
 const off_jit_smp_tlb_req_ptr: u32 = @offsetOf(rt.Arm64Jit, "smp_tlb_req_ptr");
 const off_jit_smp_stop_ptr: u32 = @offsetOf(rt.Arm64Jit, "smp_stop_ptr");
+const off_jit_smp_irq_sig_ptr: u32 = @offsetOf(rt.Arm64Jit, "smp_irq_sig_ptr");
+const off_jit_up_irq_pending: u32 = @offsetOf(rt.Arm64Jit, "up_irq_pending");
 const off_jit_seen_epoch: u32 = @offsetOf(rt.Arm64Jit, "seen_epoch");
 const off_jit_seen_tlb_req: u32 = @offsetOf(rt.Arm64Jit, "seen_tlb_req");
+
+comptime {
+    std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "dit")) == 1);
+    std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "current_el")) == 1);
+    std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "exclusive_valid")) == 1);
+}
 
 // Fixed host registers during JIT execution
 const r_cpu: u5 = 19;
@@ -101,6 +125,8 @@ const TermKind = enum(u8) {
     tbz,
     tbnz,
     branch_reg,
+    svc,
+    eret,
     exit_step,
 };
 
@@ -155,6 +181,7 @@ const Ctx = struct {
     smp_active: bool,
     has_lse: bool,
     fpcr_zero_at_compile: bool,
+    timer_fast: ?aarch64_cpu.HostTimerFastParams = null,
 
     // Guest GPR (0..30 = X0..X30, 31 = SP) -> host GPR (0xff = lives in [x19, #off])
     reg_map: [32]u8 = @splat(0xff),
@@ -430,6 +457,55 @@ const Ctx = struct {
         self.cb.addReg64(r_tmp0, r_tmp0, r_scr1, 0);
         return miss_br;
     }
+
+    /// SoftTLB check against the EL0 translation bank (for EL1 `LDTR`/`STTR` unprivileged loads/stores).
+    fn emitSoftTlbCheckEl0(self: *Ctx, is_write: bool, size: u32) usize {
+        if (self.el == 0) return self.emitSoftTlbCheck(is_write, size);
+        const tlb_reg: u5 = if (is_write) r_tlb_w else r_tlb_r;
+        const tlb_stride_hi12: u12 = @intCast((rt.tlb_size * 16 * 2) >> 12);
+        self.cb.ubfx64(r_tmp2, r_tmp0, 12, rt.tlb_bits);
+        self.cb.subImm64Shifted12(r_scr1, tlb_reg, tlb_stride_hi12);
+        self.cb.addReg64(r_tmp2, r_scr1, r_tmp2, 4);
+        self.cb.ldp64(r_scr0, r_scr1, r_tmp2, 0);
+        if (size > 1) {
+            self.cb.addImm64(r_tmp1, r_tmp0, @intCast(size - 1));
+            self.cb.lsrImm64(r_tmp1, r_tmp1, 12);
+        } else {
+            self.cb.lsrImm64(r_tmp1, r_tmp0, 12);
+        }
+        self.cb.eorReg64(r_scr0, r_scr0, r_tmp1);
+        const miss_br = self.cb.pos;
+        self.cb.cbnz64(r_scr0, 0);
+        self.cb.addReg64(r_tmp0, r_tmp0, r_scr1, 0);
+        return miss_br;
+    }
+
+    /// Emit zero-flag-clobber check for `cpu.irqPendingNow()`; returns branch index to patch on pending IRQ.
+    /// Clobbers only `r_scr0` and `r_scr1`.
+    fn emitBranchIfIrqPending(self: *Ctx) usize {
+        if (self.smp_active) {
+            self.cb.ldr64(r_scr0, r_jit, off_jit_smp_irq_sig_ptr);
+            self.cb.ldar32(r_scr0, r_scr0);
+            self.cb.ldr64(r_scr1, r_cpu, off_cpu_icc_pmr_el1);
+            self.cb.subReg64(r_scr0, r_scr0, r_scr1);
+            const at = self.cb.pos;
+            self.cb.tbnz(r_scr0, 63, 0);
+            return at;
+        } else {
+            self.cb.ldr32(r_scr0, r_jit, off_jit_up_irq_pending);
+            const at = self.cb.pos;
+            self.cb.cbnz32(r_scr0, 0);
+            return at;
+        }
+    }
+
+    fn patchIrqPendingBranch(self: *Ctx, at: usize, target: usize) void {
+        if (self.smp_active) {
+            self.cb.patchImm14(at, target);
+        } else {
+            self.cb.patchImm19(at, target);
+        }
+    }
 };
 
 // ---- CFG discovery & register frequency analysis ----------------------------
@@ -471,6 +547,12 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
     {
         return .{ .is_term = true, .kind = .branch_reg, .cond = @truncate((insn >> 21) & 3), .reg = @truncate((insn >> 5) & 0x1f), .bit_pos = 0, .is64 = true, .taken_pc = 0 };
     }
+    if (!cpu_profile_options.runtime_debug_trace_enabled and (insn & 0xffe0_001f) == 0xd400_0001) {
+        return .{ .is_term = true, .kind = .svc, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = pc +% 4 };
+    }
+    if (!cpu_profile_options.runtime_debug_trace_enabled and el >= 1 and insn == 0xd69f_03e0) {
+        return .{ .is_term = true, .kind = .eret, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = pc +% 4 };
+    }
     if ((insn & 0xff00_0000) == 0xd400_0000 or
         insn == 0xd69f_03e0 or
         insn == 0xd503_207f or
@@ -482,7 +564,13 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
             (el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7420) or // DC ZVA
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd508_7620) or // EL1 DC IVAC (NOP)
             (!smp_active and el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7520) or // single-core IC IVAU
-            (insn & 0xffff_ffe0) == 0xd51b_4200) // MSR NZCV
+            (insn & 0xffff_ffe0) == 0xd51b_4200 or // MSR NZCV
+            (insn & 0xffff_ffe0) == 0xd51b_d040 or // MSR TPIDR_EL0
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4000) or // MSR SPSR_EL1
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4020) or // MSR ELR_EL1
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4100) or // MSR SP_EL0
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_d080) or // MSR TPIDR_EL1
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd51b_4220)) // MSR DAIF
         {
             return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
         }
@@ -1076,12 +1164,12 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         return true;
     }
 
-    // ---- Unscaled / pre-index / post-index load/store -----------------------
+    // ---- Unscaled / pre-index / post-index / unprivileged load/store --------
     if ((insn & 0x3b20_0000) == 0x3800_0000) {
         const mode: u2 = @truncate((insn >> 10) & 3);
-        if (mode == 2) return false; // LDTR/STTR
         const size: u2 = @truncate((insn >> 30) & 3);
         const is_vec = ((insn >> 26) & 1) != 0;
+        if (mode == 2 and is_vec) return false;
         const opc: u2 = @truncate((insn >> 22) & 3);
         const simm9_raw: u64 = (insn >> 12) & 0x1ff;
         const simm9: i64 = @as(i64, @bitCast(simm9_raw << 55)) >> 55;
@@ -1105,13 +1193,13 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
             ctx.emitFaultExit(pc);
             ctx.cb.patchImm19(ok_sp, ctx.cb.pos);
         }
-        if ((mode == 0 or mode == 3) and simm9 != 0) {
+        if ((mode == 0 or mode == 2 or mode == 3) and simm9 != 0) {
             if (simm9 > 0) ctx.cb.addImm64(r_tmp0, hn, @intCast(simm9)) else ctx.cb.subImm64(r_tmp0, hn, @intCast(-simm9));
         } else {
             ctx.cb.movReg64(r_tmp0, hn);
         }
 
-        const miss_br = ctx.emitSoftTlbCheck(!is_load, bytes);
+        const miss_br = if (mode == 2) ctx.emitSoftTlbCheckEl0(!is_load, bytes) else ctx.emitSoftTlbCheck(!is_load, bytes);
         const fast_op = ctx.cb.pos;
         // Convert to unsigned offset #0 encoding from [x26, #0]!
         const base_op: u32 = (insn & 0xffc0_0000) | 0x0100_0000;
@@ -1135,7 +1223,9 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         ctx.cb.bRel(0);
 
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        if (is_vec) {
+        if (mode == 2) {
+            ctx.emitFallbackStep(pc, insn);
+        } else if (is_vec) {
             ctx.emitTlbFillOrFallback(pc, insn, !is_load, bytes, fast_op);
         } else {
             emitMemSlowCall(ctx, pc, insn, is_vec, is_128, is_load, size, opc, rt_reg);
@@ -1747,7 +1837,120 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
         }
         return;
     }
-    // Hot MRS / MSR fast-paths
+    // Hot MRS / MSR / DAIF fast-paths
+    if (ctx.el >= 1 and (insn & 0xffff_f0ff) == 0xd503_40df) { // MSR DAIFSet, #imm4
+        const mask: u16 = @intCast(((insn >> 8) & 0xf) << 6);
+        if (mask != 0) {
+            ctx.cb.ldr64(r_tmp0, r_cpu, off_cpu_daif);
+            ctx.cb.movz(r_tmp1, mask, 0);
+            ctx.cb.orrReg64(r_tmp0, r_tmp0, r_tmp1);
+            ctx.cb.str64(r_tmp0, r_cpu, off_cpu_daif);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_f0ff) == 0xd503_40ff) { // MSR DAIFClr, #imm4
+        const mask: u16 = @intCast(((insn >> 8) & 0xf) << 6);
+        if (mask == 0) return;
+        ctx.cb.ldr64(r_tmp0, r_cpu, off_cpu_daif);
+        if ((mask & 0x80) == 0) {
+            ctx.cb.movz(r_tmp1, mask, 0);
+            ctx.cb.bicReg64(r_tmp0, r_tmp0, r_tmp1);
+            ctx.cb.str64(r_tmp0, r_cpu, off_cpu_daif);
+            return;
+        }
+        const already_unmasked = ctx.cb.pos;
+        ctx.cb.tbz(r_tmp0, 7, 0);
+        const irq_br = ctx.emitBranchIfIrqPending();
+        ctx.cb.patchImm14(already_unmasked, ctx.cb.pos);
+        ctx.cb.movz(r_tmp1, mask, 0);
+        ctx.cb.bicReg64(r_tmp0, r_tmp0, r_tmp1);
+        ctx.cb.str64(r_tmp0, r_cpu, off_cpu_daif);
+        const done_br = ctx.cb.pos;
+        ctx.cb.bRel(0);
+        ctx.patchIrqPendingBranch(irq_br, ctx.cb.pos);
+        ctx.emitFallbackStep(pc, insn);
+        ctx.cb.patchB(done_br, ctx.cb.pos);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd51b_4220) { // MSR DAIF, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp1);
+        ctx.cb.ubfx64(r_tmp1, ht, 6, 4);
+        ctx.cb.lslImm64(r_tmp1, r_tmp1, 6);
+        const keep_masked = ctx.cb.pos;
+        ctx.cb.tbnz(r_tmp1, 7, 0);
+        ctx.cb.ldr64(r_tmp0, r_cpu, off_cpu_daif);
+        const already_unmasked = ctx.cb.pos;
+        ctx.cb.tbz(r_tmp0, 7, 0);
+        const irq_br = ctx.emitBranchIfIrqPending();
+        const store_pos = ctx.cb.pos;
+        ctx.cb.patchImm14(keep_masked, store_pos);
+        ctx.cb.patchImm14(already_unmasked, store_pos);
+        ctx.cb.str64(r_tmp1, r_cpu, off_cpu_daif);
+        const done_br = ctx.cb.pos;
+        ctx.cb.bRel(0);
+        ctx.patchIrqPendingBranch(irq_br, ctx.cb.pos);
+        ctx.emitFallbackStep(pc, insn);
+        ctx.cb.patchB(done_br, ctx.cb.pos);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_4000) { // MRS Xt, SPSR_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_spsr_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4000) { // MSR SPSR_EL1, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_spsr_el1);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_4020) { // MRS Xt, ELR_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_elr_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4020) { // MSR ELR_EL1, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_elr_el1);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_5200) { // MRS Xt, ESR_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_esr_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_6000) { // MRS Xt, FAR_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_far_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_c000) { // MRS Xt, VBAR_EL1
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_vbar_el1);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
     if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_4100) { // MRS Xt, SP_EL0
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd != 31) {
@@ -1755,6 +1958,12 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
             ctx.cb.ldr64(hd, r_cpu, off_cpu_sp_el0);
             ctx.commitX(rd, r_tmp0);
         }
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4100) { // MSR SP_EL0, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_sp_el0);
         return;
     }
     if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd538_d080) { // MRS Xt, TPIDR_EL1
@@ -1766,6 +1975,12 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
         }
         return;
     }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd518_d080) { // MSR TPIDR_EL1, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_tpidr_el1);
+        return;
+    }
     if ((insn & 0xffff_ffe0) == 0xd53b_d040) { // MRS Xt, TPIDR_EL0
         const rd: u5 = @truncate(insn & 0x1f);
         if (rd != 31) {
@@ -1773,6 +1988,12 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
             ctx.cb.ldr64(hd, r_cpu, off_cpu_tpidr_el0);
             ctx.commitX(rd, r_tmp0);
         }
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd51b_d040) { // MSR TPIDR_EL0, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_tpidr_el0);
         return;
     }
     if ((insn & 0xffff_ffe0) == 0xd53b_d060) { // MRS Xt, TPIDRRO_EL0
@@ -1834,6 +2055,42 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
             ctx.commitX(rd, r_tmp0);
         }
         return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd53b_e040 or (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd53b_e020)) { // MRS Xt, CNTVCT_EL0 / EL1 CNTPCT_EL0
+        if (ctx.timer_fast) |tf| {
+            const rd: u5 = @truncate(insn & 0x1f);
+            if (rd != 31) {
+                ctx.cb.isb();
+                ctx.cb.mrsCntvct(r_tmp0);
+                ctx.cb.movImm64(r_tmp1, tf.base_cnt);
+                ctx.cb.subReg64(r_tmp0, r_tmp0, r_tmp1);
+                ctx.cb.bicAsr63(r_tmp0, r_tmp0);
+                if (tf.mult_lo == 0) {
+                    if (tf.mult_hi == 1) {
+                        // 1 GHz host counter (Graviton3/4, ARMv8.6+): 1 tick == 1 ns.
+                    } else if (tf.mult_hi != 0 and std.math.isPowerOfTwo(tf.mult_hi)) {
+                        ctx.cb.lslImm64(r_tmp0, r_tmp0, @intCast(@ctz(tf.mult_hi)));
+                    } else {
+                        ctx.cb.movImm64(r_tmp1, tf.mult_hi);
+                        ctx.cb.madd64(r_tmp0, r_tmp0, r_tmp1, 31);
+                    }
+                } else {
+                    ctx.cb.movImm64(r_tmp2, tf.mult_lo);
+                    ctx.cb.umulh64(r_tmp2, r_tmp0, r_tmp2);
+                    ctx.cb.movImm64(r_tmp1, tf.mult_hi);
+                    ctx.cb.madd64(r_tmp0, r_tmp0, r_tmp1, r_tmp2);
+                }
+                ctx.cb.ldr64(r_tmp1, r_jit, off_jit_timer_bias_ns);
+                ctx.cb.addReg64(r_tmp0, r_tmp0, r_tmp1, 0);
+                ctx.cb.bicAsr63(r_tmp0, r_tmp0);
+                ctx.cb.lsrImm64(r_tmp0, r_tmp0, 4);
+                ctx.cb.ldr64(r_tmp1, r_jit, off_jit_timer_start_insn);
+                const hd = ctx.dstX(rd, r_tmp0);
+                ctx.cb.addReg64(hd, r_tmp0, r_tmp1, 0);
+                ctx.commitX(rd, r_tmp0);
+            }
+            return;
+        }
     }
 
     if (tryEmitNativeAlu(ctx, pc, insn)) return;
@@ -2022,12 +2279,10 @@ fn emitSharedEpilogue(ctx: *Ctx) void {
     ctx.cb.addReg64(r_tmp2, r_jit, r_tmp2, 0);
     ctx.cb.addReg64(r_tmp1, r_tmp2, r_tmp1, 6);
 
-    // x28 = jit.xfer_gen | el
+    // x28 = jit.xfer_gen | jit.cur_el (supports direct native `br x16` chaining across SVC & ERET!)
     ctx.cb.ldr64(r_tmp2, r_jit, off_jit_xfer_gen);
-    if (ctx.el != 0) {
-        ctx.cb.movz(r_scr0, ctx.el, 0);
-        ctx.cb.orrReg64(r_tmp2, r_tmp2, r_scr0);
-    }
+    ctx.cb.ldr64(r_scr0, r_jit, off_jit_cur_el);
+    ctx.cb.orrReg64(r_tmp2, r_tmp2, r_scr0);
 
     // Way 0: [x27 + 0] = tag_pc, [x27 + 8] = code_ptr, [x27 + 16] = el_gen
     ctx.cb.ldp64(r_scr0, r_scr1, r_tmp1, 0); // scr0 = tag_pc, scr1 = code_ptr
@@ -2307,6 +2562,7 @@ pub fn compileRegion(
         .smp_active = smp_active,
         .has_lse = jit.has_lse,
         .fpcr_zero_at_compile = (cpu.fpcr == 0),
+        .timer_fast = cpu.hostTimerFastParams(),
     };
 
     const is_self_loop = (num_blocks == 1) and
@@ -2499,6 +2755,127 @@ fn emitBlockFull(ctx: *Ctx, blk: *const Block, bi: usize, entries: []const InsnE
             ctx.cb.movz(r_scr0, rt.ExitReason.branch_miss, 0);
             ctx.cb.str32(r_scr0, r_jit, off_jit_exit_reason);
             ctx.jumpEpilogue();
+        },
+        .svc => {
+            const term_e = entries[blk.insn_start + blk.insn_len - 1];
+            ctx.cb.ldr64(r_tmp0, r_cpu, off_cpu_vbar_el1);
+            const cold_vbar = ctx.cb.pos;
+            ctx.cb.cbz64(r_tmp0, 0);
+
+            ctx.cb.str8(31, r_cpu, off_cpu_exclusive_valid);
+            ctx.cb.mrsNzcv(r_tmp1);
+            ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_daif);
+            ctx.cb.ubfx64(r_scr0, r_scr0, 6, 4);
+            ctx.cb.lslImm64(r_scr0, r_scr0, 6);
+            ctx.cb.orrReg64(r_tmp1, r_tmp1, r_scr0);
+            ctx.cb.ldr8(r_scr0, r_cpu, off_cpu_dit);
+            ctx.cb.lslImm64(r_scr0, r_scr0, 24);
+            ctx.cb.orrReg64(r_tmp1, r_tmp1, r_scr0);
+            if (ctx.el != 0) {
+                ctx.cb.movz(r_scr0, 5, 0);
+                ctx.cb.orrReg64(r_tmp1, r_tmp1, r_scr0);
+            }
+            ctx.cb.str64(r_tmp1, r_cpu, off_cpu_spsr_el1);
+
+            const esr_val: u64 = (@as(u64, 0x15) << 26) | (@as(u64, 1) << 25) | ((term_e.word >> 5) & 0xffff);
+            ctx.cb.movImm64(r_scr0, esr_val);
+            ctx.cb.str64(r_scr0, r_cpu, off_cpu_esr_el1);
+            ctx.cb.movImm64(r_scr0, blk.fall_pc);
+            ctx.cb.str64(r_scr0, r_cpu, off_cpu_elr_el1);
+            ctx.cb.movz(r_scr0, 0x3c0, 0);
+            ctx.cb.str64(r_scr0, r_cpu, off_cpu_daif);
+            ctx.cb.addImm64(r_tmp0, r_tmp0, if (ctx.el == 0) 0x400 else 0x200);
+
+            if (ctx.el == 0) {
+                ctx.cb.movz(r_scr0, 1, 0);
+                ctx.cb.str8(r_scr0, r_cpu, off_cpu_current_el);
+                ctx.cb.str64(r_scr0, r_jit, off_jit_cur_el);
+                ctx.cb.ldr64(r_scr1, r_cpu, off_cpu_block_generation);
+                ctx.cb.lslImm64(r_scr1, r_scr1, 2);
+                ctx.cb.orrReg64(r_scr1, r_scr1, r_scr0);
+                ctx.cb.str64(r_scr1, r_cpu, off_cpu_block_validity);
+                const tlb_stride_hi12: u12 = @intCast((rt.tlb_size * 16 * 2) >> 12);
+                ctx.cb.addImm64Shifted12(r_tlb_r, r_tlb_r, tlb_stride_hi12);
+                ctx.cb.addImm64Shifted12(r_tlb_w, r_tlb_w, tlb_stride_hi12);
+            }
+
+            ctx.cb.movz(r_scr0, rt.ExitReason.branch_miss, 0);
+            ctx.cb.str32(r_scr0, r_jit, off_jit_exit_reason);
+            ctx.jumpEpilogue();
+
+            ctx.cb.patchImm19(cold_vbar, ctx.cb.pos);
+            ctx.emitFallbackStep(term_e.pc, term_e.word);
+            emitExternalBranch(ctx, blk.fall_pc);
+        },
+        .eret => {
+            const term_e = entries[blk.insn_start + blk.insn_len - 1];
+            ctx.cb.ldr64(r_tmp0, r_cpu, off_cpu_elr_el1);
+            ctx.cb.ldr64(r_tmp1, r_cpu, off_cpu_spsr_el1);
+
+            // Fast canonical address check (top 8 bits match bit 55)
+            ctx.cb.emit(0x9340_dc00 | (@as(u32, r_tmp0) << 5) | r_scr0); // sbfx r_scr0, r_tmp0, #0, #56
+            ctx.cb.eorReg64(r_scr0, r_scr0, r_tmp0);
+            const cold_tbi = ctx.cb.pos;
+            ctx.cb.cbnz64(r_scr0, 0);
+
+            // When returning to EL0, ensure CPACR_EL1.FPEN == 3 (`!el0FpTrapped()`)
+            ctx.cb.andLowBits64(r_scr0, r_tmp1, 4);
+            const stay_el1_chk = ctx.cb.pos;
+            ctx.cb.cbnz64(r_scr0, 0);
+            ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_cpacr_el1);
+            ctx.cb.ubfx64(r_scr0, r_scr0, 20, 2);
+            ctx.cb.movz(r_scr1, 3, 0);
+            ctx.cb.eorReg64(r_scr0, r_scr0, r_scr1);
+            const cold_fp = ctx.cb.pos;
+            ctx.cb.cbnz64(r_scr0, 0);
+            ctx.cb.patchImm19(stay_el1_chk, ctx.cb.pos);
+
+            // Check `noteIrqUnmask`: if new I == 0 and old I == 1, bail to cold if IRQ pending
+            const irq_stayed_masked = ctx.cb.pos;
+            ctx.cb.tbnz(r_tmp1, 7, 0);
+            ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_daif);
+            const already_unmasked = ctx.cb.pos;
+            ctx.cb.tbz(r_scr0, 7, 0);
+            const cold_irq = ctx.emitBranchIfIrqPending();
+            const no_irq_pos = ctx.cb.pos;
+            ctx.cb.patchImm14(irq_stayed_masked, no_irq_pos);
+            ctx.cb.patchImm14(already_unmasked, no_irq_pos);
+
+            // Commit PSTATE (NZCV, DIT, DAIF)
+            ctx.cb.lsrImm64(r_scr0, r_tmp1, 28);
+            ctx.cb.lslImm64(r_scr0, r_scr0, 28);
+            ctx.cb.str32(r_scr0, r_cpu, off_cpu_nzcv);
+            ctx.cb.msrNzcv(r_scr0);
+            ctx.cb.ubfx64(r_scr0, r_tmp1, 24, 1);
+            ctx.cb.str8(r_scr0, r_cpu, off_cpu_dit);
+            ctx.cb.ubfx64(r_scr0, r_tmp1, 6, 4);
+            ctx.cb.lslImm64(r_scr0, r_scr0, 6);
+            ctx.cb.str64(r_scr0, r_cpu, off_cpu_daif);
+
+            // Switch EL1 -> EL0 if (spsr & 0xf) == 0
+            ctx.cb.andLowBits64(r_scr0, r_tmp1, 4);
+            const keep_el1 = ctx.cb.pos;
+            ctx.cb.cbnz64(r_scr0, 0);
+            ctx.cb.str8(31, r_cpu, off_cpu_current_el);
+            ctx.cb.str64(31, r_jit, off_jit_cur_el);
+            ctx.cb.ldr64(r_scr1, r_cpu, off_cpu_user_block_generation);
+            ctx.cb.lslImm64(r_scr1, r_scr1, 2);
+            ctx.cb.str64(r_scr1, r_cpu, off_cpu_block_validity);
+            const tlb_stride_hi12: u12 = @intCast((rt.tlb_size * 16 * 2) >> 12);
+            ctx.cb.subImm64Shifted12(r_tlb_r, r_tlb_r, tlb_stride_hi12);
+            ctx.cb.subImm64Shifted12(r_tlb_w, r_tlb_w, tlb_stride_hi12);
+            ctx.cb.patchImm19(keep_el1, ctx.cb.pos);
+
+            ctx.cb.movz(r_scr0, rt.ExitReason.branch_miss, 0);
+            ctx.cb.str32(r_scr0, r_jit, off_jit_exit_reason);
+            ctx.jumpEpilogue();
+
+            const cold_pos = ctx.cb.pos;
+            ctx.cb.patchImm19(cold_tbi, cold_pos);
+            ctx.cb.patchImm19(cold_fp, cold_pos);
+            ctx.patchIrqPendingBranch(cold_irq, cold_pos);
+            ctx.emitFallbackStep(term_e.pc, term_e.word);
+            emitExternalBranch(ctx, blk.fall_pc);
         },
         .exit_step => {
             const term_e = entries[blk.insn_start + blk.insn_len - 1];

@@ -130,10 +130,14 @@ pub const Arm64Jit = struct {
     smp_epoch_ptr: usize = 0,
     smp_tlb_req_ptr: usize = 0,
     smp_stop_ptr: usize = 0,
+    smp_irq_sig_ptr: usize = 0,
+    up_irq_pending: u32 = 0,
     seen_epoch: u64 = 1,
     seen_tlb_req: u64 = 0,
     cur_el: u64 = 0,
     mem_ptr: usize = 0,
+    timer_bias_ns: u64 = 0,
+    timer_start_insn: u64 = 0,
     helpers: HelperPtrs = .{},
     temp_v128: [16]u8 align(16) = @splat(0),
     /// Saved trampoline return slot (holds callee-saved frame + return address to Zig).
@@ -405,15 +409,23 @@ pub const Arm64Jit = struct {
     fn syncSmpPointers(self: *Arm64Jit, cpu: *aarch64_cpu.Cpu) void {
         self.seen_epoch = cpu.decoded_epoch;
         self.cur_el = cpu.current_el;
+        if (cpu.hostTimerFastParams()) |tf| {
+            self.timer_bias_ns = @bitCast(tf.bias_ns);
+            self.timer_start_insn = tf.start_insn;
+        }
         if (cpu.smpShared()) |shared| {
             const per = &shared.per_cpu[cpu.cpu_index];
             self.smp_active = 1;
             self.smp_epoch_ptr = @intFromPtr(&shared.decoded_epoch.raw);
             self.smp_tlb_req_ptr = @intFromPtr(&per.tlb_request.raw);
             self.smp_stop_ptr = @intFromPtr(&shared.stop.raw);
+            self.smp_irq_sig_ptr = @intFromPtr(&shared.gic.signal[cpu.cpu_index].val.raw);
+            self.up_irq_pending = 0;
             self.seen_tlb_req = cpu.smp_tlb_done;
         } else {
             self.smp_active = 0;
+            self.smp_irq_sig_ptr = 0;
+            self.up_irq_pending = @intFromBool(cpu.irqPendingNow());
         }
     }
 
@@ -456,7 +468,8 @@ pub const Arm64Jit = struct {
             self.hot_tags[hidx] = htag;
             self.hot_counts[hidx] = 1;
         }
-        if (self.hot_counts[hidx] < self.hot_threshold) return null;
+        const threshold: u16 = if (cpu.jit_threshold != 0) @intCast(@min(cpu.jit_threshold, 0xfffe)) else self.hot_threshold;
+        if (self.hot_counts[hidx] < threshold) return null;
 
         // If < 64 KiB left in code buffer, reset cleanly!
         if (self.code_cursor + 65536 > self.code_region.len) {
@@ -536,6 +549,11 @@ pub const Arm64Jit = struct {
         @setEvalBranchQuota(100_000);
         if (comptime !enabled) return 0;
         var executed: u64 = 0;
+        defer if (executed > 0 and cpu.timer_started) {
+            if (cpu.timer_io) |io| {
+                cpu.timer_last_ns = @max(cpu.timer_last_ns, aarch64_cpu.hostAwakeNs(io));
+            }
+        };
         const max_chunk: u64 = if (cpu.smpShared() != null) 4096 else 65536;
         const limit: u64 = @min(budget, max_chunk);
         const enter: EnterFn = @ptrFromInt(self.trampoline_ptr);
@@ -703,6 +721,9 @@ fn signalFault(jit: *Arm64Jit, pc: u64) u64 {
 }
 
 fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64Jit, pc: u64, insn: u32) callconv(.c) i64 {
+    defer if (jit.smp_active == 0) {
+        jit.up_irq_pending = @intFromBool(cpu.irqPendingNow());
+    };
     const el_before = cpu.current_el;
     const cache_before = cpu.cache_epoch;
     const user_cache_before = cpu.user_cache_epoch;
@@ -736,6 +757,9 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64J
 }
 
 fn helperLoadSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64Jit, addr: u64, meta: u64) callconv(.c) u64 {
+    defer if (jit.smp_active == 0) {
+        jit.up_irq_pending = @intFromBool(cpu.irqPendingNow());
+    };
     jit.stats.load_slow_calls += 1;
     const size_log2: u2 = @truncate(meta & 3);
     const signed: bool = (meta & 4) != 0;

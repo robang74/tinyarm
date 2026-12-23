@@ -537,7 +537,7 @@ pub const Snapshot = struct {
         const machine_cores: u32 = if (smpOf(machine)) |shared| shared.cpu_count else 1;
         if (machine_cores != parts.cores) return error.SnapshotCoreCountMismatch;
         try machine.cpu.restoreSnapshotBytes(parts.cpu);
-        machine.cpu.rebaseTimer(std.Io.Timestamp.now(io, .awake).toNanoseconds());
+        machine.cpu.rebaseTimer(aarch64_cpu.hostAwakeNs(io));
         if (smpOf(machine)) |shared| {
             var saved: [smp.max_cpus]smp.Shared.SavedCore = undefined;
             saved[0] = .{ .power = @backingInt(smp.PowerState.on), .entry = 0, .context = 0 };

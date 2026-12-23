@@ -128,15 +128,54 @@ pub const CodeBuf = struct {
         }
     }
 
-    pub inline fn nop(self: *CodeBuf) void { self.emit(0xd503_201f); }
-    pub inline fn ret(self: *CodeBuf) void { self.emit(0xd65f_03c0); }
-    pub inline fn br(self: *CodeBuf, rn: u5) void { self.emit(0xd61f_0000 | (@as(u32, rn) << 5)); }
-    pub inline fn blr(self: *CodeBuf, rn: u5) void { self.emit(0xd63f_0000 | (@as(u32, rn) << 5)); }
-    pub inline fn dmbIsh(self: *CodeBuf) void { self.emit(0xd503_3bbf); }
-    pub inline fn dsbIsh(self: *CodeBuf) void { self.emit(0xd503_3b9f); }
+    pub inline fn nop(self: *CodeBuf) void {
+        self.emit(0xd503_201f);
+    }
+    pub inline fn ret(self: *CodeBuf) void {
+        self.emit(0xd65f_03c0);
+    }
+    pub inline fn br(self: *CodeBuf, rn: u5) void {
+        self.emit(0xd61f_0000 | (@as(u32, rn) << 5));
+    }
+    pub inline fn blr(self: *CodeBuf, rn: u5) void {
+        self.emit(0xd63f_0000 | (@as(u32, rn) << 5));
+    }
+    pub inline fn dmbIsh(self: *CodeBuf) void {
+        self.emit(0xd503_3bbf);
+    }
+    pub inline fn dsbIsh(self: *CodeBuf) void {
+        self.emit(0xd503_3b9f);
+    }
+    pub inline fn isb(self: *CodeBuf) void {
+        self.emit(0xd503_3fdf);
+    }
+    pub inline fn mrsCntvct(self: *CodeBuf, rd: u5) void {
+        self.emit(0xd53b_e040 | @as(u32, rd));
+    }
+    pub inline fn umulh64(self: *CodeBuf, rd: u5, rn: u5, rm: u5) void {
+        self.emit(0x9bc0_7c00 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
+    }
+    pub inline fn madd64(self: *CodeBuf, rd: u5, rn: u5, rm: u5, ra: u5) void {
+        self.emit(0x9b00_0000 | (@as(u32, rm) << 16) | (@as(u32, ra) << 10) | (@as(u32, rn) << 5) | rd);
+    }
+    pub inline fn bicAsr63(self: *CodeBuf, rd: u5, rn: u5) void {
+        self.emit(0x8aa0_fc00 | (@as(u32, rn) << 16) | (@as(u32, rn) << 5) | rd);
+    }
 
     pub inline fn addImm64Shifted12(self: *CodeBuf, rd: u5, rn: u5, hi12: u12) void {
         self.emit(0x9140_0000 | (@as(u32, hi12) << 10) | (@as(u32, rn) << 5) | rd);
+    }
+
+    pub inline fn subImm64Shifted12(self: *CodeBuf, rd: u5, rn: u5, hi12: u12) void {
+        self.emit(0xd140_0000 | (@as(u32, hi12) << 10) | (@as(u32, rn) << 5) | rd);
+    }
+
+    pub inline fn bicReg64(self: *CodeBuf, rd: u5, rn: u5, rm: u5) void {
+        self.emit(0x8a20_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
+    }
+
+    pub inline fn ldar32(self: *CodeBuf, rt: u5, rn: u5) void {
+        self.emit(0x88df_fc00 | (@as(u32, rn) << 5) | rt);
     }
 
     pub inline fn movz(self: *CodeBuf, rd: u5, imm16: u16, hw: u2) void {

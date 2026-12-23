@@ -18,6 +18,84 @@ const hostwake = @import("hostwake.zig");
 const gicv3 = @import("gicv3.zig");
 const fast_engine = @import("aarch64_fast.zig");
 
+pub const HostTimerFastParams = struct {
+    base_cnt: u64,
+    mult_hi: u64,
+    mult_lo: u64,
+    bias_ns: i64,
+    start_insn: u64,
+};
+
+const HostClockAnchor = struct {
+    state: std.atomic.Value(u8) = .init(0), // 0 = uninitialized, 1 = initializing, 2 = ready
+    base_ns: i96 = 0,
+    base_cnt: u64 = 0,
+    freq: u64 = 0,
+    mult_hi: u64 = 0,
+    mult_lo: u64 = 0,
+};
+
+var host_clock_anchor: HostClockAnchor = .{};
+
+inline fn readHostCntvctOrdered() u64 {
+    return asm volatile ("isb\n\tmrs %[ret], cntvct_el0"
+        : [ret] "=r" (-> u64),
+    );
+}
+
+inline fn readHostCntfrq() u64 {
+    return asm volatile ("mrs %[ret], cntfrq_el0"
+        : [ret] "=r" (-> u64),
+    );
+}
+
+/// Fast monotonic awake-clock timestamp in nanoseconds. On AArch64 hosts,
+/// anchors once to `std.Io.Timestamp.now(io, .awake)` and subsequently reads
+/// the hardware Generic Timer (`ISB; MRS CNTVCT_EL0`) directly in EL0 with
+/// zero host kernel syscalls and exact fixed-point scaling.
+pub fn hostAwakeNs(io: std.Io) i96 {
+    if (comptime builtin.target.cpu.arch != .aarch64) {
+        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    }
+    if (host_clock_anchor.state.load(.acquire) != 2) {
+        @branchHint(.cold);
+        if (host_clock_anchor.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+            const freq = readHostCntfrq();
+            const base_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+            const base_cnt = readHostCntvctOrdered();
+            host_clock_anchor.base_ns = base_ns;
+            host_clock_anchor.base_cnt = base_cnt;
+            host_clock_anchor.freq = freq;
+            if (freq != 0) {
+                host_clock_anchor.mult_hi = std.time.ns_per_s / freq;
+                const rem = std.time.ns_per_s % freq;
+                host_clock_anchor.mult_lo = if (rem == 0)
+                    0
+                else
+                    @intCast(((@as(u128, rem) << 64) + freq - 1) / freq);
+            }
+            host_clock_anchor.state.store(2, .release);
+        } else {
+            while (host_clock_anchor.state.load(.acquire) != 2) {
+                std.atomic.spinLoopHint();
+            }
+        }
+    }
+    if (host_clock_anchor.freq == 0) {
+        @branchHint(.cold);
+        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    }
+    const cur_cnt = readHostCntvctOrdered();
+    const delta_cnt = cur_cnt -% host_clock_anchor.base_cnt;
+    if ((delta_cnt >> 63) != 0) return host_clock_anchor.base_ns;
+    const hi_part = delta_cnt *% host_clock_anchor.mult_hi;
+    const lo_part: u64 = if (host_clock_anchor.mult_lo == 0)
+        0
+    else
+        @intCast((@as(u128, delta_cnt) * host_clock_anchor.mult_lo) >> 64);
+    return host_clock_anchor.base_ns + @as(i96, hi_part +% lo_part);
+}
+
 const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
 const flag_c: u32 = 1 << 29;
@@ -255,7 +333,7 @@ const PageCacheSlot = struct {
 /// A decoded kind's name, for profile reports.
 pub fn decodedKindName(kind: u8) []const u8 {
     if (kind >= std.enums.values(DecodedKind).len) return "unknown";
-    return @tagName(@as(DecodedKind, @enumFromInt(kind)));
+    return @tagName(@as(DecodedKind, @fromBackingInt(@intCast(kind))));
 }
 
 const DecodedKind = enum(u32) {
@@ -2127,13 +2205,28 @@ pub const Cpu = struct {
 
     pub fn updateTimer(self: *Cpu, io: std.Io) void {
         self.timer_io = io;
-        const now_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        const now_ns = hostAwakeNs(io);
         if (!self.timer_started) {
             self.timer_started = true;
             self.timer_start_ns = now_ns;
             self.timer_start_insn = self.insn_counter;
         }
         self.timer_last_ns = now_ns;
+    }
+
+    pub fn hostTimerFastParams(self: *const Cpu) ?HostTimerFastParams {
+        if (comptime builtin.target.cpu.arch != .aarch64) return null;
+        if (!self.timer_started or self.timer_io == null) return null;
+        if (host_clock_anchor.state.load(.acquire) != 2 or host_clock_anchor.freq == 0) return null;
+        const bias_i96: i96 = host_clock_anchor.base_ns - self.timer_start_ns;
+        if (bias_i96 < std.math.minInt(i64) / 2 or bias_i96 > std.math.maxInt(i64) / 2) return null;
+        return .{
+            .base_cnt = host_clock_anchor.base_cnt,
+            .mult_hi = host_clock_anchor.mult_hi,
+            .mult_lo = host_clock_anchor.mult_lo,
+            .bias_ns = @intCast(bias_i96),
+            .start_insn = self.timer_start_insn,
+        };
     }
 
     pub fn runForWithHooks(self: *Cpu, mem: *memory.MachineMemory, max_steps: u64, hooks: ?StepHooks) !void {
@@ -3288,11 +3381,11 @@ pub const Cpu = struct {
         }
         insn_profile.recordDecodedTrace(pc, block.len, kinds, insns, self.current_el, block.trace_kind != .none);
         if (self.current_el == 0 and block.exec_kind == .user_scalar) {
-            for (block.insns[0 .. block.len -| 1], block.insns[1..block.len]) |a, b|
+            for (block.insns[0..block.len -| 1], block.insns[1..block.len]) |a, b|
                 insn_profile.recordPairEl0(@intCast(@backingInt(a.kind())), @intCast(@backingInt(b.kind())));
         }
         if (self.current_el != 0) {
-            for (block.insns[0 .. block.len -| 1], block.insns[1..block.len]) |a, b|
+            for (block.insns[0..block.len -| 1], block.insns[1..block.len]) |a, b|
                 insn_profile.recordPairEl1(@intCast(@backingInt(a.kind())), @intCast(@backingInt(b.kind())));
         }
         if (self.current_el == 0) {
@@ -7340,23 +7433,74 @@ pub const Cpu = struct {
             .vector_load_store_unscaled => self.execVectorLoadStoreUnscaled(mem, insn),
             .vector_load_store_register_offset => self.execVectorLoadStoreRegisterOffset(mem, insn),
             .vector_load_store_pair => self.execVectorLoadStorePair(mem, insn),
-            .vector_and => blk: { self.execVectorAnd(insn); break :blk {}; },
-            .vector_bic => blk: { self.execVectorBic(insn); break :blk {}; },
-            .vector_orr => blk: { self.execVectorOrr(insn); break :blk {}; },
-            .vector_orn => blk: { self.execVectorOrn(insn); break :blk {}; },
-            .vector_eor => blk: { self.execVectorEor(insn); break :blk {}; },
-            .vector_bit => blk: { self.execVectorBit(insn); break :blk {}; },
-            .vector_bsl => blk: { self.execVectorBsl(insn); break :blk {}; },
-            .vector_bif => blk: { self.execVectorBif(insn); break :blk {}; },
-            .vector_add => blk: { self.execVectorAddElements(insn); break :blk {}; },
-            .vector_sub => blk: { self.execVectorSubElements(insn); break :blk {}; },
-            .vector_sshl => blk: { self.execVectorShiftByVector(insn, true); break :blk {}; },
-            .vector_ushl => blk: { self.execVectorShiftByVector(insn, false); break :blk {}; },
-            .vector_cmgt => blk: { self.execVectorCompareSigned(insn, false); break :blk {}; },
-            .vector_cmge => blk: { self.execVectorCompareSigned(insn, true); break :blk {}; },
-            .vector_cmhi => blk: { self.execVectorCompareHigher(insn); break :blk {}; },
-            .vector_cmhs => blk: { self.execVectorCompareHigherSame(insn); break :blk {}; },
-            .vector_cmeq => blk: { self.execVectorCompareEqual(insn); break :blk {}; },
+            .vector_and => blk: {
+                self.execVectorAnd(insn);
+                break :blk {};
+            },
+            .vector_bic => blk: {
+                self.execVectorBic(insn);
+                break :blk {};
+            },
+            .vector_orr => blk: {
+                self.execVectorOrr(insn);
+                break :blk {};
+            },
+            .vector_orn => blk: {
+                self.execVectorOrn(insn);
+                break :blk {};
+            },
+            .vector_eor => blk: {
+                self.execVectorEor(insn);
+                break :blk {};
+            },
+            .vector_bit => blk: {
+                self.execVectorBit(insn);
+                break :blk {};
+            },
+            .vector_bsl => blk: {
+                self.execVectorBsl(insn);
+                break :blk {};
+            },
+            .vector_bif => blk: {
+                self.execVectorBif(insn);
+                break :blk {};
+            },
+            .vector_add => blk: {
+                self.execVectorAddElements(insn);
+                break :blk {};
+            },
+            .vector_sub => blk: {
+                self.execVectorSubElements(insn);
+                break :blk {};
+            },
+            .vector_sshl => blk: {
+                self.execVectorShiftByVector(insn, true);
+                break :blk {};
+            },
+            .vector_ushl => blk: {
+                self.execVectorShiftByVector(insn, false);
+                break :blk {};
+            },
+            .vector_cmgt => blk: {
+                self.execVectorCompareSigned(insn, false);
+                break :blk {};
+            },
+            .vector_cmge => blk: {
+                self.execVectorCompareSigned(insn, true);
+                break :blk {};
+            },
+            .vector_cmhi => blk: {
+                self.execVectorCompareHigher(insn);
+                break :blk {};
+            },
+            .vector_cmhs => blk: {
+                self.execVectorCompareHigherSame(insn);
+                break :blk {};
+            },
+            .vector_cmeq => blk: {
+                self.execVectorCompareEqual(insn);
+                break :blk {};
+            },
             .vector_dup_general => self.execVectorDup(insn),
             else => unreachable,
         };
@@ -16317,17 +16461,27 @@ pub const Cpu = struct {
 
     pub fn genericTimerCounter(self: *Cpu) u64 {
         if (!self.timer_started) return self.insn_counter;
-        if (self.timer_io) |io| {
+        const has_io = if (self.timer_io) |io| blk: {
             // The awake clock is monotonic, so the counter never goes back.
-            self.timer_last_ns = @max(self.timer_last_ns, std.Io.Timestamp.now(io, .awake).toNanoseconds());
-        }
+            self.timer_last_ns = @max(self.timer_last_ns, hostAwakeNs(io));
+            break :blk true;
+        } else false;
         const elapsed_ns_signed = self.timer_last_ns - self.timer_start_ns;
         if (elapsed_ns_signed <= 0) return self.insn_counter;
 
-        const elapsed_ns: u128 = @intCast(elapsed_ns_signed);
-        const elapsed_ticks = (elapsed_ns * boot.arch_timer_freq) / std.time.ns_per_s;
+        comptime {
+            std.debug.assert(std.time.ns_per_s == @as(u64, boot.arch_timer_freq) * 16);
+        }
+        const elapsed_ticks: u96 = @intCast(elapsed_ns_signed >> 4);
         const capped_elapsed: u64 = @intCast(@min(elapsed_ticks, std.math.maxInt(u64)));
         const raw_ticks = self.timer_start_insn +| capped_elapsed;
+        // On AArch64 hosts with a live hardware Generic Timer, every vCPU thread
+        // reads the single SoC-wide CNTVCT_EL0 counter through one process-wide
+        // anchor and shared boot-core timer_start_ns/insn, so cross-core reads
+        // are inherently monotonic without contending on timer_max_ticks.
+        if (comptime builtin.target.cpu.arch == .aarch64) {
+            if (has_io) return raw_ticks;
+        }
         if (self.smpShared()) |shared| {
             const prev = shared.timer_max_ticks.load(.monotonic);
             if (raw_ticks <= prev) return prev;
@@ -24989,6 +25143,131 @@ test "aarch64 generic timer counter advances between run-loop hooks" {
     const second = cpu.genericTimerCounter();
     // 2 ms at 62.5 MHz is 125000 ticks.
     try std.testing.expect(second - first >= 100_000);
+}
+
+test "aarch64 inline jit and fast engine cntvct_el0 preserve nzcv and match reference" {
+    if (comptime !arm64_jit.enabled) return;
+    const io = std.testing.io;
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+
+    const code_base = boot.ram_base_addr;
+    // Tight EL1 loop:
+    //   0x00: subs x2, x2, #1          (sets NZCV flags!)
+    //   0x04: mrs  x9, cntvct_el0      (must NOT clobber NZCV!)
+    //   0x08: mrs  x1, cntpct_el0      (EL1 physical counter fast path!)
+    //   0x0c: b.ne 0x00                (branches on NZCV from subs!)
+    //   0x10: movz x0, #0x0008         (PSCI SYSTEM_OFF -> sets power_down = true!)
+    //   0x14: movk x0, #0x8400, lsl #16
+    //   0x18: hvc  #0
+    std.mem.writeInt(u32, fixture.ram[0..4], 0xf100_0442, .little); // subs x2, x2, #1
+    std.mem.writeInt(u32, fixture.ram[4..8], 0xd53b_e049, .little); // mrs x9, cntvct_el0
+    std.mem.writeInt(u32, fixture.ram[8..12], 0xd53b_e021, .little); // mrs x1, cntpct_el0
+    std.mem.writeInt(u32, fixture.ram[12..16], 0x54ff_ffa1, .little); // b.ne -12
+    std.mem.writeInt(u32, fixture.ram[16..20], 0xd280_0100, .little); // movz x0, #8
+    std.mem.writeInt(u32, fixture.ram[20..24], 0xf2b0_8000, .little); // movk x0, #0x8400, lsl #16
+    std.mem.writeInt(u32, fixture.ram[24..28], 0xd400_0002, .little); // hvc #0
+
+    var cpu = Cpu.init(code_base, 0);
+    defer cpu.deinit();
+    cpu.fast_enabled = false;
+    cpu.aot_enabled = false;
+    cpu.jit_enabled = true;
+    cpu.jit_threshold = 2;
+    cpu.updateTimer(io);
+    const t_before = cpu.genericTimerCounter();
+    cpu.regs[2] = 200;
+    try cpu.runFor(&fixture.mem, 2_000_000);
+    const t_after = cpu.genericTimerCounter();
+
+    try std.testing.expect(cpu.power_down);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[2]);
+    try std.testing.expectEqual(flag_z | flag_c, cpu.nzcv);
+    try std.testing.expect(cpu.regs[9] >= t_before and cpu.regs[9] <= t_after);
+    try std.testing.expect(cpu.regs[1] >= cpu.regs[9] and cpu.regs[1] <= t_after);
+    const aj = cpu.arm64_jit.?;
+    try std.testing.expect(aj.stats.jit_insns > 100);
+    // Only the terminal HVC calls fallback; loop body has 0 fallbacks!
+    try std.testing.expect(aj.stats.fallback_calls <= 1);
+}
+
+test "aarch64 arm64_jit chains svc and eret with inline el1 sysregs and daif" {
+    if (comptime !arm64_jit.enabled) return;
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+
+    const code_base = boot.ram_base_addr;
+    const vbar_base = boot.ram_base_addr + 0x2000;
+    const user_buf = boot.ram_base_addr + 0x3000; // within 16 KiB testMemory()
+
+    // EL0 loop at code_base:
+    //   0x00: str  x3, [x4, #0]        (warms EL0_W SoftTLB for STTR!)
+    //   0x04: ldr  x9, [x4, #0]        (warms EL0_R SoftTLB for LDTR!)
+    //   0x08: subs x2, x2, #1          (sets NZCV before SVC!)
+    //   0x0c: svc  #0x42               (chains directly into vbar_base + 0x400!)
+    //   0x10: b.ne 0x00                (tests NZCV restored across SVC -> EL1 -> ERET!)
+    //   0x14: svc  #0x80               (bit 7 set -> EL1 handler issues PSCI SYSTEM_OFF!)
+    std.mem.writeInt(u32, fixture.ram[0..4], 0xf900_0083, .little); // str x3, [x4]
+    std.mem.writeInt(u32, fixture.ram[4..8], 0xf940_0089, .little); // ldr x9, [x4]
+    std.mem.writeInt(u32, fixture.ram[8..12], 0xf100_0442, .little); // subs x2, x2, #1
+    std.mem.writeInt(u32, fixture.ram[12..16], 0xd400_0841, .little); // svc #0x42
+    std.mem.writeInt(u32, fixture.ram[16..20], 0x54ff_ff81, .little); // b.ne -16 (to 0x00)
+    std.mem.writeInt(u32, fixture.ram[20..24], 0xd400_1001, .little); // svc #0x80
+
+    // EL1 sync handler from EL0 at vbar_base + 0x400 (= ram + 0x2400):
+    const vec_off: usize = 0x2400;
+    const vec_insns = [_]u32{
+        0xd538_5205, // mrs x5, esr_el1
+        0x3638_0085, // tbz w5, #7, +16 (skip PSCI SYSTEM_OFF for svc #0x42)
+        0xd280_0100, // movz x0, #8
+        0xf2b0_8000, // movk x0, #0x8400, lsl #16
+        0xd400_0002, // hvc #0 (PSCI SYSTEM_OFF -> power_down = true)
+        0xd503_43df, // msr daifset, #3
+        0xd538_4026, // mrs x6, elr_el1
+        0xd538_4007, // mrs x7, spsr_el1
+        0xf840_0888, // ldtr x8, [x4, #0]
+        0x9100_0508, // add x8, x8, #1
+        0xf800_0888, // sttr x8, [x4, #0]
+        0x9100_0463, // add x3, x3, #1
+        0xd518_4026, // msr elr_el1, x6
+        0xd518_4007, // msr spsr_el1, x7
+        0xd503_43ff, // msr daifclr, #3
+        0xd69f_03e0, // eret
+    };
+    for (vec_insns, 0..) |w, idx| {
+        std.mem.writeInt(u32, fixture.ram[vec_off + idx * 4 ..][0..4], w, .little);
+    }
+
+    var cpu = Cpu.init(code_base, 0);
+    defer cpu.deinit();
+    cpu.vbar_el1 = vbar_base;
+    cpu.cpacr_el1 = 3 << 20;
+    cpu.daif = 0;
+    cpu.setCurrentEl(0);
+    cpu.fast_enabled = false;
+    cpu.aot_enabled = false;
+    cpu.jit_enabled = true;
+    cpu.jit_threshold = 2;
+    cpu.regs[2] = 500;
+    cpu.regs[3] = 10;
+    cpu.regs[4] = user_buf;
+
+    try cpu.runFor(&fixture.mem, 2_000_000);
+
+    try std.testing.expect(cpu.power_down);
+    try std.testing.expectEqual(@as(u2, 1), cpu.current_el);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[2]);
+    try std.testing.expectEqual(@as(u64, 510), cpu.regs[3]);
+    try std.testing.expectEqual(@as(u64, 510), cpu.regs[8]);
+    try std.testing.expectEqual((@as(u64, 0x15) << 26) | (@as(u64, 1) << 25) | 0x80, cpu.regs[5]);
+    try std.testing.expectEqual(flag_z | flag_c, cpu.nzcv);
+    const aj = cpu.arm64_jit.?;
+    try std.testing.expect(aj.stats.jit_insns > 2000);
+    // After warmup compilation, all ~200 SVC <-> ERET transitions chain directly in-JIT!
+    try std.testing.expect(aj.stats.jit_entries <= 12);
+    try std.testing.expect(aj.stats.fallback_calls <= 2);
 }
 
 test "aarch64 crc32 instructions match known check values" {

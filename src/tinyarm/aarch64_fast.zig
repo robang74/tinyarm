@@ -251,24 +251,150 @@ pub const FastOp = enum(u16) {
     crc32cx,
 
     // Conditional select & compare (16 conds each)
-    csel32_eq, csel32_ne, csel32_hs, csel32_lo, csel32_mi, csel32_pl, csel32_vs, csel32_vc,
-    csel32_hi, csel32_ls, csel32_ge, csel32_lt, csel32_gt, csel32_le, csel32_al, csel32_nv,
-    csinc32_eq, csinc32_ne, csinc32_hs, csinc32_lo, csinc32_mi, csinc32_pl, csinc32_vs, csinc32_vc,
-    csinc32_hi, csinc32_ls, csinc32_ge, csinc32_lt, csinc32_gt, csinc32_le, csinc32_al, csinc32_nv,
-    csinv32_eq, csinv32_ne, csinv32_hs, csinv32_lo, csinv32_mi, csinv32_pl, csinv32_vs, csinv32_vc,
-    csinv32_hi, csinv32_ls, csinv32_ge, csinv32_lt, csinv32_gt, csinv32_le, csinv32_al, csinv32_nv,
-    csneg32_eq, csneg32_ne, csneg32_hs, csneg32_lo, csneg32_mi, csneg32_pl, csneg32_vs, csneg32_vc,
-    csneg32_hi, csneg32_ls, csneg32_ge, csneg32_lt, csneg32_gt, csneg32_le, csneg32_al, csneg32_nv,
-    csel64_eq, csel64_ne, csel64_hs, csel64_lo, csel64_mi, csel64_pl, csel64_vs, csel64_vc,
-    csel64_hi, csel64_ls, csel64_ge, csel64_lt, csel64_gt, csel64_le, csel64_al, csel64_nv,
-    csinc64_eq, csinc64_ne, csinc64_hs, csinc64_lo, csinc64_mi, csinc64_pl, csinc64_vs, csinc64_vc,
-    csinc64_hi, csinc64_ls, csinc64_ge, csinc64_lt, csinc64_gt, csinc64_le, csinc64_al, csinc64_nv,
-    csinv64_eq, csinv64_ne, csinv64_hs, csinv64_lo, csinv64_mi, csinv64_pl, csinv64_vs, csinv64_vc,
-    csinv64_hi, csinv64_ls, csinv64_ge, csinv64_lt, csinv64_gt, csinv64_le, csinv64_al, csinv64_nv,
-    csneg64_eq, csneg64_ne, csneg64_hs, csneg64_lo, csneg64_mi, csneg64_pl, csneg64_vs, csneg64_vc,
-    csneg64_hi, csneg64_ls, csneg64_ge, csneg64_lt, csneg64_gt, csneg64_le, csneg64_al, csneg64_nv,
-    ccmp_eq, ccmp_ne, ccmp_hs, ccmp_lo, ccmp_mi, ccmp_pl, ccmp_vs, ccmp_vc,
-    ccmp_hi, ccmp_ls, ccmp_ge, ccmp_lt, ccmp_gt, ccmp_le, ccmp_al, ccmp_nv,
+    csel32_eq,
+    csel32_ne,
+    csel32_hs,
+    csel32_lo,
+    csel32_mi,
+    csel32_pl,
+    csel32_vs,
+    csel32_vc,
+    csel32_hi,
+    csel32_ls,
+    csel32_ge,
+    csel32_lt,
+    csel32_gt,
+    csel32_le,
+    csel32_al,
+    csel32_nv,
+    csinc32_eq,
+    csinc32_ne,
+    csinc32_hs,
+    csinc32_lo,
+    csinc32_mi,
+    csinc32_pl,
+    csinc32_vs,
+    csinc32_vc,
+    csinc32_hi,
+    csinc32_ls,
+    csinc32_ge,
+    csinc32_lt,
+    csinc32_gt,
+    csinc32_le,
+    csinc32_al,
+    csinc32_nv,
+    csinv32_eq,
+    csinv32_ne,
+    csinv32_hs,
+    csinv32_lo,
+    csinv32_mi,
+    csinv32_pl,
+    csinv32_vs,
+    csinv32_vc,
+    csinv32_hi,
+    csinv32_ls,
+    csinv32_ge,
+    csinv32_lt,
+    csinv32_gt,
+    csinv32_le,
+    csinv32_al,
+    csinv32_nv,
+    csneg32_eq,
+    csneg32_ne,
+    csneg32_hs,
+    csneg32_lo,
+    csneg32_mi,
+    csneg32_pl,
+    csneg32_vs,
+    csneg32_vc,
+    csneg32_hi,
+    csneg32_ls,
+    csneg32_ge,
+    csneg32_lt,
+    csneg32_gt,
+    csneg32_le,
+    csneg32_al,
+    csneg32_nv,
+    csel64_eq,
+    csel64_ne,
+    csel64_hs,
+    csel64_lo,
+    csel64_mi,
+    csel64_pl,
+    csel64_vs,
+    csel64_vc,
+    csel64_hi,
+    csel64_ls,
+    csel64_ge,
+    csel64_lt,
+    csel64_gt,
+    csel64_le,
+    csel64_al,
+    csel64_nv,
+    csinc64_eq,
+    csinc64_ne,
+    csinc64_hs,
+    csinc64_lo,
+    csinc64_mi,
+    csinc64_pl,
+    csinc64_vs,
+    csinc64_vc,
+    csinc64_hi,
+    csinc64_ls,
+    csinc64_ge,
+    csinc64_lt,
+    csinc64_gt,
+    csinc64_le,
+    csinc64_al,
+    csinc64_nv,
+    csinv64_eq,
+    csinv64_ne,
+    csinv64_hs,
+    csinv64_lo,
+    csinv64_mi,
+    csinv64_pl,
+    csinv64_vs,
+    csinv64_vc,
+    csinv64_hi,
+    csinv64_ls,
+    csinv64_ge,
+    csinv64_lt,
+    csinv64_gt,
+    csinv64_le,
+    csinv64_al,
+    csinv64_nv,
+    csneg64_eq,
+    csneg64_ne,
+    csneg64_hs,
+    csneg64_lo,
+    csneg64_mi,
+    csneg64_pl,
+    csneg64_vs,
+    csneg64_vc,
+    csneg64_hi,
+    csneg64_ls,
+    csneg64_ge,
+    csneg64_lt,
+    csneg64_gt,
+    csneg64_le,
+    csneg64_al,
+    csneg64_nv,
+    ccmp_eq,
+    ccmp_ne,
+    ccmp_hs,
+    ccmp_lo,
+    ccmp_mi,
+    ccmp_pl,
+    ccmp_vs,
+    ccmp_vc,
+    ccmp_hi,
+    ccmp_ls,
+    ccmp_ge,
+    ccmp_lt,
+    ccmp_gt,
+    ccmp_le,
+    ccmp_al,
+    ccmp_nv,
 
     // Branches & Fused branches
     b,
@@ -282,45 +408,218 @@ pub const FastOp = enum(u16) {
     cbnz64,
     tbz,
     tbnz,
-    b_eq, b_ne, b_hs, b_lo, b_mi, b_pl, b_vs, b_vc,
-    b_hi, b_ls, b_ge, b_lt, b_gt, b_le, b_al, b_nv,
-    f_subsi32_eq, f_subsi32_ne, f_subsi32_hs, f_subsi32_lo, f_subsi32_mi, f_subsi32_pl, f_subsi32_vs, f_subsi32_vc,
-    f_subsi32_hi, f_subsi32_ls, f_subsi32_ge, f_subsi32_lt, f_subsi32_gt, f_subsi32_le, f_subsi32_al, f_subsi32_nv,
-    f_subsi64_eq, f_subsi64_ne, f_subsi64_hs, f_subsi64_lo, f_subsi64_mi, f_subsi64_pl, f_subsi64_vs, f_subsi64_vc,
-    f_subsi64_hi, f_subsi64_ls, f_subsi64_ge, f_subsi64_lt, f_subsi64_gt, f_subsi64_le, f_subsi64_al, f_subsi64_nv,
-    f_subsr32_eq, f_subsr32_ne, f_subsr32_hs, f_subsr32_lo, f_subsr32_mi, f_subsr32_pl, f_subsr32_vs, f_subsr32_vc,
-    f_subsr32_hi, f_subsr32_ls, f_subsr32_ge, f_subsr32_lt, f_subsr32_gt, f_subsr32_le, f_subsr32_al, f_subsr32_nv,
-    f_subsr64_eq, f_subsr64_ne, f_subsr64_hs, f_subsr64_lo, f_subsr64_mi, f_subsr64_pl, f_subsr64_vs, f_subsr64_vc,
-    f_subsr64_hi, f_subsr64_ls, f_subsr64_ge, f_subsr64_lt, f_subsr64_gt, f_subsr64_le, f_subsr64_al, f_subsr64_nv,
-    f_andsi32_eq, f_andsi32_ne, f_andsi32_hs, f_andsi32_lo, f_andsi32_mi, f_andsi32_pl, f_andsi32_vs, f_andsi32_vc,
-    f_andsi32_hi, f_andsi32_ls, f_andsi32_ge, f_andsi32_lt, f_andsi32_gt, f_andsi32_le, f_andsi32_al, f_andsi32_nv,
-    f_andsi64_eq, f_andsi64_ne, f_andsi64_hs, f_andsi64_lo, f_andsi64_mi, f_andsi64_pl, f_andsi64_vs, f_andsi64_vc,
-    f_andsi64_hi, f_andsi64_ls, f_andsi64_ge, f_andsi64_lt, f_andsi64_gt, f_andsi64_le, f_andsi64_al, f_andsi64_nv,
+    b_eq,
+    b_ne,
+    b_hs,
+    b_lo,
+    b_mi,
+    b_pl,
+    b_vs,
+    b_vc,
+    b_hi,
+    b_ls,
+    b_ge,
+    b_lt,
+    b_gt,
+    b_le,
+    b_al,
+    b_nv,
+    f_subsi32_eq,
+    f_subsi32_ne,
+    f_subsi32_hs,
+    f_subsi32_lo,
+    f_subsi32_mi,
+    f_subsi32_pl,
+    f_subsi32_vs,
+    f_subsi32_vc,
+    f_subsi32_hi,
+    f_subsi32_ls,
+    f_subsi32_ge,
+    f_subsi32_lt,
+    f_subsi32_gt,
+    f_subsi32_le,
+    f_subsi32_al,
+    f_subsi32_nv,
+    f_subsi64_eq,
+    f_subsi64_ne,
+    f_subsi64_hs,
+    f_subsi64_lo,
+    f_subsi64_mi,
+    f_subsi64_pl,
+    f_subsi64_vs,
+    f_subsi64_vc,
+    f_subsi64_hi,
+    f_subsi64_ls,
+    f_subsi64_ge,
+    f_subsi64_lt,
+    f_subsi64_gt,
+    f_subsi64_le,
+    f_subsi64_al,
+    f_subsi64_nv,
+    f_subsr32_eq,
+    f_subsr32_ne,
+    f_subsr32_hs,
+    f_subsr32_lo,
+    f_subsr32_mi,
+    f_subsr32_pl,
+    f_subsr32_vs,
+    f_subsr32_vc,
+    f_subsr32_hi,
+    f_subsr32_ls,
+    f_subsr32_ge,
+    f_subsr32_lt,
+    f_subsr32_gt,
+    f_subsr32_le,
+    f_subsr32_al,
+    f_subsr32_nv,
+    f_subsr64_eq,
+    f_subsr64_ne,
+    f_subsr64_hs,
+    f_subsr64_lo,
+    f_subsr64_mi,
+    f_subsr64_pl,
+    f_subsr64_vs,
+    f_subsr64_vc,
+    f_subsr64_hi,
+    f_subsr64_ls,
+    f_subsr64_ge,
+    f_subsr64_lt,
+    f_subsr64_gt,
+    f_subsr64_le,
+    f_subsr64_al,
+    f_subsr64_nv,
+    f_andsi32_eq,
+    f_andsi32_ne,
+    f_andsi32_hs,
+    f_andsi32_lo,
+    f_andsi32_mi,
+    f_andsi32_pl,
+    f_andsi32_vs,
+    f_andsi32_vc,
+    f_andsi32_hi,
+    f_andsi32_ls,
+    f_andsi32_ge,
+    f_andsi32_lt,
+    f_andsi32_gt,
+    f_andsi32_le,
+    f_andsi32_al,
+    f_andsi32_nv,
+    f_andsi64_eq,
+    f_andsi64_ne,
+    f_andsi64_hs,
+    f_andsi64_lo,
+    f_andsi64_mi,
+    f_andsi64_pl,
+    f_andsi64_vs,
+    f_andsi64_vc,
+    f_andsi64_hi,
+    f_andsi64_ls,
+    f_andsi64_ge,
+    f_andsi64_lt,
+    f_andsi64_gt,
+    f_andsi64_le,
+    f_andsi64_al,
+    f_andsi64_nv,
     adrp_add,
     adrp_ldr32,
     adrp_ldr64,
 
     // Integer memory (6 forms each: off, pre, post, uxtw, xreg, sxtw)
-    str8_off, str8_pre, str8_post, str8_uxtw, str8_xreg, str8_sxtw,
-    str16_off, str16_pre, str16_post, str16_uxtw, str16_xreg, str16_sxtw,
-    str32_off, str32_pre, str32_post, str32_uxtw, str32_xreg, str32_sxtw,
-    str64_off, str64_pre, str64_post, str64_uxtw, str64_xreg, str64_sxtw,
-    ldr8_off, ldr8_pre, ldr8_post, ldr8_uxtw, ldr8_xreg, ldr8_sxtw,
-    ldr16_off, ldr16_pre, ldr16_post, ldr16_uxtw, ldr16_xreg, ldr16_sxtw,
-    ldr32_off, ldr32_pre, ldr32_post, ldr32_uxtw, ldr32_xreg, ldr32_sxtw,
-    ldr64_off, ldr64_pre, ldr64_post, ldr64_uxtw, ldr64_xreg, ldr64_sxtw,
-    ldrsb64_off, ldrsb64_pre, ldrsb64_post, ldrsb64_uxtw, ldrsb64_xreg, ldrsb64_sxtw,
-    ldrsh64_off, ldrsh64_pre, ldrsh64_post, ldrsh64_uxtw, ldrsh64_xreg, ldrsh64_sxtw,
-    ldrsw64_off, ldrsw64_pre, ldrsw64_post, ldrsw64_uxtw, ldrsw64_xreg, ldrsw64_sxtw,
-    ldrsb32_off, ldrsb32_pre, ldrsb32_post, ldrsb32_uxtw, ldrsb32_xreg, ldrsb32_sxtw,
-    ldrsh32_off, ldrsh32_pre, ldrsh32_post, ldrsh32_uxtw, ldrsh32_xreg, ldrsh32_sxtw,
+    str8_off,
+    str8_pre,
+    str8_post,
+    str8_uxtw,
+    str8_xreg,
+    str8_sxtw,
+    str16_off,
+    str16_pre,
+    str16_post,
+    str16_uxtw,
+    str16_xreg,
+    str16_sxtw,
+    str32_off,
+    str32_pre,
+    str32_post,
+    str32_uxtw,
+    str32_xreg,
+    str32_sxtw,
+    str64_off,
+    str64_pre,
+    str64_post,
+    str64_uxtw,
+    str64_xreg,
+    str64_sxtw,
+    ldr8_off,
+    ldr8_pre,
+    ldr8_post,
+    ldr8_uxtw,
+    ldr8_xreg,
+    ldr8_sxtw,
+    ldr16_off,
+    ldr16_pre,
+    ldr16_post,
+    ldr16_uxtw,
+    ldr16_xreg,
+    ldr16_sxtw,
+    ldr32_off,
+    ldr32_pre,
+    ldr32_post,
+    ldr32_uxtw,
+    ldr32_xreg,
+    ldr32_sxtw,
+    ldr64_off,
+    ldr64_pre,
+    ldr64_post,
+    ldr64_uxtw,
+    ldr64_xreg,
+    ldr64_sxtw,
+    ldrsb64_off,
+    ldrsb64_pre,
+    ldrsb64_post,
+    ldrsb64_uxtw,
+    ldrsb64_xreg,
+    ldrsb64_sxtw,
+    ldrsh64_off,
+    ldrsh64_pre,
+    ldrsh64_post,
+    ldrsh64_uxtw,
+    ldrsh64_xreg,
+    ldrsh64_sxtw,
+    ldrsw64_off,
+    ldrsw64_pre,
+    ldrsw64_post,
+    ldrsw64_uxtw,
+    ldrsw64_xreg,
+    ldrsw64_sxtw,
+    ldrsb32_off,
+    ldrsb32_pre,
+    ldrsb32_post,
+    ldrsb32_uxtw,
+    ldrsb32_xreg,
+    ldrsb32_sxtw,
+    ldrsh32_off,
+    ldrsh32_pre,
+    ldrsh32_post,
+    ldrsh32_uxtw,
+    ldrsh32_xreg,
+    ldrsh32_sxtw,
 
     // Integer pair memory (3 forms each)
-    stp32_off, stp32_pre, stp32_post,
-    stp64_off, stp64_pre, stp64_post,
-    ldp32_off, ldp32_pre, ldp32_post,
-    ldp64_off, ldp64_pre, ldp64_post,
-    ldpsw64_off, ldpsw64_pre, ldpsw64_post,
+    stp32_off,
+    stp32_pre,
+    stp32_post,
+    stp64_off,
+    stp64_pre,
+    stp64_post,
+    ldp32_off,
+    ldp32_pre,
+    ldp32_post,
+    ldp64_off,
+    ldp64_pre,
+    ldp64_post,
+    ldpsw64_off,
+    ldpsw64_pre,
+    ldpsw64_post,
 
     // Literal loads
     ldr32_lit,
@@ -328,26 +627,74 @@ pub const FastOp = enum(u16) {
     ldrsw_lit,
 
     // Ordered, Exclusive, Barriers
-    ldar8, ldar16, ldar32, ldar64,
-    stlr8, stlr16, stlr32, stlr64,
-    ldxr8, ldxr16, ldxr32, ldxr64,
-    ldaxr8, ldaxr16, ldaxr32, ldaxr64,
-    stxr8, stxr16, stxr32, stxr64,
-    stlxr8, stlxr16, stlxr32, stlxr64,
+    ldar8,
+    ldar16,
+    ldar32,
+    ldar64,
+    stlr8,
+    stlr16,
+    stlr32,
+    stlr64,
+    ldxr8,
+    ldxr16,
+    ldxr32,
+    ldxr64,
+    ldaxr8,
+    ldaxr16,
+    ldaxr32,
+    ldaxr64,
+    stxr8,
+    stxr16,
+    stxr32,
+    stxr64,
+    stlxr8,
+    stlxr16,
+    stlxr32,
+    stlxr64,
     clrex,
     barrier_dmb,
 
     // LSE atomics (4 sizes each)
-    ldadd8, ldadd16, ldadd32, ldadd64,
-    ldclr8, ldclr16, ldclr32, ldclr64,
-    ldeor8, ldeor16, ldeor32, ldeor64,
-    ldset8, ldset16, ldset32, ldset64,
-    ldsmax8, ldsmax16, ldsmax32, ldsmax64,
-    ldsmin8, ldsmin16, ldsmin32, ldsmin64,
-    ldumax8, ldumax16, ldumax32, ldumax64,
-    ldumin8, ldumin16, ldumin32, ldumin64,
-    swp8, swp16, swp32, swp64,
-    cas8, cas16, cas32, cas64,
+    ldadd8,
+    ldadd16,
+    ldadd32,
+    ldadd64,
+    ldclr8,
+    ldclr16,
+    ldclr32,
+    ldclr64,
+    ldeor8,
+    ldeor16,
+    ldeor32,
+    ldeor64,
+    ldset8,
+    ldset16,
+    ldset32,
+    ldset64,
+    ldsmax8,
+    ldsmax16,
+    ldsmax32,
+    ldsmax64,
+    ldsmin8,
+    ldsmin16,
+    ldsmin32,
+    ldsmin64,
+    ldumax8,
+    ldumax16,
+    ldumax32,
+    ldumax64,
+    ldumin8,
+    ldumin16,
+    ldumin32,
+    ldumin64,
+    swp8,
+    swp16,
+    swp32,
+    swp64,
+    cas8,
+    cas16,
+    cas32,
+    cas64,
 
     // System regs & DC ZVA
     mrs_tpidr_el0,
@@ -363,437 +710,1821 @@ pub const FastOp = enum(u16) {
     dc_zva,
 
     // FP/SIMD memory
-    vstr8_off, vstr8_pre, vstr8_post, vstr8_uxtw, vstr8_xreg, vstr8_sxtw,
-    vstr16_off, vstr16_pre, vstr16_post, vstr16_uxtw, vstr16_xreg, vstr16_sxtw,
-    vstr32_off, vstr32_pre, vstr32_post, vstr32_uxtw, vstr32_xreg, vstr32_sxtw,
-    vstr64_off, vstr64_pre, vstr64_post, vstr64_uxtw, vstr64_xreg, vstr64_sxtw,
-    vstr128_off, vstr128_pre, vstr128_post, vstr128_uxtw, vstr128_xreg, vstr128_sxtw,
-    vldr8_off, vldr8_pre, vldr8_post, vldr8_uxtw, vldr8_xreg, vldr8_sxtw,
-    vldr16_off, vldr16_pre, vldr16_post, vldr16_uxtw, vldr16_xreg, vldr16_sxtw,
-    vldr32_off, vldr32_pre, vldr32_post, vldr32_uxtw, vldr32_xreg, vldr32_sxtw,
-    vldr64_off, vldr64_pre, vldr64_post, vldr64_uxtw, vldr64_xreg, vldr64_sxtw,
-    vldr128_off, vldr128_pre, vldr128_post, vldr128_uxtw, vldr128_xreg, vldr128_sxtw,
-    vstp32_off, vstp32_pre, vstp32_post,
-    vstp64_off, vstp64_pre, vstp64_post,
-    vstp128_off, vstp128_pre, vstp128_post,
-    vldp32_off, vldp32_pre, vldp32_post,
-    vldp64_off, vldp64_pre, vldp64_post,
-    vldp128_off, vldp128_pre, vldp128_post,
-    vldr32_lit, vldr64_lit, vldr128_lit,
-    vst1_1_8b_off, vst1_1_8b_post, vst1_1_8b_postr, vst1_1_16b_off, vst1_1_16b_post, vst1_1_16b_postr,
-    vst1_2_8b_off, vst1_2_8b_post, vst1_2_8b_postr, vst1_2_16b_off, vst1_2_16b_post, vst1_2_16b_postr,
-    vst1_3_8b_off, vst1_3_8b_post, vst1_3_8b_postr, vst1_3_16b_off, vst1_3_16b_post, vst1_3_16b_postr,
-    vst1_4_8b_off, vst1_4_8b_post, vst1_4_8b_postr, vst1_4_16b_off, vst1_4_16b_post, vst1_4_16b_postr,
-    vld1_1_8b_off, vld1_1_8b_post, vld1_1_8b_postr, vld1_1_16b_off, vld1_1_16b_post, vld1_1_16b_postr,
-    vld1_2_8b_off, vld1_2_8b_post, vld1_2_8b_postr, vld1_2_16b_off, vld1_2_16b_post, vld1_2_16b_postr,
-    vld1_3_8b_off, vld1_3_8b_post, vld1_3_8b_postr, vld1_3_16b_off, vld1_3_16b_post, vld1_3_16b_postr,
-    vld1_4_8b_off, vld1_4_8b_post, vld1_4_8b_postr, vld1_4_16b_off, vld1_4_16b_post, vld1_4_16b_postr,
+    vstr8_off,
+    vstr8_pre,
+    vstr8_post,
+    vstr8_uxtw,
+    vstr8_xreg,
+    vstr8_sxtw,
+    vstr16_off,
+    vstr16_pre,
+    vstr16_post,
+    vstr16_uxtw,
+    vstr16_xreg,
+    vstr16_sxtw,
+    vstr32_off,
+    vstr32_pre,
+    vstr32_post,
+    vstr32_uxtw,
+    vstr32_xreg,
+    vstr32_sxtw,
+    vstr64_off,
+    vstr64_pre,
+    vstr64_post,
+    vstr64_uxtw,
+    vstr64_xreg,
+    vstr64_sxtw,
+    vstr128_off,
+    vstr128_pre,
+    vstr128_post,
+    vstr128_uxtw,
+    vstr128_xreg,
+    vstr128_sxtw,
+    vldr8_off,
+    vldr8_pre,
+    vldr8_post,
+    vldr8_uxtw,
+    vldr8_xreg,
+    vldr8_sxtw,
+    vldr16_off,
+    vldr16_pre,
+    vldr16_post,
+    vldr16_uxtw,
+    vldr16_xreg,
+    vldr16_sxtw,
+    vldr32_off,
+    vldr32_pre,
+    vldr32_post,
+    vldr32_uxtw,
+    vldr32_xreg,
+    vldr32_sxtw,
+    vldr64_off,
+    vldr64_pre,
+    vldr64_post,
+    vldr64_uxtw,
+    vldr64_xreg,
+    vldr64_sxtw,
+    vldr128_off,
+    vldr128_pre,
+    vldr128_post,
+    vldr128_uxtw,
+    vldr128_xreg,
+    vldr128_sxtw,
+    vstp32_off,
+    vstp32_pre,
+    vstp32_post,
+    vstp64_off,
+    vstp64_pre,
+    vstp64_post,
+    vstp128_off,
+    vstp128_pre,
+    vstp128_post,
+    vldp32_off,
+    vldp32_pre,
+    vldp32_post,
+    vldp64_off,
+    vldp64_pre,
+    vldp64_post,
+    vldp128_off,
+    vldp128_pre,
+    vldp128_post,
+    vldr32_lit,
+    vldr64_lit,
+    vldr128_lit,
+    vst1_1_8b_off,
+    vst1_1_8b_post,
+    vst1_1_8b_postr,
+    vst1_1_16b_off,
+    vst1_1_16b_post,
+    vst1_1_16b_postr,
+    vst1_2_8b_off,
+    vst1_2_8b_post,
+    vst1_2_8b_postr,
+    vst1_2_16b_off,
+    vst1_2_16b_post,
+    vst1_2_16b_postr,
+    vst1_3_8b_off,
+    vst1_3_8b_post,
+    vst1_3_8b_postr,
+    vst1_3_16b_off,
+    vst1_3_16b_post,
+    vst1_3_16b_postr,
+    vst1_4_8b_off,
+    vst1_4_8b_post,
+    vst1_4_8b_postr,
+    vst1_4_16b_off,
+    vst1_4_16b_post,
+    vst1_4_16b_postr,
+    vld1_1_8b_off,
+    vld1_1_8b_post,
+    vld1_1_8b_postr,
+    vld1_1_16b_off,
+    vld1_1_16b_post,
+    vld1_1_16b_postr,
+    vld1_2_8b_off,
+    vld1_2_8b_post,
+    vld1_2_8b_postr,
+    vld1_2_16b_off,
+    vld1_2_16b_post,
+    vld1_2_16b_postr,
+    vld1_3_8b_off,
+    vld1_3_8b_post,
+    vld1_3_8b_postr,
+    vld1_3_16b_off,
+    vld1_3_16b_post,
+    vld1_3_16b_postr,
+    vld1_4_8b_off,
+    vld1_4_8b_post,
+    vld1_4_8b_postr,
+    vld1_4_16b_off,
+    vld1_4_16b_post,
+    vld1_4_16b_postr,
 
     // Scalar FP
-    fadd_s, fadd_d, fsub_s, fsub_d, fmul_s, fmul_d, fdiv_s, fdiv_d, fnmul_s, fnmul_d,
-    fmax_s, fmax_d, fmin_s, fmin_d, fmaxnm_s, fmaxnm_d, fminnm_s, fminnm_d,
-    fmadd_s, fmadd_d, fmsub_s, fmsub_d, fnmadd_s, fnmadd_d, fnmsub_s, fnmsub_d,
-    fmov_s, fmov_d, fabs_s, fabs_d, fneg_s, fneg_d, fsqrt_s, fsqrt_d,
-    frintn_s, frintn_d, frintp_s, frintp_d, frintm_s, frintm_d, frintz_s, frintz_d, frinta_s, frinta_d,
-    fcvt_ds, fcvt_sd,
-    fcmp_s, fcmp_d, fcmpz_s, fcmpz_d,
-    fmov_imm_s, fmov_imm_d,
-    fmov_ws, fmov_sw, fmov_xd, fmov_dx, fmov_xd1, fmov_d1x,
-    scvtf_sw, scvtf_sx, scvtf_dw, scvtf_dx,
-    ucvtf_sw, ucvtf_sx, ucvtf_dw, ucvtf_dx,
-    fcvtzs_ws, fcvtzs_xs, fcvtzs_wd, fcvtzs_xd,
-    fcvtzu_ws, fcvtzu_xs, fcvtzu_wd, fcvtzu_xd,
-    fcvtas_ws, fcvtas_xs, fcvtas_wd, fcvtas_xd,
-    fcvtms_ws, fcvtms_xs, fcvtms_wd, fcvtms_xd,
-    fcvtps_ws, fcvtps_xs, fcvtps_wd, fcvtps_xd,
-    fcvtns_ws, fcvtns_xs, fcvtns_wd, fcvtns_xd,
+    fadd_s,
+    fadd_d,
+    fsub_s,
+    fsub_d,
+    fmul_s,
+    fmul_d,
+    fdiv_s,
+    fdiv_d,
+    fnmul_s,
+    fnmul_d,
+    fmax_s,
+    fmax_d,
+    fmin_s,
+    fmin_d,
+    fmaxnm_s,
+    fmaxnm_d,
+    fminnm_s,
+    fminnm_d,
+    fmadd_s,
+    fmadd_d,
+    fmsub_s,
+    fmsub_d,
+    fnmadd_s,
+    fnmadd_d,
+    fnmsub_s,
+    fnmsub_d,
+    fmov_s,
+    fmov_d,
+    fabs_s,
+    fabs_d,
+    fneg_s,
+    fneg_d,
+    fsqrt_s,
+    fsqrt_d,
+    frintn_s,
+    frintn_d,
+    frintp_s,
+    frintp_d,
+    frintm_s,
+    frintm_d,
+    frintz_s,
+    frintz_d,
+    frinta_s,
+    frinta_d,
+    fcvt_ds,
+    fcvt_sd,
+    fcmp_s,
+    fcmp_d,
+    fcmpz_s,
+    fcmpz_d,
+    fmov_imm_s,
+    fmov_imm_d,
+    fmov_ws,
+    fmov_sw,
+    fmov_xd,
+    fmov_dx,
+    fmov_xd1,
+    fmov_d1x,
+    scvtf_sw,
+    scvtf_sx,
+    scvtf_dw,
+    scvtf_dx,
+    ucvtf_sw,
+    ucvtf_sx,
+    ucvtf_dw,
+    ucvtf_dx,
+    fcvtzs_ws,
+    fcvtzs_xs,
+    fcvtzs_wd,
+    fcvtzs_xd,
+    fcvtzu_ws,
+    fcvtzu_xs,
+    fcvtzu_wd,
+    fcvtzu_xd,
+    fcvtas_ws,
+    fcvtas_xs,
+    fcvtas_wd,
+    fcvtas_xd,
+    fcvtms_ws,
+    fcvtms_xs,
+    fcvtms_wd,
+    fcvtms_xd,
+    fcvtps_ws,
+    fcvtps_xs,
+    fcvtps_wd,
+    fcvtps_xd,
+    fcvtns_ws,
+    fcvtns_xs,
+    fcvtns_wd,
+    fcvtns_xd,
     fjcvtzs,
-    fcsel_s_eq, fcsel_s_ne, fcsel_s_hs, fcsel_s_lo, fcsel_s_mi, fcsel_s_pl, fcsel_s_vs, fcsel_s_vc,
-    fcsel_s_hi, fcsel_s_ls, fcsel_s_ge, fcsel_s_lt, fcsel_s_gt, fcsel_s_le, fcsel_s_al, fcsel_s_nv,
-    fcsel_d_eq, fcsel_d_ne, fcsel_d_hs, fcsel_d_lo, fcsel_d_mi, fcsel_d_pl, fcsel_d_vs, fcsel_d_vc,
-    fcsel_d_hi, fcsel_d_ls, fcsel_d_ge, fcsel_d_lt, fcsel_d_gt, fcsel_d_le, fcsel_d_al, fcsel_d_nv,
+    fcsel_s_eq,
+    fcsel_s_ne,
+    fcsel_s_hs,
+    fcsel_s_lo,
+    fcsel_s_mi,
+    fcsel_s_pl,
+    fcsel_s_vs,
+    fcsel_s_vc,
+    fcsel_s_hi,
+    fcsel_s_ls,
+    fcsel_s_ge,
+    fcsel_s_lt,
+    fcsel_s_gt,
+    fcsel_s_le,
+    fcsel_s_al,
+    fcsel_s_nv,
+    fcsel_d_eq,
+    fcsel_d_ne,
+    fcsel_d_hs,
+    fcsel_d_lo,
+    fcsel_d_mi,
+    fcsel_d_pl,
+    fcsel_d_vs,
+    fcsel_d_vc,
+    fcsel_d_hi,
+    fcsel_d_ls,
+    fcsel_d_ge,
+    fcsel_d_lt,
+    fcsel_d_gt,
+    fcsel_d_le,
+    fcsel_d_al,
+    fcsel_d_nv,
 
     // AdvSIMD NEON
-    vand_8b, vand_16b,
-    vbic_8b, vbic_16b,
-    vorr_8b, vorr_16b,
-    vorn_8b, vorn_16b,
-    veor_8b, veor_16b,
-    vbsl_8b, vbsl_16b,
-    vbit_8b, vbit_16b,
-    vbif_8b, vbif_16b,
-    vnot_8b, vnot_16b,
-    vcnt_8b, vcnt_16b,
-    vrbit_8b, vrbit_16b,
-    vrev16_8b, vrev16_16b,
-    vext_8b, vext_16b,
-    vmovi_8b, vmovi_16b,
-    vorri_8b, vorri_16b,
-    vandi_8b, vandi_16b,
-    vtbl1_8b, vtbl1_16b, vtbl2_8b, vtbl2_16b, vtbl3_8b, vtbl3_16b, vtbl4_8b, vtbl4_16b,
-    vtbx1_8b, vtbx1_16b, vtbx2_8b, vtbx2_16b, vtbx3_8b, vtbx3_16b, vtbx4_8b, vtbx4_16b,
-    vrev32_8b, vrev32_16b, vrev32_4h, vrev32_8h,
-    vaddv_8b, vaddv_16b, vaddv_4h, vaddv_8h, vaddv_4s,
-    vsaddlv_8b, vsaddlv_16b, vsaddlv_4h, vsaddlv_8h, vsaddlv_4s,
-    vuaddlv_8b, vuaddlv_16b, vuaddlv_4h, vuaddlv_8h, vuaddlv_4s,
-    vsmaxv_8b, vsmaxv_16b, vsmaxv_4h, vsmaxv_8h, vsmaxv_4s,
-    vumaxv_8b, vumaxv_16b, vumaxv_4h, vumaxv_8h, vumaxv_4s,
-    vsminv_8b, vsminv_16b, vsminv_4h, vsminv_8h, vsminv_4s,
-    vuminv_8b, vuminv_16b, vuminv_4h, vuminv_8h, vuminv_4s,
-    vsmax_8b, vsmax_16b, vsmax_4h, vsmax_8h, vsmax_2s, vsmax_4s,
-    vumax_8b, vumax_16b, vumax_4h, vumax_8h, vumax_2s, vumax_4s,
-    vsmin_8b, vsmin_16b, vsmin_4h, vsmin_8h, vsmin_2s, vsmin_4s,
-    vumin_8b, vumin_16b, vumin_4h, vumin_8h, vumin_2s, vumin_4s,
-    vmul_8b, vmul_16b, vmul_4h, vmul_8h, vmul_2s, vmul_4s,
-    vmla_8b, vmla_16b, vmla_4h, vmla_8h, vmla_2s, vmla_4s,
-    vmls_8b, vmls_16b, vmls_4h, vmls_8h, vmls_2s, vmls_4s,
-    vrev64_8b, vrev64_16b, vrev64_4h, vrev64_8h, vrev64_2s, vrev64_4s,
-    vclz_8b, vclz_16b, vclz_4h, vclz_8h, vclz_2s, vclz_4s,
-    vcls_8b, vcls_16b, vcls_4h, vcls_8h, vcls_2s, vcls_4s,
-    vxtn_8b, vxtn_16b, vxtn_4h, vxtn_8h, vxtn_2s, vxtn_4s,
-    vshrn_8b, vshrn_16b, vshrn_4h, vshrn_8h, vshrn_2s, vshrn_4s,
-    vsshll_8b, vsshll_16b, vsshll_4h, vsshll_8h, vsshll_2s, vsshll_4s,
-    vushll_8b, vushll_16b, vushll_4h, vushll_8h, vushll_2s, vushll_4s,
-    vadd_8b, vadd_16b, vadd_4h, vadd_8h, vadd_2s, vadd_4s, vadd_2d,
-    vsub_8b, vsub_16b, vsub_4h, vsub_8h, vsub_2s, vsub_4s, vsub_2d,
-    vcmgt_8b, vcmgt_16b, vcmgt_4h, vcmgt_8h, vcmgt_2s, vcmgt_4s, vcmgt_2d,
-    vcmhi_8b, vcmhi_16b, vcmhi_4h, vcmhi_8h, vcmhi_2s, vcmhi_4s, vcmhi_2d,
-    vcmge_8b, vcmge_16b, vcmge_4h, vcmge_8h, vcmge_2s, vcmge_4s, vcmge_2d,
-    vcmhs_8b, vcmhs_16b, vcmhs_4h, vcmhs_8h, vcmhs_2s, vcmhs_4s, vcmhs_2d,
-    vcmtst_8b, vcmtst_16b, vcmtst_4h, vcmtst_8h, vcmtst_2s, vcmtst_4s, vcmtst_2d,
-    vcmeq_8b, vcmeq_16b, vcmeq_4h, vcmeq_8h, vcmeq_2s, vcmeq_4s, vcmeq_2d,
-    vsshl_8b, vsshl_16b, vsshl_4h, vsshl_8h, vsshl_2s, vsshl_4s, vsshl_2d,
-    vushl_8b, vushl_16b, vushl_4h, vushl_8h, vushl_2s, vushl_4s, vushl_2d,
-    vaddp_8b, vaddp_16b, vaddp_4h, vaddp_8h, vaddp_2s, vaddp_4s, vaddp_2d,
-    vcmgt0_8b, vcmgt0_16b, vcmgt0_4h, vcmgt0_8h, vcmgt0_2s, vcmgt0_4s, vcmgt0_2d,
-    vcmge0_8b, vcmge0_16b, vcmge0_4h, vcmge0_8h, vcmge0_2s, vcmge0_4s, vcmge0_2d,
-    vcmeq0_8b, vcmeq0_16b, vcmeq0_4h, vcmeq0_8h, vcmeq0_2s, vcmeq0_4s, vcmeq0_2d,
-    vcmle0_8b, vcmle0_16b, vcmle0_4h, vcmle0_8h, vcmle0_2s, vcmle0_4s, vcmle0_2d,
-    vcmlt0_8b, vcmlt0_16b, vcmlt0_4h, vcmlt0_8h, vcmlt0_2s, vcmlt0_4s, vcmlt0_2d,
-    vabs_8b, vabs_16b, vabs_4h, vabs_8h, vabs_2s, vabs_4s, vabs_2d,
-    vneg_8b, vneg_16b, vneg_4h, vneg_8h, vneg_2s, vneg_4s, vneg_2d,
-    vuzp1_8b, vuzp1_16b, vuzp1_4h, vuzp1_8h, vuzp1_2s, vuzp1_4s, vuzp1_2d,
-    vtrn1_8b, vtrn1_16b, vtrn1_4h, vtrn1_8h, vtrn1_2s, vtrn1_4s, vtrn1_2d,
-    vzip1_8b, vzip1_16b, vzip1_4h, vzip1_8h, vzip1_2s, vzip1_4s, vzip1_2d,
-    vuzp2_8b, vuzp2_16b, vuzp2_4h, vuzp2_8h, vuzp2_2s, vuzp2_4s, vuzp2_2d,
-    vtrn2_8b, vtrn2_16b, vtrn2_4h, vtrn2_8h, vtrn2_2s, vtrn2_4s, vtrn2_2d,
-    vzip2_8b, vzip2_16b, vzip2_4h, vzip2_8h, vzip2_2s, vzip2_4s, vzip2_2d,
-    vdupe_8b, vdupe_16b, vdupe_4h, vdupe_8h, vdupe_2s, vdupe_4s, vdupe_2d,
-    vdupg_8b, vdupg_16b, vdupg_4h, vdupg_8h, vdupg_2s, vdupg_4s, vdupg_2d,
-    vshlu_8b, vshlu_16b, vshlu_4h, vshlu_8h, vshlu_2s, vshlu_4s, vshlu_2d,
-    vshls_8b, vshls_16b, vshls_4h, vshls_8h, vshls_2s, vshls_4s, vshls_2d,
-    vsrau_8b, vsrau_16b, vsrau_4h, vsrau_8h, vsrau_2s, vsrau_4s, vsrau_2d,
-    vsras_8b, vsras_16b, vsras_4h, vsras_8h, vsras_2s, vsras_4s, vsras_2d,
-    vinsg_b, vinsg_h, vinsg_s, vinsg_d,
-    vinse_b, vinse_h, vinse_s, vinse_d,
-    vdups_b, vdups_h, vdups_s, vdups_d,
-    vumov_b, vumov_h, vumov_s, vumov_d,
-    vsmov_bw, vsmov_bx, vsmov_hw, vsmov_hx, vsmov_sx,
+    vand_8b,
+    vand_16b,
+    vbic_8b,
+    vbic_16b,
+    vorr_8b,
+    vorr_16b,
+    vorn_8b,
+    vorn_16b,
+    veor_8b,
+    veor_16b,
+    vbsl_8b,
+    vbsl_16b,
+    vbit_8b,
+    vbit_16b,
+    vbif_8b,
+    vbif_16b,
+    vnot_8b,
+    vnot_16b,
+    vcnt_8b,
+    vcnt_16b,
+    vrbit_8b,
+    vrbit_16b,
+    vrev16_8b,
+    vrev16_16b,
+    vext_8b,
+    vext_16b,
+    vmovi_8b,
+    vmovi_16b,
+    vorri_8b,
+    vorri_16b,
+    vandi_8b,
+    vandi_16b,
+    vtbl1_8b,
+    vtbl1_16b,
+    vtbl2_8b,
+    vtbl2_16b,
+    vtbl3_8b,
+    vtbl3_16b,
+    vtbl4_8b,
+    vtbl4_16b,
+    vtbx1_8b,
+    vtbx1_16b,
+    vtbx2_8b,
+    vtbx2_16b,
+    vtbx3_8b,
+    vtbx3_16b,
+    vtbx4_8b,
+    vtbx4_16b,
+    vrev32_8b,
+    vrev32_16b,
+    vrev32_4h,
+    vrev32_8h,
+    vaddv_8b,
+    vaddv_16b,
+    vaddv_4h,
+    vaddv_8h,
+    vaddv_4s,
+    vsaddlv_8b,
+    vsaddlv_16b,
+    vsaddlv_4h,
+    vsaddlv_8h,
+    vsaddlv_4s,
+    vuaddlv_8b,
+    vuaddlv_16b,
+    vuaddlv_4h,
+    vuaddlv_8h,
+    vuaddlv_4s,
+    vsmaxv_8b,
+    vsmaxv_16b,
+    vsmaxv_4h,
+    vsmaxv_8h,
+    vsmaxv_4s,
+    vumaxv_8b,
+    vumaxv_16b,
+    vumaxv_4h,
+    vumaxv_8h,
+    vumaxv_4s,
+    vsminv_8b,
+    vsminv_16b,
+    vsminv_4h,
+    vsminv_8h,
+    vsminv_4s,
+    vuminv_8b,
+    vuminv_16b,
+    vuminv_4h,
+    vuminv_8h,
+    vuminv_4s,
+    vsmax_8b,
+    vsmax_16b,
+    vsmax_4h,
+    vsmax_8h,
+    vsmax_2s,
+    vsmax_4s,
+    vumax_8b,
+    vumax_16b,
+    vumax_4h,
+    vumax_8h,
+    vumax_2s,
+    vumax_4s,
+    vsmin_8b,
+    vsmin_16b,
+    vsmin_4h,
+    vsmin_8h,
+    vsmin_2s,
+    vsmin_4s,
+    vumin_8b,
+    vumin_16b,
+    vumin_4h,
+    vumin_8h,
+    vumin_2s,
+    vumin_4s,
+    vmul_8b,
+    vmul_16b,
+    vmul_4h,
+    vmul_8h,
+    vmul_2s,
+    vmul_4s,
+    vmla_8b,
+    vmla_16b,
+    vmla_4h,
+    vmla_8h,
+    vmla_2s,
+    vmla_4s,
+    vmls_8b,
+    vmls_16b,
+    vmls_4h,
+    vmls_8h,
+    vmls_2s,
+    vmls_4s,
+    vrev64_8b,
+    vrev64_16b,
+    vrev64_4h,
+    vrev64_8h,
+    vrev64_2s,
+    vrev64_4s,
+    vclz_8b,
+    vclz_16b,
+    vclz_4h,
+    vclz_8h,
+    vclz_2s,
+    vclz_4s,
+    vcls_8b,
+    vcls_16b,
+    vcls_4h,
+    vcls_8h,
+    vcls_2s,
+    vcls_4s,
+    vxtn_8b,
+    vxtn_16b,
+    vxtn_4h,
+    vxtn_8h,
+    vxtn_2s,
+    vxtn_4s,
+    vshrn_8b,
+    vshrn_16b,
+    vshrn_4h,
+    vshrn_8h,
+    vshrn_2s,
+    vshrn_4s,
+    vsshll_8b,
+    vsshll_16b,
+    vsshll_4h,
+    vsshll_8h,
+    vsshll_2s,
+    vsshll_4s,
+    vushll_8b,
+    vushll_16b,
+    vushll_4h,
+    vushll_8h,
+    vushll_2s,
+    vushll_4s,
+    vadd_8b,
+    vadd_16b,
+    vadd_4h,
+    vadd_8h,
+    vadd_2s,
+    vadd_4s,
+    vadd_2d,
+    vsub_8b,
+    vsub_16b,
+    vsub_4h,
+    vsub_8h,
+    vsub_2s,
+    vsub_4s,
+    vsub_2d,
+    vcmgt_8b,
+    vcmgt_16b,
+    vcmgt_4h,
+    vcmgt_8h,
+    vcmgt_2s,
+    vcmgt_4s,
+    vcmgt_2d,
+    vcmhi_8b,
+    vcmhi_16b,
+    vcmhi_4h,
+    vcmhi_8h,
+    vcmhi_2s,
+    vcmhi_4s,
+    vcmhi_2d,
+    vcmge_8b,
+    vcmge_16b,
+    vcmge_4h,
+    vcmge_8h,
+    vcmge_2s,
+    vcmge_4s,
+    vcmge_2d,
+    vcmhs_8b,
+    vcmhs_16b,
+    vcmhs_4h,
+    vcmhs_8h,
+    vcmhs_2s,
+    vcmhs_4s,
+    vcmhs_2d,
+    vcmtst_8b,
+    vcmtst_16b,
+    vcmtst_4h,
+    vcmtst_8h,
+    vcmtst_2s,
+    vcmtst_4s,
+    vcmtst_2d,
+    vcmeq_8b,
+    vcmeq_16b,
+    vcmeq_4h,
+    vcmeq_8h,
+    vcmeq_2s,
+    vcmeq_4s,
+    vcmeq_2d,
+    vsshl_8b,
+    vsshl_16b,
+    vsshl_4h,
+    vsshl_8h,
+    vsshl_2s,
+    vsshl_4s,
+    vsshl_2d,
+    vushl_8b,
+    vushl_16b,
+    vushl_4h,
+    vushl_8h,
+    vushl_2s,
+    vushl_4s,
+    vushl_2d,
+    vaddp_8b,
+    vaddp_16b,
+    vaddp_4h,
+    vaddp_8h,
+    vaddp_2s,
+    vaddp_4s,
+    vaddp_2d,
+    vcmgt0_8b,
+    vcmgt0_16b,
+    vcmgt0_4h,
+    vcmgt0_8h,
+    vcmgt0_2s,
+    vcmgt0_4s,
+    vcmgt0_2d,
+    vcmge0_8b,
+    vcmge0_16b,
+    vcmge0_4h,
+    vcmge0_8h,
+    vcmge0_2s,
+    vcmge0_4s,
+    vcmge0_2d,
+    vcmeq0_8b,
+    vcmeq0_16b,
+    vcmeq0_4h,
+    vcmeq0_8h,
+    vcmeq0_2s,
+    vcmeq0_4s,
+    vcmeq0_2d,
+    vcmle0_8b,
+    vcmle0_16b,
+    vcmle0_4h,
+    vcmle0_8h,
+    vcmle0_2s,
+    vcmle0_4s,
+    vcmle0_2d,
+    vcmlt0_8b,
+    vcmlt0_16b,
+    vcmlt0_4h,
+    vcmlt0_8h,
+    vcmlt0_2s,
+    vcmlt0_4s,
+    vcmlt0_2d,
+    vabs_8b,
+    vabs_16b,
+    vabs_4h,
+    vabs_8h,
+    vabs_2s,
+    vabs_4s,
+    vabs_2d,
+    vneg_8b,
+    vneg_16b,
+    vneg_4h,
+    vneg_8h,
+    vneg_2s,
+    vneg_4s,
+    vneg_2d,
+    vuzp1_8b,
+    vuzp1_16b,
+    vuzp1_4h,
+    vuzp1_8h,
+    vuzp1_2s,
+    vuzp1_4s,
+    vuzp1_2d,
+    vtrn1_8b,
+    vtrn1_16b,
+    vtrn1_4h,
+    vtrn1_8h,
+    vtrn1_2s,
+    vtrn1_4s,
+    vtrn1_2d,
+    vzip1_8b,
+    vzip1_16b,
+    vzip1_4h,
+    vzip1_8h,
+    vzip1_2s,
+    vzip1_4s,
+    vzip1_2d,
+    vuzp2_8b,
+    vuzp2_16b,
+    vuzp2_4h,
+    vuzp2_8h,
+    vuzp2_2s,
+    vuzp2_4s,
+    vuzp2_2d,
+    vtrn2_8b,
+    vtrn2_16b,
+    vtrn2_4h,
+    vtrn2_8h,
+    vtrn2_2s,
+    vtrn2_4s,
+    vtrn2_2d,
+    vzip2_8b,
+    vzip2_16b,
+    vzip2_4h,
+    vzip2_8h,
+    vzip2_2s,
+    vzip2_4s,
+    vzip2_2d,
+    vdupe_8b,
+    vdupe_16b,
+    vdupe_4h,
+    vdupe_8h,
+    vdupe_2s,
+    vdupe_4s,
+    vdupe_2d,
+    vdupg_8b,
+    vdupg_16b,
+    vdupg_4h,
+    vdupg_8h,
+    vdupg_2s,
+    vdupg_4s,
+    vdupg_2d,
+    vshlu_8b,
+    vshlu_16b,
+    vshlu_4h,
+    vshlu_8h,
+    vshlu_2s,
+    vshlu_4s,
+    vshlu_2d,
+    vshls_8b,
+    vshls_16b,
+    vshls_4h,
+    vshls_8h,
+    vshls_2s,
+    vshls_4s,
+    vshls_2d,
+    vsrau_8b,
+    vsrau_16b,
+    vsrau_4h,
+    vsrau_8h,
+    vsrau_2s,
+    vsrau_4s,
+    vsrau_2d,
+    vsras_8b,
+    vsras_16b,
+    vsras_4h,
+    vsras_8h,
+    vsras_2s,
+    vsras_4s,
+    vsras_2d,
+    vinsg_b,
+    vinsg_h,
+    vinsg_s,
+    vinsg_d,
+    vinse_b,
+    vinse_h,
+    vinse_s,
+    vinse_d,
+    vdups_b,
+    vdups_h,
+    vdups_s,
+    vdups_d,
+    vumov_b,
+    vumov_h,
+    vumov_s,
+    vumov_d,
+    vsmov_bw,
+    vsmov_bx,
+    vsmov_hw,
+    vsmov_hx,
+    vsmov_sx,
 
     // Vector FP (2s, 4s, 2d)
-    vfadd_2s, vfadd_4s, vfadd_2d,
-    vfsub_2s, vfsub_4s, vfsub_2d,
-    vfmul_2s, vfmul_4s, vfmul_2d,
-    vfdiv_2s, vfdiv_4s, vfdiv_2d,
-    vfmla_2s, vfmla_4s, vfmla_2d,
-    vfmls_2s, vfmls_4s, vfmls_2d,
-    vfmax_2s, vfmax_4s, vfmax_2d,
-    vfmin_2s, vfmin_4s, vfmin_2d,
-    vfabs_2s, vfabs_4s, vfabs_2d,
-    vfneg_2s, vfneg_4s, vfneg_2d,
-    vfsqrt_2s, vfsqrt_4s, vfsqrt_2d,
+    vfadd_2s,
+    vfadd_4s,
+    vfadd_2d,
+    vfsub_2s,
+    vfsub_4s,
+    vfsub_2d,
+    vfmul_2s,
+    vfmul_4s,
+    vfmul_2d,
+    vfdiv_2s,
+    vfdiv_4s,
+    vfdiv_2d,
+    vfmla_2s,
+    vfmla_4s,
+    vfmla_2d,
+    vfmls_2s,
+    vfmls_4s,
+    vfmls_2d,
+    vfmax_2s,
+    vfmax_4s,
+    vfmax_2d,
+    vfmin_2s,
+    vfmin_4s,
+    vfmin_2d,
+    vfabs_2s,
+    vfabs_4s,
+    vfabs_2d,
+    vfneg_2s,
+    vfneg_4s,
+    vfneg_2d,
+    vfsqrt_2s,
+    vfsqrt_4s,
+    vfsqrt_2d,
 
     // Crypto
-    aese, aesd, aesmc, aesimc,
-    pmull_8b, pmull2_16b, pmull_1q, pmull2_1q,
-    sha1c, sha1p, sha1m, sha1su0, sha1h, sha1su1,
-    sha256h, sha256h2, sha256su0, sha256su1,
-    sha512h, sha512h2, sha512su0, sha512su1,
-    eor3, bcax, rax1,
+    aese,
+    aesd,
+    aesmc,
+    aesimc,
+    pmull_8b,
+    pmull2_16b,
+    pmull_1q,
+    pmull2_1q,
+    sha1c,
+    sha1p,
+    sha1m,
+    sha1su0,
+    sha1h,
+    sha1su1,
+    sha256h,
+    sha256h2,
+    sha256su0,
+    sha256su1,
+    sha512h,
+    sha512h2,
+    sha512su0,
+    sha512su1,
+    eor3,
+    bcax,
+    rax1,
 
     // V2: Unprivileged LDTR/STTR
-    sttr8, sttr16, sttr32, sttr64,
-    ldtr8, ldtr16, ldtr32, ldtr64,
-    ldtrsb64, ldtrsh64, ldtrsw64, ldtrsb32, ldtrsh32,
+    sttr8,
+    sttr16,
+    sttr32,
+    sttr64,
+    ldtr8,
+    ldtr16,
+    ldtr32,
+    ldtr64,
+    ldtrsb64,
+    ldtrsh64,
+    ldtrsw64,
+    ldtrsb32,
+    ldtrsh32,
 
     // V2: Fast system, cache, barrier, timer
-    dc_cvac, ic_ivau, barrier_isb,
-    msr_daifset, msr_daifclr, mrs_daif, msr_daif,
-    msr_sp_el0, msr_tpidr_el1, mrs_cntvct,
+    dc_cvac,
+    ic_ivau,
+    barrier_isb,
+    msr_daifset,
+    msr_daifclr,
+    mrs_daif,
+    msr_daif,
+    msr_sp_el0,
+    msr_tpidr_el1,
+    mrs_cntvct,
+    mrs_cntpct,
 
     // V2: Saturating & scalar AdvSIMD
-    vsqadd_8b, vsqadd_16b, vsqadd_4h, vsqadd_8h, vsqadd_2s, vsqadd_4s, vsqadd_2d,
-    vuqadd_8b, vuqadd_16b, vuqadd_4h, vuqadd_8h, vuqadd_2s, vuqadd_4s, vuqadd_2d,
-    vsqsub_8b, vsqsub_16b, vsqsub_4h, vsqsub_8h, vsqsub_2s, vsqsub_4s, vsqsub_2d,
-    vuqsub_8b, vuqsub_16b, vuqsub_4h, vuqsub_8h, vuqsub_2s, vuqsub_4s, vuqsub_2d,
-    ssqadd_b, ssqadd_h, ssqadd_s, ssqadd_d,
-    suqadd_b, suqadd_h, suqadd_s, suqadd_d,
-    ssqsub_b, ssqsub_h, ssqsub_s, ssqsub_d,
-    suqsub_b, suqsub_h, suqsub_s, suqsub_d,
-    sadd_d, ssub_d,
+    vsqadd_8b,
+    vsqadd_16b,
+    vsqadd_4h,
+    vsqadd_8h,
+    vsqadd_2s,
+    vsqadd_4s,
+    vsqadd_2d,
+    vuqadd_8b,
+    vuqadd_16b,
+    vuqadd_4h,
+    vuqadd_8h,
+    vuqadd_2s,
+    vuqadd_4s,
+    vuqadd_2d,
+    vsqsub_8b,
+    vsqsub_16b,
+    vsqsub_4h,
+    vsqsub_8h,
+    vsqsub_2s,
+    vsqsub_4s,
+    vsqsub_2d,
+    vuqsub_8b,
+    vuqsub_16b,
+    vuqsub_4h,
+    vuqsub_8h,
+    vuqsub_2s,
+    vuqsub_4s,
+    vuqsub_2d,
+    ssqadd_b,
+    ssqadd_h,
+    ssqadd_s,
+    ssqadd_d,
+    suqadd_b,
+    suqadd_h,
+    suqadd_s,
+    suqadd_d,
+    ssqsub_b,
+    ssqsub_h,
+    ssqsub_s,
+    ssqsub_d,
+    suqsub_b,
+    suqsub_h,
+    suqsub_s,
+    suqsub_d,
+    sadd_d,
+    ssub_d,
 
     // V2: Widening, pairwise-long, multiply-long, narrowing
-    vsaddl_8b, vsaddl_16b, vsaddl_4h, vsaddl_8h, vsaddl_2s, vsaddl_4s,
-    vuaddl_8b, vuaddl_16b, vuaddl_4h, vuaddl_8h, vuaddl_2s, vuaddl_4s,
-    vssubl_8b, vssubl_16b, vssubl_4h, vssubl_8h, vssubl_2s, vssubl_4s,
-    vusubl_8b, vusubl_16b, vusubl_4h, vusubl_8h, vusubl_2s, vusubl_4s,
-    vsaddw_8b, vsaddw_16b, vsaddw_4h, vsaddw_8h, vsaddw_2s, vsaddw_4s,
-    vuaddw_8b, vuaddw_16b, vuaddw_4h, vuaddw_8h, vuaddw_2s, vuaddw_4s,
-    vssubw_8b, vssubw_16b, vssubw_4h, vssubw_8h, vssubw_2s, vssubw_4s,
-    vusubw_8b, vusubw_16b, vusubw_4h, vusubw_8h, vusubw_2s, vusubw_4s,
-    vsmull_8b, vsmull_16b, vsmull_4h, vsmull_8h, vsmull_2s, vsmull_4s,
-    vumull_8b, vumull_16b, vumull_4h, vumull_8h, vumull_2s, vumull_4s,
-    vsmlal_8b, vsmlal_16b, vsmlal_4h, vsmlal_8h, vsmlal_2s, vsmlal_4s,
-    vumlal_8b, vumlal_16b, vumlal_4h, vumlal_8h, vumlal_2s, vumlal_4s,
-    vsmlsl_8b, vsmlsl_16b, vsmlsl_4h, vsmlsl_8h, vsmlsl_2s, vsmlsl_4s,
-    vumlsl_8b, vumlsl_16b, vumlsl_4h, vumlsl_8h, vumlsl_2s, vumlsl_4s,
-    vsaddlp_8b, vsaddlp_16b, vsaddlp_4h, vsaddlp_8h, vsaddlp_2s, vsaddlp_4s,
-    vuaddlp_8b, vuaddlp_16b, vuaddlp_4h, vuaddlp_8h, vuaddlp_2s, vuaddlp_4s,
-    vsadalp_8b, vsadalp_16b, vsadalp_4h, vsadalp_8h, vsadalp_2s, vsadalp_4s,
-    vuadalp_8b, vuadalp_16b, vuadalp_4h, vuadalp_8h, vuadalp_2s, vuadalp_4s,
-    vpmul_8b, vpmul_16b,
-    vshll_8b, vshll_16b, vshll_4h, vshll_8h, vshll_2s, vshll_4s,
-    vsqxtn_8b, vsqxtn_16b, vsqxtn_4h, vsqxtn_8h, vsqxtn_2s, vsqxtn_4s,
-    vuqxtn_8b, vuqxtn_16b, vuqxtn_4h, vuqxtn_8h, vuqxtn_2s, vuqxtn_4s,
-    vsqxtun_8b, vsqxtun_16b, vsqxtun_4h, vsqxtun_8h, vsqxtun_2s, vsqxtun_4s,
+    vsaddl_8b,
+    vsaddl_16b,
+    vsaddl_4h,
+    vsaddl_8h,
+    vsaddl_2s,
+    vsaddl_4s,
+    vuaddl_8b,
+    vuaddl_16b,
+    vuaddl_4h,
+    vuaddl_8h,
+    vuaddl_2s,
+    vuaddl_4s,
+    vssubl_8b,
+    vssubl_16b,
+    vssubl_4h,
+    vssubl_8h,
+    vssubl_2s,
+    vssubl_4s,
+    vusubl_8b,
+    vusubl_16b,
+    vusubl_4h,
+    vusubl_8h,
+    vusubl_2s,
+    vusubl_4s,
+    vsaddw_8b,
+    vsaddw_16b,
+    vsaddw_4h,
+    vsaddw_8h,
+    vsaddw_2s,
+    vsaddw_4s,
+    vuaddw_8b,
+    vuaddw_16b,
+    vuaddw_4h,
+    vuaddw_8h,
+    vuaddw_2s,
+    vuaddw_4s,
+    vssubw_8b,
+    vssubw_16b,
+    vssubw_4h,
+    vssubw_8h,
+    vssubw_2s,
+    vssubw_4s,
+    vusubw_8b,
+    vusubw_16b,
+    vusubw_4h,
+    vusubw_8h,
+    vusubw_2s,
+    vusubw_4s,
+    vsmull_8b,
+    vsmull_16b,
+    vsmull_4h,
+    vsmull_8h,
+    vsmull_2s,
+    vsmull_4s,
+    vumull_8b,
+    vumull_16b,
+    vumull_4h,
+    vumull_8h,
+    vumull_2s,
+    vumull_4s,
+    vsmlal_8b,
+    vsmlal_16b,
+    vsmlal_4h,
+    vsmlal_8h,
+    vsmlal_2s,
+    vsmlal_4s,
+    vumlal_8b,
+    vumlal_16b,
+    vumlal_4h,
+    vumlal_8h,
+    vumlal_2s,
+    vumlal_4s,
+    vsmlsl_8b,
+    vsmlsl_16b,
+    vsmlsl_4h,
+    vsmlsl_8h,
+    vsmlsl_2s,
+    vsmlsl_4s,
+    vumlsl_8b,
+    vumlsl_16b,
+    vumlsl_4h,
+    vumlsl_8h,
+    vumlsl_2s,
+    vumlsl_4s,
+    vsaddlp_8b,
+    vsaddlp_16b,
+    vsaddlp_4h,
+    vsaddlp_8h,
+    vsaddlp_2s,
+    vsaddlp_4s,
+    vuaddlp_8b,
+    vuaddlp_16b,
+    vuaddlp_4h,
+    vuaddlp_8h,
+    vuaddlp_2s,
+    vuaddlp_4s,
+    vsadalp_8b,
+    vsadalp_16b,
+    vsadalp_4h,
+    vsadalp_8h,
+    vsadalp_2s,
+    vsadalp_4s,
+    vuadalp_8b,
+    vuadalp_16b,
+    vuadalp_4h,
+    vuadalp_8h,
+    vuadalp_2s,
+    vuadalp_4s,
+    vpmul_8b,
+    vpmul_16b,
+    vshll_8b,
+    vshll_16b,
+    vshll_4h,
+    vshll_8h,
+    vshll_2s,
+    vshll_4s,
+    vsqxtn_8b,
+    vsqxtn_16b,
+    vsqxtn_4h,
+    vsqxtn_8h,
+    vsqxtn_2s,
+    vsqxtn_4s,
+    vuqxtn_8b,
+    vuqxtn_16b,
+    vuqxtn_4h,
+    vuqxtn_8h,
+    vuqxtn_2s,
+    vuqxtn_4s,
+    vsqxtun_8b,
+    vsqxtun_16b,
+    vsqxtun_4h,
+    vsqxtun_8h,
+    vsqxtun_2s,
+    vsqxtun_4s,
     vmovi_2d,
 
     // V2: Vector FP extras
-    vfmaxnm_2s, vfmaxnm_4s, vfmaxnm_2d,
-    vfminnm_2s, vfminnm_4s, vfminnm_2d,
-    vfaddp_2s, vfaddp_4s, vfaddp_2d,
-    vfcmeq_2s, vfcmeq_4s, vfcmeq_2d,
-    vfcmgt_2s, vfcmgt_4s, vfcmgt_2d,
-    vfcmge_2s, vfcmge_4s, vfcmge_2d,
-    vfcmeq0_2s, vfcmeq0_4s, vfcmeq0_2d,
-    vfcmgt0_2s, vfcmgt0_4s, vfcmgt0_2d,
-    vfcmge0_2s, vfcmge0_4s, vfcmge0_2d,
-    vfcmle0_2s, vfcmle0_4s, vfcmle0_2d,
-    vfcmlt0_2s, vfcmlt0_4s, vfcmlt0_2d,
-    vscvtf_2s, vscvtf_4s, vscvtf_2d,
-    vucvtf_2s, vucvtf_4s, vucvtf_2d,
-    vfcvtzs_2s, vfcvtzs_4s, vfcvtzs_2d,
-    vfcvtzu_2s, vfcvtzu_4s, vfcvtzu_2d,
-    vfcvtns_2s, vfcvtns_4s, vfcvtns_2d,
-    vfcvtms_2s, vfcvtms_4s, vfcvtms_2d,
-    vfcvtps_2s, vfcvtps_4s, vfcvtps_2d,
-    vfcvtas_2s, vfcvtas_4s, vfcvtas_2d,
-    vfrintn_2s, vfrintn_4s, vfrintn_2d,
-    vfrintm_2s, vfrintm_4s, vfrintm_2d,
-    vfrintp_2s, vfrintp_4s, vfrintp_2d,
-    vfrintz_2s, vfrintz_4s, vfrintz_2d,
-    vfrinta_2s, vfrinta_4s, vfrinta_2d,
+    vfmaxnm_2s,
+    vfmaxnm_4s,
+    vfmaxnm_2d,
+    vfminnm_2s,
+    vfminnm_4s,
+    vfminnm_2d,
+    vfaddp_2s,
+    vfaddp_4s,
+    vfaddp_2d,
+    vfcmeq_2s,
+    vfcmeq_4s,
+    vfcmeq_2d,
+    vfcmgt_2s,
+    vfcmgt_4s,
+    vfcmgt_2d,
+    vfcmge_2s,
+    vfcmge_4s,
+    vfcmge_2d,
+    vfcmeq0_2s,
+    vfcmeq0_4s,
+    vfcmeq0_2d,
+    vfcmgt0_2s,
+    vfcmgt0_4s,
+    vfcmgt0_2d,
+    vfcmge0_2s,
+    vfcmge0_4s,
+    vfcmge0_2d,
+    vfcmle0_2s,
+    vfcmle0_4s,
+    vfcmle0_2d,
+    vfcmlt0_2s,
+    vfcmlt0_4s,
+    vfcmlt0_2d,
+    vscvtf_2s,
+    vscvtf_4s,
+    vscvtf_2d,
+    vucvtf_2s,
+    vucvtf_4s,
+    vucvtf_2d,
+    vfcvtzs_2s,
+    vfcvtzs_4s,
+    vfcvtzs_2d,
+    vfcvtzu_2s,
+    vfcvtzu_4s,
+    vfcvtzu_2d,
+    vfcvtns_2s,
+    vfcvtns_4s,
+    vfcvtns_2d,
+    vfcvtms_2s,
+    vfcvtms_4s,
+    vfcvtms_2d,
+    vfcvtps_2s,
+    vfcvtps_4s,
+    vfcvtps_2d,
+    vfcvtas_2s,
+    vfcvtas_4s,
+    vfcvtas_2d,
+    vfrintn_2s,
+    vfrintn_4s,
+    vfrintn_2d,
+    vfrintm_2s,
+    vfrintm_4s,
+    vfrintm_2d,
+    vfrintp_2s,
+    vfrintp_4s,
+    vfrintp_2d,
+    vfrintz_2s,
+    vfrintz_4s,
+    vfrintz_2d,
+    vfrinta_2s,
+    vfrinta_4s,
+    vfrinta_2d,
 
     // V2: AdvSIMD LD1R (8 arrangements x 3 modes)
-    vld1r_8b_off, vld1r_8b_post, vld1r_8b_postr,
-    vld1r_16b_off, vld1r_16b_post, vld1r_16b_postr,
-    vld1r_4h_off, vld1r_4h_post, vld1r_4h_postr,
-    vld1r_8h_off, vld1r_8h_post, vld1r_8h_postr,
-    vld1r_2s_off, vld1r_2s_post, vld1r_2s_postr,
-    vld1r_4s_off, vld1r_4s_post, vld1r_4s_postr,
-    vld1r_1d_off, vld1r_1d_post, vld1r_1d_postr,
-    vld1r_2d_off, vld1r_2d_post, vld1r_2d_postr,
+    vld1r_8b_off,
+    vld1r_8b_post,
+    vld1r_8b_postr,
+    vld1r_16b_off,
+    vld1r_16b_post,
+    vld1r_16b_postr,
+    vld1r_4h_off,
+    vld1r_4h_post,
+    vld1r_4h_postr,
+    vld1r_8h_off,
+    vld1r_8h_post,
+    vld1r_8h_postr,
+    vld1r_2s_off,
+    vld1r_2s_post,
+    vld1r_2s_postr,
+    vld1r_4s_off,
+    vld1r_4s_post,
+    vld1r_4s_postr,
+    vld1r_1d_off,
+    vld1r_1d_post,
+    vld1r_1d_postr,
+    vld1r_2d_off,
+    vld1r_2d_post,
+    vld1r_2d_postr,
 
     // V2b: CTR_EL0, DSB, MOVI.D, pairwise min/max
-    mrs_ctr_el0, barrier_dsb, vmovi_d,
-    vsmaxp_8b, vsmaxp_16b, vsmaxp_4h, vsmaxp_8h, vsmaxp_2s, vsmaxp_4s,
-    vumaxp_8b, vumaxp_16b, vumaxp_4h, vumaxp_8h, vumaxp_2s, vumaxp_4s,
-    vsminp_8b, vsminp_16b, vsminp_4h, vsminp_8h, vsminp_2s, vsminp_4s,
-    vuminp_8b, vuminp_16b, vuminp_4h, vuminp_8h, vuminp_2s, vuminp_4s,
+    mrs_ctr_el0,
+    barrier_dsb,
+    vmovi_d,
+    vsmaxp_8b,
+    vsmaxp_16b,
+    vsmaxp_4h,
+    vsmaxp_8h,
+    vsmaxp_2s,
+    vsmaxp_4s,
+    vumaxp_8b,
+    vumaxp_16b,
+    vumaxp_4h,
+    vumaxp_8h,
+    vumaxp_2s,
+    vumaxp_4s,
+    vsminp_8b,
+    vsminp_16b,
+    vsminp_4h,
+    vsminp_8h,
+    vsminp_2s,
+    vsminp_4s,
+    vuminp_8b,
+    vuminp_16b,
+    vuminp_4h,
+    vuminp_8h,
+    vuminp_2s,
+    vuminp_4s,
 
     // V2c: Kernel exception-entry/exit sysregs
-    mrs_elr_el1, msr_elr_el1, mrs_spsr_el1, msr_spsr_el1,
-    mrs_esr_el1, mrs_far_el1, msr_tpidrro_el0,
+    mrs_elr_el1,
+    msr_elr_el1,
+    mrs_spsr_el1,
+    msr_spsr_el1,
+    mrs_esr_el1,
+    mrs_far_el1,
+    msr_tpidrro_el0,
 
     // V2d: Compiler / OpenBLAS / Julia hot ops
-    mrs_cntfrq_el0, wfe, saddp_d,
-    vfmla_e_2s, vfmla_e_4s, vfmla_e_2d,
-    vfmls_e_2s, vfmls_e_4s, vfmls_e_2d,
-    vfmul_e_2s, vfmul_e_4s, vfmul_e_2d,
-    vld2_8b_off, vld2_8b_post, vld2_8b_postr,
-    vld2_16b_off, vld2_16b_post, vld2_16b_postr,
-    vld2_4h_off, vld2_4h_post, vld2_4h_postr,
-    vld2_8h_off, vld2_8h_post, vld2_8h_postr,
-    vld2_2s_off, vld2_2s_post, vld2_2s_postr,
-    vld2_4s_off, vld2_4s_post, vld2_4s_postr,
-    vld2_2d_off, vld2_2d_post, vld2_2d_postr,
-    vst2_8b_off, vst2_8b_post, vst2_8b_postr,
-    vst2_16b_off, vst2_16b_post, vst2_16b_postr,
-    vst2_4h_off, vst2_4h_post, vst2_4h_postr,
-    vst2_8h_off, vst2_8h_post, vst2_8h_postr,
-    vst2_2s_off, vst2_2s_post, vst2_2s_postr,
-    vst2_4s_off, vst2_4s_post, vst2_4s_postr,
-    vst2_2d_off, vst2_2d_post, vst2_2d_postr,
+    mrs_cntfrq_el0,
+    wfe,
+    saddp_d,
+    vfmla_e_2s,
+    vfmla_e_4s,
+    vfmla_e_2d,
+    vfmls_e_2s,
+    vfmls_e_4s,
+    vfmls_e_2d,
+    vfmul_e_2s,
+    vfmul_e_4s,
+    vfmul_e_2d,
+    vld2_8b_off,
+    vld2_8b_post,
+    vld2_8b_postr,
+    vld2_16b_off,
+    vld2_16b_post,
+    vld2_16b_postr,
+    vld2_4h_off,
+    vld2_4h_post,
+    vld2_4h_postr,
+    vld2_8h_off,
+    vld2_8h_post,
+    vld2_8h_postr,
+    vld2_2s_off,
+    vld2_2s_post,
+    vld2_2s_postr,
+    vld2_4s_off,
+    vld2_4s_post,
+    vld2_4s_postr,
+    vld2_2d_off,
+    vld2_2d_post,
+    vld2_2d_postr,
+    vst2_8b_off,
+    vst2_8b_post,
+    vst2_8b_postr,
+    vst2_16b_off,
+    vst2_16b_post,
+    vst2_16b_postr,
+    vst2_4h_off,
+    vst2_4h_post,
+    vst2_4h_postr,
+    vst2_8h_off,
+    vst2_8h_post,
+    vst2_8h_postr,
+    vst2_2s_off,
+    vst2_2s_post,
+    vst2_2s_postr,
+    vst2_4s_off,
+    vst2_4s_post,
+    vst2_4s_postr,
+    vst2_2d_off,
+    vst2_2d_post,
+    vst2_2d_postr,
 
     // V2e: ARMv8.1-v8.5 ISA passthrough (LRCPC, LRCPC2, FlagM/FlagM2, SHA3 XAR, RDM, DotProd, FCMA)
-    ldapr8, ldapr16, ldapr32, ldapr64,
-    ldapur8, ldapur16, ldapur32, ldapur64,
-    ldapursb32, ldapursb64, ldapursh32, ldapursh64, ldapursw64,
-    stlur8, stlur16, stlur32, stlur64,
-    cfinv, rmif, setf8, setf16, axflag, xaflag, xar,
-    vsqrdmlah_4h, vsqrdmlah_8h, vsqrdmlah_2s, vsqrdmlah_4s,
-    vsqrdmlsh_4h, vsqrdmlsh_8h, vsqrdmlsh_2s, vsqrdmlsh_4s,
-    ssqrdmlah_h, ssqrdmlah_s, ssqrdmlsh_h, ssqrdmlsh_s,
-    vsqrdmlah_e_4h, vsqrdmlah_e_8h, vsqrdmlah_e_2s, vsqrdmlah_e_4s,
-    vsqrdmlsh_e_4h, vsqrdmlsh_e_8h, vsqrdmlsh_e_2s, vsqrdmlsh_e_4s,
-    ssqrdmlah_e_h, ssqrdmlah_e_s, ssqrdmlsh_e_h, ssqrdmlsh_e_s,
-    vsdot_2s, vsdot_4s, vudot_2s, vudot_4s,
-    vsdot_e_2s, vsdot_e_4s, vudot_e_2s, vudot_e_4s,
-    vfcadd90_2s, vfcadd90_4s, vfcadd90_2d,
-    vfcadd270_2s, vfcadd270_4s, vfcadd270_2d,
-    vfcmla0_2s, vfcmla0_4s, vfcmla0_2d,
-    vfcmla90_2s, vfcmla90_4s, vfcmla90_2d,
-    vfcmla180_2s, vfcmla180_4s, vfcmla180_2d,
-    vfcmla270_2s, vfcmla270_4s, vfcmla270_2d,
-    vfcmla_e0_4s, vfcmla_e90_4s, vfcmla_e180_4s, vfcmla_e270_4s,
+    ldapr8,
+    ldapr16,
+    ldapr32,
+    ldapr64,
+    ldapur8,
+    ldapur16,
+    ldapur32,
+    ldapur64,
+    ldapursb32,
+    ldapursb64,
+    ldapursh32,
+    ldapursh64,
+    ldapursw64,
+    stlur8,
+    stlur16,
+    stlur32,
+    stlur64,
+    cfinv,
+    rmif,
+    setf8,
+    setf16,
+    axflag,
+    xaflag,
+    xar,
+    vsqrdmlah_4h,
+    vsqrdmlah_8h,
+    vsqrdmlah_2s,
+    vsqrdmlah_4s,
+    vsqrdmlsh_4h,
+    vsqrdmlsh_8h,
+    vsqrdmlsh_2s,
+    vsqrdmlsh_4s,
+    ssqrdmlah_h,
+    ssqrdmlah_s,
+    ssqrdmlsh_h,
+    ssqrdmlsh_s,
+    vsqrdmlah_e_4h,
+    vsqrdmlah_e_8h,
+    vsqrdmlah_e_2s,
+    vsqrdmlah_e_4s,
+    vsqrdmlsh_e_4h,
+    vsqrdmlsh_e_8h,
+    vsqrdmlsh_e_2s,
+    vsqrdmlsh_e_4s,
+    ssqrdmlah_e_h,
+    ssqrdmlah_e_s,
+    ssqrdmlsh_e_h,
+    ssqrdmlsh_e_s,
+    vsdot_2s,
+    vsdot_4s,
+    vudot_2s,
+    vudot_4s,
+    vsdot_e_2s,
+    vsdot_e_4s,
+    vudot_e_2s,
+    vudot_e_4s,
+    vfcadd90_2s,
+    vfcadd90_4s,
+    vfcadd90_2d,
+    vfcadd270_2s,
+    vfcadd270_4s,
+    vfcadd270_2d,
+    vfcmla0_2s,
+    vfcmla0_4s,
+    vfcmla0_2d,
+    vfcmla90_2s,
+    vfcmla90_4s,
+    vfcmla90_2d,
+    vfcmla180_2s,
+    vfcmla180_4s,
+    vfcmla180_2d,
+    vfcmla270_2s,
+    vfcmla270_4s,
+    vfcmla270_2d,
+    vfcmla_e0_4s,
+    vfcmla_e90_4s,
+    vfcmla_e180_4s,
+    vfcmla_e270_4s,
 
     // V2f: High-impact real-world cold-op bypasses
-    fccmp_s_eq, fccmp_s_ne, fccmp_s_hs, fccmp_s_lo, fccmp_s_mi, fccmp_s_pl, fccmp_s_vs, fccmp_s_vc,
-    fccmp_s_hi, fccmp_s_ls, fccmp_s_ge, fccmp_s_lt, fccmp_s_gt, fccmp_s_le, fccmp_s_al, fccmp_s_nv,
-    fccmp_d_eq, fccmp_d_ne, fccmp_d_hs, fccmp_d_lo, fccmp_d_mi, fccmp_d_pl, fccmp_d_vs, fccmp_d_vc,
-    fccmp_d_hi, fccmp_d_ls, fccmp_d_ge, fccmp_d_lt, fccmp_d_gt, fccmp_d_le, fccmp_d_al, fccmp_d_nv,
-    fcvtnu_ws, fcvtnu_xs, fcvtnu_wd, fcvtnu_xd,
-    fcvtpu_ws, fcvtpu_xs, fcvtpu_wd, fcvtpu_xd,
-    fcvtmu_ws, fcvtmu_xs, fcvtmu_wd, fcvtmu_xd,
-    fcvtau_ws, fcvtau_xs, fcvtau_wd, fcvtau_xd,
-    frinti_s, frinti_d, frintx_s, frintx_d,
-    fcvt_sh, fcvt_dh, fcvt_hs, fcvt_hd,
-    sscvtf_s, sscvtf_d, sucvtf_s, sucvtf_d,
-    sfcvtzs_s, sfcvtzs_d, sfcvtzu_s, sfcvtzu_d,
-    sfabd_s, sfabd_d, sfaddp_s, sfaddp_d,
-    vfabd_2s, vfabd_4s, vfabd_2d,
-    vfcvtnu_2s, vfcvtnu_4s, vfcvtnu_2d,
-    vfcvtmu_2s, vfcvtmu_4s, vfcvtmu_2d,
-    vfcvtpu_2s, vfcvtpu_4s, vfcvtpu_2d,
-    vfcvtau_2s, vfcvtau_4s, vfcvtau_2d,
-    vfrinti_2s, vfrinti_4s, vfrinti_2d,
-    vfrintx_2s, vfrintx_4s, vfrintx_2d,
-    vfcvtl_4s, vfcvtl2_4s, vfcvtl_2d, vfcvtl2_2d,
-    vfcvtn_4h, vfcvtn2_8h, vfcvtn_2s, vfcvtn2_4s,
-    vfmaxv_4s, vfminv_4s, vfmaxnmv_4s, vfminnmv_4s,
-    casp32, casp64,
-    vld1l_b_off, vld1l_b_pre, vld1l_b_post,
-    vld1l_h_off, vld1l_h_pre, vld1l_h_post,
-    vld1l_s_off, vld1l_s_pre, vld1l_s_post,
-    vld1l_d_off, vld1l_d_pre, vld1l_d_post,
-    vst1l_b_off, vst1l_b_pre, vst1l_b_post,
-    vst1l_h_off, vst1l_h_pre, vst1l_h_post,
-    vst1l_s_off, vst1l_s_pre, vst1l_s_post,
-    vst1l_d_off, vst1l_d_pre, vst1l_d_post,
-    vld3_8b_off, vld3_8b_post, vld3_8b_postr,
-    vld3_16b_off, vld3_16b_post, vld3_16b_postr,
-    vld3_4h_off, vld3_4h_post, vld3_4h_postr,
-    vld3_8h_off, vld3_8h_post, vld3_8h_postr,
-    vld3_2s_off, vld3_2s_post, vld3_2s_postr,
-    vld3_4s_off, vld3_4s_post, vld3_4s_postr,
-    vld3_2d_off, vld3_2d_post, vld3_2d_postr,
-    vst3_8b_off, vst3_8b_post, vst3_8b_postr,
-    vst3_16b_off, vst3_16b_post, vst3_16b_postr,
-    vst3_4h_off, vst3_4h_post, vst3_4h_postr,
-    vst3_8h_off, vst3_8h_post, vst3_8h_postr,
-    vst3_2s_off, vst3_2s_post, vst3_2s_postr,
-    vst3_4s_off, vst3_4s_post, vst3_4s_postr,
-    vst3_2d_off, vst3_2d_post, vst3_2d_postr,
-    vld4_8b_off, vld4_8b_post, vld4_8b_postr,
-    vld4_16b_off, vld4_16b_post, vld4_16b_postr,
-    vld4_4h_off, vld4_4h_post, vld4_4h_postr,
-    vld4_8h_off, vld4_8h_post, vld4_8h_postr,
-    vld4_2s_off, vld4_2s_post, vld4_2s_postr,
-    vld4_4s_off, vld4_4s_post, vld4_4s_postr,
-    vld4_2d_off, vld4_2d_post, vld4_2d_postr,
-    vst4_8b_off, vst4_8b_post, vst4_8b_postr,
-    vst4_16b_off, vst4_16b_post, vst4_16b_postr,
-    vst4_4h_off, vst4_4h_post, vst4_4h_postr,
-    vst4_8h_off, vst4_8h_post, vst4_8h_postr,
-    vst4_2s_off, vst4_2s_post, vst4_2s_postr,
-    vst4_4s_off, vst4_4s_post, vst4_4s_postr,
-    vst4_2d_off, vst4_2d_post, vst4_2d_postr,
+    fccmp_s_eq,
+    fccmp_s_ne,
+    fccmp_s_hs,
+    fccmp_s_lo,
+    fccmp_s_mi,
+    fccmp_s_pl,
+    fccmp_s_vs,
+    fccmp_s_vc,
+    fccmp_s_hi,
+    fccmp_s_ls,
+    fccmp_s_ge,
+    fccmp_s_lt,
+    fccmp_s_gt,
+    fccmp_s_le,
+    fccmp_s_al,
+    fccmp_s_nv,
+    fccmp_d_eq,
+    fccmp_d_ne,
+    fccmp_d_hs,
+    fccmp_d_lo,
+    fccmp_d_mi,
+    fccmp_d_pl,
+    fccmp_d_vs,
+    fccmp_d_vc,
+    fccmp_d_hi,
+    fccmp_d_ls,
+    fccmp_d_ge,
+    fccmp_d_lt,
+    fccmp_d_gt,
+    fccmp_d_le,
+    fccmp_d_al,
+    fccmp_d_nv,
+    fcvtnu_ws,
+    fcvtnu_xs,
+    fcvtnu_wd,
+    fcvtnu_xd,
+    fcvtpu_ws,
+    fcvtpu_xs,
+    fcvtpu_wd,
+    fcvtpu_xd,
+    fcvtmu_ws,
+    fcvtmu_xs,
+    fcvtmu_wd,
+    fcvtmu_xd,
+    fcvtau_ws,
+    fcvtau_xs,
+    fcvtau_wd,
+    fcvtau_xd,
+    frinti_s,
+    frinti_d,
+    frintx_s,
+    frintx_d,
+    fcvt_sh,
+    fcvt_dh,
+    fcvt_hs,
+    fcvt_hd,
+    sscvtf_s,
+    sscvtf_d,
+    sucvtf_s,
+    sucvtf_d,
+    sfcvtzs_s,
+    sfcvtzs_d,
+    sfcvtzu_s,
+    sfcvtzu_d,
+    sfabd_s,
+    sfabd_d,
+    sfaddp_s,
+    sfaddp_d,
+    vfabd_2s,
+    vfabd_4s,
+    vfabd_2d,
+    vfcvtnu_2s,
+    vfcvtnu_4s,
+    vfcvtnu_2d,
+    vfcvtmu_2s,
+    vfcvtmu_4s,
+    vfcvtmu_2d,
+    vfcvtpu_2s,
+    vfcvtpu_4s,
+    vfcvtpu_2d,
+    vfcvtau_2s,
+    vfcvtau_4s,
+    vfcvtau_2d,
+    vfrinti_2s,
+    vfrinti_4s,
+    vfrinti_2d,
+    vfrintx_2s,
+    vfrintx_4s,
+    vfrintx_2d,
+    vfcvtl_4s,
+    vfcvtl2_4s,
+    vfcvtl_2d,
+    vfcvtl2_2d,
+    vfcvtn_4h,
+    vfcvtn2_8h,
+    vfcvtn_2s,
+    vfcvtn2_4s,
+    vfmaxv_4s,
+    vfminv_4s,
+    vfmaxnmv_4s,
+    vfminnmv_4s,
+    casp32,
+    casp64,
+    vld1l_b_off,
+    vld1l_b_pre,
+    vld1l_b_post,
+    vld1l_h_off,
+    vld1l_h_pre,
+    vld1l_h_post,
+    vld1l_s_off,
+    vld1l_s_pre,
+    vld1l_s_post,
+    vld1l_d_off,
+    vld1l_d_pre,
+    vld1l_d_post,
+    vst1l_b_off,
+    vst1l_b_pre,
+    vst1l_b_post,
+    vst1l_h_off,
+    vst1l_h_pre,
+    vst1l_h_post,
+    vst1l_s_off,
+    vst1l_s_pre,
+    vst1l_s_post,
+    vst1l_d_off,
+    vst1l_d_pre,
+    vst1l_d_post,
+    vld3_8b_off,
+    vld3_8b_post,
+    vld3_8b_postr,
+    vld3_16b_off,
+    vld3_16b_post,
+    vld3_16b_postr,
+    vld3_4h_off,
+    vld3_4h_post,
+    vld3_4h_postr,
+    vld3_8h_off,
+    vld3_8h_post,
+    vld3_8h_postr,
+    vld3_2s_off,
+    vld3_2s_post,
+    vld3_2s_postr,
+    vld3_4s_off,
+    vld3_4s_post,
+    vld3_4s_postr,
+    vld3_2d_off,
+    vld3_2d_post,
+    vld3_2d_postr,
+    vst3_8b_off,
+    vst3_8b_post,
+    vst3_8b_postr,
+    vst3_16b_off,
+    vst3_16b_post,
+    vst3_16b_postr,
+    vst3_4h_off,
+    vst3_4h_post,
+    vst3_4h_postr,
+    vst3_8h_off,
+    vst3_8h_post,
+    vst3_8h_postr,
+    vst3_2s_off,
+    vst3_2s_post,
+    vst3_2s_postr,
+    vst3_4s_off,
+    vst3_4s_post,
+    vst3_4s_postr,
+    vst3_2d_off,
+    vst3_2d_post,
+    vst3_2d_postr,
+    vld4_8b_off,
+    vld4_8b_post,
+    vld4_8b_postr,
+    vld4_16b_off,
+    vld4_16b_post,
+    vld4_16b_postr,
+    vld4_4h_off,
+    vld4_4h_post,
+    vld4_4h_postr,
+    vld4_8h_off,
+    vld4_8h_post,
+    vld4_8h_postr,
+    vld4_2s_off,
+    vld4_2s_post,
+    vld4_2s_postr,
+    vld4_4s_off,
+    vld4_4s_post,
+    vld4_4s_postr,
+    vld4_2d_off,
+    vld4_2d_post,
+    vld4_2d_postr,
+    vst4_8b_off,
+    vst4_8b_post,
+    vst4_8b_postr,
+    vst4_16b_off,
+    vst4_16b_post,
+    vst4_16b_postr,
+    vst4_4h_off,
+    vst4_4h_post,
+    vst4_4h_postr,
+    vst4_8h_off,
+    vst4_8h_post,
+    vst4_8h_postr,
+    vst4_2s_off,
+    vst4_2s_post,
+    vst4_2s_postr,
+    vst4_4s_off,
+    vst4_4s_post,
+    vst4_4s_postr,
+    vst4_2d_off,
+    vst4_2d_post,
+    vst4_2d_postr,
 
     // V2g: Geekbench 6 hot NEON/FP/DSP/Shift-Insert/System bypasses
     msr_dit,
-    vfrecpe_2s, vfrecpe_4s, vfrecpe_2d,
-    vfrsqrte_2s, vfrsqrte_4s, vfrsqrte_2d,
-    vfrecps_2s, vfrecps_4s, vfrecps_2d,
-    vfrsqrts_2s, vfrsqrts_4s, vfrsqrts_2d,
-    sfrecpe_s, sfrecpe_d,
-    sfrsqrte_s, sfrsqrte_d,
-    sfrecps_s, sfrecps_d,
-    sfrsqrts_s, sfrsqrts_d,
-    sfrecpx_s, sfrecpx_d,
-    sfmla_e_s, sfmla_e_d,
-    sfmls_e_s, sfmls_e_d,
-    sfmul_e_s, sfmul_e_d,
-    vsri_8b, vsri_16b, vsri_4h, vsri_8h, vsri_2s, vsri_4s, vsri_2d,
-    vsli_8b, vsli_16b, vsli_4h, vsli_8h, vsli_2s, vsli_4s, vsli_2d,
-    vsrshl_8b, vsrshl_16b, vsrshl_4h, vsrshl_8h, vsrshl_2s, vsrshl_4s, vsrshl_2d,
-    vurshl_8b, vurshl_16b, vurshl_4h, vurshl_8h, vurshl_2s, vurshl_4s, vurshl_2d,
-    vsqshl_8b, vsqshl_16b, vsqshl_4h, vsqshl_8h, vsqshl_2s, vsqshl_4s, vsqshl_2d,
-    vuqshl_8b, vuqshl_16b, vuqshl_4h, vuqshl_8h, vuqshl_2s, vuqshl_4s, vuqshl_2d,
-    vsqrshl_8b, vsqrshl_16b, vsqrshl_4h, vsqrshl_8h, vsqrshl_2s, vsqrshl_4s, vsqrshl_2d,
-    vuqrshl_8b, vuqrshl_16b, vuqrshl_4h, vuqrshl_8h, vuqrshl_2s, vuqrshl_4s, vuqrshl_2d,
-    vsrshl_imm_8b, vsrshl_imm_16b, vsrshl_imm_4h, vsrshl_imm_8h, vsrshl_imm_2s, vsrshl_imm_4s, vsrshl_imm_2d,
-    vurshl_imm_8b, vurshl_imm_16b, vurshl_imm_4h, vurshl_imm_8h, vurshl_imm_2s, vurshl_imm_4s, vurshl_imm_2d,
-    vsrsra_8b, vsrsra_16b, vsrsra_4h, vsrsra_8h, vsrsra_2s, vsrsra_4s, vsrsra_2d,
-    vursra_8b, vursra_16b, vursra_4h, vursra_8h, vursra_2s, vursra_4s, vursra_2d,
-    vrshrn_8b, vrshrn_16b, vrshrn_4h, vrshrn_8h, vrshrn_2s, vrshrn_4s,
-    vsqshrn_8b, vsqshrn_16b, vsqshrn_4h, vsqshrn_8h, vsqshrn_2s, vsqshrn_4s,
-    vuqshrn_8b, vuqshrn_16b, vuqshrn_4h, vuqshrn_8h, vuqshrn_2s, vuqshrn_4s,
-    vsqrshrn_8b, vsqrshrn_16b, vsqrshrn_4h, vsqrshrn_8h, vsqrshrn_2s, vsqrshrn_4s,
-    vuqrshrn_8b, vuqrshrn_16b, vuqrshrn_4h, vuqrshrn_8h, vuqrshrn_2s, vuqrshrn_4s,
-    vsqshrun_8b, vsqshrun_16b, vsqshrun_4h, vsqshrun_8h, vsqshrun_2s, vsqshrun_4s,
-    vsqrshrun_8b, vsqrshrun_16b, vsqrshrun_4h, vsqrshrun_8h, vsqrshrun_2s, vsqrshrun_4s,
-    vshadd_8b, vshadd_16b, vshadd_4h, vshadd_8h, vshadd_2s, vshadd_4s,
-    vuhadd_8b, vuhadd_16b, vuhadd_4h, vuhadd_8h, vuhadd_2s, vuhadd_4s,
-    vsrhadd_8b, vsrhadd_16b, vsrhadd_4h, vsrhadd_8h, vsrhadd_2s, vsrhadd_4s,
-    vurhadd_8b, vurhadd_16b, vurhadd_4h, vurhadd_8h, vurhadd_2s, vurhadd_4s,
-    vshsub_8b, vshsub_16b, vshsub_4h, vshsub_8h, vshsub_2s, vshsub_4s,
-    vuhsub_8b, vuhsub_16b, vuhsub_4h, vuhsub_8h, vuhsub_2s, vuhsub_4s,
-    vsabd_8b, vsabd_16b, vsabd_4h, vsabd_8h, vsabd_2s, vsabd_4s,
-    vuabd_8b, vuabd_16b, vuabd_4h, vuabd_8h, vuabd_2s, vuabd_4s,
-    vsaba_8b, vsaba_16b, vsaba_4h, vsaba_8h, vsaba_2s, vsaba_4s,
-    vuaba_8b, vuaba_16b, vuaba_4h, vuaba_8h, vuaba_2s, vuaba_4s,
-    vsabdl_8b, vsabdl_16b, vsabdl_4h, vsabdl_8h, vsabdl_2s, vsabdl_4s,
-    vuabdl_8b, vuabdl_16b, vuabdl_4h, vuabdl_8h, vuabdl_2s, vuabdl_4s,
-    vsabal_8b, vsabal_16b, vsabal_4h, vsabal_8h, vsabal_2s, vsabal_4s,
-    vuabal_8b, vuabal_16b, vuabal_4h, vuabal_8h, vuabal_2s, vuabal_4s,
-    vaddhn_8b, vaddhn_16b, vaddhn_4h, vaddhn_8h, vaddhn_2s, vaddhn_4s,
-    vraddhn_8b, vraddhn_16b, vraddhn_4h, vraddhn_8h, vraddhn_2s, vraddhn_4s,
-    vsubhn_8b, vsubhn_16b, vsubhn_4h, vsubhn_8h, vsubhn_2s, vsubhn_4s,
-    vrsubhn_8b, vrsubhn_16b, vrsubhn_4h, vrsubhn_8h, vrsubhn_2s, vrsubhn_4s,
-    vsqdmulh_4h, vsqdmulh_8h, vsqdmulh_2s, vsqdmulh_4s,
-    vsqrdmulh_4h, vsqrdmulh_8h, vsqrdmulh_2s, vsqrdmulh_4s,
-    vmul_e_4h, vmul_e_8h, vmul_e_2s, vmul_e_4s,
-    vmla_e_4h, vmla_e_8h, vmla_e_2s, vmla_e_4s,
-    vmls_e_4h, vmls_e_8h, vmls_e_2s, vmls_e_4s,
-    vsqdmulh_e_4h, vsqdmulh_e_8h, vsqdmulh_e_2s, vsqdmulh_e_4s,
-    vsqrdmulh_e_4h, vsqrdmulh_e_8h, vsqrdmulh_e_2s, vsqrdmulh_e_4s,
-    vsmull_e_4h, vsmull_e_8h, vsmull_e_2s, vsmull_e_4s,
-    vumull_e_4h, vumull_e_8h, vumull_e_2s, vumull_e_4s,
-    vsmlal_e_4h, vsmlal_e_8h, vsmlal_e_2s, vsmlal_e_4s,
-    vumlal_e_4h, vumlal_e_8h, vumlal_e_2s, vumlal_e_4s,
-    vsmlsl_e_4h, vsmlsl_e_8h, vsmlsl_e_2s, vsmlsl_e_4s,
-    vumlsl_e_4h, vumlsl_e_8h, vumlsl_e_2s, vumlsl_e_4s,
+    vfrecpe_2s,
+    vfrecpe_4s,
+    vfrecpe_2d,
+    vfrsqrte_2s,
+    vfrsqrte_4s,
+    vfrsqrte_2d,
+    vfrecps_2s,
+    vfrecps_4s,
+    vfrecps_2d,
+    vfrsqrts_2s,
+    vfrsqrts_4s,
+    vfrsqrts_2d,
+    sfrecpe_s,
+    sfrecpe_d,
+    sfrsqrte_s,
+    sfrsqrte_d,
+    sfrecps_s,
+    sfrecps_d,
+    sfrsqrts_s,
+    sfrsqrts_d,
+    sfrecpx_s,
+    sfrecpx_d,
+    sfmla_e_s,
+    sfmla_e_d,
+    sfmls_e_s,
+    sfmls_e_d,
+    sfmul_e_s,
+    sfmul_e_d,
+    vsri_8b,
+    vsri_16b,
+    vsri_4h,
+    vsri_8h,
+    vsri_2s,
+    vsri_4s,
+    vsri_2d,
+    vsli_8b,
+    vsli_16b,
+    vsli_4h,
+    vsli_8h,
+    vsli_2s,
+    vsli_4s,
+    vsli_2d,
+    vsrshl_8b,
+    vsrshl_16b,
+    vsrshl_4h,
+    vsrshl_8h,
+    vsrshl_2s,
+    vsrshl_4s,
+    vsrshl_2d,
+    vurshl_8b,
+    vurshl_16b,
+    vurshl_4h,
+    vurshl_8h,
+    vurshl_2s,
+    vurshl_4s,
+    vurshl_2d,
+    vsqshl_8b,
+    vsqshl_16b,
+    vsqshl_4h,
+    vsqshl_8h,
+    vsqshl_2s,
+    vsqshl_4s,
+    vsqshl_2d,
+    vuqshl_8b,
+    vuqshl_16b,
+    vuqshl_4h,
+    vuqshl_8h,
+    vuqshl_2s,
+    vuqshl_4s,
+    vuqshl_2d,
+    vsqrshl_8b,
+    vsqrshl_16b,
+    vsqrshl_4h,
+    vsqrshl_8h,
+    vsqrshl_2s,
+    vsqrshl_4s,
+    vsqrshl_2d,
+    vuqrshl_8b,
+    vuqrshl_16b,
+    vuqrshl_4h,
+    vuqrshl_8h,
+    vuqrshl_2s,
+    vuqrshl_4s,
+    vuqrshl_2d,
+    vsrshl_imm_8b,
+    vsrshl_imm_16b,
+    vsrshl_imm_4h,
+    vsrshl_imm_8h,
+    vsrshl_imm_2s,
+    vsrshl_imm_4s,
+    vsrshl_imm_2d,
+    vurshl_imm_8b,
+    vurshl_imm_16b,
+    vurshl_imm_4h,
+    vurshl_imm_8h,
+    vurshl_imm_2s,
+    vurshl_imm_4s,
+    vurshl_imm_2d,
+    vsrsra_8b,
+    vsrsra_16b,
+    vsrsra_4h,
+    vsrsra_8h,
+    vsrsra_2s,
+    vsrsra_4s,
+    vsrsra_2d,
+    vursra_8b,
+    vursra_16b,
+    vursra_4h,
+    vursra_8h,
+    vursra_2s,
+    vursra_4s,
+    vursra_2d,
+    vrshrn_8b,
+    vrshrn_16b,
+    vrshrn_4h,
+    vrshrn_8h,
+    vrshrn_2s,
+    vrshrn_4s,
+    vsqshrn_8b,
+    vsqshrn_16b,
+    vsqshrn_4h,
+    vsqshrn_8h,
+    vsqshrn_2s,
+    vsqshrn_4s,
+    vuqshrn_8b,
+    vuqshrn_16b,
+    vuqshrn_4h,
+    vuqshrn_8h,
+    vuqshrn_2s,
+    vuqshrn_4s,
+    vsqrshrn_8b,
+    vsqrshrn_16b,
+    vsqrshrn_4h,
+    vsqrshrn_8h,
+    vsqrshrn_2s,
+    vsqrshrn_4s,
+    vuqrshrn_8b,
+    vuqrshrn_16b,
+    vuqrshrn_4h,
+    vuqrshrn_8h,
+    vuqrshrn_2s,
+    vuqrshrn_4s,
+    vsqshrun_8b,
+    vsqshrun_16b,
+    vsqshrun_4h,
+    vsqshrun_8h,
+    vsqshrun_2s,
+    vsqshrun_4s,
+    vsqrshrun_8b,
+    vsqrshrun_16b,
+    vsqrshrun_4h,
+    vsqrshrun_8h,
+    vsqrshrun_2s,
+    vsqrshrun_4s,
+    vshadd_8b,
+    vshadd_16b,
+    vshadd_4h,
+    vshadd_8h,
+    vshadd_2s,
+    vshadd_4s,
+    vuhadd_8b,
+    vuhadd_16b,
+    vuhadd_4h,
+    vuhadd_8h,
+    vuhadd_2s,
+    vuhadd_4s,
+    vsrhadd_8b,
+    vsrhadd_16b,
+    vsrhadd_4h,
+    vsrhadd_8h,
+    vsrhadd_2s,
+    vsrhadd_4s,
+    vurhadd_8b,
+    vurhadd_16b,
+    vurhadd_4h,
+    vurhadd_8h,
+    vurhadd_2s,
+    vurhadd_4s,
+    vshsub_8b,
+    vshsub_16b,
+    vshsub_4h,
+    vshsub_8h,
+    vshsub_2s,
+    vshsub_4s,
+    vuhsub_8b,
+    vuhsub_16b,
+    vuhsub_4h,
+    vuhsub_8h,
+    vuhsub_2s,
+    vuhsub_4s,
+    vsabd_8b,
+    vsabd_16b,
+    vsabd_4h,
+    vsabd_8h,
+    vsabd_2s,
+    vsabd_4s,
+    vuabd_8b,
+    vuabd_16b,
+    vuabd_4h,
+    vuabd_8h,
+    vuabd_2s,
+    vuabd_4s,
+    vsaba_8b,
+    vsaba_16b,
+    vsaba_4h,
+    vsaba_8h,
+    vsaba_2s,
+    vsaba_4s,
+    vuaba_8b,
+    vuaba_16b,
+    vuaba_4h,
+    vuaba_8h,
+    vuaba_2s,
+    vuaba_4s,
+    vsabdl_8b,
+    vsabdl_16b,
+    vsabdl_4h,
+    vsabdl_8h,
+    vsabdl_2s,
+    vsabdl_4s,
+    vuabdl_8b,
+    vuabdl_16b,
+    vuabdl_4h,
+    vuabdl_8h,
+    vuabdl_2s,
+    vuabdl_4s,
+    vsabal_8b,
+    vsabal_16b,
+    vsabal_4h,
+    vsabal_8h,
+    vsabal_2s,
+    vsabal_4s,
+    vuabal_8b,
+    vuabal_16b,
+    vuabal_4h,
+    vuabal_8h,
+    vuabal_2s,
+    vuabal_4s,
+    vaddhn_8b,
+    vaddhn_16b,
+    vaddhn_4h,
+    vaddhn_8h,
+    vaddhn_2s,
+    vaddhn_4s,
+    vraddhn_8b,
+    vraddhn_16b,
+    vraddhn_4h,
+    vraddhn_8h,
+    vraddhn_2s,
+    vraddhn_4s,
+    vsubhn_8b,
+    vsubhn_16b,
+    vsubhn_4h,
+    vsubhn_8h,
+    vsubhn_2s,
+    vsubhn_4s,
+    vrsubhn_8b,
+    vrsubhn_16b,
+    vrsubhn_4h,
+    vrsubhn_8h,
+    vrsubhn_2s,
+    vrsubhn_4s,
+    vsqdmulh_4h,
+    vsqdmulh_8h,
+    vsqdmulh_2s,
+    vsqdmulh_4s,
+    vsqrdmulh_4h,
+    vsqrdmulh_8h,
+    vsqrdmulh_2s,
+    vsqrdmulh_4s,
+    vmul_e_4h,
+    vmul_e_8h,
+    vmul_e_2s,
+    vmul_e_4s,
+    vmla_e_4h,
+    vmla_e_8h,
+    vmla_e_2s,
+    vmla_e_4s,
+    vmls_e_4h,
+    vmls_e_8h,
+    vmls_e_2s,
+    vmls_e_4s,
+    vsqdmulh_e_4h,
+    vsqdmulh_e_8h,
+    vsqdmulh_e_2s,
+    vsqdmulh_e_4s,
+    vsqrdmulh_e_4h,
+    vsqrdmulh_e_8h,
+    vsqrdmulh_e_2s,
+    vsqrdmulh_e_4s,
+    vsmull_e_4h,
+    vsmull_e_8h,
+    vsmull_e_2s,
+    vsmull_e_4s,
+    vumull_e_4h,
+    vumull_e_8h,
+    vumull_e_2s,
+    vumull_e_4s,
+    vsmlal_e_4h,
+    vsmlal_e_8h,
+    vsmlal_e_2s,
+    vsmlal_e_4s,
+    vumlal_e_4h,
+    vumlal_e_8h,
+    vumlal_e_2s,
+    vumlal_e_4s,
+    vsmlsl_e_4h,
+    vsmlsl_e_8h,
+    vsmlsl_e_2s,
+    vsmlsl_e_4s,
+    vumlsl_e_4h,
+    vumlsl_e_8h,
+    vumlsl_e_2s,
+    vumlsl_e_4s,
 
     // V2h: 4x cloned non-SP/hot handlers & Geekbench 6 superinstructions
-    ldr64_nosp_c0, ldr64_nosp_c1, ldr64_nosp_c2, ldr64_nosp_c3,
-    ldr32_nosp_c0, ldr32_nosp_c1, ldr32_nosp_c2, ldr32_nosp_c3,
-    ldr8_nosp_c0, ldr8_nosp_c1, ldr8_nosp_c2, ldr8_nosp_c3,
-    str64_nosp_c0, str64_nosp_c1, str64_nosp_c2, str64_nosp_c3,
-    str32_nosp_c0, str32_nosp_c1, str32_nosp_c2, str32_nosp_c3,
-    str8_nosp_c0, str8_nosp_c1, str8_nosp_c2, str8_nosp_c3,
-    ldp64_nosp_c0, ldp64_nosp_c1, ldp64_nosp_c2, ldp64_nosp_c3,
-    stp64_nosp_c0, stp64_nosp_c1, stp64_nosp_c2, stp64_nosp_c3,
-    vldr128_nosp_c0, vldr128_nosp_c1, vldr128_nosp_c2, vldr128_nosp_c3,
-    vstr128_nosp_c0, vstr128_nosp_c1, vstr128_nosp_c2, vstr128_nosp_c3,
-    add_i64_c0, add_i64_c1, add_i64_c2, add_i64_c3,
-    add_r64_c0, add_r64_c1, add_r64_c2, add_r64_c3,
-    sub_i64_c0, sub_i64_c1, sub_i64_c2, sub_i64_c3,
-    add_i32_c0, add_i32_c1, add_i32_c2, add_i32_c3,
-    mov_reg64_c0, mov_reg64_c1, mov_reg64_c2, mov_reg64_c3,
-    mov_reg32_c0, mov_reg32_c1, mov_reg32_c2, mov_reg32_c3,
-    mov_imm_c0, mov_imm_c1, mov_imm_c2, mov_imm_c3,
-    vfmla_4s_c0, vfmla_4s_c1, vfmla_4s_c2, vfmla_4s_c3,
-    vfmul_4s_c0, vfmul_4s_c1, vfmul_4s_c2, vfmul_4s_c3,
+    ldr64_nosp_c0,
+    ldr64_nosp_c1,
+    ldr64_nosp_c2,
+    ldr64_nosp_c3,
+    ldr32_nosp_c0,
+    ldr32_nosp_c1,
+    ldr32_nosp_c2,
+    ldr32_nosp_c3,
+    ldr8_nosp_c0,
+    ldr8_nosp_c1,
+    ldr8_nosp_c2,
+    ldr8_nosp_c3,
+    str64_nosp_c0,
+    str64_nosp_c1,
+    str64_nosp_c2,
+    str64_nosp_c3,
+    str32_nosp_c0,
+    str32_nosp_c1,
+    str32_nosp_c2,
+    str32_nosp_c3,
+    str8_nosp_c0,
+    str8_nosp_c1,
+    str8_nosp_c2,
+    str8_nosp_c3,
+    ldp64_nosp_c0,
+    ldp64_nosp_c1,
+    ldp64_nosp_c2,
+    ldp64_nosp_c3,
+    stp64_nosp_c0,
+    stp64_nosp_c1,
+    stp64_nosp_c2,
+    stp64_nosp_c3,
+    vldr128_nosp_c0,
+    vldr128_nosp_c1,
+    vldr128_nosp_c2,
+    vldr128_nosp_c3,
+    vstr128_nosp_c0,
+    vstr128_nosp_c1,
+    vstr128_nosp_c2,
+    vstr128_nosp_c3,
+    add_i64_c0,
+    add_i64_c1,
+    add_i64_c2,
+    add_i64_c3,
+    add_r64_c0,
+    add_r64_c1,
+    add_r64_c2,
+    add_r64_c3,
+    sub_i64_c0,
+    sub_i64_c1,
+    sub_i64_c2,
+    sub_i64_c3,
+    add_i32_c0,
+    add_i32_c1,
+    add_i32_c2,
+    add_i32_c3,
+    mov_reg64_c0,
+    mov_reg64_c1,
+    mov_reg64_c2,
+    mov_reg64_c3,
+    mov_reg32_c0,
+    mov_reg32_c1,
+    mov_reg32_c2,
+    mov_reg32_c3,
+    mov_imm_c0,
+    mov_imm_c1,
+    mov_imm_c2,
+    mov_imm_c3,
+    vfmla_4s_c0,
+    vfmla_4s_c1,
+    vfmla_4s_c2,
+    vfmla_4s_c3,
+    vfmul_4s_c0,
+    vfmul_4s_c1,
+    vfmul_4s_c2,
+    vfmul_4s_c3,
     mov_imm_2,
     mov64_mov64,
     mov32_mov32,
@@ -830,92 +2561,329 @@ pub const FastOp = enum(u16) {
     vfmul4s_vfadd4s,
 
     // V2i: Batch 3 — xreg/uxtw/sp clones, ALU clones, branch/CMP clones, 2-op & 3-op fusions
-    ldr64_xreg_nosp_c0, ldr64_xreg_nosp_c1, ldr64_xreg_nosp_c2, ldr64_xreg_nosp_c3,
-    str64_xreg_nosp_c0, str64_xreg_nosp_c1, str64_xreg_nosp_c2, str64_xreg_nosp_c3,
-    ldr32_xreg_nosp_c0, ldr32_xreg_nosp_c1, ldr32_xreg_nosp_c2, ldr32_xreg_nosp_c3,
-    str32_xreg_nosp_c0, str32_xreg_nosp_c1, str32_xreg_nosp_c2, str32_xreg_nosp_c3,
-    ldr16_xreg_nosp_c0, ldr16_xreg_nosp_c1, ldr16_xreg_nosp_c2, ldr16_xreg_nosp_c3,
-    str16_xreg_nosp_c0, str16_xreg_nosp_c1, str16_xreg_nosp_c2, str16_xreg_nosp_c3,
-    ldr8_xreg_nosp_c0, ldr8_xreg_nosp_c1, ldr8_xreg_nosp_c2, ldr8_xreg_nosp_c3,
-    str8_xreg_nosp_c0, str8_xreg_nosp_c1, str8_xreg_nosp_c2, str8_xreg_nosp_c3,
-    ldr64_uxtw_nosp_c0, ldr64_uxtw_nosp_c1, ldr64_uxtw_nosp_c2, ldr64_uxtw_nosp_c3,
-    ldr32_uxtw_nosp_c0, ldr32_uxtw_nosp_c1, ldr32_uxtw_nosp_c2, ldr32_uxtw_nosp_c3,
-    str32_uxtw_nosp_c0, str32_uxtw_nosp_c1, str32_uxtw_nosp_c2, str32_uxtw_nosp_c3,
-    ldr8_uxtw_nosp_c0, ldr8_uxtw_nosp_c1, ldr8_uxtw_nosp_c2, ldr8_uxtw_nosp_c3,
-    ldr64_sp_c0, ldr64_sp_c1, ldr64_sp_c2, ldr64_sp_c3,
-    str64_sp_c0, str64_sp_c1, str64_sp_c2, str64_sp_c3,
-    ldp64_sp_c0, ldp64_sp_c1, ldp64_sp_c2, ldp64_sp_c3,
-    stp64_sp_c0, stp64_sp_c1, stp64_sp_c2, stp64_sp_c3,
+    ldr64_xreg_nosp_c0,
+    ldr64_xreg_nosp_c1,
+    ldr64_xreg_nosp_c2,
+    ldr64_xreg_nosp_c3,
+    str64_xreg_nosp_c0,
+    str64_xreg_nosp_c1,
+    str64_xreg_nosp_c2,
+    str64_xreg_nosp_c3,
+    ldr32_xreg_nosp_c0,
+    ldr32_xreg_nosp_c1,
+    ldr32_xreg_nosp_c2,
+    ldr32_xreg_nosp_c3,
+    str32_xreg_nosp_c0,
+    str32_xreg_nosp_c1,
+    str32_xreg_nosp_c2,
+    str32_xreg_nosp_c3,
+    ldr16_xreg_nosp_c0,
+    ldr16_xreg_nosp_c1,
+    ldr16_xreg_nosp_c2,
+    ldr16_xreg_nosp_c3,
+    str16_xreg_nosp_c0,
+    str16_xreg_nosp_c1,
+    str16_xreg_nosp_c2,
+    str16_xreg_nosp_c3,
+    ldr8_xreg_nosp_c0,
+    ldr8_xreg_nosp_c1,
+    ldr8_xreg_nosp_c2,
+    ldr8_xreg_nosp_c3,
+    str8_xreg_nosp_c0,
+    str8_xreg_nosp_c1,
+    str8_xreg_nosp_c2,
+    str8_xreg_nosp_c3,
+    ldr64_uxtw_nosp_c0,
+    ldr64_uxtw_nosp_c1,
+    ldr64_uxtw_nosp_c2,
+    ldr64_uxtw_nosp_c3,
+    ldr32_uxtw_nosp_c0,
+    ldr32_uxtw_nosp_c1,
+    ldr32_uxtw_nosp_c2,
+    ldr32_uxtw_nosp_c3,
+    str32_uxtw_nosp_c0,
+    str32_uxtw_nosp_c1,
+    str32_uxtw_nosp_c2,
+    str32_uxtw_nosp_c3,
+    ldr8_uxtw_nosp_c0,
+    ldr8_uxtw_nosp_c1,
+    ldr8_uxtw_nosp_c2,
+    ldr8_uxtw_nosp_c3,
+    ldr64_sp_c0,
+    ldr64_sp_c1,
+    ldr64_sp_c2,
+    ldr64_sp_c3,
+    str64_sp_c0,
+    str64_sp_c1,
+    str64_sp_c2,
+    str64_sp_c3,
+    ldp64_sp_c0,
+    ldp64_sp_c1,
+    ldp64_sp_c2,
+    ldp64_sp_c3,
+    stp64_sp_c0,
+    stp64_sp_c1,
+    stp64_sp_c2,
+    stp64_sp_c3,
 
-    sub_i32_c0, sub_i32_c1, sub_i32_c2, sub_i32_c3,
-    add_r32_c0, add_r32_c1, add_r32_c2, add_r32_c3,
-    sub_r32_c0, sub_r32_c1, sub_r32_c2, sub_r32_c3,
-    sub_r64_c0, sub_r64_c1, sub_r64_c2, sub_r64_c3,
-    and_i32_c0, and_i32_c1, and_i32_c2, and_i32_c3,
-    and_i64_c0, and_i64_c1, and_i64_c2, and_i64_c3,
-    and_r32_c0, and_r32_c1, and_r32_c2, and_r32_c3,
-    and_r64_c0, and_r64_c1, and_r64_c2, and_r64_c3,
-    orr_r32_c0, orr_r32_c1, orr_r32_c2, orr_r32_c3,
-    orr_r64_c0, orr_r64_c1, orr_r64_c2, orr_r64_c3,
-    eor_r32_c0, eor_r32_c1, eor_r32_c2, eor_r32_c3,
-    eor_r64_c0, eor_r64_c1, eor_r64_c2, eor_r64_c3,
-    add_lsl64_c0, add_lsl64_c1, add_lsl64_c2, add_lsl64_c3,
-    add_lsl32_c0, add_lsl32_c1, add_lsl32_c2, add_lsl32_c3,
-    lsl_i64_c0, lsl_i64_c1, lsl_i64_c2, lsl_i64_c3,
-    lsr_i64_c0, lsr_i64_c1, lsr_i64_c2, lsr_i64_c3,
-    lsl_i32_c0, lsl_i32_c1, lsl_i32_c2, lsl_i32_c3,
-    lsr_i32_c0, lsr_i32_c1, lsr_i32_c2, lsr_i32_c3,
+    sub_i32_c0,
+    sub_i32_c1,
+    sub_i32_c2,
+    sub_i32_c3,
+    add_r32_c0,
+    add_r32_c1,
+    add_r32_c2,
+    add_r32_c3,
+    sub_r32_c0,
+    sub_r32_c1,
+    sub_r32_c2,
+    sub_r32_c3,
+    sub_r64_c0,
+    sub_r64_c1,
+    sub_r64_c2,
+    sub_r64_c3,
+    and_i32_c0,
+    and_i32_c1,
+    and_i32_c2,
+    and_i32_c3,
+    and_i64_c0,
+    and_i64_c1,
+    and_i64_c2,
+    and_i64_c3,
+    and_r32_c0,
+    and_r32_c1,
+    and_r32_c2,
+    and_r32_c3,
+    and_r64_c0,
+    and_r64_c1,
+    and_r64_c2,
+    and_r64_c3,
+    orr_r32_c0,
+    orr_r32_c1,
+    orr_r32_c2,
+    orr_r32_c3,
+    orr_r64_c0,
+    orr_r64_c1,
+    orr_r64_c2,
+    orr_r64_c3,
+    eor_r32_c0,
+    eor_r32_c1,
+    eor_r32_c2,
+    eor_r32_c3,
+    eor_r64_c0,
+    eor_r64_c1,
+    eor_r64_c2,
+    eor_r64_c3,
+    add_lsl64_c0,
+    add_lsl64_c1,
+    add_lsl64_c2,
+    add_lsl64_c3,
+    add_lsl32_c0,
+    add_lsl32_c1,
+    add_lsl32_c2,
+    add_lsl32_c3,
+    lsl_i64_c0,
+    lsl_i64_c1,
+    lsl_i64_c2,
+    lsl_i64_c3,
+    lsr_i64_c0,
+    lsr_i64_c1,
+    lsr_i64_c2,
+    lsr_i64_c3,
+    lsl_i32_c0,
+    lsl_i32_c1,
+    lsl_i32_c2,
+    lsl_i32_c3,
+    lsr_i32_c0,
+    lsr_i32_c1,
+    lsr_i32_c2,
+    lsr_i32_c3,
 
-    cbz64_c0, cbz64_c1, cbz64_c2, cbz64_c3,
-    cbnz64_c0, cbnz64_c1, cbnz64_c2, cbnz64_c3,
-    cbz32_c0, cbz32_c1, cbz32_c2, cbz32_c3,
-    cbnz32_c0, cbnz32_c1, cbnz32_c2, cbnz32_c3,
-    b_clone_c0, b_clone_c1, b_clone_c2, b_clone_c3,
+    cbz64_c0,
+    cbz64_c1,
+    cbz64_c2,
+    cbz64_c3,
+    cbnz64_c0,
+    cbnz64_c1,
+    cbnz64_c2,
+    cbnz64_c3,
+    cbz32_c0,
+    cbz32_c1,
+    cbz32_c2,
+    cbz32_c3,
+    cbnz32_c0,
+    cbnz32_c1,
+    cbnz32_c2,
+    cbnz32_c3,
+    b_clone_c0,
+    b_clone_c1,
+    b_clone_c2,
+    b_clone_c3,
 
-    f_cmpi64_eq_c0, f_cmpi64_eq_c1, f_cmpi64_eq_c2, f_cmpi64_eq_c3,
-    f_cmpi64_ne_c0, f_cmpi64_ne_c1, f_cmpi64_ne_c2, f_cmpi64_ne_c3,
-    f_cmpi64_hs_c0, f_cmpi64_hs_c1, f_cmpi64_hs_c2, f_cmpi64_hs_c3,
-    f_cmpi64_lo_c0, f_cmpi64_lo_c1, f_cmpi64_lo_c2, f_cmpi64_lo_c3,
-    f_cmpi64_hi_c0, f_cmpi64_hi_c1, f_cmpi64_hi_c2, f_cmpi64_hi_c3,
-    f_cmpi64_ls_c0, f_cmpi64_ls_c1, f_cmpi64_ls_c2, f_cmpi64_ls_c3,
-    f_cmpi64_ge_c0, f_cmpi64_ge_c1, f_cmpi64_ge_c2, f_cmpi64_ge_c3,
-    f_cmpi64_lt_c0, f_cmpi64_lt_c1, f_cmpi64_lt_c2, f_cmpi64_lt_c3,
+    f_cmpi64_eq_c0,
+    f_cmpi64_eq_c1,
+    f_cmpi64_eq_c2,
+    f_cmpi64_eq_c3,
+    f_cmpi64_ne_c0,
+    f_cmpi64_ne_c1,
+    f_cmpi64_ne_c2,
+    f_cmpi64_ne_c3,
+    f_cmpi64_hs_c0,
+    f_cmpi64_hs_c1,
+    f_cmpi64_hs_c2,
+    f_cmpi64_hs_c3,
+    f_cmpi64_lo_c0,
+    f_cmpi64_lo_c1,
+    f_cmpi64_lo_c2,
+    f_cmpi64_lo_c3,
+    f_cmpi64_hi_c0,
+    f_cmpi64_hi_c1,
+    f_cmpi64_hi_c2,
+    f_cmpi64_hi_c3,
+    f_cmpi64_ls_c0,
+    f_cmpi64_ls_c1,
+    f_cmpi64_ls_c2,
+    f_cmpi64_ls_c3,
+    f_cmpi64_ge_c0,
+    f_cmpi64_ge_c1,
+    f_cmpi64_ge_c2,
+    f_cmpi64_ge_c3,
+    f_cmpi64_lt_c0,
+    f_cmpi64_lt_c1,
+    f_cmpi64_lt_c2,
+    f_cmpi64_lt_c3,
 
-    f_cmpi32_eq_c0, f_cmpi32_eq_c1, f_cmpi32_eq_c2, f_cmpi32_eq_c3,
-    f_cmpi32_ne_c0, f_cmpi32_ne_c1, f_cmpi32_ne_c2, f_cmpi32_ne_c3,
-    f_cmpi32_hs_c0, f_cmpi32_hs_c1, f_cmpi32_hs_c2, f_cmpi32_hs_c3,
-    f_cmpi32_lo_c0, f_cmpi32_lo_c1, f_cmpi32_lo_c2, f_cmpi32_lo_c3,
-    f_cmpi32_hi_c0, f_cmpi32_hi_c1, f_cmpi32_hi_c2, f_cmpi32_hi_c3,
-    f_cmpi32_ls_c0, f_cmpi32_ls_c1, f_cmpi32_ls_c2, f_cmpi32_ls_c3,
-    f_cmpi32_ge_c0, f_cmpi32_ge_c1, f_cmpi32_ge_c2, f_cmpi32_ge_c3,
-    f_cmpi32_lt_c0, f_cmpi32_lt_c1, f_cmpi32_lt_c2, f_cmpi32_lt_c3,
+    f_cmpi32_eq_c0,
+    f_cmpi32_eq_c1,
+    f_cmpi32_eq_c2,
+    f_cmpi32_eq_c3,
+    f_cmpi32_ne_c0,
+    f_cmpi32_ne_c1,
+    f_cmpi32_ne_c2,
+    f_cmpi32_ne_c3,
+    f_cmpi32_hs_c0,
+    f_cmpi32_hs_c1,
+    f_cmpi32_hs_c2,
+    f_cmpi32_hs_c3,
+    f_cmpi32_lo_c0,
+    f_cmpi32_lo_c1,
+    f_cmpi32_lo_c2,
+    f_cmpi32_lo_c3,
+    f_cmpi32_hi_c0,
+    f_cmpi32_hi_c1,
+    f_cmpi32_hi_c2,
+    f_cmpi32_hi_c3,
+    f_cmpi32_ls_c0,
+    f_cmpi32_ls_c1,
+    f_cmpi32_ls_c2,
+    f_cmpi32_ls_c3,
+    f_cmpi32_ge_c0,
+    f_cmpi32_ge_c1,
+    f_cmpi32_ge_c2,
+    f_cmpi32_ge_c3,
+    f_cmpi32_lt_c0,
+    f_cmpi32_lt_c1,
+    f_cmpi32_lt_c2,
+    f_cmpi32_lt_c3,
 
-    f_cmpr64_eq_c0, f_cmpr64_eq_c1, f_cmpr64_eq_c2, f_cmpr64_eq_c3,
-    f_cmpr64_ne_c0, f_cmpr64_ne_c1, f_cmpr64_ne_c2, f_cmpr64_ne_c3,
-    f_cmpr64_hs_c0, f_cmpr64_hs_c1, f_cmpr64_hs_c2, f_cmpr64_hs_c3,
-    f_cmpr64_lo_c0, f_cmpr64_lo_c1, f_cmpr64_lo_c2, f_cmpr64_lo_c3,
-    f_cmpr64_hi_c0, f_cmpr64_hi_c1, f_cmpr64_hi_c2, f_cmpr64_hi_c3,
-    f_cmpr64_ls_c0, f_cmpr64_ls_c1, f_cmpr64_ls_c2, f_cmpr64_ls_c3,
-    f_cmpr64_ge_c0, f_cmpr64_ge_c1, f_cmpr64_ge_c2, f_cmpr64_ge_c3,
-    f_cmpr64_lt_c0, f_cmpr64_lt_c1, f_cmpr64_lt_c2, f_cmpr64_lt_c3,
+    f_cmpr64_eq_c0,
+    f_cmpr64_eq_c1,
+    f_cmpr64_eq_c2,
+    f_cmpr64_eq_c3,
+    f_cmpr64_ne_c0,
+    f_cmpr64_ne_c1,
+    f_cmpr64_ne_c2,
+    f_cmpr64_ne_c3,
+    f_cmpr64_hs_c0,
+    f_cmpr64_hs_c1,
+    f_cmpr64_hs_c2,
+    f_cmpr64_hs_c3,
+    f_cmpr64_lo_c0,
+    f_cmpr64_lo_c1,
+    f_cmpr64_lo_c2,
+    f_cmpr64_lo_c3,
+    f_cmpr64_hi_c0,
+    f_cmpr64_hi_c1,
+    f_cmpr64_hi_c2,
+    f_cmpr64_hi_c3,
+    f_cmpr64_ls_c0,
+    f_cmpr64_ls_c1,
+    f_cmpr64_ls_c2,
+    f_cmpr64_ls_c3,
+    f_cmpr64_ge_c0,
+    f_cmpr64_ge_c1,
+    f_cmpr64_ge_c2,
+    f_cmpr64_ge_c3,
+    f_cmpr64_lt_c0,
+    f_cmpr64_lt_c1,
+    f_cmpr64_lt_c2,
+    f_cmpr64_lt_c3,
 
-    f_cmpr32_eq_c0, f_cmpr32_eq_c1, f_cmpr32_eq_c2, f_cmpr32_eq_c3,
-    f_cmpr32_ne_c0, f_cmpr32_ne_c1, f_cmpr32_ne_c2, f_cmpr32_ne_c3,
-    f_cmpr32_hs_c0, f_cmpr32_hs_c1, f_cmpr32_hs_c2, f_cmpr32_hs_c3,
-    f_cmpr32_lo_c0, f_cmpr32_lo_c1, f_cmpr32_lo_c2, f_cmpr32_lo_c3,
-    f_cmpr32_hi_c0, f_cmpr32_hi_c1, f_cmpr32_hi_c2, f_cmpr32_hi_c3,
-    f_cmpr32_ls_c0, f_cmpr32_ls_c1, f_cmpr32_ls_c2, f_cmpr32_ls_c3,
-    f_cmpr32_ge_c0, f_cmpr32_ge_c1, f_cmpr32_ge_c2, f_cmpr32_ge_c3,
-    f_cmpr32_lt_c0, f_cmpr32_lt_c1, f_cmpr32_lt_c2, f_cmpr32_lt_c3,
+    f_cmpr32_eq_c0,
+    f_cmpr32_eq_c1,
+    f_cmpr32_eq_c2,
+    f_cmpr32_eq_c3,
+    f_cmpr32_ne_c0,
+    f_cmpr32_ne_c1,
+    f_cmpr32_ne_c2,
+    f_cmpr32_ne_c3,
+    f_cmpr32_hs_c0,
+    f_cmpr32_hs_c1,
+    f_cmpr32_hs_c2,
+    f_cmpr32_hs_c3,
+    f_cmpr32_lo_c0,
+    f_cmpr32_lo_c1,
+    f_cmpr32_lo_c2,
+    f_cmpr32_lo_c3,
+    f_cmpr32_hi_c0,
+    f_cmpr32_hi_c1,
+    f_cmpr32_hi_c2,
+    f_cmpr32_hi_c3,
+    f_cmpr32_ls_c0,
+    f_cmpr32_ls_c1,
+    f_cmpr32_ls_c2,
+    f_cmpr32_ls_c3,
+    f_cmpr32_ge_c0,
+    f_cmpr32_ge_c1,
+    f_cmpr32_ge_c2,
+    f_cmpr32_ge_c3,
+    f_cmpr32_lt_c0,
+    f_cmpr32_lt_c1,
+    f_cmpr32_lt_c2,
+    f_cmpr32_lt_c3,
 
-    b_eq_clone_c0, b_eq_clone_c1, b_eq_clone_c2, b_eq_clone_c3,
-    b_ne_clone_c0, b_ne_clone_c1, b_ne_clone_c2, b_ne_clone_c3,
-    b_hs_clone_c0, b_hs_clone_c1, b_hs_clone_c2, b_hs_clone_c3,
-    b_lo_clone_c0, b_lo_clone_c1, b_lo_clone_c2, b_lo_clone_c3,
-    b_hi_clone_c0, b_hi_clone_c1, b_hi_clone_c2, b_hi_clone_c3,
-    b_ls_clone_c0, b_ls_clone_c1, b_ls_clone_c2, b_ls_clone_c3,
-    b_ge_clone_c0, b_ge_clone_c1, b_ge_clone_c2, b_ge_clone_c3,
-    b_lt_clone_c0, b_lt_clone_c1, b_lt_clone_c2, b_lt_clone_c3,
+    b_eq_clone_c0,
+    b_eq_clone_c1,
+    b_eq_clone_c2,
+    b_eq_clone_c3,
+    b_ne_clone_c0,
+    b_ne_clone_c1,
+    b_ne_clone_c2,
+    b_ne_clone_c3,
+    b_hs_clone_c0,
+    b_hs_clone_c1,
+    b_hs_clone_c2,
+    b_hs_clone_c3,
+    b_lo_clone_c0,
+    b_lo_clone_c1,
+    b_lo_clone_c2,
+    b_lo_clone_c3,
+    b_hi_clone_c0,
+    b_hi_clone_c1,
+    b_hi_clone_c2,
+    b_hi_clone_c3,
+    b_ls_clone_c0,
+    b_ls_clone_c1,
+    b_ls_clone_c2,
+    b_ls_clone_c3,
+    b_ge_clone_c0,
+    b_ge_clone_c1,
+    b_ge_clone_c2,
+    b_ge_clone_c3,
+    b_lt_clone_c0,
+    b_lt_clone_c1,
+    b_lt_clone_c2,
+    b_lt_clone_c3,
 
     add_i64_cmpr64_bne,
     add_i64_cmpr64_blo,
@@ -934,14 +2902,54 @@ pub const FastOp = enum(u16) {
     adrp_add_ldr64,
     adrp_add_ldr32,
 
-    f_cmpi64_csel_eq, f_cmpi64_csel_ne, f_cmpi64_csel_lo, f_cmpi64_csel_hs, f_cmpi64_csel_lt, f_cmpi64_csel_ge,
-    f_cmpi32_csel_eq, f_cmpi32_csel_ne, f_cmpi32_csel_lo, f_cmpi32_csel_hs, f_cmpi32_csel_lt, f_cmpi32_csel_ge,
-    f_cmpr64_csel_eq, f_cmpr64_csel_ne, f_cmpr64_csel_lo, f_cmpr64_csel_hs, f_cmpr64_csel_lt, f_cmpr64_csel_ge,
-    f_cmpr32_csel_eq, f_cmpr32_csel_ne, f_cmpr32_csel_lo, f_cmpr32_csel_hs, f_cmpr32_csel_lt, f_cmpr32_csel_ge,
-    f_addsi64_eq, f_addsi64_ne, f_addsi32_eq, f_addsi32_ne,
-    f_andsr64_eq, f_andsr64_ne, f_andsr32_eq, f_andsr32_ne,
-    f_fcmp_s_eq, f_fcmp_s_ne, f_fcmp_s_mi, f_fcmp_s_pl, f_fcmp_s_gt, f_fcmp_s_ge, f_fcmp_s_lt, f_fcmp_s_le,
-    f_fcmp_d_eq, f_fcmp_d_ne, f_fcmp_d_mi, f_fcmp_d_pl, f_fcmp_d_gt, f_fcmp_d_ge, f_fcmp_d_lt, f_fcmp_d_le,
+    f_cmpi64_csel_eq,
+    f_cmpi64_csel_ne,
+    f_cmpi64_csel_lo,
+    f_cmpi64_csel_hs,
+    f_cmpi64_csel_lt,
+    f_cmpi64_csel_ge,
+    f_cmpi32_csel_eq,
+    f_cmpi32_csel_ne,
+    f_cmpi32_csel_lo,
+    f_cmpi32_csel_hs,
+    f_cmpi32_csel_lt,
+    f_cmpi32_csel_ge,
+    f_cmpr64_csel_eq,
+    f_cmpr64_csel_ne,
+    f_cmpr64_csel_lo,
+    f_cmpr64_csel_hs,
+    f_cmpr64_csel_lt,
+    f_cmpr64_csel_ge,
+    f_cmpr32_csel_eq,
+    f_cmpr32_csel_ne,
+    f_cmpr32_csel_lo,
+    f_cmpr32_csel_hs,
+    f_cmpr32_csel_lt,
+    f_cmpr32_csel_ge,
+    f_addsi64_eq,
+    f_addsi64_ne,
+    f_addsi32_eq,
+    f_addsi32_ne,
+    f_andsr64_eq,
+    f_andsr64_ne,
+    f_andsr32_eq,
+    f_andsr32_ne,
+    f_fcmp_s_eq,
+    f_fcmp_s_ne,
+    f_fcmp_s_mi,
+    f_fcmp_s_pl,
+    f_fcmp_s_gt,
+    f_fcmp_s_ge,
+    f_fcmp_s_lt,
+    f_fcmp_s_le,
+    f_fcmp_d_eq,
+    f_fcmp_d_ne,
+    f_fcmp_d_mi,
+    f_fcmp_d_pl,
+    f_fcmp_d_gt,
+    f_fcmp_d_ge,
+    f_fcmp_d_lt,
+    f_fcmp_d_le,
     ldr64_str64,
     ldr32_str32,
     ldr8_str8,
@@ -958,14 +2966,38 @@ pub const FastOp = enum(u16) {
 
     // V2j: AdvSIMD LD/ST 2..4 single-element lane, scalar fixed-point FCVTZS/FCVTZU,
     //      page-bounded native memcpy/memset loops, & zero-branch unrolled NEON/Mem superinstructions
-    vld2l_b, vld2l_h, vld2l_s, vld2l_d,
-    vst2l_b, vst2l_h, vst2l_s, vst2l_d,
-    vld3l_b, vld3l_h, vld3l_s, vld3l_d,
-    vst3l_b, vst3l_h, vst3l_s, vst3l_d,
-    vld4l_b, vld4l_h, vld4l_s, vld4l_d,
-    vst4l_b, vst4l_h, vst4l_s, vst4l_d,
-    fcvtzs_fix_ws, fcvtzs_fix_xs, fcvtzs_fix_wd, fcvtzs_fix_xd,
-    fcvtzu_fix_ws, fcvtzu_fix_xs, fcvtzu_fix_wd, fcvtzu_fix_xd,
+    vld2l_b,
+    vld2l_h,
+    vld2l_s,
+    vld2l_d,
+    vst2l_b,
+    vst2l_h,
+    vst2l_s,
+    vst2l_d,
+    vld3l_b,
+    vld3l_h,
+    vld3l_s,
+    vld3l_d,
+    vst3l_b,
+    vst3l_h,
+    vst3l_s,
+    vst3l_d,
+    vld4l_b,
+    vld4l_h,
+    vld4l_s,
+    vld4l_d,
+    vst4l_b,
+    vst4l_h,
+    vst4l_s,
+    vst4l_d,
+    fcvtzs_fix_ws,
+    fcvtzs_fix_xs,
+    fcvtzs_fix_wd,
+    fcvtzs_fix_xd,
+    fcvtzu_fix_ws,
+    fcvtzu_fix_xs,
+    fcvtzu_fix_wd,
+    fcvtzu_fix_xd,
     loop_memcpy_q16,
     loop_memset_stp16,
     loop_glibc_memcpy64,
@@ -977,9 +3009,18 @@ pub const FastOp = enum(u16) {
     vfmla4s_x4,
     vfmul_e_4s_x4,
     vldr128_nosp_x4,
-    vushll0_ll, vushll0_lh, vushll0_hl, vushll0_hh,
-    vumull4s_ll, vumull4s_lh, vumull4s_hl, vumull4s_hh,
-    vumlal4s_ll, vumlal4s_lh, vumlal4s_hl, vumlal4s_hh,
+    vushll0_ll,
+    vushll0_lh,
+    vushll0_hl,
+    vushll0_hh,
+    vumull4s_ll,
+    vumull4s_lh,
+    vumull4s_hl,
+    vumull4s_hh,
+    vumlal4s_ll,
+    vumlal4s_lh,
+    vumlal4s_hl,
+    vumlal4s_hh,
     ldr8_nosp_x4,
     dc_cvau,
 
@@ -1538,9 +3579,9 @@ pub const FastEngine = struct {
         if (self.stat_cold_total == 0 and self.stat_resolves == 0) return;
         const slow_op = self.stat_cold_total - self.stat_cold_tlb - self.stat_cold_slow_other;
         std.debug.print("FAST_STATS resolves={d} page_hits={d} decodes={d} polls={d} poll_exits={d} cold_total={d} cold_tlb_fast={d} cold_slow_op={d} cold_slow_other={d}\n", .{
-            self.stat_resolves, self.stat_page_hits, self.stat_page_decodes,
-            self.stat_polls, self.stat_poll_exits,
-            self.stat_cold_total, self.stat_cold_tlb, slow_op, self.stat_cold_slow_other,
+            self.stat_resolves, self.stat_page_hits,  self.stat_page_decodes,
+            self.stat_polls,    self.stat_poll_exits, self.stat_cold_total,
+            self.stat_cold_tlb, slow_op,              self.stat_cold_slow_other,
         });
         dumpTopWords("COLD_OP", &self.stat_cold_words);
         dumpTopWords("COLD_OTHER", &self.stat_other_words);
@@ -1561,7 +3602,7 @@ pub const FastEngine = struct {
             .seen_pool_epoch = pool.pool_epoch.load(.acquire),
         };
         if (comptime enabled) {
-            std.debug.assert(tinyarm_fast_offsets[@intFromEnum(FastOp.count)] == 0xdead);
+            std.debug.assert(tinyarm_fast_offsets[@backingInt(FastOp.count)] == 0xdead);
         }
         return self;
     }
@@ -2061,7 +4102,7 @@ extern const tinyarm_fast_offsets: [std.enums.values(FastOp).len + 1]u16;
 
 inline fn opOffset(op: FastOp) u16 {
     if (comptime !enabled) return 0;
-    return tinyarm_fast_offsets[@intFromEnum(op)];
+    return tinyarm_fast_offsets[@backingInt(op)];
 }
 
 comptime {
@@ -2871,9 +4912,9 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
     pg.insns[page_insns] = .{ .offset = opOffset(.page_end) };
 
     // Fusion pass (only fuse pair (i, i+1) / triple (i, i+1, i+2) if interior slots are NOT branch targets!)
-    const b_base = @intFromEnum(FastOp.b_eq);
-    const csel32_base = @intFromEnum(FastOp.csel32_eq);
-    const csel64_base = @intFromEnum(FastOp.csel64_eq);
+    const b_base = @backingInt(FastOp.b_eq);
+    const csel32_base = @backingInt(FastOp.csel32_eq);
+    const csel64_base = @backingInt(FastOp.csel64_eq);
     var i: usize = 0;
     while (i + 1 < page_insns) : (i += 1) {
         if ((targets[(i + 1) >> 5] & (@as(u32, 1) << @intCast((i + 1) & 31))) != 0) continue;
@@ -3086,19 +5127,19 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         // V2j: Zero-branch paired widening NEON (ushll#0, umull, umlal lo/hi pairs)
         if ((op_a == .vushll_8b or op_a == .vushll_16b) and a.ra == 0 and (op_b == .vushll_8b or op_b == .vushll_16b) and b.ra == 0) {
             const idx2: usize = (if (op_a == .vushll_16b) @as(usize, 2) else 0) + (if (op_b == .vushll_16b) @as(usize, 1) else 0);
-            a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.vushll0_ll) + idx2));
+            a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.vushll0_ll) + idx2)));
             a.flags |= ir_flag_fused;
             i += 1;
             continue;
         } else if ((op_a == .vumull_4h or op_a == .vumull_8h) and (op_b == .vumull_4h or op_b == .vumull_8h)) {
             const idx2: usize = (if (op_a == .vumull_8h) @as(usize, 2) else 0) + (if (op_b == .vumull_8h) @as(usize, 1) else 0);
-            a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.vumull4s_ll) + idx2));
+            a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.vumull4s_ll) + idx2)));
             a.flags |= ir_flag_fused;
             i += 1;
             continue;
         } else if ((op_a == .vumlal_4h or op_a == .vumlal_8h) and (op_b == .vumlal_4h or op_b == .vumlal_8h)) {
             const idx2: usize = (if (op_a == .vumlal_8h) @as(usize, 2) else 0) + (if (op_b == .vumlal_8h) @as(usize, 1) else 0);
-            a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.vumlal4s_ll) + idx2));
+            a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.vumlal4s_ll) + idx2)));
             a.flags |= ir_flag_fused;
             i += 1;
             continue;
@@ -3179,33 +5220,33 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         }
 
         // Fuse SUBS imm / SUBS reg / ANDS imm / ADDS imm / ANDS reg / FCMP + B.cond
-        const b_idx = @intFromEnum(op_b);
+        const b_idx = @backingInt(op_b);
         if (b_idx >= b_base and b_idx < b_base + 16) {
             const cond = b_idx - b_base;
             const clone_idx: usize = (i ^ (i >> 2)) & 3;
             if (op_a == .subs_i32) {
                 if (a.rd == reg_sink) {
                     if (hotCond8(cond)) |hc| {
-                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi32_eq_c0) + hc * 4 + clone_idx));
+                        a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpi32_eq_c0) + hc * 4 + clone_idx)));
                         a.flags |= ir_flag_fused;
                         i += 1;
                         continue;
                     }
                 }
-                a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsi32_eq) + cond));
+                a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_subsi32_eq) + cond)));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_a == .subs_i64) {
                 if (a.rd == reg_sink) {
                     if (hotCond8(cond)) |hc| {
-                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi64_eq_c0) + hc * 4 + clone_idx));
+                        a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpi64_eq_c0) + hc * 4 + clone_idx)));
                         a.flags |= ir_flag_fused;
                         i += 1;
                         continue;
                     }
                 }
-                a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsi64_eq) + cond));
+                a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_subsi64_eq) + cond)));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
@@ -3219,14 +5260,14 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
                 };
                 if (st == 0 and a.rd == reg_sink) {
                     if (hotCond8(cond)) |hc| {
-                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr32_eq_c0) + hc * 4 + clone_idx));
+                        a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpr32_eq_c0) + hc * 4 + clone_idx)));
                         a.flags |= ir_flag_fused;
                         i += 1;
                         continue;
                     }
                 }
                 a.aux = st;
-                a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsr32_eq) + cond));
+                a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_subsr32_eq) + cond)));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
@@ -3240,24 +5281,24 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
                 };
                 if (st == 0 and a.rd == reg_sink) {
                     if (hotCond8(cond)) |hc| {
-                        a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr64_eq_c0) + hc * 4 + clone_idx));
+                        a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpr64_eq_c0) + hc * 4 + clone_idx)));
                         a.flags |= ir_flag_fused;
                         i += 1;
                         continue;
                     }
                 }
                 a.aux = st;
-                a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_subsr64_eq) + cond));
+                a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_subsr64_eq) + cond)));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_a == .ands_i32) {
-                a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_andsi32_eq) + cond));
+                a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_andsi32_eq) + cond)));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
             } else if (op_a == .ands_i64) {
-                a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_andsi64_eq) + cond));
+                a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_andsi64_eq) + cond)));
                 a.flags |= ir_flag_fused;
                 i += 1;
                 continue;
@@ -3283,14 +5324,14 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
                 continue;
             } else if (op_a == .fcmp_s) {
                 if (fcmpCond8(cond)) |fc| {
-                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_fcmp_s_eq) + fc));
+                    a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_fcmp_s_eq) + fc)));
                     a.flags |= ir_flag_fused;
                     i += 1;
                     continue;
                 }
             } else if (op_a == .fcmp_d) {
                 if (fcmpCond8(cond)) |fc| {
-                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_fcmp_d_eq) + fc));
+                    a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_fcmp_d_eq) + fc)));
                     a.flags |= ir_flag_fused;
                     i += 1;
                     continue;
@@ -3302,12 +5343,12 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         if (b_idx >= csel64_base and b_idx < csel64_base + 16 and a.rd == reg_sink) {
             if (cselCond6(b_idx - csel64_base)) |cc6| {
                 if (op_a == .subs_i64) {
-                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi64_csel_eq) + cc6));
+                    a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpi64_csel_eq) + cc6)));
                     a.flags |= ir_flag_fused;
                     i += 1;
                     continue;
                 } else if (op_a == .subs_r64) {
-                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr64_csel_eq) + cc6));
+                    a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpr64_csel_eq) + cc6)));
                     a.flags |= ir_flag_fused;
                     i += 1;
                     continue;
@@ -3316,12 +5357,12 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         } else if (b_idx >= csel32_base and b_idx < csel32_base + 16 and a.rd == reg_sink) {
             if (cselCond6(b_idx - csel32_base)) |cc6| {
                 if (op_a == .subs_i32) {
-                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpi32_csel_eq) + cc6));
+                    a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpi32_csel_eq) + cc6)));
                     a.flags |= ir_flag_fused;
                     i += 1;
                     continue;
                 } else if (op_a == .subs_r32) {
-                    a.offset = opOffset(@enumFromInt(@intFromEnum(FastOp.f_cmpr32_csel_eq) + cc6));
+                    a.offset = opOffset(@fromBackingInt(@intCast(@backingInt(FastOp.f_cmpr32_csel_eq) + cc6)));
                     a.flags |= ir_flag_fused;
                     i += 1;
                     continue;
@@ -3638,68 +5679,68 @@ fn decodePage(pg: *FastPage, page_bytes: [*]const u8) void {
         if ((ir.flags & ir_flag_fused) != 0) continue;
         const c: usize = (j ^ (j >> 2)) & 3;
         const cloned: ?FastOp = switch (ops[j]) {
-            .ldr64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.ldr64_nosp_c0) else @intFromEnum(FastOp.ldr64_sp_c0)) + c),
-            .ldr32_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr32_nosp_c0) + c) else null,
-            .ldr8_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr8_nosp_c0) + c) else null,
-            .str64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.str64_nosp_c0) else @intFromEnum(FastOp.str64_sp_c0)) + c),
-            .str32_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str32_nosp_c0) + c) else null,
-            .str8_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str8_nosp_c0) + c) else null,
-            .ldp64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.ldp64_nosp_c0) else @intFromEnum(FastOp.ldp64_sp_c0)) + c),
-            .stp64_off => @enumFromInt((if (ir.rn != reg_sp) @intFromEnum(FastOp.stp64_nosp_c0) else @intFromEnum(FastOp.stp64_sp_c0)) + c),
-            .vldr128_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.vldr128_nosp_c0) + c) else null,
-            .vstr128_off => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.vstr128_nosp_c0) + c) else null,
-            .ldr64_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr64_xreg_nosp_c0) + c) else null,
-            .str64_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str64_xreg_nosp_c0) + c) else null,
-            .ldr32_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr32_xreg_nosp_c0) + c) else null,
-            .str32_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str32_xreg_nosp_c0) + c) else null,
-            .ldr16_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr16_xreg_nosp_c0) + c) else null,
-            .str16_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str16_xreg_nosp_c0) + c) else null,
-            .ldr8_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr8_xreg_nosp_c0) + c) else null,
-            .str8_xreg => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str8_xreg_nosp_c0) + c) else null,
-            .ldr64_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr64_uxtw_nosp_c0) + c) else null,
-            .ldr32_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr32_uxtw_nosp_c0) + c) else null,
-            .str32_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.str32_uxtw_nosp_c0) + c) else null,
-            .ldr8_uxtw => if (ir.rn != reg_sp) @enumFromInt(@intFromEnum(FastOp.ldr8_uxtw_nosp_c0) + c) else null,
-            .add_i64 => @enumFromInt(@intFromEnum(FastOp.add_i64_c0) + c),
-            .add_r64 => @enumFromInt(@intFromEnum(FastOp.add_r64_c0) + c),
-            .sub_i64 => @enumFromInt(@intFromEnum(FastOp.sub_i64_c0) + c),
-            .add_i32 => @enumFromInt(@intFromEnum(FastOp.add_i32_c0) + c),
-            .sub_i32 => @enumFromInt(@intFromEnum(FastOp.sub_i32_c0) + c),
-            .add_r32 => @enumFromInt(@intFromEnum(FastOp.add_r32_c0) + c),
-            .sub_r32 => @enumFromInt(@intFromEnum(FastOp.sub_r32_c0) + c),
-            .sub_r64 => @enumFromInt(@intFromEnum(FastOp.sub_r64_c0) + c),
-            .and_i32 => @enumFromInt(@intFromEnum(FastOp.and_i32_c0) + c),
-            .and_i64 => @enumFromInt(@intFromEnum(FastOp.and_i64_c0) + c),
-            .and_r32 => @enumFromInt(@intFromEnum(FastOp.and_r32_c0) + c),
-            .and_r64 => @enumFromInt(@intFromEnum(FastOp.and_r64_c0) + c),
-            .orr_r32 => @enumFromInt(@intFromEnum(FastOp.orr_r32_c0) + c),
-            .orr_r64 => @enumFromInt(@intFromEnum(FastOp.orr_r64_c0) + c),
-            .eor_r32 => @enumFromInt(@intFromEnum(FastOp.eor_r32_c0) + c),
-            .eor_r64 => @enumFromInt(@intFromEnum(FastOp.eor_r64_c0) + c),
-            .add_lsl64 => @enumFromInt(@intFromEnum(FastOp.add_lsl64_c0) + c),
-            .add_lsl32 => @enumFromInt(@intFromEnum(FastOp.add_lsl32_c0) + c),
-            .lsl_i64 => @enumFromInt(@intFromEnum(FastOp.lsl_i64_c0) + c),
-            .lsr_i64 => @enumFromInt(@intFromEnum(FastOp.lsr_i64_c0) + c),
-            .lsl_i32 => @enumFromInt(@intFromEnum(FastOp.lsl_i32_c0) + c),
-            .lsr_i32 => @enumFromInt(@intFromEnum(FastOp.lsr_i32_c0) + c),
-            .mov_reg64 => @enumFromInt(@intFromEnum(FastOp.mov_reg64_c0) + c),
-            .mov_reg32 => @enumFromInt(@intFromEnum(FastOp.mov_reg32_c0) + c),
-            .mov_imm => @enumFromInt(@intFromEnum(FastOp.mov_imm_c0) + c),
-            .vfmla_4s => @enumFromInt(@intFromEnum(FastOp.vfmla_4s_c0) + c),
-            .vfmul_4s => @enumFromInt(@intFromEnum(FastOp.vfmul_4s_c0) + c),
-            .cbz64 => @enumFromInt(@intFromEnum(FastOp.cbz64_c0) + c),
-            .cbnz64 => @enumFromInt(@intFromEnum(FastOp.cbnz64_c0) + c),
-            .cbz32 => @enumFromInt(@intFromEnum(FastOp.cbz32_c0) + c),
-            .cbnz32 => @enumFromInt(@intFromEnum(FastOp.cbnz32_c0) + c),
-            .b => @enumFromInt(@intFromEnum(FastOp.b_clone_c0) + c),
-            .b_eq => @enumFromInt(@intFromEnum(FastOp.b_eq_clone_c0) + c),
-            .b_ne => @enumFromInt(@intFromEnum(FastOp.b_ne_clone_c0) + c),
-            .b_hs => @enumFromInt(@intFromEnum(FastOp.b_hs_clone_c0) + c),
-            .b_lo => @enumFromInt(@intFromEnum(FastOp.b_lo_clone_c0) + c),
-            .b_hi => @enumFromInt(@intFromEnum(FastOp.b_hi_clone_c0) + c),
-            .b_ls => @enumFromInt(@intFromEnum(FastOp.b_ls_clone_c0) + c),
-            .b_ge => @enumFromInt(@intFromEnum(FastOp.b_ge_clone_c0) + c),
-            .b_lt => @enumFromInt(@intFromEnum(FastOp.b_lt_clone_c0) + c),
+            .ldr64_off => @fromBackingInt(@intCast((if (ir.rn != reg_sp) @backingInt(FastOp.ldr64_nosp_c0) else @backingInt(FastOp.ldr64_sp_c0)) + c)),
+            .ldr32_off => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr32_nosp_c0) + c)) else null,
+            .ldr8_off => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr8_nosp_c0) + c)) else null,
+            .str64_off => @fromBackingInt(@intCast((if (ir.rn != reg_sp) @backingInt(FastOp.str64_nosp_c0) else @backingInt(FastOp.str64_sp_c0)) + c)),
+            .str32_off => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str32_nosp_c0) + c)) else null,
+            .str8_off => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str8_nosp_c0) + c)) else null,
+            .ldp64_off => @fromBackingInt(@intCast((if (ir.rn != reg_sp) @backingInt(FastOp.ldp64_nosp_c0) else @backingInt(FastOp.ldp64_sp_c0)) + c)),
+            .stp64_off => @fromBackingInt(@intCast((if (ir.rn != reg_sp) @backingInt(FastOp.stp64_nosp_c0) else @backingInt(FastOp.stp64_sp_c0)) + c)),
+            .vldr128_off => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.vldr128_nosp_c0) + c)) else null,
+            .vstr128_off => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.vstr128_nosp_c0) + c)) else null,
+            .ldr64_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr64_xreg_nosp_c0) + c)) else null,
+            .str64_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str64_xreg_nosp_c0) + c)) else null,
+            .ldr32_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr32_xreg_nosp_c0) + c)) else null,
+            .str32_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str32_xreg_nosp_c0) + c)) else null,
+            .ldr16_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr16_xreg_nosp_c0) + c)) else null,
+            .str16_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str16_xreg_nosp_c0) + c)) else null,
+            .ldr8_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr8_xreg_nosp_c0) + c)) else null,
+            .str8_xreg => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str8_xreg_nosp_c0) + c)) else null,
+            .ldr64_uxtw => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr64_uxtw_nosp_c0) + c)) else null,
+            .ldr32_uxtw => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr32_uxtw_nosp_c0) + c)) else null,
+            .str32_uxtw => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.str32_uxtw_nosp_c0) + c)) else null,
+            .ldr8_uxtw => if (ir.rn != reg_sp) @fromBackingInt(@intCast(@backingInt(FastOp.ldr8_uxtw_nosp_c0) + c)) else null,
+            .add_i64 => @fromBackingInt(@intCast(@backingInt(FastOp.add_i64_c0) + c)),
+            .add_r64 => @fromBackingInt(@intCast(@backingInt(FastOp.add_r64_c0) + c)),
+            .sub_i64 => @fromBackingInt(@intCast(@backingInt(FastOp.sub_i64_c0) + c)),
+            .add_i32 => @fromBackingInt(@intCast(@backingInt(FastOp.add_i32_c0) + c)),
+            .sub_i32 => @fromBackingInt(@intCast(@backingInt(FastOp.sub_i32_c0) + c)),
+            .add_r32 => @fromBackingInt(@intCast(@backingInt(FastOp.add_r32_c0) + c)),
+            .sub_r32 => @fromBackingInt(@intCast(@backingInt(FastOp.sub_r32_c0) + c)),
+            .sub_r64 => @fromBackingInt(@intCast(@backingInt(FastOp.sub_r64_c0) + c)),
+            .and_i32 => @fromBackingInt(@intCast(@backingInt(FastOp.and_i32_c0) + c)),
+            .and_i64 => @fromBackingInt(@intCast(@backingInt(FastOp.and_i64_c0) + c)),
+            .and_r32 => @fromBackingInt(@intCast(@backingInt(FastOp.and_r32_c0) + c)),
+            .and_r64 => @fromBackingInt(@intCast(@backingInt(FastOp.and_r64_c0) + c)),
+            .orr_r32 => @fromBackingInt(@intCast(@backingInt(FastOp.orr_r32_c0) + c)),
+            .orr_r64 => @fromBackingInt(@intCast(@backingInt(FastOp.orr_r64_c0) + c)),
+            .eor_r32 => @fromBackingInt(@intCast(@backingInt(FastOp.eor_r32_c0) + c)),
+            .eor_r64 => @fromBackingInt(@intCast(@backingInt(FastOp.eor_r64_c0) + c)),
+            .add_lsl64 => @fromBackingInt(@intCast(@backingInt(FastOp.add_lsl64_c0) + c)),
+            .add_lsl32 => @fromBackingInt(@intCast(@backingInt(FastOp.add_lsl32_c0) + c)),
+            .lsl_i64 => @fromBackingInt(@intCast(@backingInt(FastOp.lsl_i64_c0) + c)),
+            .lsr_i64 => @fromBackingInt(@intCast(@backingInt(FastOp.lsr_i64_c0) + c)),
+            .lsl_i32 => @fromBackingInt(@intCast(@backingInt(FastOp.lsl_i32_c0) + c)),
+            .lsr_i32 => @fromBackingInt(@intCast(@backingInt(FastOp.lsr_i32_c0) + c)),
+            .mov_reg64 => @fromBackingInt(@intCast(@backingInt(FastOp.mov_reg64_c0) + c)),
+            .mov_reg32 => @fromBackingInt(@intCast(@backingInt(FastOp.mov_reg32_c0) + c)),
+            .mov_imm => @fromBackingInt(@intCast(@backingInt(FastOp.mov_imm_c0) + c)),
+            .vfmla_4s => @fromBackingInt(@intCast(@backingInt(FastOp.vfmla_4s_c0) + c)),
+            .vfmul_4s => @fromBackingInt(@intCast(@backingInt(FastOp.vfmul_4s_c0) + c)),
+            .cbz64 => @fromBackingInt(@intCast(@backingInt(FastOp.cbz64_c0) + c)),
+            .cbnz64 => @fromBackingInt(@intCast(@backingInt(FastOp.cbnz64_c0) + c)),
+            .cbz32 => @fromBackingInt(@intCast(@backingInt(FastOp.cbz32_c0) + c)),
+            .cbnz32 => @fromBackingInt(@intCast(@backingInt(FastOp.cbnz32_c0) + c)),
+            .b => @fromBackingInt(@intCast(@backingInt(FastOp.b_clone_c0) + c)),
+            .b_eq => @fromBackingInt(@intCast(@backingInt(FastOp.b_eq_clone_c0) + c)),
+            .b_ne => @fromBackingInt(@intCast(@backingInt(FastOp.b_ne_clone_c0) + c)),
+            .b_hs => @fromBackingInt(@intCast(@backingInt(FastOp.b_hs_clone_c0) + c)),
+            .b_lo => @fromBackingInt(@intCast(@backingInt(FastOp.b_lo_clone_c0) + c)),
+            .b_hi => @fromBackingInt(@intCast(@backingInt(FastOp.b_hi_clone_c0) + c)),
+            .b_ls => @fromBackingInt(@intCast(@backingInt(FastOp.b_ls_clone_c0) + c)),
+            .b_ge => @fromBackingInt(@intCast(@backingInt(FastOp.b_ge_clone_c0) + c)),
+            .b_lt => @fromBackingInt(@intCast(@backingInt(FastOp.b_lt_clone_c0) + c)),
             else => null,
         };
         if (cloned) |op| ir.offset = opOffset(op);
@@ -3925,7 +5966,7 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 const cond = word & 15;
                 const rel = sext(i64, (word >> 5) & 0x7ffff, 19) * 4;
                 setBranchTarget(ir, pg, idx, rel, targets);
-                return @enumFromInt(@intFromEnum(FastOp.b_eq) + cond);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.b_eq) + cond));
             }
             // Unconditional branch register: BR / BLR / RET (bits 24:23 must be 00, excluding ERET/DRPS)
             if ((word & 0xff9f_fc1f) == 0xd61f_0000) {
@@ -4013,6 +6054,7 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                         0xd801 => .mrs_ctr_el0,
                         0xd807 => .mrs_dczid,
                         0xdf00 => .mrs_cntfrq_el0,
+                        0xdf01 => .mrs_cntpct,
                         0xdf02 => .mrs_cntvct,
                         else => .cold,
                     };
@@ -4054,8 +6096,8 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 }
                 const sh_idx: usize = if (imm6 == 0) 0 else 1 + shift;
                 const op_idx: usize = opc * 2 + @intFromBool(inv);
-                const base = if (sf != 0) @intFromEnum(FastOp.and_r64) else @intFromEnum(FastOp.and_r32);
-                return @enumFromInt(base + op_idx * 5 + sh_idx);
+                const base = if (sf != 0) @backingInt(FastOp.and_r64) else @backingInt(FastOp.and_r32);
+                return @fromBackingInt(@intCast(base + op_idx * 5 + sh_idx));
             }
             // Add/Subtract (shifted register)
             if (op1 == 0 and (op2 & 0b1001) == 0b1000) {
@@ -4070,8 +6112,8 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.ra = @intCast(imm6);
                 const sh_idx: usize = if (imm6 == 0) 0 else 1 + shift;
                 const op_idx: usize = @as(usize, @intFromBool(setflags)) * 2 + @intFromBool(is_sub);
-                const base = if (sf != 0) @intFromEnum(FastOp.add_r64) else @intFromEnum(FastOp.add_r32);
-                return @enumFromInt(base + op_idx * 4 + sh_idx);
+                const base = if (sf != 0) @backingInt(FastOp.add_r64) else @backingInt(FastOp.add_r32);
+                return @fromBackingInt(@intCast(base + op_idx * 4 + sh_idx));
             }
             // Add/Subtract (extended register): opt (bits 23:22) must be 00
             if (op1 == 0 and op2 == 0b1001) {
@@ -4087,7 +6129,7 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.ra = @intCast(64 - (@as(u32, 8) << @intCast(bytes_log)));
                 ir.aux = @intCast(((opt & 4) << 5) | imm3);
                 const idx_ext: usize = @as(usize, sf) * 4 + @as(usize, @intFromBool(is_sub)) * 2 + @intFromBool(setflags);
-                return @enumFromInt(@intFromEnum(FastOp.add_ext32) + idx_ext);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.add_ext32) + idx_ext));
             }
             // FEAT_FlagM: RMIF, SETF8, SETF16
             if ((word & 0xffe0_7c10) == 0xba00_0400) {
@@ -4107,8 +6149,8 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.rd = mapRdZr(rd);
                 ir.rn = @intCast(rn);
                 ir.rm = @intCast(rm);
-                const base = if (sf != 0) @intFromEnum(FastOp.adc_r64) else @intFromEnum(FastOp.adc_r32);
-                return @enumFromInt(base + @as(usize, @intFromBool(is_sub)) * 2 + @intFromBool(setflags));
+                const base = if (sf != 0) @backingInt(FastOp.adc_r64) else @backingInt(FastOp.adc_r32);
+                return @fromBackingInt(@intCast(base + @as(usize, @intFromBool(is_sub)) * 2 + @intFromBool(setflags)));
             }
             // Conditional compare (register & immediate)
             if (op1 == 1 and op2 == 0b0010 and ((word >> 10) & 1) == 0 and ((word >> 4) & 1) == 0 and ((word >> 29) & 1) == 1) {
@@ -4122,7 +6164,7 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.flags = (if (sf != 0) ir_flag_wide else 0) |
                     (if (is_sub) ir_flag_sub else 0) |
                     (if (is_imm) ir_flag_imm else 0);
-                return @enumFromInt(@intFromEnum(FastOp.ccmp_eq) + cond);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.ccmp_eq) + cond));
             }
             // Conditional select (CSEL/CSINC/CSINV/CSNEG)
             if (op1 == 1 and op2 == 0b0100 and ((word >> 29) & 1) == 0 and ((word >> 11) & 1) == 0) {
@@ -4131,8 +6173,8 @@ fn decodeInsn(word: u32, pg: *FastPage, idx: usize, targets: *[page_insns / 32]u
                 ir.rd = mapRdZr(rd);
                 ir.rn = @intCast(rn);
                 ir.rm = @intCast(rm);
-                const base = if (sf != 0) @intFromEnum(FastOp.csel64_eq) else @intFromEnum(FastOp.csel32_eq);
-                return @enumFromInt(base + kind * 16 + cond);
+                const base = if (sf != 0) @backingInt(FastOp.csel64_eq) else @backingInt(FastOp.csel32_eq);
+                return @fromBackingInt(@intCast(base + kind * 16 + cond));
             }
             // Data-processing (2 source): UDIV, SDIV, LSLV, LSRV, ASRV, RORV, CRC32*
             if (op1 == 1 and op2 == 0b0110 and ((word >> 30) & 1) == 0 and ((word >> 29) & 1) == 0) {
@@ -4223,8 +6265,8 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             ir.rd = v_slot + @as(u8, @intCast(rd));
             ir.rn = mapRnSp(rn);
             ir.imm = imm12 << sz_idx;
-            const base = if (load) @intFromEnum(FastOp.vldr8_off) else @intFromEnum(FastOp.vstr8_off);
-            return @enumFromInt(base + @as(usize, sz_idx) * 6);
+            const base = if (load) @backingInt(FastOp.vldr8_off) else @backingInt(FastOp.vstr8_off);
+            return @fromBackingInt(@intCast(base + @as(usize, sz_idx) * 6));
         } else {
             if (size == 3 and opc == 2) return .nop; // PRFM (unsigned immediate)
             const op = integerMemBase(size, opc) orelse return .cold;
@@ -4249,10 +6291,10 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             const load = opc != 0;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
             return switch (opc) {
-                0 => @enumFromInt(@intFromEnum(FastOp.sttr8) + size),
-                1 => @enumFromInt(@intFromEnum(FastOp.ldtr8) + size),
-                2 => @enumFromInt(@intFromEnum(FastOp.ldtrsb64) + size),
-                3 => if (size <= 1) @enumFromInt(@intFromEnum(FastOp.ldtrsb32) + size) else .cold,
+                0 => @fromBackingInt(@intCast(@backingInt(FastOp.sttr8) + size)),
+                1 => @fromBackingInt(@intCast(@backingInt(FastOp.ldtr8) + size)),
+                2 => @fromBackingInt(@intCast(@backingInt(FastOp.ldtrsb64) + size)),
+                3 => if (size <= 1) @fromBackingInt(@intCast(@backingInt(FastOp.ldtrsb32) + size)) else .cold,
                 else => unreachable,
             };
         }
@@ -4267,8 +6309,8 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             if (size != 0 and (opc & 2) != 0) return .cold;
             const load = (opc & 1) != 0;
             ir.rd = v_slot + @as(u8, @intCast(rd));
-            const base = if (load) @intFromEnum(FastOp.vldr8_off) else @intFromEnum(FastOp.vstr8_off);
-            return @enumFromInt(base + @as(usize, sz_idx) * 6 + mode_off);
+            const base = if (load) @backingInt(FastOp.vldr8_off) else @backingInt(FastOp.vstr8_off);
+            return @fromBackingInt(@intCast(base + @as(usize, sz_idx) * 6 + mode_off));
         } else {
             if (size == 3 and opc == 2) return if (mode_bits == 0) .nop else .cold; // PRFUM
             const op = integerMemBase(size, opc) orelse return .cold;
@@ -4276,7 +6318,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             // CONSTRAINED UNPREDICTABLE writeback with Rt == Rn: match reference order via cold path.
             if (load and mode_bits != 0 and rd == rn and rn != 31) return .cold;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
-            return @enumFromInt(@intFromEnum(op) + mode_off);
+            return @fromBackingInt(@intCast(@backingInt(op) + mode_off));
         }
     }
 
@@ -4301,15 +6343,15 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             const load = (opc & 1) != 0;
             ir.rd = v_slot + @as(u8, @intCast(rd));
             ir.ra = if (s_bit != 0) @intCast(sz_idx) else 0;
-            const base = if (load) @intFromEnum(FastOp.vldr8_off) else @intFromEnum(FastOp.vstr8_off);
-            return @enumFromInt(base + @as(usize, sz_idx) * 6 + mode_off);
+            const base = if (load) @backingInt(FastOp.vldr8_off) else @backingInt(FastOp.vstr8_off);
+            return @fromBackingInt(@intCast(base + @as(usize, sz_idx) * 6 + mode_off));
         } else {
             if (size == 3 and opc == 2) return .nop; // PRFM (register)
             const op = integerMemBase(size, opc) orelse return .cold;
             const load = opc != 0;
             ir.rd = if (load) mapRdZr(rd) else @intCast(rd);
             ir.ra = if (s_bit != 0) @intCast(size) else 0;
-            return @enumFromInt(@intFromEnum(op) + mode_off);
+            return @fromBackingInt(@intCast(@backingInt(op) + mode_off));
         }
     }
 
@@ -4333,8 +6375,8 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             ir.imm = sext(u64, (word >> 15) & 0x7f, 7) << scale;
             ir.rd = v_slot + @as(u8, @intCast(rd));
             ir.rm = v_slot + @as(u8, @intCast(rt2));
-            const base = if (load) @intFromEnum(FastOp.vldp32_off) else @intFromEnum(FastOp.vstp32_off);
-            return @enumFromInt(base + opc * 3 + mode_off);
+            const base = if (load) @backingInt(FastOp.vldp32_off) else @backingInt(FastOp.vstp32_off);
+            return @fromBackingInt(@intCast(base + opc * 3 + mode_off));
         } else {
             if (opc == 3 or (opc == 1 and (!load or mode_bits == 0))) return .cold;
             // CONSTRAINED UNPREDICTABLE writeback with Rt == Rn or Rt2 == Rn: match reference via cold path.
@@ -4349,7 +6391,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
                 2 => if (load) .ldp64_off else .stp64_off,
                 else => unreachable,
             };
-            return @enumFromInt(@intFromEnum(base) + mode_off);
+            return @fromBackingInt(@intCast(@backingInt(base) + mode_off));
         }
     }
 
@@ -4362,11 +6404,11 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         if (v_bit) {
             if (opc > 2) return .cold;
             ir.rd = v_slot + @as(u8, @intCast(rd));
-            return @enumFromInt(@intFromEnum(FastOp.vldr32_lit) + opc);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.vldr32_lit) + opc));
         } else {
             if (opc == 3) return .nop; // PRFM literal
             ir.rd = mapRdZr(rd);
-            return @enumFromInt(@intFromEnum(FastOp.ldr32_lit) + opc);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.ldr32_lit) + opc));
         }
     }
 
@@ -4382,17 +6424,17 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         // LDAR / STLR: o2=1, o1=0, o0=1, rm=31, rt2=31
         if (o2 == 1 and o1 == 0 and o0 == 1 and rm == 31 and rt2 == 31) {
             ir.rd = if (l != 0) mapRdZr(rd) else @intCast(rd);
-            return @enumFromInt((if (l != 0) @intFromEnum(FastOp.ldar8) else @intFromEnum(FastOp.stlr8)) + size);
+            return @fromBackingInt(@intCast((if (l != 0) @backingInt(FastOp.ldar8) else @backingInt(FastOp.stlr8)) + size));
         }
         // LDXR / LDAXR / STXR / STLXR: o2=0, o1=0, rt2=31
         if (o2 == 0 and o1 == 0 and rt2 == 31) {
             if (l != 0) {
                 ir.rd = mapRdZr(rd);
-                return @enumFromInt((if (o0 != 0) @intFromEnum(FastOp.ldaxr8) else @intFromEnum(FastOp.ldxr8)) + size);
+                return @fromBackingInt(@intCast((if (o0 != 0) @backingInt(FastOp.ldaxr8) else @backingInt(FastOp.ldxr8)) + size));
             } else {
                 ir.rd = @intCast(rd);
                 ir.rm = mapRdZr(rm); // status reg Rs
-                return @enumFromInt((if (o0 != 0) @intFromEnum(FastOp.stlxr8) else @intFromEnum(FastOp.stxr8)) + size);
+                return @fromBackingInt(@intCast((if (o0 != 0) @backingInt(FastOp.stlxr8) else @backingInt(FastOp.stxr8)) + size));
             }
         }
         // CAS: o2=1, o1=1, rt2=31 -> 0x08a0_7c00
@@ -4400,7 +6442,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             ir.rd = mapRdZr(rm); // output old value to Rs
             ir.rm = @intCast(rm); // input expected Rs
             ir.ra = @intCast(rd); // input new Rt
-            return @enumFromInt(@intFromEnum(FastOp.cas8) + size);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.cas8) + size));
         }
         // CASP: o2=0, o1=1, size < 2, rt2=31, even Rs/Rt < 30
         if (o2 == 0 and o1 == 1 and size < 2 and rt2 == 31 and (rm & 1) == 0 and (rd & 1) == 0 and rm < 30 and rd < 30) {
@@ -4416,7 +6458,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         const size = (word >> 30) & 3;
         ir.rn = mapRnSp(rn);
         ir.rd = mapRdZr(rd);
-        return @enumFromInt(@intFromEnum(FastOp.ldapr8) + size);
+        return @fromBackingInt(@intCast(@backingInt(FastOp.ldapr8) + size));
     }
 
     // 7b. FEAT_LRCPC2: LDAPUR* / STLUR*
@@ -4428,10 +6470,10 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.imm = sext(u64, (word >> 12) & 0x1ff, 9);
         if (opc == 0) {
             ir.rd = @intCast(rd);
-            return @enumFromInt(@intFromEnum(FastOp.stlur8) + size);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.stlur8) + size));
         }
         ir.rd = mapRdZr(rd);
-        if (opc == 1) return @enumFromInt(@intFromEnum(FastOp.ldapur8) + size);
+        if (opc == 1) return @fromBackingInt(@intCast(@backingInt(FastOp.ldapur8) + size));
         return switch ((size << 2) | opc) {
             (0 << 2) | 3 => .ldapursb32,
             (0 << 2) | 2 => .ldapursb64,
@@ -4453,9 +6495,9 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.rd = mapRdZr(rd);
         ir.rm = @intCast(rm);
         if (o3 == 0) {
-            return @enumFromInt(@intFromEnum(FastOp.ldadd8) + opc * 4 + size);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.ldadd8) + opc * 4 + size));
         } else if (opc == 0) {
-            return @enumFromInt(@intFromEnum(FastOp.swp8) + size);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.swp8) + size));
         }
         return .cold;
     }
@@ -4477,11 +6519,11 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
             ir.rm = @intCast(rm);
             const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
             const base = switch (nregs) {
-                2 => if (load) @intFromEnum(FastOp.vld2_8b_off) else @intFromEnum(FastOp.vst2_8b_off),
-                3 => if (load) @intFromEnum(FastOp.vld3_8b_off) else @intFromEnum(FastOp.vst3_8b_off),
-                else => if (load) @intFromEnum(FastOp.vld4_8b_off) else @intFromEnum(FastOp.vst4_8b_off),
+                2 => if (load) @backingInt(FastOp.vld2_8b_off) else @backingInt(FastOp.vst2_8b_off),
+                3 => if (load) @backingInt(FastOp.vld3_8b_off) else @backingInt(FastOp.vst3_8b_off),
+                else => if (load) @backingInt(FastOp.vld4_8b_off) else @backingInt(FastOp.vst4_8b_off),
             };
-            return @enumFromInt(base + a7 * 3 + mode);
+            return @fromBackingInt(@intCast(base + a7 * 3 + mode));
         }
         const count: u32 = switch (opcode) {
             7 => 1,
@@ -4495,8 +6537,8 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.rn = mapRnSp(rn);
         ir.rm = @intCast(rm);
         const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
-        const base = if (load) @intFromEnum(FastOp.vld1_1_8b_off) else @intFromEnum(FastOp.vst1_1_8b_off);
-        return @enumFromInt(base + ((count - 1) * 2 + q) * 3 + mode);
+        const base = if (load) @backingInt(FastOp.vld1_1_8b_off) else @backingInt(FastOp.vst1_1_8b_off);
+        return @fromBackingInt(@intCast(base + ((count - 1) * 2 + q) * 3 + mode));
     }
 
     // 9. AdvSIMD LD1R (replicate single element to all lanes: off, post-imm, post-reg)
@@ -4509,7 +6551,7 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.rn = mapRnSp(rn);
         ir.rm = @intCast(rm);
         const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
-        return @enumFromInt(@intFromEnum(FastOp.vld1r_8b_off) + arr * 3 + mode);
+        return @fromBackingInt(@intCast(@backingInt(FastOp.vld1r_8b_off) + arr * 3 + mode));
     }
 
     // 10. AdvSIMD LD1..4 / ST1..4 single-element lane (B/H/S/D x off/post-imm/post-reg)
@@ -4551,17 +6593,17 @@ fn decodeLoadStore(word: u32, ir: *FastInsn, idx: usize) FastOp {
         ir.aux = @intCast(byte_off);
         if (selem == 1) {
             const mode: usize = if (!post) 0 else if (rm == 31) 1 else 2;
-            const base = if (load) @intFromEnum(FastOp.vld1l_b_off) else @intFromEnum(FastOp.vst1l_b_off);
-            return @enumFromInt(base + esz * 3 + mode);
+            const base = if (load) @backingInt(FastOp.vld1l_b_off) else @backingInt(FastOp.vst1l_b_off);
+            return @fromBackingInt(@intCast(base + esz * 3 + mode));
         }
         // Use bits 1 & 2 (never bit 0 = ir_flag_inpage!): 0=off, 2=post-imm, 6=post-reg
         ir.flags = if (!post) 0 else if (rm == 31) 2 else 6;
         const base = switch (selem) {
-            2 => if (load) @intFromEnum(FastOp.vld2l_b) else @intFromEnum(FastOp.vst2l_b),
-            3 => if (load) @intFromEnum(FastOp.vld3l_b) else @intFromEnum(FastOp.vst3l_b),
-            else => if (load) @intFromEnum(FastOp.vld4l_b) else @intFromEnum(FastOp.vst4l_b),
+            2 => if (load) @backingInt(FastOp.vld2l_b) else @backingInt(FastOp.vst2l_b),
+            3 => if (load) @backingInt(FastOp.vld3l_b) else @backingInt(FastOp.vst3l_b),
+            else => if (load) @backingInt(FastOp.vld4l_b) else @backingInt(FastOp.vst4l_b),
         };
-        return @enumFromInt(base + esz);
+        return @fromBackingInt(@intCast(base + esz));
     }
 
     return .cold;
@@ -4634,7 +6676,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 const o1 = (word >> 21) & 1;
                 const o0 = (word >> 15) & 1;
                 const idx_fma = (o1 << 1) | o0;
-                return @enumFromInt(@intFromEnum(FastOp.fmadd_s) + idx_fma * 2 + ftype);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.fmadd_s) + idx_fma * 2 + ftype));
             }
             return .cold;
         }
@@ -4660,14 +6702,14 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             if ((word & 0x0000_0c00) == 0x0000_0400) {
                 const cond = (word >> 12) & 15;
                 ir.ra = @intCast(word & 15);
-                const base = if (ftype == 0) @intFromEnum(FastOp.fccmp_s_eq) else @intFromEnum(FastOp.fccmp_d_eq);
-                return @enumFromInt(base + cond);
+                const base = if (ftype == 0) @backingInt(FastOp.fccmp_s_eq) else @backingInt(FastOp.fccmp_d_eq);
+                return @fromBackingInt(@intCast(base + cond));
             }
             // Scalar FP conditional select (FCSEL): bit 11..10 = 11
             if ((word & 0x0000_0c00) == 0x0000_0c00) {
                 const cond = (word >> 12) & 15;
-                const base = if (ftype == 0) @intFromEnum(FastOp.fcsel_s_eq) else @intFromEnum(FastOp.fcsel_d_eq);
-                return @enumFromInt(base + cond);
+                const base = if (ftype == 0) @backingInt(FastOp.fcsel_s_eq) else @backingInt(FastOp.fcsel_d_eq);
+                return @fromBackingInt(@intCast(base + cond));
             }
             // Scalar FP compare (FCMP / FCMPE): bit 15..10 = 001000, bit 2..0 = 0
             if ((word & 0x0000_fc07) == 0x0000_2000) {
@@ -4723,8 +6765,8 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 @as(u64, (127 + fbits) << 23)
             else
                 (@as(u64, 1023 + fbits) << 52);
-            const base = if (is_u) @intFromEnum(FastOp.fcvtzu_fix_ws) else @intFromEnum(FastOp.fcvtzs_fix_ws);
-            return @enumFromInt(base + ftype * 2 + sf);
+            const base = if (is_u) @backingInt(FastOp.fcvtzu_fix_ws) else @backingInt(FastOp.fcvtzs_fix_ws);
+            return @fromBackingInt(@intCast(base + ftype * 2 + sf));
         }
 
         // Conversion between FP and Integer + FMOV GPR<->FP + FJCVTZS: bit 21 = 1, bit 15..10 = 0
@@ -4756,37 +6798,37 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 // SCVTF / UCVTF (int -> fp): rmode == 0, opcode 2 or 3
                 if (rmode == 0 and (opcode == 2 or opcode == 3)) {
                     ir.rn = @intCast(rn);
-                    const base = if (opcode == 2) @intFromEnum(FastOp.scvtf_sw) else @intFromEnum(FastOp.ucvtf_sw);
-                    return @enumFromInt(base + ftype * 2 + sf);
+                    const base = if (opcode == 2) @backingInt(FastOp.scvtf_sw) else @backingInt(FastOp.ucvtf_sw);
+                    return @fromBackingInt(@intCast(base + ftype * 2 + sf));
                 }
                 // FCVT* (fp -> int): opcode 0 (signed) or 1 (unsigned)
                 if (opcode <= 1) {
                     ir.rd = mapRdZr(rd);
                     const slot = ftype * 2 + sf;
                     if (rmode == 3) {
-                        const base = if (opcode == 0) @intFromEnum(FastOp.fcvtzs_ws) else @intFromEnum(FastOp.fcvtzu_ws);
-                        return @enumFromInt(base + slot);
+                        const base = if (opcode == 0) @backingInt(FastOp.fcvtzs_ws) else @backingInt(FastOp.fcvtzu_ws);
+                        return @fromBackingInt(@intCast(base + slot));
                     }
                     if (opcode == 0) {
                         return switch (rmode) {
-                            0 => @enumFromInt(@intFromEnum(FastOp.fcvtns_ws) + slot),
-                            1 => @enumFromInt(@intFromEnum(FastOp.fcvtps_ws) + slot),
-                            2 => @enumFromInt(@intFromEnum(FastOp.fcvtms_ws) + slot),
+                            0 => @fromBackingInt(@intCast(@backingInt(FastOp.fcvtns_ws) + slot)),
+                            1 => @fromBackingInt(@intCast(@backingInt(FastOp.fcvtps_ws) + slot)),
+                            2 => @fromBackingInt(@intCast(@backingInt(FastOp.fcvtms_ws) + slot)),
                             else => .cold,
                         };
                     }
                     return switch (rmode) {
-                        0 => @enumFromInt(@intFromEnum(FastOp.fcvtnu_ws) + slot),
-                        1 => @enumFromInt(@intFromEnum(FastOp.fcvtpu_ws) + slot),
-                        2 => @enumFromInt(@intFromEnum(FastOp.fcvtmu_ws) + slot),
+                        0 => @fromBackingInt(@intCast(@backingInt(FastOp.fcvtnu_ws) + slot)),
+                        1 => @fromBackingInt(@intCast(@backingInt(FastOp.fcvtpu_ws) + slot)),
+                        2 => @fromBackingInt(@intCast(@backingInt(FastOp.fcvtmu_ws) + slot)),
                         else => .cold,
                     };
                 }
                 // FCVTAS / FCVTAU: rmode == 0, opcode == 4 or 5
                 if (rmode == 0 and (opcode == 4 or opcode == 5)) {
                     ir.rd = mapRdZr(rd);
-                    const base = if (opcode == 4) @intFromEnum(FastOp.fcvtas_ws) else @intFromEnum(FastOp.fcvtau_ws);
-                    return @enumFromInt(base + ftype * 2 + sf);
+                    const base = if (opcode == 4) @backingInt(FastOp.fcvtas_ws) else @backingInt(FastOp.fcvtau_ws);
+                    return @fromBackingInt(@intCast(base + ftype * 2 + sf));
                 }
             }
         }
@@ -4797,7 +6839,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
     // AES (AESE/AESD/AESMC/AESIMC): 0x4e28_4800..7800
     if ((word & 0xffff_cc00) == 0x4e28_4800) {
         const opc = (word >> 12) & 3;
-        return @enumFromInt(@intFromEnum(FastOp.aese) + opc);
+        return @fromBackingInt(@intCast(@backingInt(FastOp.aese) + opc));
     }
     // SHA1/SHA256 3-reg: 0x5e00_0000
     if ((word & 0xffe0_8c00) == 0x5e00_0000) {
@@ -4853,13 +6895,13 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const sub_op = ((word >> 11) & 1) != 0;
         const idx4 = ((size - 1) << 1) | q;
         const base: FastOp = if (sub_op) .vsqrdmlsh_4h else .vsqrdmlah_4h;
-        return @enumFromInt(@intFromEnum(base) + idx4);
+        return @fromBackingInt(@intCast(@backingInt(base) + idx4));
     }
     if ((word & 0xff20_f400) == 0x7e00_8400) {
         if (size != 1 and size != 2) return .cold;
         const sub_op = ((word >> 11) & 1) != 0;
         const base: FastOp = if (sub_op) .ssqrdmlsh_h else .ssqrdmlah_h;
-        return @enumFromInt(@intFromEnum(base) + (size - 1));
+        return @fromBackingInt(@intCast(@backingInt(base) + (size - 1)));
     }
     if ((word & 0xbf00_d400) == 0x2f00_d000) {
         if (size != 1 and size != 2) return .cold;
@@ -4875,7 +6917,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         }
         const idx4 = ((size - 1) << 1) | q;
         const base: FastOp = if (sub_op) .vsqrdmlsh_e_4h else .vsqrdmlah_e_4h;
-        return @enumFromInt(@intFromEnum(base) + idx4);
+        return @fromBackingInt(@intCast(@backingInt(base) + idx4));
     }
     if ((word & 0xff00_d400) == 0x7f00_d000) {
         if (size != 1 and size != 2) return .cold;
@@ -4890,14 +6932,14 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
         }
         const base: FastOp = if (sub_op) .ssqrdmlsh_e_h else .ssqrdmlah_e_h;
-        return @enumFromInt(@intFromEnum(base) + (size - 1));
+        return @fromBackingInt(@intCast(@backingInt(base) + (size - 1)));
     }
 
     // FEAT_DotProd: SDOT / UDOT (vector & by element)
     if ((word & 0x9f20_fc00) == 0x0e00_9400) {
         if (size != 2) return .cold;
         const base: FastOp = if (u != 0) .vudot_2s else .vsdot_2s;
-        return @enumFromInt(@intFromEnum(base) + q);
+        return @fromBackingInt(@intCast(@backingInt(base) + q));
     }
     if ((word & 0x9f00_f400) == 0x0f00_e000) {
         if (size != 2) return .cold;
@@ -4905,7 +6947,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const l_bit = (word >> 21) & 1;
         ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
         const base: FastOp = if (u != 0) .vudot_e_2s else .vsdot_e_2s;
-        return @enumFromInt(@intFromEnum(base) + q);
+        return @fromBackingInt(@intCast(@backingInt(base) + q));
     }
 
     // FEAT_FCMA: FCADD, FCMLA (vector & by element; f32/f64)
@@ -4914,7 +6956,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const fa: usize = if (size == 3) 2 else q;
         const rot = (word >> 12) & 1;
         const base: FastOp = if (rot != 0) .vfcadd270_2s else .vfcadd90_2s;
-        return @enumFromInt(@intFromEnum(base) + fa);
+        return @fromBackingInt(@intCast(@backingInt(base) + fa));
     }
     if ((word & 0xbf20_e400) == 0x2e00_c400) {
         if (size < 2 or (size == 3 and q == 0)) return .cold;
@@ -4926,7 +6968,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             2 => .vfcmla180_2s,
             else => .vfcmla270_2s,
         };
-        return @enumFromInt(@intFromEnum(base) + fa);
+        return @fromBackingInt(@intCast(@backingInt(base) + fa));
     }
     if ((word & 0xbfc0_9400) == 0x2f80_1000) {
         const l_bit = (word >> 21) & 1;
@@ -4934,7 +6976,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const h_bit = (word >> 11) & 1;
         ir.aux = @intCast(h_bit * 8);
         const rot = (word >> 13) & 3;
-        return @enumFromInt(@intFromEnum(FastOp.vfcmla_e0_4s) + rot);
+        return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmla_e0_4s) + rot));
     }
 
     // AdvSIMD Scalar Pairwise ADDP Dd, Vn.2D: 0x5ef1_b800
@@ -4974,7 +7016,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 9 => .sfmul_e_s,
                 else => unreachable,
             };
-            return @enumFromInt(@intFromEnum(base) + @as(usize, @intFromBool(is_double)));
+            return @fromBackingInt(@intCast(@backingInt(base) + @as(usize, @intFromBool(is_double))));
         }
     }
     // AdvSIMD Vector FMAXV/FMINV/FMAXNMV/FMINNMV (4S only: Q=1, sz=0)
@@ -4990,7 +7032,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const is_d = ((word >> 22) & 1) != 0;
         const idx4 = (@as(usize, @intFromBool(is_d)) << 1) | q;
         const base: FastOp = if (is_long) .vfcvtl_4s else .vfcvtn_4h;
-        return @enumFromInt(@intFromEnum(base) + idx4);
+        return @fromBackingInt(@intCast(@backingInt(base) + idx4));
     }
 
     // AdvSIMD FP multiply / FMA by element (FMLA, FMLS, FMUL): (word & 0xbf80_3400) == 0x0f80_1000
@@ -5010,7 +7052,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 9 => .vfmul_e_2s,
                 else => unreachable,
             };
-            return @enumFromInt(@intFromEnum(base) + fa);
+            return @fromBackingInt(@intCast(@backingInt(base) + fa));
         }
     }
 
@@ -5044,7 +7086,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             } else {
                 ir.aux = @intCast(((h_bit << 1) | l_bit) * 4);
             }
-            return @enumFromInt(@intFromEnum(b) + idx4);
+            return @fromBackingInt(@intCast(@backingInt(b) + idx4));
         }
     }
 
@@ -5087,7 +7129,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 12 => .vumull_8b,
                 else => null,
             };
-            if (base) |b| return @enumFromInt(@intFromEnum(b) + arr6);
+            if (base) |b| return @fromBackingInt(@intCast(@backingInt(b) + arr6));
         }
         return .cold;
     }
@@ -5096,12 +7138,12 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
     if ((word & 0xdf20_0400) == 0x5e20_0400) {
         const opc = (word >> 11) & 31;
         if (u == 0) {
-            if (opc == 1) return @enumFromInt(@intFromEnum(FastOp.ssqadd_b) + size);
-            if (opc == 5) return @enumFromInt(@intFromEnum(FastOp.ssqsub_b) + size);
+            if (opc == 1) return @fromBackingInt(@intCast(@backingInt(FastOp.ssqadd_b) + size));
+            if (opc == 5) return @fromBackingInt(@intCast(@backingInt(FastOp.ssqsub_b) + size));
             if (opc == 16 and size == 3) return .sadd_d;
         } else {
-            if (opc == 1) return @enumFromInt(@intFromEnum(FastOp.suqadd_b) + size);
-            if (opc == 5) return @enumFromInt(@intFromEnum(FastOp.suqsub_b) + size);
+            if (opc == 1) return @fromBackingInt(@intCast(@backingInt(FastOp.suqadd_b) + size));
+            if (opc == 5) return @fromBackingInt(@intCast(@backingInt(FastOp.suqsub_b) + size));
             if (opc == 16 and size == 3) return .ssub_d;
         }
         return .cold;
@@ -5113,35 +7155,35 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         // Bitwise ops (opc == 3): AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF
         if (opc == 3) {
             const bit_op = (u << 2) | size;
-            return @enumFromInt(@intFromEnum(FastOp.vand_8b) + bit_op * 2 + q);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.vand_8b) + bit_op * 2 + q));
         }
         // Vector FP three-same
         const sz_bit = (size >> 1) & 1;
         const f_arr: ?usize = if ((size & 1) == 0) (if (q != 0) @as(usize, 1) else 0) else if (q != 0) @as(usize, 2) else null;
         if (f_arr) |fa| {
-            if (u == 0 and sz_bit == 0 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfmaxnm_2s) + fa);
-            if (u == 0 and sz_bit == 1 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfminnm_2s) + fa);
-            if (u == 0 and sz_bit == 0 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfmla_2s) + fa);
-            if (u == 0 and sz_bit == 1 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfmls_2s) + fa);
-            if (u == 0 and sz_bit == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfadd_2s) + fa);
-            if (u == 0 and sz_bit == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfsub_2s) + fa);
-            if (u == 1 and sz_bit == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfaddp_2s) + fa);
-            if (u == 1 and sz_bit == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfabd_2s) + fa);
-            if (u == 1 and sz_bit == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfmul_2s) + fa);
-            if (u == 0 and sz_bit == 0 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcmeq_2s) + fa);
-            if (u == 1 and sz_bit == 0 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcmge_2s) + fa);
-            if (u == 1 and sz_bit == 1 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcmgt_2s) + fa);
-            if (u == 0 and sz_bit == 0 and opc == 0x1e) return @enumFromInt(@intFromEnum(FastOp.vfmax_2s) + fa);
-            if (u == 0 and sz_bit == 1 and opc == 0x1e) return @enumFromInt(@intFromEnum(FastOp.vfmin_2s) + fa);
-            if (u == 1 and sz_bit == 0 and opc == 0x1f) return @enumFromInt(@intFromEnum(FastOp.vfdiv_2s) + fa);
-            if (u == 0 and sz_bit == 0 and opc == 0x1f) return @enumFromInt(@intFromEnum(FastOp.vfrecps_2s) + fa);
-            if (u == 0 and sz_bit == 1 and opc == 0x1f) return @enumFromInt(@intFromEnum(FastOp.vfrsqrts_2s) + fa);
+            if (u == 0 and sz_bit == 0 and opc == 0x18) return @fromBackingInt(@intCast(@backingInt(FastOp.vfmaxnm_2s) + fa));
+            if (u == 0 and sz_bit == 1 and opc == 0x18) return @fromBackingInt(@intCast(@backingInt(FastOp.vfminnm_2s) + fa));
+            if (u == 0 and sz_bit == 0 and opc == 0x19) return @fromBackingInt(@intCast(@backingInt(FastOp.vfmla_2s) + fa));
+            if (u == 0 and sz_bit == 1 and opc == 0x19) return @fromBackingInt(@intCast(@backingInt(FastOp.vfmls_2s) + fa));
+            if (u == 0 and sz_bit == 0 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfadd_2s) + fa));
+            if (u == 0 and sz_bit == 1 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfsub_2s) + fa));
+            if (u == 1 and sz_bit == 0 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfaddp_2s) + fa));
+            if (u == 1 and sz_bit == 1 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfabd_2s) + fa));
+            if (u == 1 and sz_bit == 0 and opc == 0x1b) return @fromBackingInt(@intCast(@backingInt(FastOp.vfmul_2s) + fa));
+            if (u == 0 and sz_bit == 0 and opc == 0x1c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmeq_2s) + fa));
+            if (u == 1 and sz_bit == 0 and opc == 0x1c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmge_2s) + fa));
+            if (u == 1 and sz_bit == 1 and opc == 0x1c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmgt_2s) + fa));
+            if (u == 0 and sz_bit == 0 and opc == 0x1e) return @fromBackingInt(@intCast(@backingInt(FastOp.vfmax_2s) + fa));
+            if (u == 0 and sz_bit == 1 and opc == 0x1e) return @fromBackingInt(@intCast(@backingInt(FastOp.vfmin_2s) + fa));
+            if (u == 1 and sz_bit == 0 and opc == 0x1f) return @fromBackingInt(@intCast(@backingInt(FastOp.vfdiv_2s) + fa));
+            if (u == 0 and sz_bit == 0 and opc == 0x1f) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrecps_2s) + fa));
+            if (u == 0 and sz_bit == 1 and opc == 0x1f) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrsqrts_2s) + fa));
         }
         // Integer three-same
-        if (u == 1 and opc == 19 and size == 0) return @enumFromInt(@intFromEnum(FastOp.vpmul_8b) + q);
+        if (u == 1 and opc == 19 and size == 0) return @fromBackingInt(@intCast(@backingInt(FastOp.vpmul_8b) + q));
         if (opc == 22 and (size == 1 or size == 2)) {
             const idx4 = ((size - 1) << 1) | q;
-            return @enumFromInt(@intFromEnum(if (u == 0) FastOp.vsqdmulh_4h else FastOp.vsqrdmulh_4h) + idx4);
+            return @fromBackingInt(@intCast(@backingInt(if (u == 0) FastOp.vsqdmulh_4h else FastOp.vsqrdmulh_4h) + idx4));
         }
         if (arr7(size, q)) |a7| {
             if (u == 0) {
@@ -5159,7 +7201,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     23 => .vaddp_8b,
                     else => null,
                 };
-                if (v7) |base| return @enumFromInt(@intFromEnum(base) + a7);
+                if (v7) |base| return @fromBackingInt(@intCast(@backingInt(base) + a7));
                 if (a7 < 6) {
                     const v6: ?FastOp = switch (opc) {
                         0 => .vshadd_8b,
@@ -5175,7 +7217,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                         21 => .vsminp_8b,
                         else => null,
                     };
-                    if (v6) |base| return @enumFromInt(@intFromEnum(base) + a7);
+                    if (v6) |base| return @fromBackingInt(@intCast(@backingInt(base) + a7));
                 }
             } else {
                 const v7: ?FastOp = switch (opc) {
@@ -5191,7 +7233,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     17 => .vcmeq_8b,
                     else => null,
                 };
-                if (v7) |base| return @enumFromInt(@intFromEnum(base) + a7);
+                if (v7) |base| return @fromBackingInt(@intCast(@backingInt(base) + a7));
                 if (a7 < 6) {
                     const v6: ?FastOp = switch (opc) {
                         0 => .vuhadd_8b,
@@ -5206,7 +7248,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                         21 => .vuminp_8b,
                         else => null,
                     };
-                    if (v6) |base| return @enumFromInt(@intFromEnum(base) + a7);
+                    if (v6) |base| return @fromBackingInt(@intCast(@backingInt(base) + a7));
                 }
             }
         }
@@ -5222,42 +7264,42 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const f_arr: ?usize = if ((size & 1) == 0) (if (q != 0) @as(usize, 1) else 0) else if (q != 0) @as(usize, 2) else null;
         if (f_arr) |fa| {
             if (opc == 0x0f and sz_bit == 1) {
-                return @enumFromInt((if (u != 0) @intFromEnum(FastOp.vfneg_2s) else @intFromEnum(FastOp.vfabs_2s)) + fa);
+                return @fromBackingInt(@intCast((if (u != 0) @backingInt(FastOp.vfneg_2s) else @backingInt(FastOp.vfabs_2s)) + fa));
             }
-            if (u == 1 and opc == 0x1f and sz_bit == 1) return @enumFromInt(@intFromEnum(FastOp.vfsqrt_2s) + fa);
+            if (u == 1 and opc == 0x1f and sz_bit == 1) return @fromBackingInt(@intCast(@backingInt(FastOp.vfsqrt_2s) + fa));
             if (sz_bit == 1) {
-                if (u == 0 and opc == 0x0c) return @enumFromInt(@intFromEnum(FastOp.vfcmgt0_2s) + fa);
-                if (u == 1 and opc == 0x0c) return @enumFromInt(@intFromEnum(FastOp.vfcmge0_2s) + fa);
-                if (u == 0 and opc == 0x0d) return @enumFromInt(@intFromEnum(FastOp.vfcmeq0_2s) + fa);
-                if (u == 1 and opc == 0x0d) return @enumFromInt(@intFromEnum(FastOp.vfcmle0_2s) + fa);
-                if (u == 0 and opc == 0x0e) return @enumFromInt(@intFromEnum(FastOp.vfcmlt0_2s) + fa);
-                if (u == 0 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrintp_2s) + fa);
-                if (u == 0 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrintz_2s) + fa);
-                if (u == 1 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrinti_2s) + fa);
-                if (u == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtps_2s) + fa);
-                if (u == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtpu_2s) + fa);
-                if (u == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtzs_2s) + fa);
-                if (u == 1 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtzu_2s) + fa);
-                if (u == 0 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vfrecpe_2s) + fa);
-                if (u == 1 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vfrsqrte_2s) + fa);
+                if (u == 0 and opc == 0x0c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmgt0_2s) + fa));
+                if (u == 1 and opc == 0x0c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmge0_2s) + fa));
+                if (u == 0 and opc == 0x0d) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmeq0_2s) + fa));
+                if (u == 1 and opc == 0x0d) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmle0_2s) + fa));
+                if (u == 0 and opc == 0x0e) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcmlt0_2s) + fa));
+                if (u == 0 and opc == 0x18) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrintp_2s) + fa));
+                if (u == 0 and opc == 0x19) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrintz_2s) + fa));
+                if (u == 1 and opc == 0x19) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrinti_2s) + fa));
+                if (u == 0 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtps_2s) + fa));
+                if (u == 1 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtpu_2s) + fa));
+                if (u == 0 and opc == 0x1b) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtzs_2s) + fa));
+                if (u == 1 and opc == 0x1b) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtzu_2s) + fa));
+                if (u == 0 and opc == 0x1d) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrecpe_2s) + fa));
+                if (u == 1 and opc == 0x1d) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrsqrte_2s) + fa));
             } else {
-                if (u == 0 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrintn_2s) + fa);
-                if (u == 1 and opc == 0x18) return @enumFromInt(@intFromEnum(FastOp.vfrinta_2s) + fa);
-                if (u == 0 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrintm_2s) + fa);
-                if (u == 1 and opc == 0x19) return @enumFromInt(@intFromEnum(FastOp.vfrintx_2s) + fa);
-                if (u == 0 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtns_2s) + fa);
-                if (u == 1 and opc == 0x1a) return @enumFromInt(@intFromEnum(FastOp.vfcvtnu_2s) + fa);
-                if (u == 0 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtms_2s) + fa);
-                if (u == 1 and opc == 0x1b) return @enumFromInt(@intFromEnum(FastOp.vfcvtmu_2s) + fa);
-                if (u == 0 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcvtas_2s) + fa);
-                if (u == 1 and opc == 0x1c) return @enumFromInt(@intFromEnum(FastOp.vfcvtau_2s) + fa);
-                if (u == 0 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vscvtf_2s) + fa);
-                if (u == 1 and opc == 0x1d) return @enumFromInt(@intFromEnum(FastOp.vucvtf_2s) + fa);
+                if (u == 0 and opc == 0x18) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrintn_2s) + fa));
+                if (u == 1 and opc == 0x18) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrinta_2s) + fa));
+                if (u == 0 and opc == 0x19) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrintm_2s) + fa));
+                if (u == 1 and opc == 0x19) return @fromBackingInt(@intCast(@backingInt(FastOp.vfrintx_2s) + fa));
+                if (u == 0 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtns_2s) + fa));
+                if (u == 1 and opc == 0x1a) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtnu_2s) + fa));
+                if (u == 0 and opc == 0x1b) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtms_2s) + fa));
+                if (u == 1 and opc == 0x1b) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtmu_2s) + fa));
+                if (u == 0 and opc == 0x1c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtas_2s) + fa));
+                if (u == 1 and opc == 0x1c) return @fromBackingInt(@intCast(@backingInt(FastOp.vfcvtau_2s) + fa));
+                if (u == 0 and opc == 0x1d) return @fromBackingInt(@intCast(@backingInt(FastOp.vscvtf_2s) + fa));
+                if (u == 1 and opc == 0x1d) return @fromBackingInt(@intCast(@backingInt(FastOp.vucvtf_2s) + fa));
             }
         }
         if (u == 0) {
-            if (opc == 1 and size == 0) return @enumFromInt(@intFromEnum(FastOp.vrev16_8b) + q);
-            if (opc == 5 and size == 0) return @enumFromInt(@intFromEnum(FastOp.vcnt_8b) + q);
+            if (opc == 1 and size == 0) return @fromBackingInt(@intCast(@backingInt(FastOp.vrev16_8b) + q));
+            if (opc == 5 and size == 0) return @fromBackingInt(@intCast(@backingInt(FastOp.vcnt_8b) + q));
             if (arr_raw < 6) {
                 const v6: ?FastOp = switch (opc) {
                     0 => .vrev64_8b,
@@ -5268,7 +7310,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     20 => .vsqxtn_8b,
                     else => null,
                 };
-                if (v6) |base| return @enumFromInt(@intFromEnum(base) + arr_raw);
+                if (v6) |base| return @fromBackingInt(@intCast(@backingInt(base) + arr_raw));
             }
             if (arr7(size, q)) |a7| {
                 const v7: ?FastOp = switch (opc) {
@@ -5278,12 +7320,12 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     11 => .vabs_8b,
                     else => null,
                 };
-                if (v7) |base| return @enumFromInt(@intFromEnum(base) + a7);
+                if (v7) |base| return @fromBackingInt(@intCast(@backingInt(base) + a7));
             }
         } else {
-            if (opc == 5 and size == 0) return @enumFromInt(@intFromEnum(FastOp.vnot_8b) + q);
-            if (opc == 5 and size == 1) return @enumFromInt(@intFromEnum(FastOp.vrbit_8b) + q);
-            if (opc == 0 and arr_raw < 4) return @enumFromInt(@intFromEnum(FastOp.vrev32_8b) + arr_raw);
+            if (opc == 5 and size == 0) return @fromBackingInt(@intCast(@backingInt(FastOp.vnot_8b) + q));
+            if (opc == 5 and size == 1) return @fromBackingInt(@intCast(@backingInt(FastOp.vrbit_8b) + q));
+            if (opc == 0 and arr_raw < 4) return @fromBackingInt(@intCast(@backingInt(FastOp.vrev32_8b) + arr_raw));
             if (arr_raw < 6) {
                 const v6: ?FastOp = switch (opc) {
                     2 => .vuaddlp_8b,
@@ -5294,7 +7336,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     20 => .vuqxtn_8b,
                     else => null,
                 };
-                if (v6) |base| return @enumFromInt(@intFromEnum(base) + arr_raw);
+                if (v6) |base| return @fromBackingInt(@intCast(@backingInt(base) + arr_raw));
             }
             if (arr7(size, q)) |a7| {
                 const v7: ?FastOp = switch (opc) {
@@ -5303,7 +7345,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                     11 => .vneg_8b,
                     else => null,
                 };
-                if (v7) |base| return @enumFromInt(@intFromEnum(base) + a7);
+                if (v7) |base| return @fromBackingInt(@intCast(@backingInt(base) + a7));
             }
         }
         return .cold;
@@ -5326,7 +7368,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             26 => .vuminv_8b,
             else => null,
         };
-        if (base) |b| return @enumFromInt(@intFromEnum(b) + v5_idx);
+        if (base) |b| return @fromBackingInt(@intCast(@backingInt(b) + v5_idx));
         return .cold;
     }
 
@@ -5343,7 +7385,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             7 => .vzip2_8b,
             else => null,
         };
-        if (base) |b| return @enumFromInt(@intFromEnum(b) + a7);
+        if (base) |b| return @fromBackingInt(@intCast(@backingInt(b) + a7));
         return .cold;
     }
 
@@ -5360,8 +7402,8 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         const len = (word >> 13) & 3;
         const is_tbx = (word >> 12) & 1;
         if (rn + len > 31) return .cold;
-        const base = if (is_tbx != 0) @intFromEnum(FastOp.vtbx1_8b) else @intFromEnum(FastOp.vtbl1_8b);
-        return @enumFromInt(base + len * 2 + q);
+        const base = if (is_tbx != 0) @backingInt(FastOp.vtbx1_8b) else @backingInt(FastOp.vtbl1_8b);
+        return @fromBackingInt(@intCast(base + len * 2 + q));
     }
 
     // AdvSIMD Copy (DUP/INS/UMOV/SMOV): bit 28..21 = 01110000, bit 15 = 0, bit 10 = 1
@@ -5374,18 +7416,18 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         if (u != 0) {
             if (q == 0) return .cold;
             ir.rm = @intCast((imm4 >> @intCast(esz)) << @intCast(esz));
-            return @enumFromInt(@intFromEnum(FastOp.vinse_b) + esz);
+            return @fromBackingInt(@intCast(@backingInt(FastOp.vinse_b) + esz));
         }
         switch (imm4) {
-            0 => return if (arr7(esz, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vdupe_8b) + a7) else .cold,
+            0 => return if (arr7(esz, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vdupe_8b) + a7)) else .cold,
             1 => {
                 ir.rn = @intCast(rn);
-                return if (arr7(esz, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vdupg_8b) + a7) else .cold;
+                return if (arr7(esz, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vdupg_8b) + a7)) else .cold;
             },
             3 => {
                 if (q == 0) return .cold;
                 ir.rn = @intCast(rn);
-                return @enumFromInt(@intFromEnum(FastOp.vinsg_b) + esz);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.vinsg_b) + esz));
             },
             5 => {
                 ir.rd = mapRdZr(rd);
@@ -5401,7 +7443,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             7 => {
                 if (q != @as(u32, @intFromBool(esz == 3))) return .cold;
                 ir.rd = mapRdZr(rd);
-                return @enumFromInt(@intFromEnum(FastOp.vumov_b) + esz);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.vumov_b) + esz));
             },
             else => return .cold,
         }
@@ -5413,7 +7455,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         if ((imm5 & 15) == 0) return .cold;
         const esz: u32 = @ctz(imm5);
         ir.ra = @intCast((imm5 >> @intCast(esz + 1)) << @intCast(esz));
-        return @enumFromInt(@intFromEnum(FastOp.vdups_b) + esz);
+        return @fromBackingInt(@intCast(@backingInt(FastOp.vdups_b) + esz));
     }
 
     // AdvSIMD Modified Immediate (MOVI/MVNI/ORRI/BICI): bit 28..23 = 011110, bit 22..19 = 0000, bit 10 = 1
@@ -5433,7 +7475,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             // FMOV Vd.2S/4S, #imm (u=0) or FMOV Vd.2D, #imm (u=1, q=1)
             if (u == 0) {
                 ir.imm = decodeFpImm(imm8, false) << 32;
-                return @enumFromInt(@intFromEnum(FastOp.vmovi_8b) + q);
+                return @fromBackingInt(@intCast(@backingInt(FastOp.vmovi_8b) + q));
             }
             if (q != 0) {
                 ir.imm = decodeFpImm(imm8, true);
@@ -5462,7 +7504,7 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
             val = ~val;
         }
         ir.imm = (@as(u64, val) << 32);
-        return @enumFromInt(@intFromEnum(base) + q);
+        return @fromBackingInt(@intCast(@backingInt(base) + q));
     }
 
     // AdvSIMD Shift by Immediate (SHL, SSHR, USHR, SSRA, USRA, SHRN, SSHLL, USHLL)
@@ -5479,35 +7521,35 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
         return switch (opc) {
             0x00 => blk: { // SSHR
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vshls_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vshls_8b) + a7)) else .cold;
             },
             0x20 => blk: { // USHR
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vshlu_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vshlu_8b) + a7)) else .cold;
             },
             0x02 => blk: { // SSRA
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsras_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vsras_8b) + a7)) else .cold;
             },
             0x22 => blk: { // USRA
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsrau_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vsrau_8b) + a7)) else .cold;
             },
             0x04 => blk: { // SRSHR
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsrshl_imm_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vsrshl_imm_8b) + a7)) else .cold;
             },
             0x24 => blk: { // URSHR
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vurshl_imm_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vurshl_imm_8b) + a7)) else .cold;
             },
             0x06 => blk: { // SRSRA
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsrsra_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vsrsra_8b) + a7)) else .cold;
             },
             0x26 => blk: { // URSRA
                 ir.ra = right;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vursra_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vursra_8b) + a7)) else .cold;
             },
             0x28 => blk: { // SRI
                 const shift: u32 = 2 * esize - imm7;
@@ -5515,58 +7557,58 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
                 const ins_mask: u64 = if (low_bits == 0) 0 else (@as(u64, 1) << @intCast(low_bits)) - 1;
                 ir.ra = right;
                 ir.imm = replicateLaneMask(esize, ~ins_mask);
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsri_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vsri_8b) + a7)) else .cold;
             },
             0x0a => blk: { // SHL
                 ir.ra = left;
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vshlu_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vshlu_8b) + a7)) else .cold;
             },
             0x2a => blk: { // SLI
                 const shift: u32 = imm7 - esize;
                 const keep_mask: u64 = if (shift == 0) 0 else (@as(u64, 1) << @intCast(shift)) - 1;
                 ir.ra = left;
                 ir.imm = replicateLaneMask(esize, keep_mask);
-                break :blk if (arr7(esize_log, q)) |a7| @enumFromInt(@intFromEnum(FastOp.vsli_8b) + a7) else .cold;
+                break :blk if (arr7(esize_log, q)) |a7| @fromBackingInt(@intCast(@backingInt(FastOp.vsli_8b) + a7)) else .cold;
             },
             0x10 => blk: { // SHRN/SHRN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vshrn_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vshrn_8b) + arr_raw)) else .cold;
             },
             0x11 => blk: { // RSHRN/RSHRN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vrshrn_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vrshrn_8b) + arr_raw)) else .cold;
             },
             0x12 => blk: { // SQSHRN/SQSHRN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqshrn_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vsqshrn_8b) + arr_raw)) else .cold;
             },
             0x13 => blk: { // SQRSHRN/SQRSHRN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqrshrn_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vsqrshrn_8b) + arr_raw)) else .cold;
             },
             0x30 => blk: { // SQSHRUN/SQSHRUN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqshrun_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vsqshrun_8b) + arr_raw)) else .cold;
             },
             0x31 => blk: { // SQRSHRUN/SQRSHRUN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsqrshrun_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vsqrshrun_8b) + arr_raw)) else .cold;
             },
             0x32 => blk: { // UQSHRN/UQSHRN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vuqshrn_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vuqshrn_8b) + arr_raw)) else .cold;
             },
             0x33 => blk: { // UQRSHRN/UQRSHRN2
                 ir.ra = right;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vuqrshrn_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vuqrshrn_8b) + arr_raw)) else .cold;
             },
             0x14 => blk: { // SSHLL/SSHLL2
                 ir.ra = left;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vsshll_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vsshll_8b) + arr_raw)) else .cold;
             },
             0x34 => blk: { // USHLL/USHLL2
                 ir.ra = left;
-                break :blk if (arr_raw < 6) @enumFromInt(@intFromEnum(FastOp.vushll_8b) + arr_raw) else .cold;
+                break :blk if (arr_raw < 6) @fromBackingInt(@intCast(@backingInt(FastOp.vushll_8b) + arr_raw)) else .cold;
             },
             else => .cold,
         };

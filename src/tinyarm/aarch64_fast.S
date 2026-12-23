@@ -4786,6 +4786,8 @@ Lmsr_tpidr_el1:
     str x14, [x19, #FS_TPIDR_EL1]
     NEXT
 
+Lmrs_cntpct:
+    tbz x27, #FLAG_EL1, Lvcold3
 Lmrs_cntvct:
     mrs x9, nzcv
     str w9, [x19, #FS_NZCV]
