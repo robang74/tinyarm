@@ -8759,3 +8759,24 @@ test "FRSQRTS rounds after halving: 3 - a*b may overflow where its half does not
     try std.testing.expectEqual(null, try testRunVecFp(vec4s, s(.{ 2, 0, 1, 0x1p127 }), s(.{ 1, 9, 3, 2 })));
     try std.testing.expectEqual(null, try testRunVecFp(vec2d, d(.{ 2, 0x1p1023 }), d(.{ 1, 2 })));
 }
+
+test "FCVTN2 finds Vd in its local on both ways through, after SHA-1 code left it in scalars" {
+    var storage: [2][4096]u8 = undefined;
+    var code: [2][]const u8 = undefined;
+    for (&storage, &code, 0..) |*buf, *slice, written| {
+        var ctx = testContext(buf);
+        ctx.v_loc[5] = 0;
+        ctx.v_loc[6] = 1;
+        ctx.v_tmp0 = 2;
+        ctx.v_tmp1 = 3;
+        ctx.sha1_sc_base = 4;
+        ctx.sha1_sc_reg[0] = 5;
+        ctx.sha1_sc_dirty = 1;
+        if (written == 1) ctx.flushAllSha1Scalar();
+        emitInsn(&ctx, 0x1000, 0x4e61_68c5); // fcvtn2 v5.4s, v6.2d
+        try std.testing.expectEqual(0, ctx.sha1_sc_dirty);
+        try std.testing.expect(!ctx.buf.overflow);
+        slice.* = ctx.buf.slice();
+    }
+    try std.testing.expectEqualSlices(u8, code[1], code[0]);
+}

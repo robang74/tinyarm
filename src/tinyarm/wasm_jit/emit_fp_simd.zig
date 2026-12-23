@@ -2259,6 +2259,8 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         // FCVTN / FCVTN2 (u=0, size=1, op=22): f64 -> f32 (q=0 low, q=1 high!)
         if (!u and size == 1 and opcode == 0b10110) {
             if (!ctx.fpcr_rn) return false;
+            // FCVTN2 reads Vd in one of two ways through; both must find it in its local.
+            if (q) ctx.flushAllSha1Scalar();
             getVFp(ctx, rn, true);
             b.simdOp(0x5e); // f32x4.demote_f64x2_zero
             if (ctx.fpcr_fz) emitFlushSubnormalVec(b, ctx.v_tmp1, false);
