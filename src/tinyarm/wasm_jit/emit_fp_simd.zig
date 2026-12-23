@@ -296,6 +296,19 @@ fn commitVecFpResult(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5, is_f64: bool, q:
     ctx.restoreFlags(saved_fl);
 }
 
+/// Halve FRSQRTS's 3 - a*b on top of the stack. Arm rounds once, after halving, so where
+/// 3 - a*b overflowed, its half may not have. x - x/2 is x/2, but NaN for an infinity,
+/// and what is NaN goes to the interpreter.
+fn emitHalveStep(ctx: *EmitCtx, is_f64: bool) void {
+    const b = &ctx.buf;
+    const half: u64 = if (is_f64) @bitCast(@as(f64, 0.5)) else @bitCast([2]f32{ 0.5, 0.5 });
+    b.localTee(ctx.v_tmp0);
+    b.localGet(ctx.v_tmp0);
+    b.v128Const(half, half);
+    b.simdOp(if (is_f64) 0xf2 else 0xe6); // mul
+    b.simdOp(if (is_f64) 0xf1 else 0xe5); // sub
+}
+
 /// Broadcast element `idx` of `vm` (with element byte size `esz`) onto Wasm stack via `i8x16.shuffle`.
 fn pushBroadcastElem(ctx: *EmitCtx, vm: u5, idx: u8, esz: u8) void {
     const b = &ctx.buf;
@@ -1751,22 +1764,13 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 const c: u64 = if (sz_hi == 0) @bitCast(@as(f64, 2.0)) else @bitCast(@as(f64, 3.0));
                 b.v128Const(c, c);
                 b.simdOp(0x108); // f64x2.relaxed_nmadd: c - a*b
-                if (sz_hi != 0) {
-                    const half: u64 = @bitCast(@as(f64, 0.5));
-                    b.v128Const(half, half);
-                    b.simdOp(0xf2); // f64x2.mul
-                }
+                if (sz_hi != 0) emitHalveStep(ctx, true);
             } else {
                 const c32: u32 = if (sz_hi == 0) @bitCast(@as(f32, 2.0)) else @bitCast(@as(f32, 3.0));
                 const c64: u64 = @as(u64, c32) | (@as(u64, c32) << 32);
                 b.v128Const(c64, c64);
                 b.simdOp(0x106); // f32x4.relaxed_nmadd: c - a*b
-                if (sz_hi != 0) {
-                    const h32: u32 = @bitCast(@as(f32, 0.5));
-                    const h64: u64 = @as(u64, h32) | (@as(u64, h32) << 32);
-                    b.v128Const(h64, h64);
-                    b.simdOp(0xe6); // f32x4.mul
-                }
+                if (sz_hi != 0) emitHalveStep(ctx, false);
             }
             b.localSet(ctx.v_tmp0);
             commitVecFpResult(ctx, pc, insn, rd, is_f64, q);
@@ -4636,11 +4640,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const c: u64 = if (is_rsqrts) @bitCast(@as(f64, 3.0)) else @bitCast(@as(f64, 2.0));
             b.v128Const(c, c);
             b.simdOp(0x108);
-            if (is_rsqrts) {
-                const half: u64 = @bitCast(@as(f64, 0.5));
-                b.v128Const(half, half);
-                b.simdOp(0xf2);
-            }
+            if (is_rsqrts) emitHalveStep(ctx, true);
             b.f64x2ExtractLane(0);
             commitScalarF64(ctx, pc, insn, rd);
         } else {
@@ -4648,12 +4648,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const c64: u64 = @as(u64, c32) | (@as(u64, c32) << 32);
             b.v128Const(c64, c64);
             b.simdOp(0x106);
-            if (is_rsqrts) {
-                const h32: u32 = @bitCast(@as(f32, 0.5));
-                const h64: u64 = @as(u64, h32) | (@as(u64, h32) << 32);
-                b.v128Const(h64, h64);
-                b.simdOp(0xe6);
-            }
+            if (is_rsqrts) emitHalveStep(ctx, false);
             b.f32x4ExtractLane(0);
             commitScalarF32(ctx, pc, insn, rd);
         }

@@ -2948,6 +2948,8 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     }
     if ((insn & 0xffff_ffe0) == 0xd51b_4400) { // MSR FPCR, Xt
         const rt_reg: u5 = @truncate(insn & 0x1f);
+        // Only one of the two ways through writes the pending flags to `l_nzcv`.
+        const saved_fl = ctx.saveFlags();
         ctx.getX(rt_reg);
         b.u64Const(0x07c0_0000);
         b.i64And();
@@ -2965,6 +2967,7 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
         b.else_();
         ctx.emitFallbackStep(pc, insn);
         b.end();
+        ctx.restoreFlags(saved_fl);
         return;
     }
     if ((insn & 0xffff_ffe0) == 0xd51b_4420) { // MSR FPSR, Xt
@@ -8634,4 +8637,125 @@ fn emitBlockTerminatorMulti(
             emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
         },
     }
+}
+
+fn testContext(storage: []u8) EmitCtx {
+    return .{
+        .buf = W.Buf.init(storage),
+        .el = 0,
+        .sa_enabled = true,
+        .has_simd = true,
+        .has_tail_call = true,
+        .has_relaxed_fma = true,
+        .has_wide_mul = true,
+        .smp_active = false,
+        .helpers = .{},
+    };
+}
+
+test "MSR FPCR leaves flags pending: the way through that keeps the mode does not write them" {
+    var storage: [4096]u8 = undefined;
+    var ctx = testContext(&storage);
+    ctx.writes_nzcv = true;
+    for ([_]EmitCtx.FlagSnapshot{
+        .{ .state = .sub64, .imm = 7, .def_state = .materialized, .def_imm = null },
+        .{ .state = .ccmp_add32, .imm = null, .ccmp_def = 5, .def_state = .materialized, .def_imm = null },
+        .{ .state = .materialized, .imm = null, .def_state = .logic64, .def_imm = null },
+    }) |pending| {
+        ctx.restoreFlags(pending);
+        emitInsn(&ctx, 0x1000, 0xd51b_4400); // msr fpcr, x0
+        try std.testing.expectEqual(pending, ctx.saveFlags());
+    }
+    try std.testing.expect(!ctx.buf.overflow);
+}
+
+/// What the code of a vector FP instruction leaves in local 0, from what is in locals 1 and 2.
+/// Null when it leaves the instruction to the interpreter.
+fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
+    var storage: [4096]u8 = undefined;
+    var ctx = testContext(&storage);
+    for (0..3) |v| ctx.v_loc[v] = @intCast(v);
+    ctx.v_tmp0 = 3;
+    ctx.v_tmp1 = 4;
+    emitInsn(&ctx, 0x1000, insn);
+    try std.testing.expect(!ctx.buf.overflow);
+
+    const S = @Vector(4, f32);
+    const D = @Vector(2, f64);
+    var locals = [_]u128{ 0, rn, rm, 0, 0 };
+    var stack: [8]u128 = undefined;
+    var sp: usize = 0;
+    var code: std.Io.Reader = .fixed(ctx.buf.slice());
+    while (true) switch (try code.takeByte()) {
+        0x20 => { // local.get
+            stack[sp] = locals[try code.takeByte()];
+            sp += 1;
+        },
+        0x21 => { // local.set
+            sp -= 1;
+            locals[try code.takeByte()] = stack[sp];
+        },
+        0x22 => locals[try code.takeByte()] = stack[sp - 1], // local.tee
+        0x04 => { // if
+            _ = try code.takeByte();
+            sp -= 1;
+            if (stack[sp] == 0) return null;
+        },
+        0x05 => return locals[0], // else
+        0xfd => {
+            const op = try code.takeLeb128(u32);
+            if (op == 0x0c) { // v128.const
+                stack[sp] = try code.takeInt(u128, .little);
+                sp += 1;
+                continue;
+            }
+            if (op == 0xa3 or op == 0xc3) { // i32x4.all_true, i64x2.all_true
+                const lanes: u128 = stack[sp - 1];
+                stack[sp - 1] = @intFromBool(if (op == 0xa3)
+                    @reduce(.And, @as(@Vector(4, u32), @bitCast(lanes)) != @as(@Vector(4, u32), @splat(0)))
+                else
+                    @reduce(.And, @as(@Vector(2, u64), @bitCast(lanes)) != @as(@Vector(2, u64), @splat(0))));
+                continue;
+            }
+            const operands: usize = if (op == 0x106 or op == 0x108) 3 else 2;
+            sp -= operands;
+            const a = stack[sp];
+            const b = stack[sp + 1];
+            const s: [2]S = .{ @bitCast(a), @bitCast(b) };
+            const d: [2]D = .{ @bitCast(a), @bitCast(b) };
+            stack[sp] = switch (op) {
+                0x41 => @bitCast(@as(@Vector(4, i32), @intCast(-@as(@Vector(4, i2), @intFromBool(s[0] == s[1]))))),
+                0x47 => @bitCast(@as(@Vector(2, i64), @intCast(-@as(@Vector(2, i2), @intFromBool(d[0] == d[1]))))),
+                0xe5 => @bitCast(s[0] - s[1]),
+                0xe6 => @bitCast(s[0] * s[1]),
+                0xf1 => @bitCast(d[0] - d[1]),
+                0xf2 => @bitCast(d[0] * d[1]),
+                0x106 => @bitCast(@mulAdd(S, -s[0], s[1], @bitCast(stack[sp + 2]))),
+                0x108 => @bitCast(@mulAdd(D, -d[0], d[1], @bitCast(stack[sp + 2]))),
+                else => return error.UnknownSimdOp,
+            };
+            sp += 1;
+        },
+        else => return error.UnknownOp,
+    };
+}
+
+test "FRSQRTS rounds after halving: 3 - a*b may overflow where its half does not" {
+    const vec4s = 0x4ea2_fc20; // frsqrts v0.4s, v1.4s, v2.4s
+    const vec2d = 0x4ee2_fc20; // frsqrts v0.2d, v1.2d, v2.2d
+    const s = struct {
+        fn s(lanes: [4]f32) u128 {
+            return @bitCast(lanes);
+        }
+    }.s;
+    const d = struct {
+        fn d(lanes: [2]f64) u128 {
+            return @bitCast(lanes);
+        }
+    }.d;
+    try std.testing.expectEqual(s(.{ 0.5, 1.5, 0, -0x1p126 }), try testRunVecFp(vec4s, s(.{ 2, 0, 1, 0x1p126 }), s(.{ 1, 9, 3, 2 })));
+    try std.testing.expectEqual(d(.{ 0.5, -0x1p1022 }), try testRunVecFp(vec2d, d(.{ 2, 0x1p1022 }), d(.{ 1, 2 })));
+    // -0x1p127 and -0x1p1023, which the interpreter finds; not an infinity.
+    try std.testing.expectEqual(null, try testRunVecFp(vec4s, s(.{ 2, 0, 1, 0x1p127 }), s(.{ 1, 9, 3, 2 })));
+    try std.testing.expectEqual(null, try testRunVecFp(vec2d, d(.{ 2, 0x1p1023 }), d(.{ 1, 2 })));
 }
