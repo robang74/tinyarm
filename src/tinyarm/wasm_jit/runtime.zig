@@ -149,6 +149,48 @@ pub const TlbEntry = extern struct {
     _pad: u32 = 0,
 };
 
+/// Indices of a table's entries, until there are too many to list.
+pub const UsedEntries = extern struct {
+    list: [dirty_log_cap]u16 = undefined,
+    len: u32 = 0,
+    overflow: bool = false,
+
+    inline fn add(self: *UsedEntries, idx: usize) void {
+        if (self.len < dirty_log_cap) {
+            self.list[self.len] = @intCast(idx);
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    /// Drops every entry of `table` that belongs to `half`: the ones listed, or
+    /// after an overflow all that are found. An index may be listed for an entry
+    /// that the other half has taken since.
+    fn drop(self: *UsedEntries, table: *[tlb_size]TlbEntry, comptime half: Half) void {
+        if (self.overflow) {
+            for (table) |*entry| {
+                if (halfOf(entry.tag) == half) entry.tag = tlb_invalid_tag;
+            }
+        } else {
+            for (self.list[0..self.len]) |idx| {
+                const entry = &table[idx];
+                if (halfOf(entry.tag) == half) entry.tag = tlb_invalid_tag;
+            }
+        }
+        self.len = 0;
+        self.overflow = false;
+    }
+};
+
+const Half = enum { none, user, kernel };
+
+/// Whose address a tag of tlb_r or tlb_w holds: VA[55] is its bit 43.
+inline fn halfOf(tag: u64) Half {
+    if (tag == tlb_invalid_tag) return .none;
+    return if ((tag >> 43) & 1 == 0) .user else .kernel;
+}
+
 pub const XferEntry = extern struct {
     tag_pc: u64 = tlb_invalid_tag,
     /// Bits [23:0] = table_idx, bits [30:24] = cluster-0 entry block pos!
@@ -571,12 +613,14 @@ pub const WasmJit = extern struct {
     tlb_w_ppages: [64]u64 = @splat(0),
     code_gen: u64 = 1,
 
-    dirty_r: [dirty_log_cap]u16 = undefined,
-    dirty_r_len: u32 = 0,
-    dirty_r_overflow: bool = false,
-    dirty_w: [dirty_log_cap]u16 = undefined,
-    dirty_w_len: u32 = 0,
-    dirty_w_overflow: bool = false,
+    /// Which entries of tlb_r and tlb_w are in use, user (VA[55] == 0) and
+    /// kernel ones apart: a TTBR0 write drops the user's, and must not pay for
+    /// the kernel's, which stay. A kernel that touches much memory (seL4 clears
+    /// all of it) fills its list once and for all.
+    used_r_user: UsedEntries = .{},
+    used_r_kernel: UsedEntries = .{},
+    used_w_user: UsedEntries = .{},
+    used_w_kernel: UsedEntries = .{},
 
     caps: u32 = 0,
     base_slot: u32 = 0,
@@ -744,26 +788,10 @@ pub const WasmJit = extern struct {
 
     pub fn flushTlb(self: *WasmJit) void {
         self.stats.tlb_flushes += 1;
-        if (self.dirty_r_overflow) {
-            for (&self.tlb_r) |*e| e.tag = tlb_invalid_tag;
-            self.dirty_r_overflow = false;
-            self.dirty_r_len = 0;
-        } else {
-            for (self.dirty_r[0..self.dirty_r_len]) |idx| {
-                self.tlb_r[idx].tag = tlb_invalid_tag;
-            }
-            self.dirty_r_len = 0;
-        }
-        if (self.dirty_w_overflow) {
-            for (&self.tlb_w) |*e| e.tag = tlb_invalid_tag;
-            self.dirty_w_overflow = false;
-            self.dirty_w_len = 0;
-        } else {
-            for (self.dirty_w[0..self.dirty_w_len]) |idx| {
-                self.tlb_w[idx].tag = tlb_invalid_tag;
-            }
-            self.dirty_w_len = 0;
-        }
+        self.used_r_user.drop(&self.tlb_r, .user);
+        self.used_r_kernel.drop(&self.tlb_r, .kernel);
+        self.used_w_user.drop(&self.tlb_w, .user);
+        self.used_w_kernel.drop(&self.tlb_w, .kernel);
         @memset(&self.tlb_w_ppages, 0);
         self.last_ic_vpage = tlb_invalid_tag;
         self.stats.xfer_bumps_tlb += 1;
@@ -774,78 +802,9 @@ pub const WasmJit = extern struct {
     /// `MSR TTBR0_EL1`, keeping ALL kernel (`VA[55] == 1`) SoftTLB & EL1 `xfer` entries hot!
     pub fn flushUserTlb(self: *WasmJit) void {
         self.stats.tlb_flushes += 1;
-        if (self.dirty_r_overflow) {
-            var rebuilt_r: u32 = 0;
-            var still_over_r = false;
-            for (&self.tlb_r, 0..) |*e, idx| {
-                const tag = e.tag;
-                if (tag != tlb_invalid_tag) {
-                    if (((tag >> 43) & 1) == 0) {
-                        e.tag = tlb_invalid_tag;
-                    } else if (rebuilt_r < dirty_log_cap) {
-                        self.dirty_r[rebuilt_r] = @intCast(idx);
-                        rebuilt_r += 1;
-                    } else {
-                        still_over_r = true;
-                    }
-                }
-            }
-            if (!still_over_r) {
-                self.dirty_r_overflow = false;
-                self.dirty_r_len = rebuilt_r;
-            }
-        } else {
-            var kept_r: u32 = 0;
-            for (self.dirty_r[0..self.dirty_r_len]) |idx| {
-                const tag = self.tlb_r[idx].tag;
-                if (tag != tlb_invalid_tag) {
-                    if (((tag >> 43) & 1) == 0) {
-                        self.tlb_r[idx].tag = tlb_invalid_tag;
-                    } else {
-                        self.dirty_r[kept_r] = idx;
-                        kept_r += 1;
-                    }
-                }
-            }
-            self.dirty_r_len = kept_r;
-        }
-        if (self.dirty_w_overflow) {
-            var rebuilt_w: u32 = 0;
-            var still_over_w = false;
-            for (&self.tlb_w, 0..) |*e, idx| {
-                const tag = e.tag;
-                if (tag != tlb_invalid_tag) {
-                    if (((tag >> 43) & 1) == 0) {
-                        e.tag = tlb_invalid_tag;
-                    } else if (rebuilt_w < dirty_log_cap) {
-                        self.dirty_w[rebuilt_w] = @intCast(idx);
-                        rebuilt_w += 1;
-                    } else {
-                        still_over_w = true;
-                    }
-                }
-            }
-            if (!still_over_w) {
-                self.dirty_w_overflow = false;
-                self.dirty_w_len = rebuilt_w;
-                if (rebuilt_w == 0) @memset(&self.tlb_w_ppages, 0);
-            }
-        } else {
-            var kept_w: u32 = 0;
-            for (self.dirty_w[0..self.dirty_w_len]) |idx| {
-                const tag = self.tlb_w[idx].tag;
-                if (tag != tlb_invalid_tag) {
-                    if (((tag >> 43) & 1) == 0) {
-                        self.tlb_w[idx].tag = tlb_invalid_tag;
-                    } else {
-                        self.dirty_w[kept_w] = idx;
-                        kept_w += 1;
-                    }
-                }
-            }
-            self.dirty_w_len = kept_w;
-            if (kept_w == 0) @memset(&self.tlb_w_ppages, 0);
-        }
+        self.used_r_user.drop(&self.tlb_r, .user);
+        self.used_w_user.drop(&self.tlb_w, .user);
+        if (self.used_w_kernel.len == 0) @memset(&self.tlb_w_ppages, 0);
         if (self.last_ic_vpage != tlb_invalid_tag and ((self.last_ic_vpage >> 55) & 1) == 0) {
             self.last_ic_vpage = tlb_invalid_tag;
         }
@@ -933,16 +892,8 @@ pub const WasmJit = extern struct {
 
     /// Clear ONLY `tlb_w` when a new code page is tracked, preserving all `tlb_r`!
     pub fn flushWriteTlb(self: *WasmJit) void {
-        if (self.dirty_w_overflow) {
-            for (&self.tlb_w) |*e| e.tag = tlb_invalid_tag;
-            self.dirty_w_overflow = false;
-            self.dirty_w_len = 0;
-        } else {
-            for (self.dirty_w[0..self.dirty_w_len]) |idx| {
-                self.tlb_w[idx].tag = tlb_invalid_tag;
-            }
-            self.dirty_w_len = 0;
-        }
+        self.used_w_user.drop(&self.tlb_w, .user);
+        self.used_w_kernel.drop(&self.tlb_w, .kernel);
         @memset(&self.tlb_w_ppages, 0);
     }
 
@@ -1121,13 +1072,9 @@ pub const WasmJit = extern struct {
         const idx = tlbIndex(vpage);
         const tag = vpn | (@as(u64, el) << 52);
         const delta: u32 = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage);
-        if (self.tlb_r[idx].tag == tlb_invalid_tag) {
-            if (self.dirty_r_len < dirty_log_cap) {
-                self.dirty_r[self.dirty_r_len] = @intCast(idx);
-                self.dirty_r_len += 1;
-            } else {
-                self.dirty_r_overflow = true;
-            }
+        const half = halfOf(tag);
+        if (halfOf(self.tlb_r[idx].tag) != half) {
+            if (half == .user) self.used_r_user.add(idx) else self.used_r_kernel.add(idx);
         }
         self.tlb_r[idx] = .{ .tag = tag, .delta = delta };
     }
@@ -1137,13 +1084,9 @@ pub const WasmJit = extern struct {
         const idx = tlbIndex(vpage);
         const tag = vpn | (@as(u64, el) << 52);
         const delta: u32 = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage);
-        if (self.tlb_w[idx].tag == tlb_invalid_tag) {
-            if (self.dirty_w_len < dirty_log_cap) {
-                self.dirty_w[self.dirty_w_len] = @intCast(idx);
-                self.dirty_w_len += 1;
-            } else {
-                self.dirty_w_overflow = true;
-            }
+        const half = halfOf(tag);
+        if (halfOf(self.tlb_w[idx].tag) != half) {
+            if (half == .user) self.used_w_user.add(idx) else self.used_w_kernel.add(idx);
         }
         self.tlb_w[idx] = .{ .tag = tag, .delta = delta };
         const pfn = pa_base >> 12;
