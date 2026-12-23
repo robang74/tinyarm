@@ -3,8 +3,9 @@
 # checks what it reports and what the host finds in its RAM and on its disk:
 # images and words in RAM, four cores, both UARTs, the RTC, the virtio
 # transports, entropy, disks, a framebuffer, power-off (docs/VIRT.md). A second
-# guest (remap.S) changes pages of code and data that the JIT has in use.
-# With the web build in zig-out/web and node, runs both guests on it too
+# guest (remap.S) changes pages of code and data that the JIT has in use, and a
+# third (loops.zig) runs the copy and fill loops that the web build shortens.
+# With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
 #   TINYARM_FLAGS="-no-jit"  more flags for tinyarm
@@ -26,6 +27,10 @@ printf 'hello' > "$dir/hello.bin"
 "$ZIG" cc -target aarch64-freestanding-none -nostdlib -Wl,-T,"$SCRIPT_DIR/virt-guest/guest.ld" \
   "$SCRIPT_DIR/virt-guest/remap.S" -o "$dir/remap.elf"
 "$ZIG" objcopy -O binary "$dir/remap.elf" "$dir/remap.bin"
+"$ZIG" build-exe "$SCRIPT_DIR/virt-guest/loops.zig" -target aarch64-freestanding-none \
+  -mcpu generic+strict_align-neon -O ReleaseSmall -T "$SCRIPT_DIR/virt-guest/guest.ld" \
+  -femit-bin="$dir/loops.elf" --cache-dir "$dir/cache"
+"$ZIG" objcopy -O binary "$dir/loops.elf" "$dir/loops.bin"
 
 python3 - "$dir" "$TINYARM_BIN" ${TINYARM_FLAGS:-} <<'PY'
 import binascii, os, re, struct, subprocess, sys, threading, time
@@ -50,6 +55,11 @@ with open(path('remap-config'), 'w') as config:
     config.write('''{
     version: 1, machine: "virt", memory_size: 64, entry: 0x40080000,
     images: [{ file: "remap.bin", addr: 0x40080000 }],
+}''')
+with open(path('loops-config'), 'w') as config:
+    config.write('''{
+    version: 1, machine: "virt", memory_size: 128, entry: 0x40080000,
+    images: [{ file: "loops.bin", addr: 0x40080000 }],
 }''')
 started = time.time()
 vm = subprocess.Popen([binary, *flags, '-config', path('config'), '-ram-file', path('ram')],
@@ -101,9 +111,12 @@ with open(path('ram'), 'rb') as ram:
 expected = b''.join(b''.join(struct.pack('<I', x * 4 << 16 | y * 8 << 8 | 0x55) for x in range(64)) + bytes(32) for y in range(32))
 check('the framebuffer, seen by another process', pixels == expected and frame == 1)
 check('power-off ends the VM', status == 0)
-remap = subprocess.run([binary, *flags, '-config', path('remap-config')], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
-calls = b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', remap.stdout)).decode()
-check('hot pages of code and data are followed when they are remapped', calls == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
+def output(config):
+    ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+    return b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', ran.stdout)).decode()
+check('hot pages of code and data are followed when they are remapped', output('remap-config') == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
+loops = output('loops-config')
+check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 \n')
 print('TINYARM_VIRT_OK' if not failed else 'TINYARM_VIRT_FAIL: ' + ', '.join(failed))
 sys.exit(bool(failed))
 PY
