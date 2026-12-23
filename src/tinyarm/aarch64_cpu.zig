@@ -318,6 +318,30 @@ const TlbEntry = struct {
     el: u2 = 0,
 };
 
+/// Address spaces that keep their translations while others run. VioletOS on seL4
+/// goes round about 15: its services, the idle thread and the app on screen.
+pub const user_space_slots = 16;
+
+/// What names the cached user translations and blocks of an address space that is
+/// not current (Cpu.switchUserSpace). The JIT holds the translations themselves.
+const UserSpace = struct {
+    ttbr0: u64 = 0,
+    /// Linux has it in TTBR1_EL1 (TCR_EL1.A1), VioletOS in `ttbr0`.
+    asid: u16 = 0,
+    /// The Cpu's fields of these names when the space was left.
+    user_cache_epoch: u64 = 0,
+    user_block_generation: u64 = 0,
+    user_block_cached: bool = false,
+    user_global_cached: bool = false,
+    /// The kernel's then. A flush of everything changes `cache_epoch`, and new
+    /// code `block_generation`, so neither has to look for spaces to forget.
+    /// 0: nothing is kept.
+    cache_epoch: u64 = 0,
+    block_generation: u64 = 0,
+    /// When it was left, in switches.
+    left: u64 = 0,
+};
+
 const PageCacheEntry = struct {
     tag: u64 = tlb_invalid_tag,
     paddr_base: u64 = 0,
@@ -1776,6 +1800,9 @@ pub const Cpu = struct {
     /// the last full flush: its page-cache entries for other pages of the
     /// block may outlive the TLB entry, so a TLBI by VA flushes everything.
     user_block_cached: bool = false,
+    /// A user address was translated through a global mapping (nG clear) since
+    /// the last full flush: a TLBI by VA names it whatever its ASID.
+    user_global_cached: bool = false,
     /// TLBIs by VA handled for one page (tlbiUserPage), for SMP stats.
     tlbi_pages: u64 = 0,
     /// Block execution counts for AOT selection (-Daot-profile builds only).
@@ -1888,6 +1915,10 @@ pub const Cpu = struct {
     tlb_read: [tlb_size]TlbEntry = @splat(.{}),
     tlb_write: [tlb_size]TlbEntry = @splat(.{}),
     tlb_execute: [tlb_size]TlbEntry = @splat(.{}),
+    /// The slots of tlb_*, and of code_cache and page_caches, that took a user
+    /// page since the last user flush, so that one need not look at the others.
+    tlb_user_slots: std.StaticBitSet(tlb_size) = .empty,
+    page_user_slots: std.StaticBitSet(page_cache_size) = .empty,
     code_cache_vtag: u64 = tlb_invalid_tag,
     code_cache_paddr_base: u64 = 0,
     code_cache_page_ptr: [*]u8 = undefined,
@@ -1895,6 +1926,15 @@ pub const Cpu = struct {
     /// Bumped on user-space (TTBR0_EL1) TLB flushes as well as full TLB flushes,
     /// leaving EL1 kernel `cache_epoch` & blocks hot across `MSR TTBR0_EL1`!
     user_cache_epoch: u64 = 1,
+    /// The newest value handed out for user_cache_epoch and user_block_generation.
+    /// An address space gets its old ones back, so the next is not one more.
+    user_epoch_last: u64 = 1,
+    user_spaces: [user_space_slots]UserSpace = @splat(.{}),
+    /// The slot of the current space, filled in when it is left.
+    user_space: usize = 0,
+    user_space_switches: u64 = 0,
+    /// Instructions retired when the guest came to it.
+    user_space_since: u64 = 0,
     code_cache: [page_cache_size]PageCacheEntry = @splat(.{}),
     /// The read and write entries of a slot side by side: one cache line,
     /// and one base offset small enough for a load's immediate.
@@ -1958,6 +1998,8 @@ pub const Cpu = struct {
     /// The last of this core's TLBI-by-VA ring sequences acted on
     /// (smpServiceTlb).
     smp_tlb_seq_done: u64 = 0,
+    /// PerCpu.tlbi_skipped when this core last looked (switchUserSpace).
+    smp_tlbi_skipped: u64 = 0,
     /// Broadcast TLBIs since the last DSB: generation and target CPUs.
     smp_tlbi_generation: u64 = 0,
     smp_tlbi_targets: u64 = 0,
@@ -2239,9 +2281,7 @@ pub const Cpu = struct {
 
     pub fn writeTtbr0Fast(self: *Cpu, value: u64) bool {
         const cache_before = self.cache_epoch;
-        if (self.ttbr0_el1 != value) self.flushUserTlb();
-        self.ttbr0_el1 = value;
-        self.smpPublishAsid();
+        self.switchUserSpace(value);
         return self.cache_epoch != cache_before;
     }
 
@@ -10566,13 +10606,13 @@ pub const Cpu = struct {
             const is_std_tlbi = op1 == 0 and (crm == 1 or crm == 3 or crm == 7);
             const asid_scoped = is_std_tlbi and (op2 == 1 or op2 == 2 or op2 == 5);
             const user_va = (op2 == 2) or (((xt >> 43) & 1) == 0);
-            if (asid_scoped and user_va and !self.kernel_ng_cached and (self.tcr_el1 & (1 << 22)) == 0) {
-                const asid_mask: u64 = if ((self.tcr_el1 >> 36) & 1 != 0) 0xffff else 0xff;
-                const req_asid = (xt >> 48) & asid_mask;
-                const cur_asid = (self.ttbr0_el1 >> 48) & asid_mask;
-                if (req_asid != cur_asid) {
-                    // This core's user TLBs only ever hold entries for `cur_asid`
-                    // (flushed on every `MSR TTBR0_EL1`), so skip local flush!
+            const one_space = asid_scoped and user_va and (self.tcr_el1 & (1 << 22)) == 0;
+            const req_asid = self.ttbrAsid(xt);
+            self.forgetUserSpaces(if (one_space) req_asid else null);
+            if (one_space and !self.kernel_ng_cached) {
+                if (req_asid != self.currentAsid() and (op2 == 2 or !self.user_global_cached)) {
+                    // The current space has nothing of that ASID, and the others
+                    // of that ASID are forgotten.
                 } else if (op2 == 2) {
                     self.flushUserTlb();
                 } else if (self.tlbiUserPage(op1, crm, op2, xt)) |va| {
@@ -10686,8 +10726,7 @@ pub const Cpu = struct {
                 .page_ptr = page_ptr,
                 .epoch = self.cache_epoch,
             };
-            self.writeCacheEntry(base).* = entry;
-            self.rememberWriteFastEntry(entry);
+            self.fillWriteCache(base, entry);
         }
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             var count_offset: u64 = 0;
@@ -15903,8 +15942,7 @@ pub const Cpu = struct {
                     .page_ptr = page_ptr,
                     .epoch = self.cache_epoch,
                 };
-                self.readCacheEntry(addr).* = new_entry;
-                self.rememberReadFastEntry(new_entry);
+                self.fillReadCache(addr, new_entry);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
                     mem.countPhysicalAccess(paddr, .read);
@@ -15994,8 +16032,7 @@ pub const Cpu = struct {
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
         };
-        self.readCacheEntry(addr).* = new_entry;
-        self.rememberReadFastEntry(new_entry);
+        self.fillReadCache(addr, new_entry);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
             mem.countPhysicalAccess(paddr, .read);
@@ -16090,8 +16127,7 @@ pub const Cpu = struct {
                     .page_ptr = page_ptr,
                     .epoch = self.cache_epoch,
                 };
-                self.writeCacheEntry(addr).* = new_entry;
-                self.rememberWriteFastEntry(new_entry);
+                self.fillWriteCache(addr, new_entry);
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
                     mem.countPhysicalAccess(paddr, .write);
@@ -16191,8 +16227,7 @@ pub const Cpu = struct {
             .page_ptr = page_ptr,
             .epoch = self.cache_epoch,
         };
-        self.writeCacheEntry(addr).* = new_entry;
-        self.rememberWriteFastEntry(new_entry);
+        self.fillWriteCache(addr, new_entry);
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
             mem.countPhysicalAccess(paddr, .write);
@@ -16442,11 +16477,7 @@ pub const Cpu = struct {
                 if (self.sctlr_el1 != value) self.flushTlb();
                 self.sctlr_el1 = value;
             },
-            sys_ttbr0_el1 => {
-                if (self.ttbr0_el1 != value) self.flushUserTlb();
-                self.ttbr0_el1 = value;
-                self.smpPublishAsid();
-            },
+            sys_ttbr0_el1 => self.switchUserSpace(value),
             sys_ttbr1_el1 => _ = self.writeTtbr1Fast(value),
             sys_tcr_el1 => {
                 if (self.tcr_el1 != value) self.flushTlb();
@@ -16650,6 +16681,7 @@ pub const Cpu = struct {
             return err;
         };
         if (mem.physicalPagePtr(paddr)) |page_ptr| {
+            self.notePageSlot(addr);
             entry.* = .{
                 .tag = vtag,
                 .paddr_base = paddr & ~min_page_mask,
@@ -16797,8 +16829,7 @@ pub const Cpu = struct {
                         .page_ptr = page_ptr,
                         .epoch = self.cache_epoch,
                     };
-                    self.readCacheEntry(addr).* = entry;
-                    self.rememberReadFastEntry(entry);
+                    self.fillReadCache(addr, entry);
                 }
                 if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                     @branchHint(.unlikely);
@@ -16866,8 +16897,7 @@ pub const Cpu = struct {
                     .page_ptr = page_ptr,
                     .epoch = self.cache_epoch,
                 };
-                self.writeCacheEntry(addr).* = entry;
-                self.rememberWriteFastEntry(entry);
+                self.fillWriteCache(addr, entry);
             }
             if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
                 @branchHint(.unlikely);
@@ -17025,8 +17055,7 @@ pub const Cpu = struct {
                 .page_ptr = page_ptr,
                 .epoch = self.cache_epoch,
             };
-            self.readCacheEntry(addr).* = new_entry;
-            self.rememberReadFastEntry(new_entry);
+            self.fillReadCache(addr, new_entry);
         }
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
@@ -17120,8 +17149,7 @@ pub const Cpu = struct {
                 .page_ptr = page_ptr,
                 .epoch = self.cache_epoch,
             };
-            self.writeCacheEntry(addr).* = new_entry;
-            self.rememberWriteFastEntry(new_entry);
+            self.fillWriteCache(addr, new_entry);
         }
         if (cpu_profile_options.runtime_profile_enabled and mem.profile != null) {
             @branchHint(.unlikely);
@@ -17232,6 +17260,23 @@ pub const Cpu = struct {
     inline fn writeCacheEntry(self: *Cpu, addr: u64) *PageCacheEntry {
         const index: usize = @intCast((addr >> page_shift) & (page_cache_size - 1));
         return &self.page_caches[index].write;
+    }
+
+    inline fn fillReadCache(self: *Cpu, addr: u64, entry: PageCacheEntry) void {
+        self.notePageSlot(addr);
+        self.readCacheEntry(addr).* = entry;
+        self.rememberReadFastEntry(entry);
+    }
+
+    inline fn fillWriteCache(self: *Cpu, addr: u64, entry: PageCacheEntry) void {
+        self.notePageSlot(addr);
+        self.writeCacheEntry(addr).* = entry;
+        self.rememberWriteFastEntry(entry);
+    }
+
+    /// The slot of code_cache and page_caches for `addr` gets an entry.
+    inline fn notePageSlot(self: *Cpu, addr: u64) void {
+        if ((addr >> 55) & 1 == 0) self.page_user_slots.set(@intCast((addr >> page_shift) & (page_cache_size - 1)));
     }
 
     inline fn readFastCacheEntry(self: *Cpu, vtag: u64) ?*PageCacheEntry {
@@ -17354,7 +17399,13 @@ pub const Cpu = struct {
             {
                 try self.markAccessFlag(mem, desc_addr, &desc);
                 try self.checkDescriptorPermissions(desc, access);
-                if (params.select == 1 and (desc & (1 << 11)) != 0) self.kernel_ng_cached = true;
+                const not_global = (desc & (1 << 11)) != 0;
+                if (params.select == 1 and not_global) self.kernel_ng_cached = true;
+                if (params.select == 0 and !not_global) {
+                    self.user_global_cached = true;
+                    // Before the descriptor is read that is cached.
+                    if (self.smpTellUserGlobal()) return error.DescriptorChanged;
+                }
                 const result_page_shift: u6 = @intCast(params.stride * (4 - level) + 3);
                 const offset_mask = maskForBits(result_page_shift);
                 const paddr = (desc & desc_addr_mask) | (vaddr & offset_mask);
@@ -17373,7 +17424,10 @@ pub const Cpu = struct {
     }
 
     fn insertTlb(self: *Cpu, vaddr: u64, paddr: u64, mask: u64, access: memory.Access) void {
-        if (mask > min_page_mask and (vaddr >> 55) & 1 == 0) self.user_block_cached = true;
+        if ((vaddr >> 55) & 1 == 0) {
+            if (mask > min_page_mask) self.user_block_cached = true;
+            self.tlb_user_slots.set(@intCast((vaddr >> page_shift) & (tlb_size - 1)));
+        }
         self.tlbEntry(access, vaddr).* = .{
             .tag = vaddr & ~mask,
             .paddr_base = paddr & ~mask,
@@ -17393,6 +17447,7 @@ pub const Cpu = struct {
 
     fn flushTlb(self: *Cpu) void {
         self.user_block_cached = false;
+        self.user_global_cached = false;
         self.kernel_ng_cached = false;
         self.el1_user_code_decoded = false;
         for (&self.tlb_read) |*entry| entry.tag = tlb_invalid_tag;
@@ -17401,56 +17456,154 @@ pub const Cpu = struct {
         self.bumpPageCacheEpoch();
     }
 
-    /// Flush ONLY user (`TTBR0_EL1`, VA[55] == 0) TLB & code-cache entries on
-    /// `MSR TTBR0_EL1`, leaving ALL kernel (`VA[55] == 1`) TLB, SoftTLB, xfer,
-    /// and decoded-block entries hot across context switches / `fork` / `execve`!
+    /// Drops the user (VA[55] == 0) translations of the current address space; the
+    /// kernel's, and those of the spaces that are not current, stay.
     fn flushUserTlb(self: *Cpu) void {
         if (self.el1_user_code_decoded) {
             self.flushTlb();
             return;
         }
-        self.user_block_cached = false;
-        inline for (.{ &self.tlb_read, &self.tlb_write, &self.tlb_execute }) |tlb| {
-            for (tlb) |*entry| {
-                if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) {
-                    entry.tag = tlb_invalid_tag;
-                }
-            }
-        }
-        self.user_cache_epoch +%= 1;
-        if (self.user_cache_epoch == 0) self.user_cache_epoch = 1;
-        for (&self.code_cache) |*entry| {
-            if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) {
-                entry.tag = tlb_invalid_tag;
-            }
-        }
-        if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
-            for (&self.page_caches) |*slot| {
-                if (slot.read.tag != tlb_invalid_tag and ((slot.read.tag >> 55) & 1) == 0) slot.read.tag = tlb_invalid_tag;
-                if (slot.write.tag != tlb_invalid_tag and ((slot.write.tag >> 55) & 1) == 0) slot.write.tag = tlb_invalid_tag;
-            }
-            for (&self.read_fast_cache) |*entry| {
-                if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) entry.tag = tlb_invalid_tag;
-            }
-            for (&self.write_fast_cache) |*entry| {
-                if (entry.tag != tlb_invalid_tag and ((entry.tag >> 55) & 1) == 0) entry.tag = tlb_invalid_tag;
-            }
-        }
-        if (self.code_cache_vtag != tlb_invalid_tag and ((self.code_cache_vtag >> 55) & 1) == 0) {
-            self.code_cache_vtag = tlb_invalid_tag;
-        }
-        if (self.fast_engine) |fe| fe.flushTlb();
+        self.dropUserEntries();
         if (comptime wasm_jit.enabled) {
             if (self.wasm_jit) |wj| wj.flushUserTlb();
         }
+        self.nameUserSpaceAnew();
+        self.refreshBlockValidity();
+    }
+
+    /// `MSR TTBR0_EL1`. The kernel's translations stay. The user's go, but the JIT
+    /// puts them away, and when the guest comes back to the same table and ASID it gets
+    /// them again, with the epochs that its decoded and compiled blocks carry. A
+    /// microkernel switches thousands of times a second, and would else walk the
+    /// page tables for the same pages each time.
+    ///
+    /// Hardware with ASIDs does the same, and like there a TLBI has to name an
+    /// address space to change what is kept of it: forgetUserSpaces, and for
+    /// flushTlb and new code the epochs in UserSpace.
+    fn switchUserSpace(self: *Cpu, value: u64) void {
+        if (self.ttbr0_el1 == value) return;
+        const from = self.user_space;
+        const now = self.liveRetiredInstructions();
+        const ran = now -| self.user_space_since;
+        self.user_space_since = now;
+        self.user_space_switches += 1;
+        self.user_spaces[from] = .{
+            .ttbr0 = self.ttbr0_el1,
+            .asid = self.currentAsid(),
+            .user_cache_epoch = self.user_cache_epoch,
+            .user_block_generation = self.user_block_generation,
+            .user_block_cached = self.user_block_cached,
+            .user_global_cached = self.user_global_cached,
+            .cache_epoch = self.cache_epoch,
+            .block_generation = self.block_generation,
+            .left = self.user_space_switches,
+        };
+        self.ttbr0_el1 = value;
+        self.smpPublishAsid();
+        if (self.el1_user_code_decoded) {
+            // EL1's blocks may be the old space's.
+            self.flushTlb();
+            return;
+        }
+        // A TLBI on another core that did not find the ASID here may have named
+        // a space that is kept. After smpPublishAsid (Shared.requestTlbFlush).
+        if (self.smpShared()) |shared| {
+            const skipped = shared.per_cpu[self.cpu_index].tlbi_skipped.load(.seq_cst);
+            if (skipped != self.smp_tlbi_skipped) {
+                self.smp_tlbi_skipped = skipped;
+                self.forgetUserSpaces(null);
+            }
+        }
+
+        const asid = self.currentAsid();
+        var to: usize = 0;
+        var oldest: u64 = std.math.maxInt(u64);
+        const kept = for (&self.user_spaces, 0..) |*space, slot| {
+            const current = space.cache_epoch == self.cache_epoch;
+            if (current and space.ttbr0 == value and space.asid == asid) {
+                to = slot;
+                break true;
+            }
+            const left = if (current) space.left else 0;
+            if (left < oldest) {
+                oldest = left;
+                to = slot;
+            }
+        } else false;
+        self.user_space = to;
+
+        self.dropUserEntries();
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.switchUserSpace(self, from, to, kept, ran);
+        }
+        const space = &self.user_spaces[to];
+        if (kept) {
+            self.user_cache_epoch = space.user_cache_epoch;
+            self.user_block_cached = space.user_block_cached;
+            self.user_global_cached = space.user_global_cached;
+            self.user_block_generation = if (space.block_generation == self.block_generation)
+                space.user_block_generation
+            else
+                self.newUserEpoch();
+        } else {
+            self.nameUserSpaceAnew();
+        }
+        self.refreshBlockValidity();
+    }
+
+    /// Forgets the address spaces that are not current: those a TLBI for `asid`
+    /// may name, or with null all.
+    fn forgetUserSpaces(self: *Cpu, asid: ?u16) void {
+        for (&self.user_spaces) |*space| {
+            if (asid == null or space.user_global_cached or space.asid == asid.?) space.cache_epoch = 0;
+        }
+    }
+
+    /// No block or translation cached before now is the current user space's.
+    fn nameUserSpaceAnew(self: *Cpu) void {
+        self.user_block_cached = false;
+        self.user_global_cached = false;
+        self.user_cache_epoch = self.newUserEpoch();
+        self.user_block_generation = self.newUserEpoch();
+    }
+
+    inline fn newUserEpoch(self: *Cpu) u64 {
+        self.user_epoch_last += 1;
+        return self.user_epoch_last;
+    }
+
+    /// Empties the user half of what is not kept for an address space that is
+    /// left: the first-level caches and the native engines' tables.
+    fn dropUserEntries(self: *Cpu) void {
+        var slots = self.tlb_user_slots.iterator(.{});
+        while (slots.next()) |slot| {
+            inline for (.{ &self.tlb_read[slot], &self.tlb_write[slot], &self.tlb_execute[slot] }) |entry| dropUserTag(&entry.tag);
+        }
+        self.tlb_user_slots = .empty;
+        var pages = self.page_user_slots.iterator(.{});
+        while (pages.next()) |slot| {
+            dropUserTag(&self.code_cache[slot].tag);
+            if (comptime !(wasm_jit.enabled and !cpu_profile_options.runtime_profile_enabled)) {
+                dropUserTag(&self.page_caches[slot].read.tag);
+                dropUserTag(&self.page_caches[slot].write.tag);
+            }
+        }
+        self.page_user_slots = .empty;
+        for (&self.read_fast_cache) |*entry| dropUserTag(&entry.tag);
+        for (&self.write_fast_cache) |*entry| dropUserTag(&entry.tag);
+        dropUserTag(&self.code_cache_vtag);
+        if (self.fast_engine) |fe| fe.flushTlb();
         if (comptime arm64_jit.enabled) {
             if (self.arm64_jit) |aj| aj.flushUserTlb();
         }
         if (comptime x86_jit.enabled) {
             if (self.x86_jit) |xj| xj.flushUserTlb();
         }
-        self.user_block_generation +%= 1;
-        self.refreshBlockValidity();
+    }
+
+    /// `tag` begins with a virtual address (tlb_invalid_tag looks like a kernel one).
+    inline fn dropUserTag(tag: *u64) void {
+        if ((tag.* >> 55) & 1 == 0) tag.* = tlb_invalid_tag;
     }
 
     /// The page of a TLBI that flushTlbUserPage can handle: VAE1, VAAE1, VALE1
@@ -17501,9 +17654,8 @@ pub const Cpu = struct {
         }
         self.tlbi_pages +%= 1;
         if (self.decodedVpageMarked(va)) {
-            self.user_cache_epoch +%= 1;
-            if (self.user_cache_epoch == 0) self.user_cache_epoch = 1;
-            self.user_block_generation +%= 1;
+            self.user_cache_epoch = self.newUserEpoch();
+            self.user_block_generation = self.newUserEpoch();
             if (self.el1_user_code_decoded) {
                 self.cache_epoch +%= 1;
                 if (self.cache_epoch == 0) self.cache_epoch = 1;
@@ -17574,8 +17726,7 @@ pub const Cpu = struct {
     inline fn bumpPageCacheEpoch(self: *Cpu) void {
         self.cache_epoch +%= 1;
         if (self.cache_epoch == 0) self.cache_epoch = 1;
-        self.user_cache_epoch +%= 1;
-        if (self.user_cache_epoch == 0) self.user_cache_epoch = 1;
+        self.user_cache_epoch = self.newUserEpoch();
         self.clearPageCaches();
         self.invalidateCodeCache();
         if (comptime wasm_jit.enabled) {
@@ -17588,7 +17739,7 @@ pub const Cpu = struct {
             if (self.x86_jit) |xj| xj.flushTlb();
         }
         self.block_generation +%= 1;
-        self.user_block_generation +%= 1;
+        self.user_block_generation = self.newUserEpoch();
         self.refreshBlockValidity();
     }
 
@@ -17794,7 +17945,7 @@ pub const Cpu = struct {
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             if (self.decodedPpageMarked(pa_page)) {
                 self.block_generation +%= 1;
-                self.user_block_generation +%= 1;
+                self.user_block_generation = self.newUserEpoch();
                 self.refreshBlockValidity();
             }
             if (self.fast_engine) |fe| {
@@ -17822,7 +17973,7 @@ pub const Cpu = struct {
             self.code_write_epoch[codeWriteSlot(paddr)] = self.decoded_epoch;
             if (self.decodedPpageMarked(pa_page)) {
                 self.block_generation +%= 1;
-                self.user_block_generation +%= 1;
+                self.user_block_generation = self.newUserEpoch();
                 self.refreshBlockValidity();
             }
             if (self.fast_engine) |fe| {
@@ -17861,7 +18012,7 @@ pub const Cpu = struct {
             if (self.decoded_epoch == 0) self.decoded_epoch = 1;
         }
         self.block_generation +%= 1;
-        self.user_block_generation +%= 1;
+        self.user_block_generation = self.newUserEpoch();
         self.refreshBlockValidity();
     }
 
@@ -18022,9 +18173,8 @@ pub const Cpu = struct {
             // Blocks and page cache entries of an earlier power-on carry
             // older values, so these must only grow.
             .block_generation = self.block_generation,
-            .user_block_generation = self.user_block_generation,
             .cache_epoch = self.cache_epoch,
-            .user_cache_epoch = self.user_cache_epoch,
+            .user_epoch_last = self.user_epoch_last,
         };
         self.* = .{};
         inline for (@typeInfo(@TypeOf(saved)).@"struct".field_names) |name| @field(self, name) = @field(saved, name);
@@ -18057,6 +18207,7 @@ pub const Cpu = struct {
         const per = &shared.per_cpu[self.cpu_index];
         self.smp_tlb_done = per.tlb_request.load(.seq_cst);
         self.smp_tlb_seq_done = per.tlb_seq.load(.seq_cst);
+        self.smp_tlbi_skipped = per.tlbi_skipped.load(.seq_cst);
         per.tlb_done.store(self.smp_tlb_done, .seq_cst);
         per.code_done.store(self.decoded_epoch, .seq_cst);
         per.asid.store(0, .seq_cst);
@@ -18114,7 +18265,7 @@ pub const Cpu = struct {
             }
             self.flushTlbUserPage(page);
         }
-        if (full) self.flushTlb();
+        if (full) self.flushTlb() else self.forgetUserSpaces(null);
         self.smp_tlb_seq_done = seq;
         self.smp_tlb_done = request;
         per.tlb_done.store(request, .seq_cst);
@@ -18164,7 +18315,7 @@ pub const Cpu = struct {
 
             if (full_flush or hit_decoded) {
                 self.block_generation +%= 1;
-                self.user_block_generation +%= 1;
+                self.user_block_generation = self.newUserEpoch();
                 self.refreshBlockValidity();
             }
             if (self.fast_engine) |fe| {
@@ -18329,7 +18480,7 @@ pub const Cpu = struct {
             self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.block_generation +%= 1;
-            self.user_block_generation +%= 1;
+            self.user_block_generation = self.newUserEpoch();
             self.refreshBlockValidity();
             if (self.fast_engine) |fe| {
                 fe.bumpExecGen();
@@ -18480,7 +18631,11 @@ pub const Cpu = struct {
     /// The current ASID: from TTBR1 with TCR_EL1.A1 (as Linux sets it), else
     /// TTBR0; 8 bits unless TCR_EL1.AS.
     fn currentAsid(self: *const Cpu) u16 {
-        const ttbr = if ((self.tcr_el1 >> 22) & 1 != 0) self.ttbr1_el1 else self.ttbr0_el1;
+        return self.ttbrAsid(if ((self.tcr_el1 >> 22) & 1 != 0) self.ttbr1_el1 else self.ttbr0_el1);
+    }
+
+    /// The ASID in bits 63:48 of a TTBR, or of a TLBI's operand.
+    fn ttbrAsid(self: *const Cpu, ttbr: u64) u16 {
         const mask: u16 = if ((self.tcr_el1 >> 36) & 1 != 0) 0xffff else 0xff;
         return @as(u16, @truncate(ttbr >> 48)) & mask;
     }
@@ -18492,6 +18647,18 @@ pub const Cpu = struct {
         // Shootdowns read the ASID before the issuer's page table stores
         // become visible; this core's walks must read them after it.
         smp.fenceFull();
+    }
+
+    /// This core has global mappings of user addresses, so from now on a TLBI by
+    /// address of any ASID is for it (Shared.requestTlbFlush). False if that is
+    /// known already.
+    fn smpTellUserGlobal(self: *Cpu) bool {
+        const shared = self.smpShared() orelse return false;
+        const told = &shared.per_cpu[self.cpu_index].user_global;
+        if (told.load(.monotonic) != 0) return false;
+        told.store(1, .seq_cst);
+        smp.fenceFull();
+        return true;
     }
 
     /// Before DAIF becomes `new_daif`: an IRQ unmask ends the block.

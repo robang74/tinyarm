@@ -5,11 +5,12 @@
 //! runtime) as before; the others start powered off and run once the guest
 //! turns them on with PSCI CPU_ON. What the cores must agree on lives here:
 //!
-//! - TLB maintenance. TLBs are per core (and flushed on every TTBR change, so
-//!   they only hold the current ASID's user entries). A broadcast TLBI asks
-//!   the other cores that may hold the entries to flush; the issuer's next DSB
-//!   waits until each has, or is not running guest code (sleeping, parked,
-//!   off). Every core acts on requests between chunks of instructions.
+//! - TLB maintenance. TLBs are per core. A broadcast TLBI asks the other cores
+//!   that may use the entries to flush; the issuer's next DSB waits until each
+//!   has, or is not running guest code (sleeping, parked, off). Every core acts
+//!   on requests between chunks of instructions. A core whose current ASID is
+//!   another one uses none of them, but may keep them for when it comes back
+//!   (Cpu.switchUserSpace): it is only told (tlbi_skipped), and nobody waits.
 //! - Decoded code. The bitmap of physical pages that hold decoded blocks and
 //!   the per-page write epochs are shared, and decoded epochs come from one
 //!   counter, so a store on any core to code any core decoded makes those blocks
@@ -164,6 +165,11 @@ pub const PerCpu = struct {
 
     /// TTBR0_EL1's ASID: a TLBI for another ASID's user addresses skips it.
     asid: atomic64.Value = .init(0),
+    /// TLBIs for one ASID that other cores broadcast. After a skipped one the core
+    /// may no longer use what it keeps of address spaces that are not current.
+    tlbi_skipped: atomic64.Value = .init(0),
+    /// 1 once the core has cached a global mapping of a user address.
+    user_global: std.atomic.Value(u32) = .init(0),
     /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
     /// the boot core waits on hostwake's global waker instead.
     waker: hostwake.Waker = .{},
@@ -677,7 +683,14 @@ pub const Shared = struct {
             if (index == from) continue;
             switch (scope) {
                 .all => {},
-                .asid => |asid| if (per.asid.load(.seq_cst) != asid) continue,
+                .asid => |asid| {
+                    // First, so that a core which changes to this ASID now is
+                    // either asked below or sees the count (switchUserSpace).
+                    _ = per.tlbi_skipped.fetchAdd(1, .seq_cst);
+                    // By address it is for global mappings too, whatever the ASID.
+                    const global = page != null and per.user_global.load(.seq_cst) != 0;
+                    if (per.asid.load(.seq_cst) != asid and !global) continue;
+                },
             }
             per.queueTlbPage(page orelse full_flush_page);
             _ = per.tlb_request.fetchMax(generation, .seq_cst);

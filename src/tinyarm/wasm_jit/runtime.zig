@@ -17,6 +17,7 @@ const builtin = @import("builtin");
 const cpu_profile_options = @import("cpu_profile_options");
 const aarch64_cpu = @import("../aarch64_cpu.zig");
 const memory = @import("../memory.zig");
+const soft_tlb = @import("../soft_tlb.zig");
 const smp = @import("../smp.zig");
 const compiler = @import("compiler.zig");
 
@@ -39,7 +40,7 @@ pub const cap_spidermonkey: u32 = 1 << 8;
 pub const tlb_bits: u6 = 16;
 pub const tlb_size: usize = 1 << tlb_bits;
 pub const tlb_mask: u64 = tlb_size - 1;
-pub const tlb_invalid_tag: u64 = std.math.maxInt(u64);
+pub const tlb_invalid_tag = soft_tlb.invalid_tag;
 pub const dirty_log_cap: usize = 4096;
 
 /// Direct-mapped 64K SoftTLB index matching `emit_mem.zig:emitTlbProbeCore`.
@@ -146,50 +147,39 @@ pub const TlbEntry = extern struct {
     /// For EL0 (`el == 0`), `tag == va >> 12` directly!
     tag: u64 = tlb_invalid_tag,
     delta: u32 = 0,
-    _pad: u32 = 0,
+    /// tlb_w only: the physical page.
+    pfn: u32 = 0,
 };
 
-/// Indices of a table's entries, until there are too many to list.
-pub const UsedEntries = extern struct {
-    list: [dirty_log_cap]u16 = undefined,
-    len: u32 = 0,
-    overflow: bool = false,
-
-    inline fn add(self: *UsedEntries, idx: usize) void {
-        if (self.len < dirty_log_cap) {
-            self.list[self.len] = @intCast(idx);
-            self.len += 1;
-        } else {
-            self.overflow = true;
-        }
-    }
-
-    /// Drops every entry of `table` that belongs to `half`: the ones listed, or
-    /// after an overflow all that are found. An index may be listed for an entry
-    /// that the other half has taken since.
-    fn drop(self: *UsedEntries, table: *[tlb_size]TlbEntry, comptime half: Half) void {
-        if (self.overflow) {
-            for (table) |*entry| {
-                if (halfOf(entry.tag) == half) entry.tag = tlb_invalid_tag;
-            }
-        } else {
-            for (self.list[0..self.len]) |idx| {
-                const entry = &table[idx];
-                if (halfOf(entry.tag) == half) entry.tag = tlb_invalid_tag;
-            }
-        }
-        self.len = 0;
-        self.overflow = false;
-    }
+/// What a user address space had in the SoftTLBs and in `xfer` when the guest
+/// left it (switchUserSpace).
+const UserSpace = extern struct {
+    /// Names its EL0 transfers; void once `xfer_era` is over.
+    xfer_era: u64 = 0,
+    xfer_gen: u32 = 0,
+    /// Times the guest came back to it.
+    returns: u32 = 0,
+    r_len: u32 = 0,
+    w_len: u32 = 0,
+    /// In the order in which they came. Those of tlb_w carry their physical page.
+    r: [user_space_entries]TlbEntry = undefined,
+    w: [user_space_entries]TlbEntry = undefined,
 };
 
-const Half = enum { none, user, kernel };
+/// Enough for a program that draws: a picture of 720 x 1600 is 1,125 pages.
+const user_space_entries = 2048;
 
-/// Whose address a tag of tlb_r or tlb_w holds: VA[55] is its bit 43.
-inline fn halfOf(tag: u64) Half {
-    if (tag == tlb_invalid_tag) return .none;
-    return if ((tag >> 43) & 1 == 0) .user else .kernel;
-}
+/// Entries are put away and back at every switch, used or not, and nothing tells
+/// which are. To move one takes much less than to find it again, but a service
+/// that now and then goes through a large buffer would move all of its pages
+/// thousands of times a second. So a space may keep one for each so many
+/// instructions of its stay, and always the first few, which it uses most.
+const user_space_insns_per_entry = 256;
+const user_space_first_entries = 128;
+
+/// When a space has come back this often it starts with none, so that the first
+/// ones are again those that it uses.
+const user_space_returns = 64;
 
 pub const XferEntry = extern struct {
     tag_pc: u64 = tlb_invalid_tag,
@@ -613,14 +603,16 @@ pub const WasmJit = extern struct {
     tlb_w_ppages: [64]u64 = @splat(0),
     code_gen: u64 = 1,
 
-    /// Which entries of tlb_r and tlb_w are in use, user (VA[55] == 0) and
-    /// kernel ones apart: a TTBR0 write drops the user's, and must not pay for
-    /// the kernel's, which stay. A kernel that touches much memory (seL4 clears
-    /// all of it) fills its list once and for all.
-    used_r_user: UsedEntries = .{},
-    used_r_kernel: UsedEntries = .{},
-    used_w_user: UsedEntries = .{},
-    used_w_kernel: UsedEntries = .{},
+    used_r: soft_tlb.UsedEntries(dirty_log_cap) = .{},
+    used_w: soft_tlb.UsedEntries(dirty_log_cap) = .{},
+
+    /// Address spaces that are not running, by the slot the Cpu gave them.
+    user_spaces: [aarch64_cpu.user_space_slots]UserSpace = undefined,
+    /// The newest EL0 generation handed out: a space gets its old one back, so
+    /// the next new one is not `xfer_gen_el0 + 128`.
+    xfer_gen_el0_last: u32 = 128,
+    /// Counts what ended every EL0 generation at once (bumpXferGenEl0).
+    xfer_era: u64 = 1,
 
     caps: u32 = 0,
     base_slot: u32 = 0,
@@ -682,6 +674,7 @@ pub const WasmJit = extern struct {
             for (set) |*b| b.* = .{};
         }
         for (&self.slots) |*s| s.* = .{};
+        for (&self.user_spaces) |*space| space.* = .{};
         if (comptime enabled) {
             if (init_jit_slots) {
                 self.caps = host_api.tinyarm_jit_caps();
@@ -788,28 +781,57 @@ pub const WasmJit = extern struct {
 
     pub fn flushTlb(self: *WasmJit) void {
         self.stats.tlb_flushes += 1;
-        self.used_r_user.drop(&self.tlb_r, .user);
-        self.used_r_kernel.drop(&self.tlb_r, .kernel);
-        self.used_w_user.drop(&self.tlb_w, .user);
-        self.used_w_kernel.drop(&self.tlb_w, .kernel);
+        self.used_r.dropAll(&self.tlb_r);
+        self.used_w.dropAll(&self.tlb_w);
         @memset(&self.tlb_w_ppages, 0);
         self.last_ic_vpage = tlb_invalid_tag;
         self.stats.xfer_bumps_tlb += 1;
         self.bumpXferGenAll();
     }
 
-    /// Flush ONLY user (`TTBR0_EL1`, VA[55] == 0) SoftTLB & EL0 `xfer` entries on
-    /// `MSR TTBR0_EL1`, keeping ALL kernel (`VA[55] == 1`) SoftTLB & EL1 `xfer` entries hot!
+    /// Drops the user (VA[55] == 0) SoftTLB and EL0 `xfer` entries of the current
+    /// address space; the kernel's stay.
     pub fn flushUserTlb(self: *WasmJit) void {
         self.stats.tlb_flushes += 1;
-        self.used_r_user.drop(&self.tlb_r, .user);
-        self.used_w_user.drop(&self.tlb_w, .user);
-        if (self.used_w_kernel.len == 0) @memset(&self.tlb_w_ppages, 0);
-        if (self.last_ic_vpage != tlb_invalid_tag and ((self.last_ic_vpage >> 55) & 1) == 0) {
-            self.last_ic_vpage = tlb_invalid_tag;
-        }
+        self.used_r.drop(&self.tlb_r, .user);
+        self.used_w.drop(&self.tlb_w, .user);
+        self.forgetUserIcPage();
         self.stats.xfer_bumps_tlb += 1;
-        self.bumpXferGenEl0();
+        self.newXferGenEl0();
+    }
+
+    /// `MSR TTBR0_EL1`: user entries of the space in slot `from` make room for
+    /// those that the space in slot `to` had when it was left, if `kept`. Walking
+    /// its page tables again for each would cost more: a microkernel's services
+    /// run for some thousand instructions at a time, `ran` this time.
+    pub fn switchUserSpace(self: *WasmJit, cpu: *const aarch64_cpu.Cpu, from: usize, to: usize, kept: bool, ran: u64) void {
+        self.stats.tlb_flushes += 1;
+        const left = &self.user_spaces[from];
+        left.xfer_gen = self.xfer_gen_el0;
+        left.xfer_era = self.xfer_era;
+        const most: usize = @intCast(std.math.clamp(ran / user_space_insns_per_entry, user_space_first_entries, user_space_entries));
+        left.r_len = @intCast(self.used_r.takeUser(&self.tlb_r, left.r[0..most]));
+        left.w_len = @intCast(self.used_w.takeUser(&self.tlb_w, left.w[0..most]));
+        self.forgetUserIcPage();
+
+        const next = &self.user_spaces[to];
+        if (kept and next.xfer_era == self.xfer_era) {
+            self.xfer_gen_el0 = next.xfer_gen;
+            self.clearRas();
+        } else {
+            self.newXferGenEl0();
+        }
+        next.returns = if (kept) next.returns +% 1 else 0;
+        if (!kept or next.returns % user_space_returns == 0) return;
+        for (next.r[0..next.r_len]) |entry| self.putTlbR(entry);
+        for (next.w[0..next.w_len]) |entry| {
+            // Its page may hold compiled code by now, whose stores must be seen.
+            if (!cpu.isTrackedCodePage(@as(u64, entry.pfn) << 12)) self.putTlbW(entry);
+        }
+    }
+
+    inline fn forgetUserIcPage(self: *WasmJit) void {
+        if ((self.last_ic_vpage >> 55) & 1 == 0) self.last_ic_vpage = tlb_invalid_tag;
     }
 
     inline fn markXferVpage(self: *WasmJit, vaddr: u64) void {
@@ -892,8 +914,7 @@ pub const WasmJit = extern struct {
 
     /// Clear ONLY `tlb_w` when a new code page is tracked, preserving all `tlb_r`!
     pub fn flushWriteTlb(self: *WasmJit) void {
-        self.used_w_user.drop(&self.tlb_w, .user);
-        self.used_w_kernel.drop(&self.tlb_w, .kernel);
+        self.used_w.dropAll(&self.tlb_w);
         @memset(&self.tlb_w_ppages, 0);
     }
 
@@ -974,17 +995,27 @@ pub const WasmJit = extern struct {
         self.ras_sp = 0;
     }
 
-    inline fn bumpXferGenEl0(self: *WasmJit) void {
-        self.xfer_gen_el0 +%= 128;
-        if (self.xfer_gen_el0 == 0) {
-            self.xfer_gen_el0 = 128;
+    /// The current address space starts without EL0 transfers.
+    inline fn newXferGenEl0(self: *WasmJit) void {
+        self.xfer_gen_el0_last +%= 128;
+        if (self.xfer_gen_el0_last == 0) {
+            self.xfer_gen_el0_last = 128;
+            self.xfer_era +%= 1;
             for (&self.xfer) |*set| {
                 inline for (0..xfer_ways) |w| {
                     if ((set[w].el_gen & 3) == 0) set[w].tag_pc = tlb_invalid_tag;
                 }
             }
         }
+        self.xfer_gen_el0 = self.xfer_gen_el0_last;
         self.clearRas();
+    }
+
+    /// Ends the EL0 transfers of every address space, and with them the marks of
+    /// their pages.
+    inline fn bumpXferGenEl0(self: *WasmJit) void {
+        self.newXferGenEl0();
+        self.xfer_era +%= 1;
         @memset(&self.xfer_el0_vpages, @splat(0));
         if (self.xfer_el0_overflow) {
             @memset(&self.xfer_el0_bloom, 0);
@@ -1068,33 +1099,37 @@ pub const WasmJit = extern struct {
     }
 
     pub inline fn fillTlbR(self: *WasmJit, vpage: u64, el: u2, host_page: [*]u8) void {
-        const vpn = vpage >> 12;
-        const idx = tlbIndex(vpage);
-        const tag = vpn | (@as(u64, el) << 52);
-        const delta: u32 = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage);
-        const half = halfOf(tag);
-        if (halfOf(self.tlb_r[idx].tag) != half) {
-            if (half == .user) self.used_r_user.add(idx) else self.used_r_kernel.add(idx);
-        }
-        self.tlb_r[idx] = .{ .tag = tag, .delta = delta };
+        self.putTlbR(tlbEntryFor(vpage, el, host_page));
     }
 
     pub inline fn fillTlbW(self: *WasmJit, vpage: u64, pa_base: u64, el: u2, host_page: [*]u8) void {
-        const vpn = vpage >> 12;
-        const idx = tlbIndex(vpage);
-        const tag = vpn | (@as(u64, el) << 52);
-        const delta: u32 = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage);
-        const half = halfOf(tag);
-        if (halfOf(self.tlb_w[idx].tag) != half) {
-            if (half == .user) self.used_w_user.add(idx) else self.used_w_kernel.add(idx);
-        }
-        self.tlb_w[idx] = .{ .tag = tag, .delta = delta };
-        const pfn = pa_base >> 12;
-        self.tlb_w_ppages[@intCast((pfn >> 6) & 63)] |= @as(u64, 1) << @intCast(pfn & 63);
+        var entry = tlbEntryFor(vpage, el, host_page);
+        entry.pfn = @truncate(pa_base >> 12);
+        self.putTlbW(entry);
         // Also warm tlb_r on write miss so subsequent reads never miss!
-        if (self.tlb_r[idx].tag != tag) {
+        if (self.tlb_r[tlbIndex(vpage)].tag != entry.tag) {
             self.fillTlbR(vpage, el, host_page);
         }
+    }
+
+    inline fn tlbEntryFor(vpage: u64, el: u2, host_page: [*]u8) TlbEntry {
+        return .{
+            .tag = (vpage >> 12) | (@as(u64, el) << 52),
+            .delta = @truncate(@as(u64, @intFromPtr(host_page)) -% vpage),
+        };
+    }
+
+    inline fn putTlbR(self: *WasmJit, entry: TlbEntry) void {
+        const idx: usize = @intCast(entry.tag & tlb_mask);
+        self.used_r.note(&self.tlb_r, idx, entry.tag);
+        self.tlb_r[idx] = entry;
+    }
+
+    inline fn putTlbW(self: *WasmJit, entry: TlbEntry) void {
+        const idx: usize = @intCast(entry.tag & tlb_mask);
+        self.used_w.note(&self.tlb_w, idx, entry.tag);
+        self.tlb_w[idx] = entry;
+        self.tlb_w_ppages[(entry.pfn >> 6) & 63] |= @as(u64, 1) << @intCast(entry.pfn & 63);
     }
 
     fn syncSmpPointers(self: *WasmJit, cpu: *aarch64_cpu.Cpu) void {
