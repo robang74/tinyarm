@@ -10606,7 +10606,7 @@ pub const Cpu = struct {
             const is_std_tlbi = op1 == 0 and (crm == 1 or crm == 3 or crm == 7);
             const asid_scoped = is_std_tlbi and (op2 == 1 or op2 == 2 or op2 == 5);
             const user_va = (op2 == 2) or (((xt >> 43) & 1) == 0);
-            const one_space = asid_scoped and user_va and (self.tcr_el1 & (1 << 22)) == 0;
+            const one_space = asid_scoped and user_va;
             const req_asid = self.ttbrAsid(xt);
             self.forgetUserSpaces(if (one_space) req_asid else null);
             if (one_space and !self.kernel_ng_cached) {
@@ -18248,6 +18248,9 @@ pub const Cpu = struct {
         }
         const request = per.tlb_request.load(.acquire);
         if (request == self.smp_tlb_done) return;
+        // Read first: what is counted by now is dealt with below, where all spaces
+        // that are kept go.
+        const skipped = per.tlbi_skipped.load(.seq_cst);
         // The pages queued for this core since the last service; a full
         // flush when one is missing (overwritten, or not yet written by a
         // requester that already counted it) or asks for everything.
@@ -18266,6 +18269,7 @@ pub const Cpu = struct {
             self.flushTlbUserPage(page);
         }
         if (full) self.flushTlb() else self.forgetUserSpaces(null);
+        self.smp_tlbi_skipped = skipped;
         self.smp_tlb_seq_done = seq;
         self.smp_tlb_done = request;
         per.tlb_done.store(request, .seq_cst);
@@ -25122,6 +25126,30 @@ test "aarch64 a kernel instruction nobody can take stops the machine with its er
                 try std.testing.expectError(case.err, cpu.runFor(&fixture.mem, steps));
                 try std.testing.expect(!cpu.power_down);
                 try std.testing.expectEqual(@as(u64, 10_000), cpu.regs[0]);
+            }
+        }
+    }
+}
+
+test "a TLBI by ASID leaves the other address spaces, whichever TTBR holds the ASID" {
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    for ([_]bool{ false, true }) |in_ttbr1| {
+        for ([_]u16{ 5, 9 }) |asid| {
+            var cpu = Cpu.init(0, 0);
+            defer cpu.deinit();
+            cpu.tcr_el1 = 1 << 36 | @as(u64, @intFromBool(in_ttbr1)) << 22;
+            (if (in_ttbr1) &cpu.ttbr1_el1 else &cpu.ttbr0_el1).* = 5 << 48;
+            for ([_]u16{ 5, 9, 13 }, 1..) |of, slot| cpu.user_spaces[slot] = .{ .asid = of, .cache_epoch = cpu.cache_epoch };
+            const kernel = cpu.cache_epoch;
+            const user = cpu.user_cache_epoch;
+            cpu.regs[0] = @as(u64, asid) << 48;
+            try cpu.execSystemInstruction(&fixture.mem, 0xd508_8740); // tlbi aside1, x0
+            try std.testing.expectEqual(kernel, cpu.cache_epoch);
+            try std.testing.expectEqual(asid == 5, user != cpu.user_cache_epoch);
+            for (cpu.user_spaces[1..4]) |space| {
+                try std.testing.expectEqual(if (space.asid == asid) 0 else kernel, space.cache_epoch);
             }
         }
     }

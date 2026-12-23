@@ -1330,3 +1330,47 @@ test "smp mutual concurrent IC IVAU + DSB ISH never deadlocks" {
     try runSmpMutualIcDsbTest(true);
     try runSmpMutualIcDsbTest(false);
 }
+
+test "a core forgets its other address spaces once for a TLBI, whether it was asked or only told" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const ram_base = @import("boot.zig").ram_base_addr;
+    const ram = try allocator.alignedAlloc(u8, .@"16", 0x10000);
+    defer allocator.free(ram);
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{ .low_ram = &.{}, .ram = ram, .devices = &bus };
+    var cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, ram_base, 0);
+    defer cpu.deinit();
+    const shared = try Shared.create(allocator, std.testing.io, 2, &cpu, &mem, &bus);
+    defer shared.destroy();
+    const ttbr = struct {
+        fn ttbr(asid: u64) u64 {
+            return asid << 48 | asid << 12;
+        }
+    }.ttbr;
+    const epoch = struct {
+        fn epoch(of: *const aarch64_cpu.Cpu, asid: u16) u64 {
+            for (of.user_spaces) |space| {
+                if (space.asid == asid and space.cache_epoch != 0) return space.cache_epoch;
+            }
+            return 0;
+        }
+    }.epoch;
+
+    for (1..4) |asid| _ = cpu.writeTtbr0Fast(ttbr(asid));
+    try std.testing.expectEqual(cpu.cache_epoch, epoch(&cpu, 1));
+
+    // Asked, as it runs ASID 3: what it keeps goes when it answers, and only then.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, ram_base);
+    cpu.smpServiceTlb();
+    try std.testing.expectEqual(0, epoch(&cpu, 1));
+    _ = cpu.writeTtbr0Fast(ttbr(4));
+    try std.testing.expectEqual(cpu.cache_epoch, epoch(&cpu, 3));
+
+    // Told, as it runs ASID 4: they go at the next switch.
+    _ = shared.requestTlbFlush(1, .{ .asid = 3 }, null);
+    cpu.smpServiceTlb();
+    try std.testing.expectEqual(cpu.cache_epoch, epoch(&cpu, 3));
+    _ = cpu.writeTtbr0Fast(ttbr(5));
+    try std.testing.expectEqual(0, epoch(&cpu, 3));
+}

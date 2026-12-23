@@ -1002,6 +1002,7 @@ pub const WasmJit = extern struct {
         if (self.xfer_gen_el0_last == 0) {
             self.xfer_gen_el0_last = 128;
             self.xfer_era +%= 1;
+            self.forgetXferMarks();
             for (&self.xfer) |*set| {
                 inline for (0..xfer_ways) |w| {
                     if ((set[w].el_gen & 3) == 0) set[w].tag_pc = tlb_invalid_tag;
@@ -1024,10 +1025,17 @@ pub const WasmJit = extern struct {
         }
     }
 
+    /// Generations come again from here on: none may be taken for one in which
+    /// the pages of a slot were marked, as those marks may be gone.
+    fn forgetXferMarks(self: *WasmJit) void {
+        for (self.slots[0..self.slot_count]) |*slot| slot.marked_xfer_gen = 0;
+    }
+
     inline fn bumpXferGenEl1(self: *WasmJit) void {
         self.xfer_gen_el1 +%= 128;
         if (self.xfer_gen_el1 == 0) {
             self.xfer_gen_el1 = 128;
+            self.forgetXferMarks();
             for (&self.xfer) |*set| {
                 inline for (0..xfer_ways) |w| {
                     if ((set[w].el_gen & 3) != 0) set[w].tag_pc = tlb_invalid_tag;
@@ -2880,4 +2888,26 @@ test "a user address space gets back what it had, but no stores to code and no t
     const newer = jit.xfer_gen_el0;
     jit.switchUserSpace(&cpu, 0, 1, true, 0);
     for ([_]u32{ transfers, others, newer }) |old| try testing.expect(jit.xfer_gen_el0 != old);
+}
+
+test "when the transfer generations start again, no slot counts as marked" {
+    const testing = std.testing;
+    const jit = try WasmJit.create(testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    jit.slot_count = 2;
+    for ([_]bool{ false, true }) |el1| {
+        // As marked in the first generation that is handed out after the wrap.
+        for (jit.slots[0..2]) |*slot| slot.marked_xfer_gen = 128;
+        if (el1) {
+            jit.xfer_gen_el1 = 0 -% @as(u32, 256);
+            jit.bumpXferGenEl1();
+        } else {
+            jit.xfer_gen_el0_last = 0 -% @as(u32, 256);
+            jit.newXferGenEl0();
+        }
+        for (jit.slots[0..2]) |slot| try testing.expectEqual(128, slot.marked_xfer_gen);
+        if (el1) jit.bumpXferGenEl1() else jit.newXferGenEl0();
+        try testing.expectEqual(128, if (el1) jit.xfer_gen_el1 else jit.xfer_gen_el0);
+        for (jit.slots[0..2]) |slot| try testing.expectEqual(0, slot.marked_xfer_gen);
+    }
 }

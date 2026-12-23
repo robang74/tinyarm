@@ -2836,6 +2836,10 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
             b.i64Load(3, if (is_ttbr1) off_cpu_ttbr1_el1 else off_cpu_ttbr0_el1);
             b.i64Ne();
             b.if_(.void);
+            // How long the space that is left ran decides how much is kept of it.
+            b.localGet(EmitCtx.p_jit);
+            b.localGet(EmitCtx.p_budget);
+            b.i32Store(2, off_jit_live_budget);
             b.localGet(EmitCtx.p_cpu);
             b.localGet(EmitCtx.p_mem);
             b.localGet(EmitCtx.l_t64_0);
