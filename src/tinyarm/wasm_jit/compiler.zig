@@ -3489,8 +3489,9 @@ pub fn compileRegion(
         }
 
         // Enqueue nearby intra-function branch targets (and record Stage-1 BL callees).
-        // Keep WebKit regions compact (4 KiB BFS) to maximize JSC executable-pool headroom.
-        const max_dist: u64 = if (stage == 0) (if (jit.is_webkit) 4096 else 12288) else 2048;
+        // Keep WebKit & SpiderMonkey regions compact (4 KiB BFS) to maximize fixed
+        // executable-pool headroom and prevent background Tier-2 Ion queue buildup.
+        const max_dist: u64 = if (stage == 0) (if (jit.hasBoundedCodePool()) 4096 else 12288) else 2048;
         switch (term_kind) {
             .branch_uncond => {
                 // Always follow 1-instruction tail-jump thunks (e.g. `operator delete` -> `b free`)
@@ -3552,7 +3553,7 @@ pub fn compileRegion(
                 {
                     bl_seeds[bl_seed_count] = taken_pc;
                     bl_seed_count += 1;
-                } else if (stage == 0 and !jit.is_webkit and bl_seed_count + 2 <= bl_seeds.len and plt_seed_count < plt_seeds.len and
+                } else if (stage == 0 and !jit.hasBoundedCodePool() and bl_seed_count + 2 <= bl_seeds.len and plt_seed_count < plt_seeds.len and
                     !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc))
                 {
                     // Guarded 4-insn PLT -> tiny pure GPR leaf (e.g. `malloc` -> `pthread_getspecific@plt`):

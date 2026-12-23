@@ -206,7 +206,7 @@ const Worker = struct {
         } else {};
         const wj = if (comptime wasm_jit.enabled) blk: {
             const is_jit = engine == .jit;
-            const created = try wasm_jit.WasmJit.create(a, if (is_jit) 1 else wasm_jit.base_threshold_default, is_jit);
+            const created = try wasm_jit.WasmJit.create(a, if (is_jit) 1 else wasm_jit.base_threshold_default, is_jit, 1);
             if (is_jit) created.cur_threshold = wasm_jit.jit_st_trigger;
             break :blk created;
         } else {};

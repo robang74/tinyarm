@@ -16,6 +16,7 @@
   const CAP_SHARED_MEM = 1 << 5;
   const CAP_MOBILE_WEBKIT = 1 << 6;
   const CAP_WEBKIT_DESKTOP = 1 << 7;
+  const CAP_SPIDERMONKEY = 1 << 8;
 
   // Compile-cost feedback thresholds (microseconds per KiB of Wasm emitted).
   const COST_SLOW_US_PER_KIB = 68;
@@ -24,18 +25,26 @@
 
   // Periodic GC nudge in synchronous Web Workers: FinalizationRegistry
   // callbacks cannot run while `instance.start()` executes synchronously, so
-  // nudge once every N frees with an untouched, immediately-detached
-  // ArrayBuffer to cross the engine's external-memory GC threshold without
-  // stalling or falsely refusing compiles.
+  // nudge once every N frees with an untouched ArrayBuffer to cross the
+  // engine's external-memory GC threshold without stalling or falsely refusing
+  // compiles.
   // - WebKit/JSC waits for ~4-6 GiB of external allocation (proportional to
   //   Wasm linear memory) before reclaiming freed modules: 128 MiB every 16
   //   frees supplies 4 GiB per 512 frees (~0.6 ms total) so ExecutableAllocator
   //   reclaims freed modules synchronously and never overflows into LLInt.
-  // - V8/SpiderMonkey: 64 MiB every 512 frees suffices with zero stall.
+  // - SpiderMonkey/Firefox rounds every Wasm CodeSegment up to 64 KiB
+  //   (~192-320 KiB per module across Baseline + entry stub + Tier-2 Ion)
+  //   inside a hard 2,044 MiB per-process ProcessExecutableMemory pool shared
+  //   across all Workers + main-thread JS JIT: 96 MiB every 16 frees triggers
+  //   timely zone GC + background CodeSegment sweep during synchronous Worker
+  //   execution so executable memory stays <1 GiB even under 8-core Clang.
+  // - V8: 64 MiB every 512 frees suffices with zero stall.
   const FREED_PER_NUDGE = 512;
   const FREED_PER_NUDGE_WEBKIT = 16;
+  const FREED_PER_NUDGE_SPIDERMONKEY = 16;
   const NUDGE_BYTES = 64 << 20;
   const NUDGE_BYTES_WEBKIT = 128 << 20;
+  const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
 
   function canValidate(bytes) {
     try {
@@ -59,9 +68,13 @@
     return isWebKit() && /Mobile\//.test(ua);
   }
 
-  function detachNudges() {
+  function isSpiderMonkey() {
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    return !/\bFirefox\//.test(ua);
+    return /\b(?:Firefox|FxiOS)\//.test(ua) || (/\bGecko\/\d/.test(ua) && !/\blike Gecko\b/i.test(ua));
+  }
+
+  function detachNudges() {
+    return !isSpiderMonkey();
   }
 
   // Minimal valid Wasm probe modules for browser feature detection.
@@ -147,6 +160,8 @@
       bits |= CAP_MOBILE_WEBKIT;
     } else if (isWebKit()) {
       bits |= CAP_WEBKIT_DESKTOP;
+    } else if (isSpiderMonkey()) {
+      bits |= CAP_SPIDERMONKEY;
     }
     cachedFeatureBits = bits;
     return bits;
@@ -184,9 +199,18 @@
       this.refusedCount = 0;
       this.webkit = isWebKit();
       this.mobileWebKit = isMobileWebKit();
-      this.freedPerNudge = this.webkit ? FREED_PER_NUDGE_WEBKIT : FREED_PER_NUDGE;
+      this.spiderMonkey = isSpiderMonkey();
+      this.freedPerNudge = this.webkit
+        ? FREED_PER_NUDGE_WEBKIT
+        : this.spiderMonkey
+          ? FREED_PER_NUDGE_SPIDERMONKEY
+          : FREED_PER_NUDGE;
       this.detachNudges = detachNudges();
-      this.nudgeBytes = this.webkit ? NUDGE_BYTES_WEBKIT : NUDGE_BYTES;
+      this.nudgeBytes = this.webkit
+        ? NUDGE_BYTES_WEBKIT
+        : this.spiderMonkey
+          ? NUDGE_BYTES_SPIDERMONKEY
+          : NUDGE_BYTES;
       this.freedSinceNudge = 0;
       this.slowCompiles = false;
       this.occupiedSlots = new Set();
@@ -247,12 +271,12 @@
 
     compile(wasmPtr, wasmLen, tableSlot) {
       if (!this.enabled || !this.table || !this.memory) return -1;
-      if (this.freedSinceNudge >= this.freedPerNudge) {
-        this.freedSinceNudge = 0;
-        this._nudgeGc();
-      }
-      const t0 = performance.now();
       try {
+        if (this.freedSinceNudge >= this.freedPerNudge) {
+          this.freedSinceNudge = 0;
+          this._nudgeGc();
+        }
+        const t0 = performance.now();
         // WebAssembly.Module rejects a view over SharedArrayBuffer, so copy out.
         const ptr = wasmPtr >>> 0;
         const len = wasmLen >>> 0;
@@ -264,9 +288,13 @@
           e: { m: this.memory, t: this.table },
         });
         const fn = inst.exports.f;
-        // Warm up with budget=0 (immediate return) so V8 initializes tiering cleanly
-        // inside the SMP compile window instead of blocking on a hot path later.
-        fn(0, 0, 0, 0);
+        // Warm up with budget=0 (immediate return) on V8/JSC so tiering
+        // initializes cleanly inside the SMP compile window. Skip on
+        // SpiderMonkey so cold regions do not allocate JS call-IC stubs or
+        // queue eager Tier-2 Ion compiles unless entered via Wasm call_indirect.
+        if (!this.spiderMonkey) {
+          fn(0, 0, 0, 0);
+        }
         this.table.set(slot, fn);
         if (this.occupiedSlots.has(slot)) {
           this.freedCount += 1;
@@ -291,10 +319,22 @@
         if (dt > this.maxCompileMs) this.maxCompileMs = dt;
         return this._costFeedback();
       } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        if (/out of memory/i.test(msg)) {
+          // Transient executable-memory / GC backpressure: force immediate GC
+          // nudges so SpiderMonkey sweeps freed CodeSegments, and return -2 so
+          // WasmJit retries later without blacklisting the hot PC or starving
+          // the main thread's JS JIT.
+          this.refusedCount += 1;
+          this.freedSinceNudge = 0;
+          this._nudgeGc();
+          this._nudgeGc();
+          return -2;
+        }
         this.compileErrors += 1;
         if (!this.firstErrorLogged) {
           this.firstErrorLogged = true;
-          this.firstErrorMsg = err && err.message ? err.message : String(err);
+          this.firstErrorMsg = msg;
           console.error(`[tinyarm-jit cpu${this.cpuIndex}] compile failed:`, err);
         }
         return -1;
@@ -303,17 +343,19 @@
 
     freeSlot(tableSlot) {
       if (!this.table) return;
-      const slot = tableSlot >>> 0;
-      this.table.set(slot, getStubFn());
-      if (this.occupiedSlots.delete(slot)) {
-        this.freedCount += 1;
-        this.freedSinceNudge += 1;
-        this.liveModules = this.occupiedSlots.size;
-        if (this.registry) {
-          this.retained = Math.max(0, this.freedCount - this.collectedCount);
-          if (this.retained > this.maxRetained) this.maxRetained = this.retained;
+      try {
+        const slot = tableSlot >>> 0;
+        this.table.set(slot, getStubFn());
+        if (this.occupiedSlots.delete(slot)) {
+          this.freedCount += 1;
+          this.freedSinceNudge += 1;
+          this.liveModules = this.occupiedSlots.size;
+          if (this.registry) {
+            this.retained = Math.max(0, this.freedCount - this.collectedCount);
+            if (this.retained > this.maxRetained) this.maxRetained = this.retained;
+          }
         }
-      }
+      } catch (_) {}
     }
 
     summary() {
@@ -334,6 +376,13 @@
 
   globalScope.TinyArmJitHost = TinyArmJitHost;
   if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { TinyArmJitHost };
+    module.exports = {
+      TinyArmJitHost,
+      CAP_SPIDERMONKEY,
+      isSpiderMonkey,
+      _resetFeatureBitsForTest: () => {
+        cachedFeatureBits = null;
+      },
+    };
   }
 })(typeof self !== 'undefined' ? self : globalThis);

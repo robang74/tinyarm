@@ -2294,7 +2294,8 @@ pub const Cpu = struct {
                 // and atomic per-store `checkStoreCodePage`!
                 if (self.wasm_jit == null and !cpu_profile_options.runtime_profile_enabled and mem.profile == null) {
                     const fallback_alloc = if (comptime builtin.target.cpu.arch.isWasm()) wasm_allocator.allocator else std.heap.page_allocator;
-                    const created = try wasm_jit.WasmJit.create(self.decoded_cache_allocator orelse fallback_alloc, self.jit_threshold, self.jit_enabled);
+                    const smp_cpus: u32 = if (self.smpShared()) |sh| @max(@as(u32, 1), sh.cpu_count) else 1;
+                    const created = try wasm_jit.WasmJit.create(self.decoded_cache_allocator orelse fallback_alloc, self.jit_threshold, self.jit_enabled, smp_cpus);
                     created.stats_enabled = self.jit_stats_enabled;
                     created.profile_enabled = self.jit_profile_enabled;
                     self.wasm_jit = created;
@@ -2983,7 +2984,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.is_webkit)
+                        const charge: u32 = if (wj.hasBoundedCodePool())
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
@@ -3219,7 +3220,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.is_webkit)
+                        const charge: u32 = if (wj.hasBoundedCodePool())
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))

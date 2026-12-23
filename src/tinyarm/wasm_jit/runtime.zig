@@ -30,6 +30,7 @@ pub const cap_wide_mul: u32 = 1 << 4;
 pub const cap_shared_mem: u32 = 1 << 5;
 pub const cap_mobile_webkit: u32 = 1 << 6;
 pub const cap_webkit_desktop: u32 = 1 << 7;
+pub const cap_spidermonkey: u32 = 1 << 8;
 
 // Split 32K read + 32K write SoftTLBs (512 KiB + 512 KiB = 1 MiB total per core,
 // placed right after the hot header so `off_tlb_r < 256` fits in ARM64 imm12!).
@@ -63,7 +64,27 @@ pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 16384;
 pub const jit_slot_pool_webkit: u32 = 2560;
 pub const jit_slot_pool_mobile: u32 = 2048;
+/// SpiderMonkey (`ProcessExecutableMemory`) enforces a 2,044 MiB per-process
+/// executable ceiling shared across all Web Workers + the main-thread JS JIT,
+/// rounds every Wasm `CodeSegment` up to `ExecutableCodePageSize = 64 KiB`, and
+/// pins executed modules in background `TaskController` Tier-2 Ion queues until
+/// Tier-2 compilation finishes. Divide a process-wide 2,048-slot budget
+/// (~384-600 MiB across all cores) across `smp_cpus` alongside bounded-pool
+/// compile pacing (`hasBoundedCodePool`) so background Tier-2 queues never
+/// backlog or approach the 2,044 MiB process ceiling.
+pub const jit_slot_pool_spidermonkey_total: u32 = 2048;
+pub const jit_slot_pool_spidermonkey_max: u32 = 1536;
+pub const jit_slot_pool_spidermonkey_min: u32 = 64;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
+
+pub inline fn spidermonkeySlotsForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    return std.math.clamp(
+        jit_slot_pool_spidermonkey_total / n,
+        jit_slot_pool_spidermonkey_min,
+        jit_slot_pool_spidermonkey_max,
+    );
+}
 
 /// Compiled blocks are keyed by virtual PC and by the physical page behind it:
 /// programs of different address spaces may be linked at the same address (all
@@ -567,6 +588,7 @@ pub const WasmJit = extern struct {
     stats_enabled: bool = false,
     profile_enabled: bool = false,
     is_webkit: bool = false,
+    is_spidermonkey: bool = false,
     allocator_ptr: *anyopaque = undefined,
     allocator_vtable: *const std.mem.Allocator.VTable = undefined,
 
@@ -587,7 +609,7 @@ pub const WasmJit = extern struct {
         }
     }
 
-    pub fn create(allocator: std.mem.Allocator, base_threshold: u32, init_jit_slots: bool) !*WasmJit {
+    pub fn create(allocator: std.mem.Allocator, base_threshold: u32, init_jit_slots: bool, smp_cpus: u32) !*WasmJit {
         const self = try allocator.create(WasmJit);
         const eff_base: u32 = if (base_threshold > 0) base_threshold else base_threshold_default;
         self.* = .{
@@ -615,6 +637,8 @@ pub const WasmJit = extern struct {
                         jit_slot_pool_mobile
                     else if ((self.caps & cap_webkit_desktop) != 0)
                         jit_slot_pool_webkit
+                    else if ((self.caps & cap_spidermonkey) != 0)
+                        spidermonkeySlotsForSmp(smp_cpus)
                     else
                         jit_slot_pool_desktop;
                     const base = host_api.tinyarm_jit_init_slots(want_slots);
@@ -623,6 +647,12 @@ pub const WasmJit = extern struct {
                         self.slot_count = want_slots;
                         if ((self.caps & (cap_mobile_webkit | cap_webkit_desktop)) != 0) {
                             self.is_webkit = true;
+                            if (base_threshold == 0) {
+                                self.base_threshold = base_threshold_webkit;
+                                self.recomputeThreshold();
+                            }
+                        } else if ((self.caps & cap_spidermonkey) != 0) {
+                            self.is_spidermonkey = true;
                             if (base_threshold == 0) {
                                 self.base_threshold = base_threshold_webkit;
                                 self.recomputeThreshold();
@@ -671,6 +701,14 @@ pub const WasmJit = extern struct {
 
     pub inline fn isAvailable(self: *const WasmJit) bool {
         return (self.caps & cap_enabled) != 0 and self.slot_count > 0;
+    }
+
+    /// Engines with a fixed per-process executable pool (WebKit JSC and Firefox
+    /// SpiderMonkey `ProcessExecutableMemory`): cap non-loop block hotness
+    /// charge, keep regions compact, and hold sticky eviction backoff under
+    /// pool churn so cold code never starves the process executable pool.
+    pub inline fn hasBoundedCodePool(self: *const WasmJit) bool {
+        return self.is_webkit or self.is_spidermonkey;
     }
 
     inline fn recomputeThreshold(self: *WasmJit) void {
@@ -1319,7 +1357,7 @@ pub const WasmJit = extern struct {
         const entry_paddr: u64 = entry_fw.paddr_base | (pc & 0xfff);
         const init_inline_slow: bool = isSharedInlineMemPaddr(entry_paddr);
         var init_extra_seeds: [4]u64 = @splat(0);
-        const init_max_seeds: usize = if (self.is_webkit) 2 else 4;
+        const init_max_seeds: usize = if (self.hasBoundedCodePool()) 2 else 4;
         const init_extra_seed_count = loadSharedNoteHotSeeds(cpu, mem, entry_paddr, pc, init_max_seeds, &init_extra_seeds);
         const t_zig0 = if (self.profile_enabled) nowNs() else 0;
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count]) orelse {
@@ -1348,7 +1386,7 @@ pub const WasmJit = extern struct {
         //   evicted modules mid-worker-loop (`collected=0`), so step threshold up
         //   on eviction pressure (capped at `max_evict_backoff = 2`, i.e. 131K) to
         //   stay safely inside JSC's executable pool without hitting LLInt fallback.
-        if (!self.is_webkit) {
+        if (!self.hasBoundedCodePool()) {
             const now_c = nowNs();
             if (self.evict_backoff > 0 and self.evict_last_ns != 0 and (now_c -| self.evict_last_ns) >= 1_000_000_000) {
                 self.evict_backoff = 0;
@@ -1365,12 +1403,12 @@ pub const WasmJit = extern struct {
         if (alloc.evicted) self.evict_win_evictions += 1;
         if (self.evict_win_compiles >= evict_window) {
             const retired = self.stats.jit_insns -| self.evict_win_start_insns;
-            const is_webkit = self.is_webkit;
-            const high_pressure = if (is_webkit)
+            const bounded_pool = self.hasBoundedCodePool();
+            const high_pressure = if (bounded_pool)
                 (self.evict_win_evictions >= evict_window / 2)
             else
                 (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 32_000_000);
-            const low_pressure = if (is_webkit)
+            const low_pressure = if (bounded_pool)
                 (self.evict_win_evictions < evict_window / 8)
             else
                 (self.evict_win_evictions < evict_window / 4 or retired >= 64_000_000);
@@ -1656,6 +1694,11 @@ pub const WasmJit = extern struct {
             sh.endHostWait(cpu.cpu_index);
             cpu.smpServiceTlb();
             cpu.smpSyncDecodedEpoch();
+        }
+        if (rc == -2) {
+            // Transient GC backpressure: preserve existing compiled slot & retry later.
+            self.stats.compiles_refused += 1;
+            return;
         }
         if (rc < 0) {
             slot.no_coalesce = !allow_coalesce;
@@ -2134,7 +2177,7 @@ pub const WasmJit = extern struct {
                                 const icnt = (s.prof_meta >> 18) & 0x3ff;
                                 const has_br = (s.prof_meta & compiler.meta_has_br) != 0;
                                 const has_blr = (s.prof_meta & compiler.meta_has_blr) != 0;
-                                const max_seeds: usize = if (self.is_webkit) 2 else s.extra_seeds.len;
+                                const max_seeds: usize = if (self.hasBoundedCodePool()) 2 else s.extra_seeds.len;
                                 if (s.valid and !s.is_self_loop and shape != 1 and (has_br or has_blr) and
                                     s.extra_seed_count < max_seeds and blks + 4 <= compiler.max_blocks and
                                     icnt + 48 <= compiler.max_region_insns and dst_pc != s.entry_pc)
@@ -2738,4 +2781,16 @@ fn helperDcZvaSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Wasm
     }
     _ = signalFaultToReexec(jit, pc);
     return 1;
+}
+
+test "spidermonkeySlotsForSmp scales process executable pool budget across SMP cores" {
+    try std.testing.expectEqual(@as(u32, 1536), spidermonkeySlotsForSmp(0));
+    try std.testing.expectEqual(@as(u32, 1536), spidermonkeySlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 1024), spidermonkeySlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 512), spidermonkeySlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 256), spidermonkeySlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 128), spidermonkeySlotsForSmp(16));
+    try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(32));
+    try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(64));
+    try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(256));
 }
