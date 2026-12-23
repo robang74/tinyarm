@@ -73,6 +73,7 @@ pub const HelperPtrs = extern struct {
     st128_slow: usize = 0,
     dc_zva_slow: usize = 0,
     tlb_fill: usize = 0,
+    write_ttbr0: usize = 0,
 };
 
 pub const OpHistEntry = struct {
@@ -125,7 +126,8 @@ pub const Arm64Jit = struct {
     exit_pc: u64 = 0,
     exit_reason: u32 = 0,
     faulted: u32 = 0,
-    xfer_gen: u64 = 4,
+    xfer_gen_el0: u64 = 4,
+    xfer_gen_el1: u64 = 4,
     smp_active: u64 = 0,
     smp_epoch_ptr: usize = 0,
     smp_tlb_req_ptr: usize = 0,
@@ -148,6 +150,8 @@ pub const Arm64Jit = struct {
     dirty: [4][dirty_log_cap]u16 = @splat(@splat(0)),
     dirty_len: [4]u32 = @splat(0),
     dirty_overflow: [4]bool = @splat(false),
+    tlb_w_ppages: [64]u64 = @splat(0),
+    el1_has_user_tlb: [2]bool = .{ false, false },
 
     // 2-way 2048-set Xfer transfer cache for direct native `br x16` chaining!
     xfer: [xfer_sets][2]XferEntry = @splat(@splat(.{})),
@@ -185,6 +189,7 @@ pub const Arm64Jit = struct {
                 .st128_slow = @intFromPtr(&helperSt128Slow),
                 .dc_zva_slow = @intFromPtr(&helperDcZvaSlow),
                 .tlb_fill = @intFromPtr(&helperTlbFill),
+                .write_ttbr0 = @intFromPtr(&helperWriteTtbr0),
             };
             self.has_lse = detectHostLse();
             self.emitTrampoline();
@@ -308,7 +313,9 @@ pub const Arm64Jit = struct {
                 self.dirty_len[bank] = 0;
             }
         }
-        self.bumpXferGen();
+        @memset(&self.tlb_w_ppages, 0);
+        self.el1_has_user_tlb = .{ false, false };
+        self.bumpXferGenBoth();
     }
 
     pub fn flushUserTlb(self: *Arm64Jit) void {
@@ -326,35 +333,59 @@ pub const Arm64Jit = struct {
             }
         }
         inline for (2..4) |bank| {
-            if (self.dirty_overflow[bank]) {
-                for (&self.tlb[bank]) |*e| {
-                    if (e.tag != tlb_invalid_tag and ((e.tag >> 43) & 1) == 0) e.tag = tlb_invalid_tag;
-                }
-            } else {
-                var kept: u32 = 0;
-                for (self.dirty[bank][0..self.dirty_len[bank]]) |idx| {
-                    const tag = self.tlb[bank][idx].tag;
-                    if (tag != tlb_invalid_tag) {
-                        if (((tag >> 43) & 1) == 0) {
-                            self.tlb[bank][idx].tag = tlb_invalid_tag;
-                        } else {
-                            self.dirty[bank][kept] = idx;
-                            kept += 1;
+            if (self.el1_has_user_tlb[bank - 2]) {
+                if (self.dirty_overflow[bank]) {
+                    var rebuilt: u32 = 0;
+                    var still_over = false;
+                    for (&self.tlb[bank], 0..) |*e, idx| {
+                        const tag = e.tag;
+                        if (tag != tlb_invalid_tag) {
+                            if (((tag >> 43) & 1) == 0) {
+                                e.tag = tlb_invalid_tag;
+                            } else if (rebuilt < dirty_log_cap) {
+                                self.dirty[bank][rebuilt] = @intCast(idx);
+                                rebuilt += 1;
+                            } else {
+                                still_over = true;
+                            }
                         }
                     }
+                    if (!still_over) {
+                        self.dirty_overflow[bank] = false;
+                        self.dirty_len[bank] = rebuilt;
+                    }
+                } else {
+                    var kept: u32 = 0;
+                    for (self.dirty[bank][0..self.dirty_len[bank]]) |idx| {
+                        const tag = self.tlb[bank][idx].tag;
+                        if (tag != tlb_invalid_tag) {
+                            if (((tag >> 43) & 1) == 0) {
+                                self.tlb[bank][idx].tag = tlb_invalid_tag;
+                            } else {
+                                self.dirty[bank][kept] = idx;
+                                kept += 1;
+                            }
+                        }
+                    }
+                    self.dirty_len[bank] = kept;
                 }
-                self.dirty_len[bank] = kept;
+                self.el1_has_user_tlb[bank - 2] = false;
             }
         }
-        self.bumpXferGen();
+        if (self.dirty_len[3] == 0 and !self.dirty_overflow[3]) @memset(&self.tlb_w_ppages, 0);
+        self.bumpXferGenEl0();
     }
 
-    pub fn flushTlbPage(self: *Arm64Jit, vpage: u64) void {
+    pub fn flushTlbPage(self: *Arm64Jit, vpage: u64, el1_user_code: bool) void {
         const idx: usize = @intCast((vpage >> 12) & tlb_mask);
         inline for (0..4) |bank| {
             self.tlb[bank][idx].tag = tlb_invalid_tag;
         }
-        self.bumpXferGen();
+        if (((vpage >> 55) & 1) == 0 and !el1_user_code) {
+            self.bumpXferGenEl0();
+        } else {
+            self.bumpXferGenBoth();
+        }
     }
 
     pub fn flushWriteTlb(self: *Arm64Jit) void {
@@ -370,11 +401,20 @@ pub const Arm64Jit = struct {
                 self.dirty_len[bank] = 0;
             }
         }
+        @memset(&self.tlb_w_ppages, 0);
+        self.el1_has_user_tlb[1] = false;
+    }
+
+    pub inline fn flushWriteTlbIfCached(self: *Arm64Jit, pa_base: u64) void {
+        const pfn = pa_base >> 12;
+        if ((self.tlb_w_ppages[@intCast((pfn >> 6) & 63)] & (@as(u64, 1) << @intCast(pfn & 63))) != 0) {
+            self.flushWriteTlb();
+        }
     }
 
     pub fn invalidateCode(self: *Arm64Jit) void {
         self.stats.code_flushes += 1;
-        self.bumpXferGen();
+        self.bumpXferGenBoth();
     }
 
     pub fn resetAll(self: *Arm64Jit) void {
@@ -386,7 +426,7 @@ pub const Arm64Jit = struct {
 
     fn resetCodeBuffer(self: *Arm64Jit) void {
         self.stats.code_resets += 1;
-        self.bumpXferGen();
+        self.bumpXferGenBoth();
         for (&self.blocks) |*set| {
             for (set) |*b| {
                 b.valid = false;
@@ -398,10 +438,22 @@ pub const Arm64Jit = struct {
         if (self.available) self.emitTrampoline();
     }
 
-    inline fn bumpXferGen(self: *Arm64Jit) void {
-        self.xfer_gen +%= 4;
-        if (self.xfer_gen == 0) {
-            self.xfer_gen = 4;
+    inline fn bumpXferGenEl0(self: *Arm64Jit) void {
+        self.xfer_gen_el0 +%= 4;
+        if (self.xfer_gen_el0 == 0) {
+            self.xfer_gen_el0 = 4;
+            for (&self.xfer) |*set| {
+                set[0].tag_pc = tlb_invalid_tag;
+                set[1].tag_pc = tlb_invalid_tag;
+            }
+        }
+    }
+
+    inline fn bumpXferGenBoth(self: *Arm64Jit) void {
+        self.bumpXferGenEl0();
+        self.xfer_gen_el1 +%= 4;
+        if (self.xfer_gen_el1 == 0) {
+            self.xfer_gen_el1 = 4;
             for (&self.xfer) |*set| {
                 set[0].tag_pc = tlb_invalid_tag;
                 set[1].tag_pc = tlb_invalid_tag;
@@ -412,7 +464,8 @@ pub const Arm64Jit = struct {
     inline fn installXfer(self: *Arm64Jit, pc: u64, el: u2, code_ptr: usize) void {
         const set_idx: usize = @intCast((pc >> 2) & xfer_mask);
         const set = &self.xfer[set_idx];
-        const el_gen = self.xfer_gen | @as(u64, el);
+        const gen = if (el == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
+        const el_gen = gen | @as(u64, el);
         if (set[0].tag_pc == pc and set[0].el_gen == el_gen) {
             set[0].code_ptr = code_ptr;
             return;
@@ -429,7 +482,7 @@ pub const Arm64Jit = struct {
         };
     }
 
-    inline fn fillTlb(self: *Arm64Jit, bank: usize, vpage: u64, host_page: [*]u8) void {
+    inline fn fillTlb(self: *Arm64Jit, bank: usize, vpage: u64, pa_base: u64, host_page: [*]u8) void {
         const idx: usize = @intCast((vpage >> 12) & tlb_mask);
         const tag: u64 = vpage >> 12;
         const delta: i64 = @as(i64, @intCast(@intFromPtr(host_page))) -% @as(i64, @bitCast(vpage));
@@ -442,6 +495,13 @@ pub const Arm64Jit = struct {
             }
         }
         self.tlb[bank][idx] = .{ .tag = tag, .delta = delta };
+        if ((bank & 1) != 0) {
+            const pfn = pa_base >> 12;
+            self.tlb_w_ppages[@intCast((pfn >> 6) & 63)] |= @as(u64, 1) << @intCast(pfn & 63);
+        }
+        if (bank >= 2 and ((vpage >> 55) & 1) == 0) {
+            self.el1_has_user_tlb[bank - 2] = true;
+        }
     }
 
     fn syncSmpPointers(self: *Arm64Jit, cpu: *aarch64_cpu.Cpu) void {
@@ -508,6 +568,7 @@ pub const Arm64Jit = struct {
         }
         const threshold: u16 = if (cpu.jit_threshold != 0) @intCast(@min(cpu.jit_threshold, 0xfffe)) else self.hot_threshold;
         if (self.hot_counts[hidx] < threshold) return null;
+        if (cpu.fetchCodeWordNoFault(mem, pc) == null) return null;
 
         // If < 64 KiB left in code buffer, reset cleanly!
         if (self.code_cursor + 65536 > self.code_region.len) {
@@ -520,8 +581,12 @@ pub const Arm64Jit = struct {
         enc.CodeRegion.beginWrite();
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, el0_sys_ok, start_ptr, avail_bytes) orelse {
             enc.CodeRegion.endWrite(start_ptr, 0);
-            self.stats.compiles_fail += 1;
-            self.hot_counts[hidx] = 0;
+            if (avail_bytes >= 65536) {
+                self.hot_counts[hidx] = 0xffff;
+            } else {
+                self.stats.compiles_fail += 1;
+                self.hot_counts[hidx] = 0;
+            }
             return null;
         };
         const aligned_bytes = std.mem.alignForward(usize, compile_res.code_bytes, 16);
@@ -529,10 +594,7 @@ pub const Arm64Jit = struct {
 
         for (compile_res.vpages[0..compile_res.paddr_count], compile_res.paddrs[0..compile_res.paddr_count]) |va_page, pa_page| {
             cpu.noteCompiledCodePage(el, va_page);
-            _ = cpu.trackDecodedCodePage(pa_page);
-        }
-        if (compile_res.paddr_count > 0) {
-            self.flushWriteTlb();
+            if (cpu.trackDecodedCodePageWasNew(pa_page)) self.flushWriteTlbIfCached(pa_page);
         }
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
             return null;
@@ -553,7 +615,7 @@ pub const Arm64Jit = struct {
         if (!found_empty) {
             way = self.set_rr[set_idx] % block_ways;
             self.set_rr[set_idx] +%= 1;
-            self.bumpXferGen();
+            self.bumpXferGenBoth();
         }
 
         set[way] = .{
@@ -743,11 +805,9 @@ fn revalidateBlock(jit: *Arm64Jit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMe
         }
         for (b.vpages[0..b.paddr_count]) |va| cpu.noteCompiledCodePage(b.el, va);
     }
-    var remarked = false;
     for (b.paddrs[0..b.paddr_count]) |pa| {
-        if (cpu.trackDecodedCodePage(pa)) remarked = true;
+        if (cpu.trackDecodedCodePageWasNew(pa)) jit.flushWriteTlbIfCached(pa);
     }
-    if (remarked) jit.flushWriteTlb();
     return .current;
 }
 
@@ -807,7 +867,7 @@ fn helperLoadSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64
 
     if ((addr & 0xfff) + bytes <= 4096) {
         if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
-            jit.fillTlb(bank, addr & ~@as(u64, 0xfff), host_page);
+            jit.fillTlb(bank, addr & ~@as(u64, 0xfff), 0, host_page);
             const off: usize = @intCast(addr & 0xfff);
             return switch (size_log2) {
                 0 => if (signed) @bitCast(@as(i64, @as(i8, @bitCast(host_page[off])))) else host_page[off],
@@ -851,7 +911,7 @@ fn helperStoreSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm6
     if ((addr & 0xfff) + bytes <= 4096) {
         if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
-                jit.fillTlb(bank, addr & ~@as(u64, 0xfff), res.host_page);
+                jit.fillTlb(bank, addr & ~@as(u64, 0xfff), res.paddr_base, res.host_page);
                 const off: usize = @intCast(addr & 0xfff);
                 switch (size_log2) {
                     0 => res.host_page[off] = @truncate(val),
@@ -874,7 +934,7 @@ fn helperLd128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm6
     const dst: *[16]u8 = @ptrFromInt(dst_ptr);
     if ((addr & 0xfff) + 16 <= 4096) {
         if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
-            jit.fillTlb(bank, addr & ~@as(u64, 0xfff), host_page);
+            jit.fillTlb(bank, addr & ~@as(u64, 0xfff), 0, host_page);
             const off: usize = @intCast(addr & 0xfff);
             @memcpy(dst, host_page[off..][0..16]);
             return 0;
@@ -896,7 +956,7 @@ fn helperSt128Slow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm6
     if ((addr & 0xfff) + 16 <= 4096) {
         if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
-                jit.fillTlb(bank, addr & ~@as(u64, 0xfff), res.host_page);
+                jit.fillTlb(bank, addr & ~@as(u64, 0xfff), res.paddr_base, res.host_page);
                 const off: usize = @intCast(addr & 0xfff);
                 @memcpy(res.host_page[off..][0..16], src);
                 return 0;
@@ -913,7 +973,7 @@ fn helperDcZvaSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm6
     const aligned = addr & ~@as(u64, 63);
     if (cpu.translateDataPageFastWithPaddr(mem, aligned, .write)) |res| {
         if (!cpu.isTrackedCodePage(res.paddr_base)) {
-            jit.fillTlb(bank, aligned & ~@as(u64, 0xfff), res.host_page);
+            jit.fillTlb(bank, aligned & ~@as(u64, 0xfff), res.paddr_base, res.host_page);
             const off: usize = @intCast(aligned & 0xfff);
             @memset(res.host_page[off..][0..64], 0);
             return 0;
@@ -923,30 +983,53 @@ fn helperDcZvaSlow(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm6
     return 1;
 }
 
-/// Fast SoftTLB refill helper for LDP/STP, vector loads/stores, DC ZVA, LDAR/STLR, and LSE atomics!
-/// `meta`: bit 0 = is_write, bits 31..1 = access size in bytes.
+/// Fast SoftTLB refill helper for LDP/STP, LDTR/STTR, vector loads/stores, DC ZVA, LDAR/STLR, and LSE atomics!
+/// `meta`: bit 0 = is_write, bit 1 = force_el0 (unprivileged LDTR/STTR), bits 31..2 = access size in bytes.
 /// Returns non-zero host pointer on single-page RAM hit (having filled `jit.tlb`),
 /// or `0` when caller must delegate to `helperStepOne` (cross-page, MMIO, code-page store, or fault).
 fn helperTlbFill(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64Jit, addr: u64, meta: u64) callconv(.c) usize {
     const is_write = (meta & 1) != 0;
-    const bytes = meta >> 1;
+    const force_el0 = (meta & 2) != 0;
+    const bytes = meta >> 2;
     if (is_write) jit.stats.store_slow_calls += 1 else jit.stats.load_slow_calls += 1;
     if ((addr & 0xfff) + bytes > 4096) return 0;
-    const el_idx: usize = @intFromBool(cpu.current_el != 0);
+    const el_idx: usize = if (force_el0) 0 else @intFromBool(cpu.current_el != 0);
     const vpage = addr & ~@as(u64, 0xfff);
     const off: usize = @intCast(addr & 0xfff);
     if (is_write) {
-        if (cpu.translateDataPageFastWithPaddr(mem, addr, .write)) |res| {
+        const maybe_res = if (force_el0 and cpu.current_el != 0)
+            cpu.translateDataPageUnprivFast(mem, addr, .write)
+        else
+            cpu.translateDataPageFastWithPaddr(mem, addr, .write);
+        if (maybe_res) |res| {
             if (!cpu.isTrackedCodePage(res.paddr_base)) {
-                jit.fillTlb(el_idx * 2 + 1, vpage, res.host_page);
+                jit.fillTlb(el_idx * 2 + 1, vpage, res.paddr_base, res.host_page);
                 return @intFromPtr(res.host_page) + off;
             }
         }
     } else {
-        if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
-            jit.fillTlb(el_idx * 2, vpage, host_page);
+        if (force_el0 and cpu.current_el != 0) {
+            if (cpu.translateDataPageUnprivFast(mem, addr, .read)) |res| {
+                jit.fillTlb(el_idx * 2, vpage, 0, res.host_page);
+                return @intFromPtr(res.host_page) + off;
+            }
+        } else if (cpu.translateDataPageFast(mem, addr, .read)) |host_page| {
+            jit.fillTlb(el_idx * 2, vpage, 0, host_page);
             return @intFromPtr(host_page) + off;
         }
+    }
+    return 0;
+}
+
+fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, jit: *Arm64Jit, val: u64, next_pc_and_sel: u64) callconv(.c) i64 {
+    const select = (next_pc_and_sel & 1) != 0;
+    const next_pc = next_pc_and_sel & ~@as(u64, 3);
+    const flushed_all = if (select) cpu.writeTtbr1Fast(val) else cpu.writeTtbr0Fast(val);
+    if (flushed_all) {
+        cpu.pc = next_pc;
+        jit.exit_pc = next_pc;
+        jit.exit_reason = ExitReason.fallback_exit;
+        return 1;
     }
     return 0;
 }

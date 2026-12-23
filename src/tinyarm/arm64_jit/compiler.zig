@@ -68,7 +68,7 @@ const off_cpu_smp_ic_last_page: u32 = @offsetOf(aarch64_cpu.Cpu, "smp_ic_last_pa
 const off_jit_exit_pc: u32 = @offsetOf(rt.Arm64Jit, "exit_pc");
 const off_jit_exit_reason: u32 = @offsetOf(rt.Arm64Jit, "exit_reason");
 const off_jit_faulted: u32 = @offsetOf(rt.Arm64Jit, "faulted");
-const off_jit_xfer_gen: u32 = @offsetOf(rt.Arm64Jit, "xfer_gen");
+const off_jit_xfer_gen_el0: u32 = @offsetOf(rt.Arm64Jit, "xfer_gen_el0");
 const off_jit_cur_el: u32 = @offsetOf(rt.Arm64Jit, "cur_el");
 const off_jit_mem_ptr: u32 = @offsetOf(rt.Arm64Jit, "mem_ptr");
 const off_jit_timer_bias_ns: u32 = @offsetOf(rt.Arm64Jit, "timer_bias_ns");
@@ -87,6 +87,7 @@ comptime {
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "dit")) == 1);
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "current_el")) == 1);
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "exclusive_valid")) == 1);
+    std.debug.assert(@offsetOf(rt.Arm64Jit, "xfer_gen_el1") == off_jit_xfer_gen_el0 + 8);
 }
 
 // Fixed host registers during JIT execution
@@ -400,14 +401,14 @@ const Ctx = struct {
     /// On valid single-page RAM hit, fills `jit.tlb`, sets `r_tmp0 = host_ptr`, and branches
     /// straight back to `retry_pos` (executing the native instruction!).
     /// Otherwise (cross-page, MMIO, code-page store, or fault) delegates to `emitFallbackStep`.
-    fn emitTlbFillOrFallback(self: *Ctx, pc: u64, insn: u32, is_write: bool, bytes: u32, retry_pos: usize) void {
+    fn emitTlbFillOrFallback(self: *Ctx, pc: u64, insn: u32, is_write: bool, force_el0: bool, bytes: u32, retry_pos: usize) void {
         self.cb.stp64Pre(29, 30, 31, -16);
         self.callSpillSub();
         self.cb.movReg64(0, r_cpu);
         self.cb.ldr64(1, r_jit, off_jit_mem_ptr);
         self.cb.movReg64(2, r_jit);
         self.cb.movReg64(3, r_tmp0);
-        self.cb.movz(4, @intCast((bytes << 1) | @intFromBool(is_write)), 0);
+        self.cb.movz(4, @intCast((bytes << 2) | (@as(u32, @intFromBool(force_el0)) << 1) | @intFromBool(is_write)), 0);
         self.cb.ldr64(r_scr0, r_jit, off_jit_helpers + @offsetOf(rt.HelperPtrs, "tlb_fill"));
         self.cb.blr(r_scr0);
         self.cb.movReg64(r_tmp1, 0);
@@ -567,9 +568,17 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd508_7620) or // EL1 DC IVAC (NOP)
             (!smp_active and el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7520) or // single-core IC IVAU
             (insn & 0xffff_ffe0) == 0xd51b_4200 or // MSR NZCV
+            (insn & 0xffff_ffe0) == 0xd51b_42a0 or // MSR DIT
+            (insn & 0xffff_ffe0) == 0xd51b_4400 or // MSR FPCR
+            (insn & 0xffff_ffe0) == 0xd51b_4420 or // MSR FPSR
             (insn & 0xffff_ffe0) == 0xd51b_d040 or // MSR TPIDR_EL0
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd51b_d060) or // MSR TPIDRRO_EL0
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_2000) or // MSR TTBR0_EL1
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_2020) or // MSR TTBR1_EL1
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4000) or // MSR SPSR_EL1
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4020) or // MSR ELR_EL1
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_5200) or // MSR ESR_EL1
+            (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_6000) or // MSR FAR_EL1
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_4100) or // MSR SP_EL0
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd518_d080) or // MSR TPIDR_EL1
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd51b_4220)) // MSR DAIF
@@ -938,38 +947,8 @@ fn tryEmitNativeAlu(ctx: *Ctx, pc: u64, insn: u32) bool {
         }
     }
 
-    // ---- 1:1 Hardware Scalar FP & AdvSIMD NEON passthrough (when FPCR == 0) -
-    // Pure vector/FP ops that touch ONLY V0..V31 + NZCV (no GPRs) execute VERBATIM!
-    if ((op0 & 0x7) == 0x7 and ctx.fpcr_zero_at_compile) {
-        // Scalar FP 1-src (FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*), 2-src (FADD/FSUB/FMUL/FDIV/FMAX/FMIN),
-        // 3-src (FMADD/FMSUB/FNMADD/FNMSUB), FCMP/FCMPE, FCCMP, FCSEL, FMOV imm:
-        const is_scalar_fp_1src = (insn & 0xff20_7c00) == 0x1e20_4000 and blk: {
-            const opc = (insn >> 15) & 0x3f;
-            const ft = (insn >> 22) & 3;
-            break :blk (opc <= 3) or (opc == 4 and ft == 1) or (opc == 5 and ft == 0) or (opc >= 8 and opc <= 12) or (opc == 14 or opc == 15);
-        };
-        const is_scalar_fp_2src = (insn & 0xff20_0c00) == 0x1e20_0800 and (((insn >> 12) & 0xf) <= 8);
-        const is_scalar_fp_pure =
-            is_scalar_fp_1src or
-            is_scalar_fp_2src or
-            (insn & 0xff00_0000) == 0x1f00_0000 or // 3-src FMADD..
-            ((insn & 0xff20_fc07) == 0x1e20_2000 and ((insn & 8) == 0 or ((insn >> 16) & 0x1f) == 0)) or // FCMP/FCMPE
-            (insn & 0xff20_0c00) == 0x1e20_0400 or // FCCMP
-            (insn & 0xff20_0c00) == 0x1e20_0c00 or // FCSEL
-            (insn & 0xff20_1fe0) == 0x1e20_1000; // FMOV imm
-        if (is_scalar_fp_pure and ((insn >> 22) & 3) <= 1) {
-            // Quick FPCR == 0 guard (2 insns) -> emit exact native ARM64 FP instruction!
-            ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_fpcr);
-            const slow_br = ctx.cb.pos;
-            ctx.cb.cbnz64(r_scr0, 0);
-            ctx.cb.emit(insn);
-            const done_br = ctx.cb.pos;
-            ctx.cb.bRel(0);
-            ctx.cb.patchImm19(slow_br, ctx.cb.pos);
-            ctx.emitFallbackStep(pc, insn);
-            ctx.cb.patchB(done_br, ctx.cb.pos);
-            return true;
-        }
+    // ---- 1:1 Hardware Scalar FP & AdvSIMD NEON passthrough ------------------
+    if ((op0 & 0x7) == 0x7) {
         // FMOV GPR <-> FP (exact sf+ftype masks; independent of FPCR!)
         if ((insn & 0xffff_fc00) == 0x1e26_0000 or // FMOV Wd, Sn
             (insn & 0xffff_fc00) == 0x1e27_0000 or // FMOV Sd, Wn
@@ -991,34 +970,7 @@ fn tryEmitNativeAlu(ctx: *Ctx, pc: u64, insn: u32) bool {
             }
             return true;
         }
-        // SCVTF/UCVTF (int->fp) and FCVTZS/FCVTZU (fp->int), guarded on FPCR == 0
-        if ((insn & 0x7fbf_fc00) == 0x1e22_0000 or // SCVTF Sd/Dd, Wn/Xn
-            (insn & 0x7fbf_fc00) == 0x1e23_0000 or // UCVTF Sd/Dd, Wn/Xn
-            (insn & 0x7fbf_fc00) == 0x1e38_0000 or // FCVTZS Wd/Xd, Sn/Dn
-            (insn & 0x7fbf_fc00) == 0x1e39_0000) // FCVTZU Wd/Xd, Sn/Dn
-        {
-            const int_to_fp = ((insn >> 19) & 3) == 0;
-            ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_fpcr);
-            const slow_br = ctx.cb.pos;
-            ctx.cb.cbnz64(r_scr0, 0);
-            if (int_to_fp) {
-                const rn: u5 = @truncate((insn >> 5) & 0x1f);
-                const hn = ctx.loadX(rn, r_tmp0);
-                ctx.cb.emit((insn & ~@as(u32, 0x3e0)) | (@as(u32, hn) << 5));
-            } else {
-                const rd: u5 = @truncate(insn & 0x1f);
-                const hd = ctx.dstX(rd, r_tmp0);
-                ctx.cb.emit((insn & ~@as(u32, 0x1f)) | hd);
-                ctx.commitX(rd, r_tmp0);
-            }
-            const done_br = ctx.cb.pos;
-            ctx.cb.bRel(0);
-            ctx.cb.patchImm19(slow_br, ctx.cb.pos);
-            ctx.emitFallbackStep(pc, insn);
-            ctx.cb.patchB(done_br, ctx.cb.pos);
-            return true;
-        }
-        // AdvSIMD bitwise/MOVI/ADD/SUB/CMEQ/CNT/TBL/UADDW/SADDW (pure V0..V31, independent of FPCR!)
+        // AdvSIMD bitwise/MOVI/ADD/SUB/CMEQ/CNT/TBL/UADDW/SADDW/ADDV (pure V0..V31, independent of FPCR!)
         const v_q = ((insn >> 30) & 1) != 0;
         const v_sz = (insn >> 22) & 3;
         const is_valid_movi = (insn & 0x9ff8_0c00) == 0x0f00_0400 and blk: {
@@ -1033,10 +985,93 @@ fn tryEmitNativeAlu(ctx: *Ctx, pc: u64, insn: u32) bool {
             ((insn & 0xbf20_fc00) == 0x2e20_8c00 and !(v_sz == 3 and !v_q)) or // CMEQ vec
             (insn & 0xbfff_fc00) == 0x0e20_5800 or // CNT
             (insn & 0xbfe0_fc00) == 0x0e00_0000 or // 1-reg TBL
-            ((insn & 0x9f20_fc00) == 0x0e20_1000 and v_sz != 3)) // SADDW/UADDW
+            ((insn & 0x9f20_fc00) == 0x0e20_1000 and v_sz != 3) or // SADDW/UADDW
+            ((insn & 0xbf3f_fc00) == 0x0e31_b800 and ((v_q and v_sz <= 2) or (!v_q and v_sz <= 1)))) // ADDV
         {
             ctx.cb.emit(insn);
             return true;
+        }
+        // AdvSIMD DUP / INS / UMOV (GPR <-> vector lane, independent of FPCR!)
+        const imm5 = (insn >> 16) & 0x1f;
+        if ((insn & 0xbfe0_fc00) == 0x0e00_0c00 and
+            ((imm5 & 1) != 0 or (imm5 & 3) == 2 or (imm5 & 7) == 4 or (v_q and (imm5 & 0xf) == 8)))
+        { // DUP Vd.<T>, Rn
+            const rn: u5 = @truncate((insn >> 5) & 0x1f);
+            const hn = ctx.loadX(rn, r_tmp0);
+            ctx.cb.emit((insn & ~@as(u32, 0x3e0)) | (@as(u32, hn) << 5));
+            return true;
+        }
+        if ((insn & 0xffe0_fc00) == 0x4e00_1c00 and (imm5 & 0xf) != 0) { // INS Vd.<Ts>[idx], Rn
+            const rn: u5 = @truncate((insn >> 5) & 0x1f);
+            const hn = ctx.loadX(rn, r_tmp0);
+            ctx.cb.emit((insn & ~@as(u32, 0x3e0)) | (@as(u32, hn) << 5));
+            return true;
+        }
+        if ((insn & 0xbfe0_fc00) == 0x0e00_3c00 and
+            ((v_q and (imm5 & 0xf) == 8) or (!v_q and (imm5 & 7) != 0)))
+        { // UMOV Wd/Xd, Vn.<Ts>[idx]
+            const rd: u5 = @truncate(insn & 0x1f);
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.emit((insn & ~@as(u32, 0x1f)) | hd);
+            ctx.commitX(rd, r_tmp0);
+            return true;
+        }
+        if (ctx.fpcr_zero_at_compile) {
+            // Scalar FP 1-src (FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*), 2-src (FADD/FSUB/FMUL/FDIV/FMAX/FMIN),
+            // 3-src (FMADD/FMSUB/FNMADD/FNMSUB), FCMP/FCMPE, FCCMP, FCSEL, FMOV imm:
+            const is_scalar_fp_1src = (insn & 0xff20_7c00) == 0x1e20_4000 and blk: {
+                const opc = (insn >> 15) & 0x3f;
+                const ft = (insn >> 22) & 3;
+                break :blk (opc <= 3) or (opc == 4 and ft == 1) or (opc == 5 and ft == 0) or (opc >= 8 and opc <= 12) or (opc == 14 or opc == 15);
+            };
+            const is_scalar_fp_2src = (insn & 0xff20_0c00) == 0x1e20_0800 and (((insn >> 12) & 0xf) <= 8);
+            const is_scalar_fp_pure =
+                is_scalar_fp_1src or
+                is_scalar_fp_2src or
+                (insn & 0xff00_0000) == 0x1f00_0000 or // 3-src FMADD..
+                ((insn & 0xff20_fc07) == 0x1e20_2000 and ((insn & 8) == 0 or ((insn >> 16) & 0x1f) == 0)) or // FCMP/FCMPE
+                (insn & 0xff20_0c00) == 0x1e20_0400 or // FCCMP
+                (insn & 0xff20_0c00) == 0x1e20_0c00 or // FCSEL
+                (insn & 0xff20_1fe0) == 0x1e20_1000; // FMOV imm
+            if (is_scalar_fp_pure and ((insn >> 22) & 3) <= 1) {
+                ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_fpcr);
+                const slow_br = ctx.cb.pos;
+                ctx.cb.cbnz64(r_scr0, 0);
+                ctx.cb.emit(insn);
+                const done_br = ctx.cb.pos;
+                ctx.cb.bRel(0);
+                ctx.cb.patchImm19(slow_br, ctx.cb.pos);
+                ctx.emitFallbackStep(pc, insn);
+                ctx.cb.patchB(done_br, ctx.cb.pos);
+                return true;
+            }
+            // SCVTF/UCVTF (int->fp) and FCVTZS/FCVTZU (fp->int), guarded on FPCR == 0
+            if ((insn & 0x7fbf_fc00) == 0x1e22_0000 or // SCVTF Sd/Dd, Wn/Xn
+                (insn & 0x7fbf_fc00) == 0x1e23_0000 or // UCVTF Sd/Dd, Wn/Xn
+                (insn & 0x7fbf_fc00) == 0x1e38_0000 or // FCVTZS Wd/Xd, Sn/Dn
+                (insn & 0x7fbf_fc00) == 0x1e39_0000) // FCVTZU Wd/Xd, Sn/Dn
+            {
+                const int_to_fp = ((insn >> 19) & 3) == 0;
+                ctx.cb.ldr64(r_scr0, r_cpu, off_cpu_fpcr);
+                const slow_br = ctx.cb.pos;
+                ctx.cb.cbnz64(r_scr0, 0);
+                if (int_to_fp) {
+                    const rn: u5 = @truncate((insn >> 5) & 0x1f);
+                    const hn = ctx.loadX(rn, r_tmp0);
+                    ctx.cb.emit((insn & ~@as(u32, 0x3e0)) | (@as(u32, hn) << 5));
+                } else {
+                    const rd: u5 = @truncate(insn & 0x1f);
+                    const hd = ctx.dstX(rd, r_tmp0);
+                    ctx.cb.emit((insn & ~@as(u32, 0x1f)) | hd);
+                    ctx.commitX(rd, r_tmp0);
+                }
+                const done_br = ctx.cb.pos;
+                ctx.cb.bRel(0);
+                ctx.cb.patchImm19(slow_br, ctx.cb.pos);
+                ctx.emitFallbackStep(pc, insn);
+                ctx.cb.patchB(done_br, ctx.cb.pos);
+                return true;
+            }
         }
     }
 
@@ -1058,7 +1093,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, false, 1, done_br);
+        ctx.emitTlbFillOrFallback(pc, insn, false, false, 1, done_br);
         ctx.cb.patchB(done_br, ctx.cb.pos);
         return true;
     }
@@ -1077,7 +1112,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, true, 64, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, true, false, 64, fast_op);
         ctx.cb.patchB(done_br, ctx.cb.pos);
         return true;
     }
@@ -1158,7 +1193,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         // Miss path: fast SoftTLB refill for vector, slow helper for GPR!
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
         if (is_vec) {
-            ctx.emitTlbFillOrFallback(pc, insn, !is_load, bytes, fast_op);
+            ctx.emitTlbFillOrFallback(pc, insn, !is_load, false, bytes, fast_op);
         } else {
             emitMemSlowCall(ctx, pc, insn, is_vec, is_128, is_load, size, opc, rt_reg);
         }
@@ -1226,9 +1261,9 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
 
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
         if (mode == 2) {
-            ctx.emitFallbackStep(pc, insn);
+            ctx.emitTlbFillOrFallback(pc, insn, !is_load, true, bytes, fast_op);
         } else if (is_vec) {
-            ctx.emitTlbFillOrFallback(pc, insn, !is_load, bytes, fast_op);
+            ctx.emitTlbFillOrFallback(pc, insn, !is_load, false, bytes, fast_op);
         } else {
             emitMemSlowCall(ctx, pc, insn, is_vec, is_128, is_load, size, opc, rt_reg);
             if (mode == 1 or mode == 3) {
@@ -1305,7 +1340,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
 
         // Miss: fill SoftTLB and retry native LDP/STP directly (or fallback on fault/cross-page/code-page)!
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, !is_load, total_bytes, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, !is_load, false, total_bytes, fast_op);
         ctx.cb.patchB(done_br, ctx.cb.pos);
         return true;
     }
@@ -1363,7 +1398,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
         if (is_vec) {
-            ctx.emitTlbFillOrFallback(pc, insn, !is_load, bytes, fast_op);
+            ctx.emitTlbFillOrFallback(pc, insn, !is_load, false, bytes, fast_op);
         } else {
             emitMemSlowCall(ctx, pc, insn, is_vec, is_128, is_load, size, opc, rt_reg);
         }
@@ -1449,7 +1484,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, is_store, bytes, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, is_store, false, bytes, fast_op);
         const done_br2 = ctx.cb.pos;
         ctx.cb.bRel(0);
         if (unaligned_br) |ub| {
@@ -1493,7 +1528,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, true, bytes, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, true, false, bytes, fast_op);
         const done_br2 = ctx.cb.pos;
         ctx.cb.bRel(0);
         if (unaligned_br) |ub| {
@@ -1537,7 +1572,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, true, bytes, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, true, false, bytes, fast_op);
         const done_br2 = ctx.cb.pos;
         ctx.cb.bRel(0);
         if (unaligned_br) |ub| {
@@ -1594,7 +1629,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, false, bytes, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, false, false, bytes, fast_op);
         const done_br2 = ctx.cb.pos;
         ctx.cb.bRel(0);
         if (unaligned_br) |ub| {
@@ -1674,7 +1709,7 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         ctx.cb.bRel(0);
 
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, true, bytes, fast_op);
+        ctx.emitTlbFillOrFallback(pc, insn, true, false, bytes, fast_op);
         const done_miss = ctx.cb.pos;
         ctx.cb.bRel(0);
         if (unaligned_br) |ub| {
@@ -1839,7 +1874,116 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
         }
         return;
     }
-    // Hot MRS / MSR / DAIF fast-paths
+    // Hot MRS / MSR / DAIF / DIT / FP / TTBR0 fast-paths
+    if ((insn & 0xffff_f0ff) == 0xd503_405f) { // MSR DIT, #imm4
+        if (((insn >> 8) & 1) != 0) {
+            ctx.cb.movz(r_tmp0, 1, 0);
+            ctx.cb.str8(r_tmp0, r_cpu, off_cpu_dit);
+        } else {
+            ctx.cb.str8(31, r_cpu, off_cpu_dit);
+        }
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd53b_42a0) { // MRS Xt, DIT
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr8(hd, r_cpu, off_cpu_dit);
+            ctx.cb.lslImm64(hd, hd, 24);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd51b_42a0) { // MSR DIT, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.ubfx64(r_tmp0, ht, 24, 1);
+        ctx.cb.str8(r_tmp0, r_cpu, off_cpu_dit);
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd53b_4420) { // MRS Xt, FPSR
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_fpsr);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd51b_4420) { // MSR FPSR, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.movImm64(r_tmp1, 0x0800_009f);
+        ctx.cb.andReg64(r_tmp0, ht, r_tmp1);
+        ctx.cb.str64(r_tmp0, r_cpu, off_cpu_fpsr);
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd53b_4400) { // MRS Xt, FPCR
+        const rd: u5 = @truncate(insn & 0x1f);
+        if (rd != 31) {
+            const hd = ctx.dstX(rd, r_tmp0);
+            ctx.cb.ldr64(hd, r_cpu, off_cpu_fpcr);
+            ctx.commitX(rd, r_tmp0);
+        }
+        return;
+    }
+    if ((insn & 0xffff_ffe0) == 0xd51b_4400) { // MSR FPCR, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.movImm64(r_tmp1, 0x07c0_0000);
+        ctx.cb.andReg64(r_tmp0, ht, r_tmp1);
+        ctx.cb.str64(r_tmp0, r_cpu, off_cpu_fpcr);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd51b_d060) { // MSR TPIDRRO_EL0, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_tpidrro_el0);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd518_5200) { // MSR ESR_EL1, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_esr_el1);
+        return;
+    }
+    if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd518_6000) { // MSR FAR_EL1, Xt
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.str64(ht, r_cpu, off_cpu_far_el1);
+        return;
+    }
+    if (ctx.el >= 1 and ((insn & 0xffff_ffe0) == 0xd518_2000 or (insn & 0xffff_ffe0) == 0xd518_2020)) { // MSR TTBR0_EL1 / TTBR1_EL1, Xt
+        const is_ttbr1 = (insn & 0x20) != 0;
+        const rt_reg: u5 = @truncate(insn & 0x1f);
+        const ht = ctx.loadX(rt_reg, r_tmp0);
+        ctx.cb.movReg64(r_tmp0, ht);
+        ctx.cb.ldr64(r_tmp1, r_cpu, if (is_ttbr1) off_cpu_ttbr1_el1 else off_cpu_ttbr0_el1);
+        ctx.cb.eorReg64(r_scr0, r_tmp0, r_tmp1);
+        const same_br = ctx.cb.pos;
+        ctx.cb.cbz64(r_scr0, 0);
+
+        ctx.cb.stp64Pre(29, 30, 31, -16);
+        ctx.callSpillSub();
+        ctx.cb.movReg64(0, r_cpu);
+        ctx.cb.movReg64(1, r_jit);
+        ctx.cb.movReg64(2, r_tmp0);
+        ctx.cb.movImm64(3, (pc +% 4) | @as(u64, @intFromBool(is_ttbr1)));
+        ctx.cb.ldr64(r_scr0, r_jit, off_jit_helpers + @offsetOf(rt.HelperPtrs, "write_ttbr0"));
+        ctx.cb.blr(r_scr0);
+        const stay_br = ctx.cb.pos;
+        ctx.cb.cbz64(0, 0);
+        ctx.cb.ldp64Post(29, 30, 31, 16);
+        ctx.cb.ldr32(r_scr0, r_cpu, off_cpu_nzcv);
+        ctx.cb.msrNzcv(r_scr0);
+        ctx.cb.subImm64(r_budget, r_budget, 1);
+        ctx.cb.ret();
+        ctx.cb.patchImm19(stay_br, ctx.cb.pos);
+        ctx.callReloadSub();
+        ctx.cb.ldp64Post(29, 30, 31, 16);
+        ctx.cb.patchImm19(same_br, ctx.cb.pos);
+        return;
+    }
     if (ctx.el >= 1 and (insn & 0xffff_f0ff) == 0xd503_40df) { // MSR DAIFSet, #imm4
         const mask: u16 = @intCast(((insn >> 8) & 0xf) << 6);
         if (mask != 0) {
@@ -2299,9 +2443,10 @@ fn emitSharedEpilogue(ctx: *Ctx) void {
     ctx.cb.addReg64(r_tmp2, r_jit, r_tmp2, 0);
     ctx.cb.addReg64(r_tmp1, r_tmp2, r_tmp1, 6);
 
-    // x28 = jit.xfer_gen | jit.cur_el (supports direct native `br x16` chaining across SVC & ERET!)
-    ctx.cb.ldr64(r_tmp2, r_jit, off_jit_xfer_gen);
+    // x28 = jit.xfer_gen[jit.cur_el] | jit.cur_el (supports direct native `br x16` chaining across SVC & ERET!)
     ctx.cb.ldr64(r_scr0, r_jit, off_jit_cur_el);
+    ctx.cb.addReg64(r_tmp2, r_jit, r_scr0, 3);
+    ctx.cb.ldr64(r_tmp2, r_tmp2, off_jit_xfer_gen_el0);
     ctx.cb.orrReg64(r_tmp2, r_tmp2, r_scr0);
 
     // Way 0: [x27 + 0] = tag_pc, [x27 + 8] = code_ptr, [x27 + 16] = el_gen

@@ -2121,9 +2121,11 @@ pub const Cpu = struct {
         @memset(&self.code_cache, .{});
         @memset(&self.page_caches, .{});
         @memset(&self.read_fast_cache, .{});
+        @memset(&self.write_fast_cache, .{});
         self.code_cache_page_ptr = undefined;
         self.code_cache_vtag = tlb_invalid_tag;
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        self.timer_local_max_ticks = 0;
         self.decoded_cache.reset();
         self.el1_user_code_decoded = false;
         self.kernel_ng_cached = false;
@@ -2142,6 +2144,7 @@ pub const Cpu = struct {
         self.timer_last_ns = now_ns;
         self.timer_base_ticks = 0;
         self.timer_sub_reads = 0;
+        self.timer_local_max_ticks = 0;
     }
 
     pub fn deinit(self: *Cpu) void {
@@ -2238,6 +2241,20 @@ pub const Cpu = struct {
         const cache_before = self.cache_epoch;
         if (self.ttbr0_el1 != value) self.flushUserTlb();
         self.ttbr0_el1 = value;
+        self.smpPublishAsid();
+        return self.cache_epoch != cache_before;
+    }
+
+    pub fn writeTtbr1Fast(self: *Cpu, value: u64) bool {
+        const cache_before = self.cache_epoch;
+        if (self.ttbr1_el1 != value) {
+            if (((self.ttbr1_el1 ^ value) & 0x0000_ffff_ffff_ffff) == 0 and !self.kernel_ng_cached) {
+                self.flushUserTlb();
+            } else {
+                self.flushTlb();
+            }
+        }
+        self.ttbr1_el1 = value;
         self.smpPublishAsid();
         return self.cache_epoch != cache_before;
     }
@@ -11687,6 +11704,9 @@ pub const Cpu = struct {
         const base = (if (size == 3 and opc == 2) self.readRegOrSp(rn, 64) else try self.addressBase(rn));
         const writeback = mode == 1 or mode == 3;
         const addr = if (mode == 1) base else base +% offset;
+        const saved_el = self.current_el;
+        if (mode == 2 and saved_el == 1) self.current_el = 0;
+        defer self.current_el = saved_el;
         try self.loadStore(mem, addr, rt, size, opc);
         if (writeback) self.writeRegOrSp(rn, 64, base +% offset);
     }
@@ -11700,6 +11720,9 @@ pub const Cpu = struct {
         const mode = (operand >> 14) & 0x3;
         const base = if (size == 3 and opc == 2) self.readRegOrSp(rn, 64) else try self.addressBase(rn); // PRFUM: no SP check
         const addr = if (mode == 1) base else base +% decoded.op0;
+        const saved_el = self.current_el;
+        if (mode == 2 and saved_el == 1) self.current_el = 0;
+        defer self.current_el = saved_el;
         try self.loadStore(mem, addr, rt, size, opc);
         if (mode == 1 or mode == 3) self.writeRegOrSp(rn, 64, base +% decoded.op0);
     }
@@ -16424,11 +16447,7 @@ pub const Cpu = struct {
                 self.ttbr0_el1 = value;
                 self.smpPublishAsid();
             },
-            sys_ttbr1_el1 => {
-                if (self.ttbr1_el1 != value) self.flushTlb();
-                self.ttbr1_el1 = value;
-                self.smpPublishAsid();
-            },
+            sys_ttbr1_el1 => _ = self.writeTtbr1Fast(value),
             sys_tcr_el1 => {
                 if (self.tcr_el1 != value) self.flushTlb();
                 self.tcr_el1 = value;
@@ -17475,7 +17494,7 @@ pub const Cpu = struct {
             if (self.wasm_jit) |wj| wj.flushTlbPage(va, self.el1_user_code_decoded);
         }
         if (comptime arm64_jit.enabled) {
-            if (self.arm64_jit) |aj| aj.flushTlbPage(va);
+            if (self.arm64_jit) |aj| aj.flushTlbPage(va, self.el1_user_code_decoded);
         }
         if (comptime x86_jit.enabled) {
             if (self.x86_jit) |xj| xj.flushTlbPage(va, self.el1_user_code_decoded);
@@ -17604,10 +17623,19 @@ pub const Cpu = struct {
         return mem.physicalPagePtr(paddr);
     }
 
-    pub fn translateDataPageFastWithPaddr(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) ?struct { host_page: [*]u8, paddr_base: u64 } {
+    pub const TranslatedDataPage = struct { host_page: [*]u8, paddr_base: u64 };
+
+    pub fn translateDataPageFastWithPaddr(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) ?TranslatedDataPage {
         const paddr = self.translateAddress(mem, vaddr, access) catch return null;
         const page = mem.physicalPagePtr(paddr) orelse return null;
         return .{ .host_page = page, .paddr_base = paddr & ~min_page_mask };
+    }
+
+    pub fn translateDataPageUnprivFast(self: *Cpu, mem: *memory.MachineMemory, vaddr: u64, access: memory.Access) ?TranslatedDataPage {
+        const saved_el = self.current_el;
+        self.current_el = 0;
+        defer self.current_el = saved_el;
+        return self.translateDataPageFastWithPaddr(mem, vaddr, access);
     }
 
     pub fn jitLoad(self: *Cpu, mem: *memory.MachineMemory, comptime T: type, addr: u64) !u64 {
@@ -26138,5 +26166,120 @@ test "EL1 SW_TTBR0_PAN MSR TTBR0_EL1, MRS TTBR1_EL1, and MSR FPCR preserve kerne
         try std.testing.expectEqual(@as(u64, 0x0002_0000_4000_6000), cpu.ttbr0_el1);
         try std.testing.expectEqual(cache_epoch_before, cpu.cache_epoch);
         try std.testing.expect(cpu.user_cache_epoch != user_epoch_before);
+    }
+}
+
+test "EL1 LDTR/STTR unprivileged permission isolation, TTBR1 ASID switch, DIT, and FPSR/FPCR under JIT" {
+    const allocator = std.testing.allocator;
+    const low = try allocator.alignedAlloc(u8, .@"16", @intCast(boot.low_ram_size));
+    defer allocator.free(low);
+    const ram = try allocator.alignedAlloc(u8, .@"16", 64 * 1024);
+    defer allocator.free(ram);
+    @memset(low, 0);
+    @memset(ram, 0);
+    var mem: memory.MachineMemory = .{ .low_ram = low, .ram = ram };
+
+    const k_l1 = boot.ram_base_addr + 0x1000;
+    const k_l2 = boot.ram_base_addr + 0x2000;
+    const k_l3 = boot.ram_base_addr + 0x3000;
+    const u_l1 = boot.ram_base_addr + 0x4000;
+    const u_l2 = boot.ram_base_addr + 0x5000;
+    const u_l3 = boot.ram_base_addr + 0x6000;
+    const code_pa = boot.ram_base_addr + 0x7000;
+    const vec_pa = boot.ram_base_addr + 0x8000;
+    const user_rw_pa = boot.ram_base_addr + 0x9000;
+    const kern_only_pa = boot.ram_base_addr + 0xa000;
+
+    const code_va: u64 = 0xffff_ff80_0000_0000;
+    const vec_va: u64 = 0xffff_ff80_0000_1000;
+    const user_rw_va: u64 = 0x0000_0000_0000_2000;
+    const kern_only_va: u64 = 0x0000_0000_0000_3000;
+    const attrs = pte_valid | pte_table | pte_af;
+
+    try mem.writeInt(u64, k_l1, k_l2 | attrs);
+    try mem.writeInt(u64, k_l2, k_l3 | attrs);
+    try mem.writeInt(u64, k_l3 + 0, code_pa | attrs | pte_ap_read_only);
+    try mem.writeInt(u64, k_l3 + 8, vec_pa | attrs | pte_ap_read_only);
+
+    try mem.writeInt(u64, u_l1, u_l2 | attrs);
+    try mem.writeInt(u64, u_l2, u_l3 | attrs);
+    try mem.writeInt(u64, u_l3 + 16, user_rw_pa | attrs | pte_ap_unprivileged); // 0x2000: EL0 RW
+    try mem.writeInt(u64, u_l3 + 24, kern_only_pa | attrs); // 0x3000: EL1 RW, EL0 NO ACCESS!
+    try mem.writeInt(u32, vec_pa + 0x200, 0xd503_207f); // current EL SPx sync vector -> wfi
+
+    const prog = [_]u32{
+        0xd280_1004, // mov x4, #128
+        0xd503_415f, // loop: msr dit, #1
+        0xd53b_42a6, // mrs x6, dit
+        0xd51b_4427, // msr fpsr, x7
+        0xd53b_4428, // mrs x8, fpsr
+        0xd51b_4409, // msr fpcr, x9
+        0xd53b_440a, // mrs x10, fpcr
+        0xd518_202b, // msr ttbr1_el1, x11  (ASID=1, same k_l1 BADDR!)
+        0xd518_202c, // msr ttbr1_el1, x12  (ASID=2, same k_l1 BADDR!)
+        0xf800_080d, // sttr x13, [x0]      (EL0 RW page -> succeeds!)
+        0xf840_080e, // ldtr x14, [x0]
+        0xf100_0484, // subs x4, x4, #1
+        0x54ff_fea1, // b.ne loop
+        0xf800_082d, // sttr x13, [x1]      (EL1-only page -> MUST fault with PermissionFault!)
+        0xd503_207f, // wfi
+    };
+    for (prog, 0..) |w, idx| {
+        try mem.writeInt(u32, code_pa + idx * 4, w);
+    }
+
+    const wfi_hooks: Cpu.StepHooks = .{
+        .context = undefined,
+        .after_step = struct {
+            fn stop(_: *anyopaque, cpu: *Cpu, _: *memory.MachineMemory) anyerror!void {
+                if (cpu.wfi_wait) cpu.power_down = true;
+            }
+        }.stop,
+        .interval = std.math.maxInt(u64),
+    };
+
+    for ([_]bool{ false, true }) |use_jit| {
+        try mem.writeInt(u64, user_rw_pa, 0);
+        try mem.writeInt(u64, kern_only_pa, 0x1122_3344_5566_7788);
+        var cpu = Cpu.init(code_va, 0);
+        defer cpu.deinit();
+        cpu.aot_enabled = false;
+        cpu.jit_enabled = use_jit;
+        cpu.current_el = 1;
+        cpu.spsr_el1 = 5; // EL1h
+        cpu.cpacr_el1 = 3 << 20;
+        cpu.vbar_el1 = vec_va;
+        cpu.ttbr0_el1 = u_l1;
+        cpu.ttbr1_el1 = k_l1;
+        cpu.tcr_el1 = 25 | (@as(u64, 25) << 16) | (@as(u64, 1) << 22); // TCR_EL1.A1 = 1
+        cpu.sctlr_el1 = sctlr_m;
+        cpu.regs[0] = user_rw_va;
+        cpu.regs[1] = kern_only_va;
+        cpu.regs[7] = 0xffff_ffff_ffff_ffff;
+        cpu.regs[9] = 0;
+        cpu.regs[11] = k_l1 | (@as(u64, 1) << 48);
+        cpu.regs[12] = k_l1 | (@as(u64, 2) << 48);
+        cpu.regs[13] = 0xcafe_babe_dead_beef;
+
+        const cache_before = cpu.cache_epoch;
+        const user_before = cpu.user_cache_epoch;
+        try cpu.runForWithHooks(&mem, 100_000, wfi_hooks);
+
+        // Kernel cache_epoch stayed completely intact across 256 TTBR1 ASID switches!
+        try std.testing.expectEqual(cache_before, cpu.cache_epoch);
+        try std.testing.expect(cpu.user_cache_epoch != user_before);
+        try std.testing.expectEqual(@as(u64, 1 << 24), cpu.regs[6]);
+        try std.testing.expectEqual(fpsr_writable, cpu.regs[8]);
+        try std.testing.expectEqual(@as(u64, 0), cpu.regs[10]);
+        try std.testing.expectEqual(@as(u64, 0xcafe_babe_dead_beef), cpu.regs[14]);
+        try std.testing.expectEqual(@as(u64, 0xcafe_babe_dead_beef), try mem.readInt(u64, user_rw_pa, .read));
+        // EL1-only page must NOT have been modified by STTR, and Data Abort was taken!
+        try std.testing.expectEqual(@as(u64, 0x1122_3344_5566_7788), try mem.readInt(u64, kern_only_pa, .read));
+        try std.testing.expectEqual(kern_only_va, cpu.far_el1);
+        try std.testing.expectEqual(esr_ec_dabort_current_el, (cpu.esr_el1 >> 26) & 0x3f);
+
+        // Changing TTBR1 BADDR MUST bump cache_epoch!
+        try std.testing.expect(cpu.writeTtbr1Fast(k_l1 + 0x1000));
+        try std.testing.expect(cpu.cache_epoch != cache_before);
     }
 }

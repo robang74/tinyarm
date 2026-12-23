@@ -174,6 +174,10 @@ pub const CodeBuf = struct {
         self.emit(0x8a20_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
     }
 
+    pub inline fn andReg64(self: *CodeBuf, rd: u5, rn: u5, rm: u5) void {
+        self.emit(0x8a00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
+    }
+
     pub inline fn ldar32(self: *CodeBuf, rt: u5, rn: u5) void {
         self.emit(0x88df_fc00 | (@as(u32, rn) << 5) | rt);
     }

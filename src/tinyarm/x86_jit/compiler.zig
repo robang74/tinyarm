@@ -1638,8 +1638,13 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, el0_sys_ok: bool, smp_active: bool) st
             (el >= 1 and (insn & 0xffff_ffe0) == 0xd508_7620) or
             (!smp_active and el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7520) or
             (insn & 0xffff_ffe0) == 0xd51b_4200 or
+            (insn & 0xffff_ffe0) == 0xd51b_42a0 or
             (insn & 0xffff_ffe0) == 0xd51b_d040 or
-            (el >= 1 and ((insn & 0xffff_ffe0) == 0xd518_4020 or
+            (el >= 1 and ((insn & 0xffff_ffe0) == 0xd518_2000 or
+                (insn & 0xffff_ffe0) == 0xd518_2020 or
+                (insn & 0xffff_ffe0) == 0xd51b_d060 or
+                (insn & 0xffff_ffe0) == 0xd51b_4220 or
+                (insn & 0xffff_ffe0) == 0xd518_4020 or
                 (insn & 0xffff_ffe0) == 0xd518_4000 or
                 (insn & 0xffff_ffe0) == 0xd518_5200 or
                 (insn & 0xffff_ffe0) == 0xd518_6000 or

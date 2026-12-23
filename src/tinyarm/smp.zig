@@ -573,6 +573,8 @@ pub const Shared = struct {
     pub fn afterRestore(self: *Shared, saved: []const SavedCore) !void {
         if (saved.len != self.cpu_count) return error.SnapshotCoreCountMismatch;
         const boot_cpu = self.cpus[0];
+        self.timer_max_ticks.store(0, .monotonic);
+        boot_cpu.timer_local_max_ticks = 0;
         for (self.cpus[0..self.cpu_count], 0..) |cpu, index| {
             cpu.attachSmp(self, @intCast(index));
             // TLB and I-cache shootdown generations restart with this machine.
@@ -586,11 +588,13 @@ pub const Shared = struct {
             cpu.smpPublishAsid();
             if (index == 0) continue;
             // One machine clock: the boot core's.
-            self.timer_max_ticks.store(0, .monotonic);
             cpu.timer_started = boot_cpu.timer_started;
             cpu.timer_start_ns = boot_cpu.timer_start_ns;
             cpu.timer_start_insn = boot_cpu.timer_start_insn;
             cpu.timer_last_ns = boot_cpu.timer_last_ns;
+            cpu.timer_base_ticks = 0;
+            cpu.timer_sub_reads = 0;
+            cpu.timer_local_max_ticks = 0;
             // A restored core never went through CPU_ON, which sets this:
             // without it its counter would stand still.
             cpu.timer_io = boot_cpu.timer_io orelse self.io;

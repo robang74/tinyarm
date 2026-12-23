@@ -1795,6 +1795,7 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, uci_enabled: bool, smp_active: bool) s
                 (insn & 0xffff_ffe0) == 0xd51b_4220 or // MSR DAIF, Xt
                 (insn & 0xffff_ffe0) == 0xd51b_d060 or // MSR TPIDRRO_EL0, Xt
                 (insn & 0xffff_ffe0) == 0xd518_2000 or // MSR TTBR0_EL1, Xt (SW_TTBR0_PAN)
+                (insn & 0xffff_ffe0) == 0xd518_2020 or // MSR TTBR1_EL1, Xt (switch_mm ASID)
                 (insn & 0xffff_ffe0) == 0xd518_4020 or // MSR ELR_EL1, Xt
                 (insn & 0xffff_ffe0) == 0xd518_4000 or // MSR SPSR_EL1, Xt
                 (insn & 0xffff_ffe0) == 0xd518_5200 or // MSR ESR_EL1, Xt
@@ -2826,22 +2827,23 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
             }
             return;
         }
-        if ((insn & 0xffff_ffe0) == 0xd518_2000) { // MSR TTBR0_EL1, Xt (Linux SW_TTBR0_PAN!)
+        if ((insn & 0xffff_ffe0) == 0xd518_2000 or (insn & 0xffff_ffe0) == 0xd518_2020) { // MSR TTBR0_EL1 / TTBR1_EL1, Xt
+            const is_ttbr1 = (insn & 0x20) != 0;
             const rt_reg: u5 = @truncate(insn & 0x1f);
             ctx.getX(rt_reg);
             b.localTee(EmitCtx.l_t64_0);
             b.localGet(EmitCtx.p_cpu);
-            b.i64Load(3, off_cpu_ttbr0_el1);
+            b.i64Load(3, if (is_ttbr1) off_cpu_ttbr1_el1 else off_cpu_ttbr0_el1);
             b.i64Ne();
             b.if_(.void);
             b.localGet(EmitCtx.p_cpu);
             b.localGet(EmitCtx.p_mem);
             b.localGet(EmitCtx.l_t64_0);
-            b.i32Const(0);
+            b.i32Const(@intFromBool(is_ttbr1));
             b.u32Const(ctx.helpers.write_ttbr0);
             b.callIndirect(W.TypeIdx.step_one);
             b.if_(.void);
-            // Rare boot case (`el1_user_code_decoded`): full TLB flushed, exit cleanly at pc + 4.
+            // Full TLB flushed (TTBR1 BADDR change or early boot `el1_user_code_decoded`): exit cleanly at pc + 4.
             ctx.emitEnsureFlagsMaterializedCold();
             ctx.emitSpillRegsOnly();
             b.localGet(EmitCtx.p_cpu);

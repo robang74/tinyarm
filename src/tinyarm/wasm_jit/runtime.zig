@@ -775,8 +775,24 @@ pub const WasmJit = extern struct {
     pub fn flushUserTlb(self: *WasmJit) void {
         self.stats.tlb_flushes += 1;
         if (self.dirty_r_overflow) {
-            for (&self.tlb_r) |*e| {
-                if (e.tag != tlb_invalid_tag and ((e.tag >> 43) & 1) == 0) e.tag = tlb_invalid_tag;
+            var rebuilt_r: u32 = 0;
+            var still_over_r = false;
+            for (&self.tlb_r, 0..) |*e, idx| {
+                const tag = e.tag;
+                if (tag != tlb_invalid_tag) {
+                    if (((tag >> 43) & 1) == 0) {
+                        e.tag = tlb_invalid_tag;
+                    } else if (rebuilt_r < dirty_log_cap) {
+                        self.dirty_r[rebuilt_r] = @intCast(idx);
+                        rebuilt_r += 1;
+                    } else {
+                        still_over_r = true;
+                    }
+                }
+            }
+            if (!still_over_r) {
+                self.dirty_r_overflow = false;
+                self.dirty_r_len = rebuilt_r;
             }
         } else {
             var kept_r: u32 = 0;
@@ -794,8 +810,25 @@ pub const WasmJit = extern struct {
             self.dirty_r_len = kept_r;
         }
         if (self.dirty_w_overflow) {
-            for (&self.tlb_w) |*e| {
-                if (e.tag != tlb_invalid_tag and ((e.tag >> 43) & 1) == 0) e.tag = tlb_invalid_tag;
+            var rebuilt_w: u32 = 0;
+            var still_over_w = false;
+            for (&self.tlb_w, 0..) |*e, idx| {
+                const tag = e.tag;
+                if (tag != tlb_invalid_tag) {
+                    if (((tag >> 43) & 1) == 0) {
+                        e.tag = tlb_invalid_tag;
+                    } else if (rebuilt_w < dirty_log_cap) {
+                        self.dirty_w[rebuilt_w] = @intCast(idx);
+                        rebuilt_w += 1;
+                    } else {
+                        still_over_w = true;
+                    }
+                }
+            }
+            if (!still_over_w) {
+                self.dirty_w_overflow = false;
+                self.dirty_w_len = rebuilt_w;
+                if (rebuilt_w == 0) @memset(&self.tlb_w_ppages, 0);
             }
         } else {
             var kept_w: u32 = 0;
@@ -2614,8 +2647,8 @@ fn helperReadCntvct(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
     return cpu.readGenericTimerCounter();
 }
 
-fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory, val: u64, _: u32) callconv(.c) i32 {
-    return @intFromBool(cpu.writeTtbr0Fast(val));
+fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory, val: u64, select: u32) callconv(.c) i32 {
+    return @intFromBool(if (select == 0) cpu.writeTtbr0Fast(val) else cpu.writeTtbr1Fast(val));
 }
 
 fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64) callconv(.c) i32 {
