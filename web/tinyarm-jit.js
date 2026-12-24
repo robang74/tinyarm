@@ -17,6 +17,7 @@
   const CAP_MOBILE_WEBKIT = 1 << 6;
   const CAP_WEBKIT_DESKTOP = 1 << 7;
   const CAP_SPIDERMONKEY = 1 << 8;
+  const CAP_ANDROID_V8 = 1 << 9;
 
   // Compile-cost feedback thresholds (microseconds per KiB of Wasm emitted).
   const COST_SLOW_US_PER_KIB = 68;
@@ -25,9 +26,8 @@
 
   // Periodic GC nudge in synchronous Web Workers: FinalizationRegistry
   // callbacks cannot run while `instance.start()` executes synchronously, so
-  // nudge once every N frees with an untouched ArrayBuffer to cross the
-  // engine's external-memory GC threshold without stalling or falsely refusing
-  // compiles.
+  // engines whose external-memory accounting does not sweep Wasm machine code
+  // during synchronous loops nudge once every N frees:
   // - WebKit/JSC reclaims Wasm BBQ/OMG machine code in TWO synchronous GC
   //   cycles (`~CalleeGroup` queues `Heap::reportWasmCalleePendingDestruction`
   //   in GC #1, and `finalizeWasmCalleeCleanup` frees `ExecutableAllocator` in
@@ -39,24 +39,25 @@
   // - SpiderMonkey/Firefox rounds every Wasm CodeSegment up to 64 KiB
   //   (~192-320 KiB per module across Baseline + entry stub + Tier-2 Ion)
   //   inside a hard 2,044 MiB per-process ProcessExecutableMemory pool shared
-  //   across all Workers + main-thread JS JIT: 96 MiB every 16 frees triggers
+  //   across all Workers + main-thread JS JIT: 64 MiB every 16 frees triggers
   //   timely zone GC + background CodeSegment sweep during synchronous Worker
   //   execution so executable memory stays <1 GiB even under 8-core Clang.
-  // - V8/Blink: Blink allocates `ArrayBuffer` backing stores in Oilpan /
-  //   PartitionAlloc rather than V8's JS heap, so `ArrayBuffer` nudges inflate
-  //   renderer RSS without triggering V8 OldSpace Mark-Compact GC inside a
-  //   synchronous Worker loop. Allocating short-lived `FixedDoubleArray`s
-  //   directly in V8 `LargeObjectSpace` every 256 frees triggers a ~0.4 ms V8
-  //   Mark-Compact sweep with 0 PartitionAlloc bloat so `WasmCodeManager`
-  //   reclaims dead `NativeModule`s before hitting its 1 GiB (ARM64) / 4 GiB cap.
-  const FREED_PER_NUDGE = 64;
-  const V8_HEAP_NUDGE_ARRAYS = 16;
-  const V8_HEAP_NUDGE_ELEMS = 131072; // 1 MiB FixedDoubleArray in V8 LargeObjectSpace
+  // - V8/Blink: `WasmCodeManager` tracks executable pages process-wide (`1 GiB`
+  //   on ARM64, `4 GiB` on x86_64) rather than in per-isolate `external_memory`,
+  //   while `WasmModuleObject` occupies ~450 B in V8 `OldSpace`. Nudge `OldSpace`
+  //   with two `512 KiB` `FixedDoubleArray`s (`1 MiB`, vs v1.7.8's `16 MiB` burst)
+  //   every 8 frees on Android V8 (`128 KiB`/eviction -> sweeps every ~192-384
+  //   evictions at ~36-48 MiB worker heap) and every 16 frees on desktop V8
+  //   (`64 KiB`/eviction) so dead `NativeModule`s never accumulate past 1 GiB.
   const COST_VERY_SLOW_US_PER_KIB = 180;
   const COST_WINDOW_COMPILES = 128;
+  const FREED_PER_NUDGE_V8 = 16;
+  const FREED_PER_NUDGE_ANDROID_V8 = 8;
+  const V8_SLIM_LO_ARRAYS = 2;
+  const V8_SLIM_LO_ELEMS = 65536; // 512 KiB FixedDoubleArray in V8 LargeObjectSpace
   const FREED_PER_NUDGE_WEBKIT = 16;
   const FREED_PER_NUDGE_SPIDERMONKEY = 16;
-  const NUDGE_BYTES = 64 << 20;
+  const V8_OOM_NUDGE_BYTES = 32 << 20;
   const NUDGE_BYTES_WEBKIT = 256 << 20;
   const NUDGE_BURST_WEBKIT = 32;
   const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
@@ -246,6 +247,16 @@
     return /\b(?:Firefox|FxiOS)\//.test(ua) || (/\bGecko\/\d/.test(ua) && !/\blike Gecko\b/i.test(ua));
   }
 
+  // Android V8 (Chrome, Brave, Edge, WebView on Android, including desktop-site
+  // UA mode where `navigator.userAgentData.platform` remains `"Android"`).
+  function isAndroidV8() {
+    if (isWebKit() || isSpiderMonkey()) return false;
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    if (/\bAndroid\b/i.test(ua)) return true;
+    const uaPlatform = (typeof navigator !== 'undefined' && navigator.userAgentData && navigator.userAgentData.platform) || '';
+    return /^Android$/i.test(uaPlatform);
+  }
+
   function detachNudges() {
     // Only detach on WebKit/JSC (JSArrayBuffer::create reports extra memory
     // synchronously before ab.transfer(0) detaches). In V8, ab.transfer(0)
@@ -345,6 +356,8 @@
       bits |= CAP_WEBKIT_DESKTOP;
     } else if (isSpiderMonkey()) {
       bits |= CAP_SPIDERMONKEY;
+    } else if (isAndroidV8()) {
+      bits |= CAP_ANDROID_V8;
     }
     return bits;
   }
@@ -383,17 +396,20 @@
       this.webkit = isWebKit();
       this.mobileWebKit = isMobileWebKit(this.maxTouchPoints);
       this.spiderMonkey = isSpiderMonkey();
+      this.androidV8 = isAndroidV8();
       this.freedPerNudge = this.webkit
         ? FREED_PER_NUDGE_WEBKIT
         : this.spiderMonkey
           ? FREED_PER_NUDGE_SPIDERMONKEY
-          : FREED_PER_NUDGE;
+          : this.androidV8
+            ? FREED_PER_NUDGE_ANDROID_V8
+            : FREED_PER_NUDGE_V8;
       this.detachNudges = detachNudges();
       this.nudgeBytes = this.webkit
         ? NUDGE_BYTES_WEBKIT
         : this.spiderMonkey
           ? NUDGE_BYTES_SPIDERMONKEY
-          : NUDGE_BYTES;
+          : V8_OOM_NUDGE_BYTES;
       this.freedSinceNudge = 0;
       this.slowCompiles = false;
       this.costLevel = 1;
@@ -401,10 +417,12 @@
       this.winCompileMs = 0;
       this.winCompileBytes = 0;
       this.webkitPadScratch = { buf: null };
+      this.copyScratch = null;
+      this._cachedCaps = null;
       this.webkitOmgBudget = this.mobileWebKit ? WEBKIT_OMG_BUDGET_MOBILE_MAX : WEBKIT_OMG_BUDGET_DESKTOP;
       this.webkitOmgUsed = 0;
       this.occupiedSlots = new Set();
-      this.registry = typeof FinalizationRegistry === 'function'
+      this.registry = (opts.trackFinalization === true && typeof FinalizationRegistry === 'function')
         ? new FinalizationRegistry(() => {
             this.collectedCount += 1;
             this.retained = Math.max(0, this.freedCount - this.collectedCount);
@@ -418,15 +436,18 @@
       if (!this.memory && instance.exports.memory) {
         this.memory = instance.exports.memory;
       }
+      this._cachedCaps = null;
     }
 
     caps() {
       if (!this.enabled || !this.table || !this.memory) return 0;
+      if (this._cachedCaps !== null) return this._cachedCaps;
       let bits = CAP_ENABLED | detectFeatureBits(this.maxTouchPoints);
       if (!(this.memory.buffer instanceof ArrayBuffer)) {
         bits |= CAP_SHARED_MEM;
       }
-      return bits >>> 0;
+      this._cachedCaps = bits >>> 0;
+      return this._cachedCaps;
     }
 
     initSlots(count) {
@@ -453,10 +474,10 @@
     _nudgeGc() {
       try {
         if (!this.webkit && !this.spiderMonkey) {
-          for (let i = 0; i < V8_HEAP_NUDGE_ARRAYS; i += 1) {
-            const arr = new Array(V8_HEAP_NUDGE_ELEMS);
-            arr[0] = i + 0.5;
-            arr[V8_HEAP_NUDGE_ELEMS - 1] = 1.5;
+          for (let i = 0; i < V8_SLIM_LO_ARRAYS; i += 1) {
+            const arr = new Array(V8_SLIM_LO_ELEMS);
+            arr[0] = this.gcNudges + i + 0.5;
+            arr[V8_SLIM_LO_ELEMS - 1] = 1.5;
           }
           this.gcNudges += 1;
           return;
@@ -469,6 +490,20 @@
           }
         }
         this.gcNudges += 1;
+      } catch (_) {
+        if (this.nudgeBytes > (4 << 20)) this.nudgeBytes >>= 1;
+      }
+    }
+
+    _emergencyGc() {
+      if (this.webkit || this.spiderMonkey) {
+        this._nudgeGc();
+        this._nudgeGc();
+        return;
+      }
+      try {
+        const ab = new ArrayBuffer(this.nudgeBytes);
+        if (ab.byteLength > 0) this.gcNudges += 1;
       } catch (_) {
         if (this.nudgeBytes > (4 << 20)) this.nudgeBytes >>= 1;
       }
@@ -536,7 +571,7 @@
             if (this.retained > this.maxRetained) this.maxRetained = this.retained;
           }
         }
-        if (this.freedSinceNudge >= this.freedPerNudge) {
+        if (this.freedPerNudge > 0 && this.freedSinceNudge >= this.freedPerNudge) {
           this.freedSinceNudge = 0;
           this._nudgeGc();
         }
@@ -552,7 +587,18 @@
           }
         }
         if (!bytes) {
-          bytes = (this.memory.buffer instanceof ArrayBuffer) ? view : view.slice();
+          if (this.memory.buffer instanceof ArrayBuffer) {
+            bytes = view;
+          } else {
+            // Reuse one non-shared ArrayBuffer scratch per Worker instead of
+            // `view.slice()` so Blink PartitionAlloc / Oilpan never accumulates
+            // dead DOMArrayBuffers across synchronous compile loops.
+            if (!this.copyScratch || this.copyScratch.length < len) {
+              this.copyScratch = new Uint8Array(Math.max(len + 16384, 196608));
+            }
+            this.copyScratch.set(view, 0);
+            bytes = this.copyScratch.subarray(0, len);
+          }
         }
         const mod = new WebAssembly.Module(bytes);
         const inst = new WebAssembly.Instance(mod, {
@@ -595,13 +641,11 @@
         const msg = err && err.message ? err.message : String(err);
         if (/out of memory/i.test(msg)) {
           // Transient executable-memory / GC backpressure: force immediate GC
-          // nudges so SpiderMonkey sweeps freed CodeSegments, and return -2 so
-          // WasmJit retries later without blacklisting the hot PC or starving
-          // the main thread's JS JIT.
+          // nudges so the engine sweeps freed code, and return -2 so WasmJit
+          // retries later without blacklisting the hot PC.
           this.refusedCount += 1;
           this.freedSinceNudge = 0;
-          this._nudgeGc();
-          this._nudgeGc();
+          this._emergencyGc();
           return -2;
         }
         this.compileErrors += 1;
@@ -627,7 +671,7 @@
             this.retained = Math.max(0, this.freedCount - this.collectedCount);
             if (this.retained > this.maxRetained) this.maxRetained = this.retained;
           }
-          if (this.freedSinceNudge >= this.freedPerNudge) {
+          if (this.freedPerNudge > 0 && this.freedSinceNudge >= this.freedPerNudge) {
             this.freedSinceNudge = 0;
             this._nudgeGc();
           }
@@ -659,9 +703,11 @@
       CAP_MOBILE_WEBKIT,
       CAP_WEBKIT_DESKTOP,
       CAP_SPIDERMONKEY,
+      CAP_ANDROID_V8,
       isWebKit,
       isMobileWebKit,
       isSpiderMonkey,
+      isAndroidV8,
       padWebKitBbqOnly,
       WEBKIT_OMG_COST_LIMIT,
       _resetFeatureBitsForTest: () => {

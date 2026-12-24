@@ -3323,9 +3323,16 @@ fn emitClusterTransfer(ctx: *EmitCtx, target_global_bb: usize, target_pc: u64, c
     b.localGet(EmitCtx.p_budget);
     b.i32Const(0);
     b.i32GtS();
+    if (ctx.track_webkit_omg) {
+        b.localGet(EmitCtx.p_jit);
+        b.i32Load(2, off_jit_omg_promote_slot);
+        b.i32Eqz();
+        b.i32And();
+    }
     b.if_(.void);
     ctx.emitEnsureFlagsMaterializedCold();
     ctx.emitSpillRegsOnly();
+    emitWebKitOmgAccount(ctx);
     b.localGet(EmitCtx.p_cpu);
     b.localGet(EmitCtx.p_mem);
     b.localGet(EmitCtx.p_jit);
