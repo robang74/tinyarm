@@ -160,6 +160,13 @@ pub const FileEntry = struct {
     filename: ?[]const u8 = null,
     data: ?[]u8 = null,
 
+    pub fn releaseData(self: *FileEntry, allocator: std.mem.Allocator) void {
+        if (self.data) |data| {
+            allocator.free(data);
+            self.data = null;
+        }
+    }
+
     pub fn deinit(self: FileEntry, allocator: std.mem.Allocator) void {
         if (self.filename) |filename| allocator.free(filename);
         if (self.data) |data| allocator.free(data);

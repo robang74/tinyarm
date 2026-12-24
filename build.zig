@@ -239,7 +239,8 @@ pub fn build(b: *std.Build) void {
     });
     web_tinyarm.import_memory = true;
     web_tinyarm.shared_memory = true;
-    web_tinyarm.initial_memory = 32 * 1024 * 1024;
+    web_tinyarm.stack_size = 2 * 1024 * 1024;
+    web_tinyarm.initial_memory = 4 * 1024 * 1024;
     web_tinyarm.max_memory = 4096 * 1024 * 1024;
     web_tinyarm.export_table = true;
     web_tinyarm.growable_table = true;

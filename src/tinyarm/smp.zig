@@ -103,8 +103,26 @@ const wasm_smp_host = if (is_wasm_smp) struct {
         );
     }
 
+    fn cpuAbort(arg: usize) callconv(.c) void {
+        if (arg == 0) return;
+        const wt: *WasmThread = @ptrFromInt(arg);
+        wt.shared.per_cpu[wt.cpu_index].running.store(0, .seq_cst);
+        wt.shared.stopAll0();
+        wt.done.store(1, .seq_cst);
+        asm volatile (
+            \\ local.get %[ptr]
+            \\ i32.const 1
+            \\ memory.atomic.notify 0
+            \\ drop
+            :
+            : [ptr] "r" (&wt.done.raw),
+            : .{ .memory = true }
+        );
+    }
+
     comptime {
         @export(&cpuEntry, .{ .name = "tinyarm_wasm_cpu_entry" });
+        @export(&cpuAbort, .{ .name = "tinyarm_wasm_cpu_abort" });
     }
 } else struct {};
 
@@ -639,13 +657,20 @@ pub const Shared = struct {
                 per.waker.wait(max_ns, &fds);
             } else {
                 var wait_ns = max_ns;
-                if (comptime is_wasm_smp) if (cpu.cpu_index == 0) {
-                    wait_ns = @min(wait_ns, 5 * std.time.ns_per_ms);
-                    // As in Runtime.idleWait: a held line waits for its end only.
-                    for (self.bus.uarts()) |uart| {
-                        if (uart.output_len > 0) wait_ns = @min(wait_ns, virt.uart_line_wait_ns);
+                if (comptime is_wasm_smp) {
+                    // Cap Wasm Worker `memory.atomic.wait32` sleep on all cores (5 ms
+                    // on core 0, 10 ms on secondary cores) so an idle NO_HZ secondary
+                    // core promptly crosses WASI `clock_time_get` into JS and services
+                    // V8 cross-isolate `WASM_CODE_GC` StackGuard interrupts instead of
+                    // stalling compiling sibling workers for 10-150s.
+                    wait_ns = @min(wait_ns, (if (cpu.cpu_index == 0) @as(u64, 5) else 10) * std.time.ns_per_ms);
+                    if (cpu.cpu_index == 0) {
+                        // As in Runtime.idleWait: a held line waits for its end only.
+                        for (self.bus.uarts()) |uart| {
+                            if (uart.output_len > 0) wait_ns = @min(wait_ns, virt.uart_line_wait_ns);
+                        }
                     }
-                };
+                }
                 self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } }) catch {};
             }
             per.stats.wfi_sleeps += 1;

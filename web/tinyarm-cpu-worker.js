@@ -193,15 +193,17 @@ self.onmessage = async (event) => {
   const msg = event.data || {};
   if (msg.type !== 'init') return;
 
-  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats, baseTimeOrigin, bootTimeOriginMs } = msg;
+  const { module: wasmModule, memory, cpuIndex, mailboxSab, jitEnabled, jitStats, baseTimeOrigin, bootTimeOriginMs, maxTouchPoints } = msg;
   const effectiveTimeOrigin = Number.isFinite(baseTimeOrigin) ? baseTimeOrigin : bootTimeOriginMs;
   const mailbox = new Int32Array(mailboxSab);
   const slot = cpuIndex * 4;
 
+  let instance = null;
+  let arg = 0;
   try {
     let jitHost = null;
     if (typeof TinyArmJitHost === 'function') {
-      jitHost = new TinyArmJitHost({ memory, cpuIndex, enabled: jitEnabled !== false });
+      jitHost = new TinyArmJitHost({ memory, cpuIndex, enabled: jitEnabled !== false, maxTouchPoints: Number(maxTouchPoints) || 0 });
     }
 
     const tinyarmHost = {
@@ -213,7 +215,7 @@ self.onmessage = async (event) => {
       postMessage({ type: stream, buffer: bytes.buffer }, [bytes.buffer]);
     }, effectiveTimeOrigin);
 
-    const instance = await WebAssembly.instantiate(wasmModule, {
+    instance = await WebAssembly.instantiate(wasmModule, {
       env: { memory },
       wasi_snapshot_preview1: wasiImport,
       tinyarm_host: tinyarmHost,
@@ -233,7 +235,7 @@ self.onmessage = async (event) => {
       Atomics.wait(mailbox, slot, 0, 5000);
     }
 
-    const arg = Atomics.load(mailbox, slot + 1) >>> 0;
+    arg = Atomics.load(mailbox, slot + 1) >>> 0;
     const stackTop = Atomics.load(mailbox, slot + 2) >>> 0;
 
     if (instance.exports.__stack_pointer) {
@@ -246,6 +248,11 @@ self.onmessage = async (event) => {
     }
     postMessage({ type: 'cpu-exit', cpuIndex });
   } catch (err) {
+    try {
+      if (instance && typeof instance.exports.tinyarm_wasm_cpu_abort === 'function' && arg) {
+        instance.exports.tinyarm_wasm_cpu_abort(arg);
+      }
+    } catch (_) {}
     postMessage({
       type: 'cpu-error',
       cpuIndex,

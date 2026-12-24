@@ -164,7 +164,7 @@ function cleanupCpuWorkers(mailbox) {
   }
 }
 
-async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, baseTimeOrigin) {
+async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, baseTimeOrigin, maxTouchPoints) {
   const mailboxSab = new SharedArrayBuffer(64 * 16);
   const mailbox = new Int32Array(mailboxSab);
   if (smpCount <= 1) {
@@ -199,12 +199,70 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitS
           jitStats,
           baseTimeOrigin,
           bootTimeOriginMs: baseTimeOrigin,
+          maxTouchPoints,
         });
       }),
     );
   }
   await Promise.all(readyPromises);
   return {mailboxSab, mailbox};
+}
+
+function parseWasmMemoryInitial(wasmBuffer) {
+  try {
+    const b = new Uint8Array(wasmBuffer);
+    if (b.length < 8 || b[0] !== 0x00 || b[1] !== 0x61 || b[2] !== 0x73 || b[3] !== 0x6d) return 64;
+    let p = 8;
+    const readUleb = () => {
+      let v = 0;
+      let s = 0;
+      while (p < b.length) {
+        const c = b[p++];
+        v |= (c & 0x7f) << s;
+        if ((c & 0x80) === 0) return v >>> 0;
+        s += 7;
+      }
+      return 0;
+    };
+    const dec = new TextDecoder();
+    while (p < b.length) {
+      const sid = b[p++];
+      const sz = readUleb();
+      const end = p + sz;
+      if (sid === 2) {
+        const cnt = readUleb();
+        for (let i = 0; i < cnt && p < end; i += 1) {
+          const ml = readUleb();
+          const mod = dec.decode(b.subarray(p, p + ml));
+          p += ml;
+          const nl = readUleb();
+          const nm = dec.decode(b.subarray(p, p + nl));
+          p += nl;
+          const kind = b[p++];
+          if (kind === 0) {
+            readUleb();
+          } else if (kind === 1) {
+            p += 1;
+            const fl = b[p++];
+            readUleb();
+            if (fl & 1) readUleb();
+          } else if (kind === 2) {
+            const fl = b[p++];
+            const ini = readUleb();
+            if (fl & 1) readUleb();
+            if (mod === 'env' && nm === 'memory' && ini > 0) return ini;
+          } else if (kind === 3) {
+            p += 2;
+          } else {
+            break;
+          }
+        }
+        break;
+      }
+      p = end;
+    }
+  } catch (_) {}
+  return 64;
 }
 
 async function boot(message) {
@@ -254,12 +312,14 @@ async function boot(message) {
     if (typeof SharedArrayBuffer === 'undefined') {
       throw new Error('SharedArrayBuffer unavailable: serve TinyARM with COOP/COEP headers for Web SMP/JIT');
     }
+    const iniPages = parseWasmMemoryInitial(wasm);
     const reqMaxPages = Number.isFinite(message.maxMemoryPages)
-      ? Math.max(512, Math.min(65536, message.maxMemoryPages | 0))
+      ? Math.max(iniPages, Math.min(65536, message.maxMemoryPages | 0))
       : 65536;
     for (const cap of [reqMaxPages, 61440, 57344, 32768, 16384, 8192]) {
+      if (iniPages > cap) continue;
       try {
-        memory = new WebAssembly.Memory({initial: 512, maximum: cap, shared: true});
+        memory = new WebAssembly.Memory({initial: iniPages, maximum: cap, shared: true});
         break;
       } catch (_) {}
     }
@@ -274,11 +334,13 @@ async function boot(message) {
     const baseTimeOrigin = typeof performance !== 'undefined' && Number.isFinite(performance.timeOrigin)
       ? performance.timeOrigin
       : null;
-    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, baseTimeOrigin);
+    const maxTouchPoints = Number(message.maxTouchPoints) ||
+      ((typeof navigator !== 'undefined' && Number(navigator.maxTouchPoints)) || 0);
+    const spawned = await preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitStats, baseTimeOrigin, maxTouchPoints);
     mailbox = spawned.mailbox;
 
     if (typeof TinyArmJitHost === 'function') {
-      jitHost = new TinyArmJitHost({memory, cpuIndex: 0, enabled: jitEnabled});
+      jitHost = new TinyArmJitHost({memory, cpuIndex: 0, enabled: jitEnabled, maxTouchPoints});
     }
 
     importObj.tinyarm_host = {
@@ -314,10 +376,10 @@ async function boot(message) {
   } finally {
     if (jitStats && jitHost) {
       postBytes('stderr', textEncoder.encode(jitHost.summary() + '\n'));
-      // Allow secondary CPU workers to post their jitHost.summary() before termination.
-      if (cpuWorkers.length > 0) {
-        await new Promise(r => setTimeout(r, 20));
-      }
+    }
+    // Allow secondary CPU workers to flush jitHost.summary() or cpu-error before termination.
+    if (cpuWorkers.length > 0) {
+      await new Promise(r => setTimeout(r, 20));
     }
     cleanupCpuWorkers(mailbox);
   }
@@ -538,6 +600,9 @@ class HttpRangeInode {
         this.lastFetchedEnd = c + run;
       }
       const chunk = this.cache.get(c);
+      if (!chunk) {
+        throw new Error(`HttpRangeInode missing chunk ${c}`);
+      }
       this.cache.delete(c);
       this.cache.set(c, chunk);
       const chunkStart = c * this.chunkSize;

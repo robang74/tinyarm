@@ -72,12 +72,16 @@ fn slotSizeAndClass(len: usize, alignment: Alignment) ?struct { slot_size: usize
     return .{ .slot_size = slot_size, .class = class };
 }
 
-fn allocBigPages(pages: usize) ?usize {
+fn growPages(pages: usize) ?usize {
     if (pages == 0) return null;
     const page_index = @wasmMemoryGrow(0, pages);
     if (page_index < 0) return null;
     const idx: usize = @intCast(page_index);
     return math.mul(usize, idx, page_size) catch null;
+}
+
+fn allocPagesLocked(pages: usize) ?usize {
+    return takeHugeFree(pages) orelse growPages(pages);
 }
 
 /// `len` zeroed bytes, freed through `allocator`. Pages straight from
@@ -93,18 +97,72 @@ pub fn allocZeroed(len: usize) Allocator.Error![]u8 {
         @memset(buf, 0);
         return buf;
     }
-    const addr = allocBigPages(pages) orelse return error.OutOfMemory;
+    const addr = growPages(pages) orelse return error.OutOfMemory;
     return @as([*]u8, @ptrFromInt(addr))[0..len];
 }
 
 fn takeHugeFree(pages: usize) ?usize {
-    for (&state.huge_frees) |*slot| {
-        if (slot.addr != 0 and slot.pages == pages) {
-            defer slot.* = .{};
-            return slot.addr;
+    if (pages == 0) return null;
+    var best_idx: ?usize = null;
+    var best_pages: usize = max_usize;
+    for (state.huge_frees, 0..) |slot, i| {
+        if (slot.addr != 0 and slot.pages >= pages and slot.pages < best_pages) {
+            best_idx = i;
+            best_pages = slot.pages;
+            if (slot.pages == pages) break;
         }
     }
-    return null;
+    const idx = best_idx orelse return null;
+    const slot = &state.huge_frees[idx];
+    const addr = slot.addr;
+    if (slot.pages == pages) {
+        slot.* = .{};
+    } else {
+        slot.addr = addr + pages * page_size;
+        slot.pages -= pages;
+    }
+    return addr;
+}
+
+fn releaseHugeFree(in_addr: usize, in_pages: usize) void {
+    if (in_pages == 0) return;
+    var addr = in_addr;
+    var pages = in_pages;
+    // Coalesce with any adjacent free ranges in `huge_frees`.
+    var merged = true;
+    while (merged) {
+        merged = false;
+        const end_addr = addr + pages * page_size;
+        for (&state.huge_frees) |*slot| {
+            if (slot.addr == 0) continue;
+            const slot_end = slot.addr + slot.pages * page_size;
+            if (slot_end == addr) {
+                addr = slot.addr;
+                pages += slot.pages;
+                slot.* = .{};
+                merged = true;
+            } else if (end_addr == slot.addr) {
+                pages += slot.pages;
+                slot.* = .{};
+                merged = true;
+            }
+        }
+    }
+    var min_idx: usize = 0;
+    var min_pages: usize = max_usize;
+    for (&state.huge_frees, 0..) |*slot, i| {
+        if (slot.addr == 0) {
+            slot.* = .{ .addr = addr, .pages = pages };
+            return;
+        }
+        if (slot.pages < min_pages) {
+            min_pages = slot.pages;
+            min_idx = i;
+        }
+    }
+    if (pages > min_pages) {
+        state.huge_frees[min_idx] = .{ .addr = addr, .pages = pages };
+    }
 }
 
 fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
@@ -113,7 +171,7 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         const pages = exactPages(len) orelse return null;
         lockState();
         defer unlockState();
-        const addr = takeHugeFree(pages) orelse allocBigPages(pages) orelse return null;
+        const addr = allocPagesLocked(pages) orelse return null;
         return @ptrFromInt(addr);
     }
     const info = slotSizeAndClass(len, alignment) orelse return null;
@@ -130,7 +188,7 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
             }
             const next = state.next_addrs[info.class];
             if ((next % page_size) == 0) {
-                const base = allocBigPages(1) orelse return null;
+                const base = allocPagesLocked(1) orelse return null;
                 state.next_addrs[info.class] = base +% info.slot_size;
                 break :blk base;
             }
@@ -148,7 +206,7 @@ fn alloc(_: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         return @ptrFromInt(top);
     }
     const pow2_pages = @as(usize, 1) << @intCast(big_class);
-    const addr = allocBigPages(pow2_pages) orelse return null;
+    const addr = allocPagesLocked(pow2_pages) orelse return null;
     return @ptrFromInt(addr);
 }
 
@@ -179,12 +237,7 @@ fn free(_: *anyopaque, buf: []u8, alignment: Alignment, _: usize) void {
         const addr = @intFromPtr(buf.ptr);
         lockState();
         defer unlockState();
-        for (&state.huge_frees) |*slot| {
-            if (slot.addr == 0) {
-                slot.* = .{ .addr = addr, .pages = pages };
-                return;
-            }
-        }
+        releaseHugeFree(addr, pages);
         return;
     }
     const info = slotSizeAndClass(buf.len, alignment) orelse return;

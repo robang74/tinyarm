@@ -7617,6 +7617,183 @@ fn decodeFpSimd(word: u32, ir: *FastInsn) FastOp {
     return .cold;
 }
 
+pub const HostSimdCaps = packed struct(u16) {
+    aes: bool = false,
+    pmull: bool = false,
+    sha1: bool = false,
+    sha2: bool = false,
+    sha3: bool = false,
+    sha512: bool = false,
+    rdm: bool = false,
+    dotprod: bool = false,
+    fcma: bool = false,
+    jscvt: bool = false,
+    _pad: u6 = 0,
+};
+
+pub const NativeFpSimdKind = enum(u8) {
+    pure_v,
+    gpr_to_v,
+    v_to_gpr,
+};
+
+/// Classifies an allocated `(op0 & 7) == 7` Scalar FP / AdvSIMD / Crypto word
+/// for 1:1 native ARM64 JIT emission (`Arm64Jit`) when hardware `FPCR` mirrors
+/// `cpu.fpcr & 0x07c0_0000`. Reuses `decodeFpSimd`'s `isa-diff`-verified decode.
+pub fn classifyNativeFpSimd(word: u32, caps: HostSimdCaps) ?NativeFpSimdKind {
+    // Scalar fixed-point SCVTF / UCVTF (int -> float with #fbits):
+    // sf_0_0_11110_ftype_0_00_01x_scale_Rn_Rd -> bits [30:24]=0011110, [21]=0, [20:19]=00, [18:17]=01
+    if ((word & 0x7f3e_0000) == 0x1e02_0000) {
+        const ftype = (word >> 22) & 3;
+        const sf = (word >> 31) & 1;
+        const scale = (word >> 10) & 0x3f;
+        if (ftype <= 1 and !(sf == 0 and scale < 32)) {
+            return .gpr_to_v;
+        }
+    }
+
+    var ir: FastInsn = .{};
+    const op = decodeFpSimd(word, &ir);
+    if (op == .cold) return null;
+
+    switch (op) {
+        .aese, .aesd, .aesmc, .aesimc => if (!caps.aes) return null,
+        .pmull_1q, .pmull2_1q => if (!caps.pmull) return null,
+        .sha1c, .sha1p, .sha1m, .sha1su0, .sha1h, .sha1su1 => if (!caps.sha1) return null,
+        .sha256h, .sha256h2, .sha256su0, .sha256su1 => if (!caps.sha2) return null,
+        .sha512h, .sha512h2, .sha512su0, .sha512su1 => if (!caps.sha512) return null,
+        .eor3, .bcax, .rax1, .xar => if (!caps.sha3) return null,
+        .vsqrdmlah_4h, .vsqrdmlah_8h, .vsqrdmlah_2s, .vsqrdmlah_4s,
+        .vsqrdmlsh_4h, .vsqrdmlsh_8h, .vsqrdmlsh_2s, .vsqrdmlsh_4s,
+        .ssqrdmlah_h, .ssqrdmlah_s, .ssqrdmlsh_h, .ssqrdmlsh_s,
+        .vsqrdmlah_e_4h, .vsqrdmlah_e_8h, .vsqrdmlah_e_2s, .vsqrdmlah_e_4s,
+        .vsqrdmlsh_e_4h, .vsqrdmlsh_e_8h, .vsqrdmlsh_e_2s, .vsqrdmlsh_e_4s,
+        .ssqrdmlah_e_h, .ssqrdmlah_e_s, .ssqrdmlsh_e_h, .ssqrdmlsh_e_s => if (!caps.rdm) return null,
+        .vsdot_2s, .vsdot_4s, .vudot_2s, .vudot_4s,
+        .vsdot_e_2s, .vsdot_e_4s, .vudot_e_2s, .vudot_e_4s => if (!caps.dotprod) return null,
+        .vfcadd90_2s, .vfcadd90_4s, .vfcadd90_2d,
+        .vfcadd270_2s, .vfcadd270_4s, .vfcadd270_2d,
+        .vfcmla0_2s, .vfcmla0_4s, .vfcmla0_2d,
+        .vfcmla90_2s, .vfcmla90_4s, .vfcmla90_2d,
+        .vfcmla180_2s, .vfcmla180_4s, .vfcmla180_2d,
+        .vfcmla270_2s, .vfcmla270_4s, .vfcmla270_2d,
+        .vfcmla_e0_4s, .vfcmla_e90_4s, .vfcmla_e180_4s, .vfcmla_e270_4s => if (!caps.fcma) return null,
+        .fjcvtzs => {
+            if (!caps.jscvt) return null;
+            // Apple Silicon has a hardware erratum on FJCVTZS +subnormal with FPCR.FZ=1.
+            if (comptime builtin.target.os.tag.isDarwin()) return null;
+        },
+        else => {},
+    }
+
+    return switch (op) {
+        .fcvtzs_fix_ws,
+        .fcvtzs_fix_xs,
+        .fcvtzs_fix_wd,
+        .fcvtzs_fix_xd,
+        .fcvtzu_fix_ws,
+        .fcvtzu_fix_xs,
+        .fcvtzu_fix_wd,
+        .fcvtzu_fix_xd,
+        .fjcvtzs,
+        .fmov_ws,
+        .fmov_xd,
+        .fmov_xd1,
+        .fcvtzs_ws,
+        .fcvtzs_xs,
+        .fcvtzs_wd,
+        .fcvtzs_xd,
+        .fcvtzu_ws,
+        .fcvtzu_xs,
+        .fcvtzu_wd,
+        .fcvtzu_xd,
+        .fcvtns_ws,
+        .fcvtns_xs,
+        .fcvtns_wd,
+        .fcvtns_xd,
+        .fcvtps_ws,
+        .fcvtps_xs,
+        .fcvtps_wd,
+        .fcvtps_xd,
+        .fcvtms_ws,
+        .fcvtms_xs,
+        .fcvtms_wd,
+        .fcvtms_xd,
+        .fcvtnu_ws,
+        .fcvtnu_xs,
+        .fcvtnu_wd,
+        .fcvtnu_xd,
+        .fcvtpu_ws,
+        .fcvtpu_xs,
+        .fcvtpu_wd,
+        .fcvtpu_xd,
+        .fcvtmu_ws,
+        .fcvtmu_xs,
+        .fcvtmu_wd,
+        .fcvtmu_xd,
+        .fcvtas_ws,
+        .fcvtas_xs,
+        .fcvtas_wd,
+        .fcvtas_xd,
+        .fcvtau_ws,
+        .fcvtau_xs,
+        .fcvtau_wd,
+        .fcvtau_xd,
+        .vsmov_bw,
+        .vsmov_bx,
+        .vsmov_hw,
+        .vsmov_hx,
+        .vsmov_sx,
+        .vumov_b,
+        .vumov_h,
+        .vumov_s,
+        .vumov_d,
+        => .v_to_gpr,
+
+        .fmov_sw,
+        .fmov_dx,
+        .fmov_d1x,
+        .scvtf_sw,
+        .scvtf_sx,
+        .scvtf_dw,
+        .scvtf_dx,
+        .ucvtf_sw,
+        .ucvtf_sx,
+        .ucvtf_dw,
+        .ucvtf_dx,
+        .vdupg_8b,
+        .vdupg_16b,
+        .vdupg_4h,
+        .vdupg_8h,
+        .vdupg_2s,
+        .vdupg_4s,
+        .vdupg_2d,
+        .vinsg_b,
+        .vinsg_h,
+        .vinsg_s,
+        .vinsg_d,
+        => .gpr_to_v,
+
+        else => .pure_v,
+    };
+}
+
+test "classifyNativeFpSimd handles high GPRs x17..x31 and FCMP/FCCMP" {
+    const caps: HostSimdCaps = .{};
+    // FMOV x19, d0 (0x9e66_0013) and UMOV x19, v0.d[0] (0x4e08_3c13) must be .v_to_gpr even for rd >= v_slot (17).
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .v_to_gpr), classifyNativeFpSimd(0x9e66_0013, caps));
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .v_to_gpr), classifyNativeFpSimd(0x4e08_3c13, caps));
+    // FCVTZS x30, d0 (0x9e78_001e) and FCVTZS xzr, d0 (0x9e78_001f) -> .v_to_gpr
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .v_to_gpr), classifyNativeFpSimd(0x9e78_001e, caps));
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .v_to_gpr), classifyNativeFpSimd(0x9e78_001f, caps));
+    // FMOV d0, x19 (0x9e67_0260) and DUP v0.2d, x25 (0x4e08_0f20) -> .gpr_to_v
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .gpr_to_v), classifyNativeFpSimd(0x9e67_0260, caps));
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .gpr_to_v), classifyNativeFpSimd(0x4e08_0f20, caps));
+    // FCMP d0, d1 (0x1e61_2000) and FCCMP d0, d1, #0, eq (0x1e61_0400) -> .pure_v (never .v_to_gpr!)
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .pure_v), classifyNativeFpSimd(0x1e61_2000, caps));
+    try std.testing.expectEqual(@as(?NativeFpSimdKind, .pure_v), classifyNativeFpSimd(0x1e61_0400, caps));
+}
+
 fn replicateLaneMask(esize: u32, lane_mask: u64) u64 {
     return switch (esize) {
         8 => (lane_mask & 0xff) *% 0x0101_0101_0101_0101,

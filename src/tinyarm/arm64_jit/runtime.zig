@@ -160,6 +160,7 @@ pub const Arm64Jit = struct {
     code_cursor: usize = 0, // byte offset into code_region
     available: bool = false,
     has_lse: bool = false,
+    simd_caps: fast_engine.HostSimdCaps = .{},
     hot_threshold: u16 = hot_threshold_default,
     allocator: std.mem.Allocator = undefined,
 
@@ -191,7 +192,9 @@ pub const Arm64Jit = struct {
                 .tlb_fill = @intFromPtr(&helperTlbFill),
                 .write_ttbr0 = @intFromPtr(&helperWriteTtbr0),
             };
-            self.has_lse = detectHostLse();
+            const host_caps = detectHostCaps();
+            self.has_lse = host_caps.has_lse;
+            self.simd_caps = host_caps.simd_caps;
             self.emitTrampoline();
             self.available = true;
         }
@@ -221,21 +224,24 @@ pub const Arm64Jit = struct {
         const start_ptr = self.code_region.ptr;
         self.trampoline_ptr = @intFromPtr(start_ptr);
 
-        // Save host callee-saved GPRs (x19..x30) + FP callee-saved (d8..d15) on stack (160 bytes)
-        cb.stp64Pre(29, 30, 31, -160);
+        // Save host callee-saved GPRs (x19..x30), FP callee-saved (d8..d15), and host FPCR on stack (176 bytes)
+        cb.stp64Pre(29, 30, 31, -176);
         cb.movReg64(29, 31);
         cb.stp64(19, 20, 31, 16);
         cb.stp64(21, 22, 31, 32);
         cb.stp64(23, 24, 31, 48);
         cb.stp64(25, 26, 31, 64);
         cb.stp64(27, 28, 31, 80);
-        // Save host d8..d15 (64 bytes at sp+96..152): STP Dt1, Dt2, [sp, #off] = 0x6d00_0000
+        // Save host d8..d15 (64 bytes at sp+96..159): STP Dt1, Dt2, [sp, #off] = 0x6d00_0000
         inline for (0..4) |p| {
             const d1: u5 = @intCast(8 + p * 2);
             const d2: u5 = @intCast(9 + p * 2);
             const imm7: u32 = @intCast((96 + p * 16) >> 3);
             cb.emit(0x6d00_0000 | (imm7 << 15) | (@as(u32, d2) << 10) | (@as(u32, 31) << 5) | d1);
         }
+        // Save host FPCR at [sp, #160]
+        cb.emit(0xd53b_4411); // mrs x17, fpcr
+        cb.str64(17, 31, 160);
 
         // Fixed JIT host registers:
         // x19 = *Cpu, x25 = *Arm64Jit, x22 = budget, x16 = target_code_ptr
@@ -243,6 +249,17 @@ pub const Arm64Jit = struct {
         cb.movReg64(25, 2);
         cb.movReg64(22, 3);
         cb.movReg64(16, 4);
+
+        // Sync hardware FPCR to guest `cpu.fpcr & 0x07c0_0000` (AHP, DN, FZ, RMode)
+        cb.ldr64(9, 19, @offsetOf(aarch64_cpu.Cpu, "fpcr"));
+        cb.movz(17, 0x07c0, 1);
+        cb.andReg64(9, 9, 17);
+        cb.ldr64(17, 31, 160);
+        cb.eorReg64(17, 9, 17);
+        const skip_fpcr_in = cb.pos;
+        cb.cbz64(17, 0);
+        cb.emit(0xd51b_4409); // msr fpcr, x9
+        cb.patchImm19(skip_fpcr_in, cb.pos);
 
         // Store mem pointer in jit.mem_ptr
         cb.str64(1, 25, @offsetOf(Arm64Jit, "mem_ptr"));
@@ -272,6 +289,15 @@ pub const Arm64Jit = struct {
         cb.mrsNzcv(17);
         cb.str32(17, 19, @offsetOf(aarch64_cpu.Cpu, "nzcv"));
 
+        // Restore host FPCR from [sp, #160] if changed
+        cb.emit(0xd53b_4411); // mrs x17, fpcr
+        cb.ldr64(9, 31, 160);
+        cb.eorReg64(17, 9, 17);
+        const skip_fpcr_out = cb.pos;
+        cb.cbz64(17, 0);
+        cb.emit(0xd51b_4409); // msr fpcr, x9
+        cb.patchImm19(skip_fpcr_out, cb.pos);
+
         // Return remaining budget in x0
         cb.movReg64(0, 22);
 
@@ -287,7 +313,7 @@ pub const Arm64Jit = struct {
         cb.ldp64(23, 24, 31, 48);
         cb.ldp64(25, 26, 31, 64);
         cb.ldp64(27, 28, 31, 80);
-        cb.ldp64Post(29, 30, 31, 160);
+        cb.ldp64Post(29, 30, 31, 176);
         cb.ret();
 
         const used = std.mem.alignForward(usize, cb.pos * 4, 64);
@@ -662,6 +688,7 @@ pub const Arm64Jit = struct {
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
             // The kernel may have returned to EL0 with FP access off.
             if (cpu.el0FpTrapped()) break;
+            if ((cpu.fpcr & 0x0000_9f00) != 0) break;
             self.syncSmpPointers(cpu);
             const left_in_limit = limit - executed;
             const can_enter_jit = !exact or left_in_limit > exact_margin;
@@ -1034,25 +1061,77 @@ fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, jit: *Arm64Jit, val: u64, next_pc_and
     return 0;
 }
 
-fn detectHostLse() bool {
-    if (comptime builtin.target.os.tag.isDarwin()) return true; // All Apple Silicon implements FEAT_LSE
-    if (comptime builtin.target.os.tag == .linux and builtin.target.cpu.arch == .aarch64) {
-        if (comptime builtin.cpu.has(.aarch64, .lse)) return true;
-        // Read AT_HWCAP (key 16) from /proc/self/auxv; bit 8 = HWCAP_ATOMICS (FEAT_LSE).
-        const fd = std.os.linux.open("/proc/self/auxv", .{ .ACCMODE = .RDONLY }, 0);
-        if (@as(isize, @bitCast(fd)) < 0) return false;
-        defer _ = std.os.linux.close(@intCast(fd));
-        var buf: [512]u8 align(8) = undefined;
-        const n = std.os.linux.read(@intCast(fd), &buf, buf.len);
-        if (@as(isize, @bitCast(n)) <= 0) return false;
-        const pairs = n / 16;
-        const words: [*]const u64 = @ptrCast(&buf);
-        for (0..pairs) |i| {
-            const key = words[i * 2];
-            const val = words[i * 2 + 1];
-            if (key == 0) break;
-            if (key == 16) return (val & (1 << 8)) != 0; // AT_HWCAP & HWCAP_ATOMICS
-        }
+const HostCaps = struct {
+    has_lse: bool = false,
+    simd_caps: fast_engine.HostSimdCaps = .{},
+};
+
+fn detectHostCaps() HostCaps {
+    if (comptime builtin.target.os.tag.isDarwin()) {
+        // All Apple Silicon (M1+) implements LSE, AES/PMULL/SHA1/SHA2/SHA512/SHA3, RDM, DotProd, FCMA, JSCVT.
+        return .{
+            .has_lse = true,
+            .simd_caps = .{
+                .aes = true,
+                .pmull = true,
+                .sha1 = true,
+                .sha2 = true,
+                .sha3 = true,
+                .sha512 = true,
+                .rdm = true,
+                .dotprod = true,
+                .fcma = true,
+                .jscvt = true,
+            },
+        };
     }
-    return false;
+    if (comptime builtin.target.os.tag == .linux and builtin.target.cpu.arch == .aarch64) {
+        var res: HostCaps = .{
+            .has_lse = builtin.cpu.has(.aarch64, .lse),
+            .simd_caps = .{
+                .aes = builtin.cpu.has(.aarch64, .aes),
+                .pmull = builtin.cpu.has(.aarch64, .aes),
+                .sha1 = builtin.cpu.has(.aarch64, .sha2),
+                .sha2 = builtin.cpu.has(.aarch64, .sha2),
+                .sha3 = builtin.cpu.has(.aarch64, .sha3),
+                .sha512 = builtin.cpu.has(.aarch64, .sha3),
+                .rdm = builtin.cpu.has(.aarch64, .rdm),
+                .dotprod = builtin.cpu.has(.aarch64, .dotprod),
+                .fcma = builtin.cpu.has(.aarch64, .complxnum),
+                .jscvt = builtin.cpu.has(.aarch64, .jsconv),
+            },
+        };
+        // Read AT_HWCAP (key 16) from /proc/self/auxv at runtime so generic binaries get full host features.
+        const fd = std.os.linux.open("/proc/self/auxv", .{ .ACCMODE = .RDONLY }, 0);
+        if (@as(isize, @bitCast(fd)) >= 0) {
+            defer _ = std.os.linux.close(@intCast(fd));
+            var buf: [512]u8 align(8) = undefined;
+            const n = std.os.linux.read(@intCast(fd), &buf, buf.len);
+            if (@as(isize, @bitCast(n)) > 0) {
+                const pairs = n / 16;
+                const words: [*]const u64 = @ptrCast(&buf);
+                for (0..pairs) |i| {
+                    const key = words[i * 2];
+                    const val = words[i * 2 + 1];
+                    if (key == 0) break;
+                    if (key == 16) { // AT_HWCAP
+                        res.has_lse = res.has_lse or ((val & (1 << 8)) != 0); // HWCAP_ATOMICS
+                        res.simd_caps.aes = res.simd_caps.aes or ((val & (1 << 3)) != 0); // HWCAP_AES
+                        res.simd_caps.pmull = res.simd_caps.pmull or ((val & (1 << 4)) != 0); // HWCAP_PMULL
+                        res.simd_caps.sha1 = res.simd_caps.sha1 or ((val & (1 << 5)) != 0); // HWCAP_SHA1
+                        res.simd_caps.sha2 = res.simd_caps.sha2 or ((val & (1 << 6)) != 0); // HWCAP_SHA2
+                        res.simd_caps.rdm = res.simd_caps.rdm or ((val & (1 << 12)) != 0); // HWCAP_ASIMDRDM
+                        res.simd_caps.jscvt = res.simd_caps.jscvt or ((val & (1 << 13)) != 0); // HWCAP_JSCVT
+                        res.simd_caps.fcma = res.simd_caps.fcma or ((val & (1 << 14)) != 0); // HWCAP_FCMA
+                        res.simd_caps.sha3 = res.simd_caps.sha3 or ((val & (1 << 17)) != 0); // HWCAP_SHA3
+                        res.simd_caps.dotprod = res.simd_caps.dotprod or ((val & (1 << 20)) != 0); // HWCAP_ASIMDDP
+                        res.simd_caps.sha512 = res.simd_caps.sha512 or ((val & (1 << 21)) != 0); // HWCAP_SHA512
+                        break;
+                    }
+                }
+            }
+        }
+        return res;
+    }
+    return .{};
 }

@@ -28,23 +28,194 @@
   // nudge once every N frees with an untouched ArrayBuffer to cross the
   // engine's external-memory GC threshold without stalling or falsely refusing
   // compiles.
-  // - WebKit/JSC waits for ~4-6 GiB of external allocation (proportional to
-  //   Wasm linear memory) before reclaiming freed modules: 128 MiB every 16
-  //   frees supplies 4 GiB per 512 frees (~0.6 ms total) so ExecutableAllocator
-  //   reclaims freed modules synchronously and never overflows into LLInt.
+  // - WebKit/JSC reclaims Wasm BBQ/OMG machine code in TWO synchronous GC
+  //   cycles (`~CalleeGroup` queues `Heap::reportWasmCalleePendingDestruction`
+  //   in GC #1, and `finalizeWasmCalleeCleanup` frees `ExecutableAllocator` in
+  //   GC #2), with extra-memory GC thresholds scaled proportional to live Wasm
+  //   linear memory (~3.8 GiB): bursting 32 x 256 MiB detached ArrayBuffers
+  //   (8 GiB reported, 0 bytes retained) every 16 frees forces both GC cycles
+  //   synchronously in <0.3 ms so `FixedVMPoolExecutableAllocator` never
+  //   overflows into `IPInt`.
   // - SpiderMonkey/Firefox rounds every Wasm CodeSegment up to 64 KiB
   //   (~192-320 KiB per module across Baseline + entry stub + Tier-2 Ion)
   //   inside a hard 2,044 MiB per-process ProcessExecutableMemory pool shared
   //   across all Workers + main-thread JS JIT: 96 MiB every 16 frees triggers
   //   timely zone GC + background CodeSegment sweep during synchronous Worker
   //   execution so executable memory stays <1 GiB even under 8-core Clang.
-  // - V8: 64 MiB every 512 frees suffices with zero stall.
-  const FREED_PER_NUDGE = 512;
+  // - V8/Blink: Blink allocates `ArrayBuffer` backing stores in Oilpan /
+  //   PartitionAlloc rather than V8's JS heap, so `ArrayBuffer` nudges inflate
+  //   renderer RSS without triggering V8 OldSpace Mark-Compact GC inside a
+  //   synchronous Worker loop. Allocating short-lived `FixedDoubleArray`s
+  //   directly in V8 `LargeObjectSpace` every 256 frees triggers a ~0.4 ms V8
+  //   Mark-Compact sweep with 0 PartitionAlloc bloat so `WasmCodeManager`
+  //   reclaims dead `NativeModule`s before hitting its 1 GiB (ARM64) / 4 GiB cap.
+  const FREED_PER_NUDGE = 64;
+  const V8_HEAP_NUDGE_ARRAYS = 16;
+  const V8_HEAP_NUDGE_ELEMS = 131072; // 1 MiB FixedDoubleArray in V8 LargeObjectSpace
+  const COST_VERY_SLOW_US_PER_KIB = 180;
+  const COST_WINDOW_COMPILES = 128;
   const FREED_PER_NUDGE_WEBKIT = 16;
   const FREED_PER_NUDGE_SPIDERMONKEY = 16;
   const NUDGE_BYTES = 64 << 20;
-  const NUDGE_BYTES_WEBKIT = 128 << 20;
+  const NUDGE_BYTES_WEBKIT = 256 << 20;
+  const NUDGE_BURST_WEBKIT = 32;
   const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
+
+  // WebKit/JSC pins any Wasm module that tiers up from BBQ to OMG inside the
+  // Worker VM's FixedVMPoolExecutableAllocator until the Worker terminates,
+  // whereas BBQ-only modules are 100% reclaimed synchronously by `_nudgeGc()`.
+  // JSC skips BBQ->OMG tier-up checks and background OMGPlan compilation when a
+  // Wasm function body exceeds `Options::maximumOMGCandidateCost` (100,000 B),
+  // while `FunctionParser<BBQJIT>` skips unreachable ops after `return` (0x0f)
+  // in polymorphic stack state without emitting a single byte of machine code.
+  const WEBKIT_OMG_COST_LIMIT = 100000;
+  const WEBKIT_PAD_PAIR_BYTES = 10; // `f64.const 0.0` (9 B) + `drop` (1 B), stack-neutral Wasm 1.0
+  // `WasmJit` sets `tableSlot | 0x80000000` (`compile_flag_allow_omg`) ONLY when a
+  // compiled region has retired >= 1M guest instructions (4M for non-loop DAGs).
+  // Cap promoted OMG modules per worker so total un-reclaimable OMG code across
+  // all SMP workers stays <= ~20-25 MiB on mobile WebKit (128-256 MiB pool) and
+  // <= ~100 MiB on desktop WebKit (512 MiB pool).
+  const SLOT_FLAG_ALLOW_OMG = 0x80000000;
+  const WEBKIT_OMG_BUDGET_MOBILE_MAX = 384;
+  const WEBKIT_OMG_BUDGET_MOBILE_MIN = 128;
+  const WEBKIT_OMG_BUDGET_DESKTOP = 1536;
+  let cachedWebKitPadSlab = null;
+
+  function getWebKitPadSlab() {
+    if (cachedWebKitPadSlab !== null) return cachedWebKitPadSlab;
+    const pairs = Math.ceil((WEBKIT_OMG_COST_LIMIT + 16) / WEBKIT_PAD_PAIR_BYTES);
+    const slab = new Uint8Array(1 + pairs * WEBKIT_PAD_PAIR_BYTES);
+    slab[0] = 0x0f; // `return` — consumes top-of-stack return value & enters unreachable state
+    for (let off = 1; off < slab.length; off += WEBKIT_PAD_PAIR_BYTES) {
+      slab[off] = 0x44; // `f64.const` (+ 8 zero bytes)
+      slab[off + 9] = 0x1a; // `drop`
+    }
+    cachedWebKitPadSlab = slab;
+    return slab;
+  }
+
+  function readU32Leb(buf, pos, end) {
+    let val = 0;
+    let shift = 0;
+    let p = pos;
+    while (p < end) {
+      const b = buf[p];
+      p += 1;
+      val |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) return { val: val >>> 0, next: p };
+      shift += 7;
+      if (shift >= 35) return null;
+    }
+    return null;
+  }
+
+  function writeU32Leb(dst, pos, val) {
+    let v = val >>> 0;
+    let p = pos;
+    while (true) {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v !== 0) b |= 0x80;
+      dst[p] = b;
+      p += 1;
+      if (v === 0) return p;
+    }
+  }
+
+  function ulebByteLen(val) {
+    let v = val >>> 0;
+    let n = 0;
+    do {
+      n += 1;
+      v >>>= 7;
+    } while (v !== 0);
+    return n;
+  }
+
+  // Appends an unreachable stack-neutral tail before EVERY function's closing
+  // `0x0b` (including multi-cluster modules with `nFuncs >= 2`, such as large
+  // Clang/LLVM regions!) so `function.data.size() > 100,000`
+  // (`Options::maximumOMGCandidateCost`), keeping dynamic JIT regions in fast,
+  // synchronously GC-reclaimable BBQ code unless explicitly promoted to OMG.
+  function padWebKitBbqOnly(src, scratchHolder) {
+    const len = src.length;
+    if (len < 12 || src[0] !== 0x00 || src[1] !== 0x61 || src[2] !== 0x73 || src[3] !== 0x6d) {
+      return null;
+    }
+    let off = 8;
+    while (off < len) {
+      const secId = src[off];
+      const secLenStart = off + 1;
+      const secHdr = readU32Leb(src, secLenStart, len);
+      if (!secHdr) return null;
+      const secPayloadStart = secHdr.next;
+      const secEnd = secPayloadStart + secHdr.val;
+      if (secEnd > len) return null;
+      if (secId === 10) {
+        const fnCountHdr = readU32Leb(src, secPayloadStart, secEnd);
+        if (!fnCountHdr || fnCountHdr.val < 1) return null;
+        const fnCount = fnCountHdr.val;
+        const funcs = [];
+        let cur = fnCountHdr.next;
+        let anyNeedsPad = false;
+        let newCodeSecLen = ulebByteLen(fnCount);
+        for (let fi = 0; fi < fnCount; fi += 1) {
+          const bodyLenHdr = readU32Leb(src, cur, secEnd);
+          if (!bodyLenHdr) return null;
+          const bodyStart = bodyLenHdr.next;
+          const bodyLen = bodyLenHdr.val;
+          const bodyEnd = bodyStart + bodyLen;
+          if (bodyEnd > secEnd || bodyLen < 2 || src[bodyEnd - 1] !== 0x0b) return null;
+          let slabBytes = 0;
+          if (bodyLen <= WEBKIT_OMG_COST_LIMIT) {
+            const minExtra = (WEBKIT_OMG_COST_LIMIT + 16) - bodyLen;
+            const pairs = Math.max(1, Math.ceil(minExtra / WEBKIT_PAD_PAIR_BYTES));
+            slabBytes = 1 + pairs * WEBKIT_PAD_PAIR_BYTES;
+            anyNeedsPad = true;
+          }
+          const newBodyLen = bodyLen + slabBytes;
+          newCodeSecLen += ulebByteLen(newBodyLen) + newBodyLen;
+          funcs.push({ bodyStart, bodyLen, bodyEnd, slabBytes, newBodyLen });
+          cur = bodyEnd;
+        }
+        if (cur !== secEnd || !anyNeedsPad) return null;
+
+        const slab = getWebKitPadSlab();
+        const tailLen = len - secEnd;
+        const needed = secLenStart + 10 + newCodeSecLen + tailLen;
+        if (!scratchHolder.buf || scratchHolder.buf.length < needed) {
+          scratchHolder.buf = new Uint8Array(Math.max(needed + 16384, 327680));
+        }
+        const dst = scratchHolder.buf;
+        dst.set(src.subarray(0, secLenStart), 0);
+        let p = writeU32Leb(dst, secLenStart, newCodeSecLen);
+        p = writeU32Leb(dst, p, fnCount);
+        for (let fi = 0; fi < fnCount; fi += 1) {
+          const fn = funcs[fi];
+          p = writeU32Leb(dst, p, fn.newBodyLen);
+          if (fn.slabBytes > 0) {
+            const origBodyWithoutEnd = fn.bodyLen - 1;
+            dst.set(src.subarray(fn.bodyStart, fn.bodyEnd - 1), p);
+            p += origBodyWithoutEnd;
+            dst.set(slab.subarray(0, fn.slabBytes), p);
+            p += fn.slabBytes;
+            dst[p] = 0x0b; // closing `end`
+            p += 1;
+          } else {
+            dst.set(src.subarray(fn.bodyStart, fn.bodyEnd), p);
+            p += fn.bodyLen;
+          }
+        }
+        if (tailLen > 0) {
+          dst.set(src.subarray(secEnd, len), p);
+          p += tailLen;
+        }
+        return dst.subarray(0, p);
+      }
+      off = secEnd;
+    }
+    return null;
+  }
 
   function canValidate(bytes) {
     try {
@@ -59,13 +230,16 @@
     return /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|CriOS\/|Edg\/|Firefox\/|FxiOS\//.test(ua);
   }
 
-  // Phone-class mobile WebKit (iPhone Safari / WKWebView with `Mobile/` in UA).
-  // Desktop Safari and iPadOS desktop-mode Safari (`Macintosh; Intel Mac OS X`)
-  // have full desktop compile speeds (~20 us/KiB on M4) and receive
-  // CAP_WEBKIT_DESKTOP instead of CAP_MOBILE_WEBKIT.
-  function isMobileWebKit() {
+  // iOS / iPadOS WebKit (iPhone, iPad, WKWebView, including iPadOS desktop-mode
+  // Safari whose UA mimics macOS `Macintosh; Intel Mac OS X` while reporting
+  // `navigator.maxTouchPoints > 1` on the main window). WebKit omits
+  // `maxTouchPoints` on `WorkerNavigator`, so workers receive it via `opts`.
+  function isMobileWebKit(maxTouchPoints = 0) {
+    if (!isWebKit()) return false;
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
-    return isWebKit() && /Mobile\//.test(ua);
+    if (/\b(?:iPhone|iPad|iPod)\b|Mobile\//.test(ua)) return true;
+    const mtp = (typeof navigator !== 'undefined' && Number(navigator.maxTouchPoints)) || Number(maxTouchPoints) || 0;
+    return /Macintosh/.test(ua) && mtp > 1;
   }
 
   function isSpiderMonkey() {
@@ -74,7 +248,11 @@
   }
 
   function detachNudges() {
-    return !isSpiderMonkey();
+    // Only detach on WebKit/JSC (JSArrayBuffer::create reports extra memory
+    // synchronously before ab.transfer(0) detaches). In V8, ab.transfer(0)
+    // immediately unaccounted external_memory before Mark-Compact GC could run,
+    // pinning freed NativeModules in WasmCodeManager.
+    return isWebKit();
   }
 
   // Minimal valid Wasm probe modules for browser feature detection.
@@ -145,25 +323,30 @@
     0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b,
   ]);
 
-  let cachedFeatureBits = null;
+  let cachedWasmFeatureBits = null;
   let cachedStubFn = null;
 
-  function detectFeatureBits() {
-    if (cachedFeatureBits !== null) return cachedFeatureBits;
+  function detectWasmFeatureBits() {
+    if (cachedWasmFeatureBits !== null) return cachedWasmFeatureBits;
     let bits = 0;
     const simd = canValidate(PROBE_SIMD);
     if (simd) bits |= CAP_SIMD128;
     if (canValidate(PROBE_TAIL_CALL)) bits |= CAP_TAIL_CALL;
     if (simd && detectFusedFma()) bits |= CAP_RELAXED_FMA;
     if (canValidate(PROBE_WIDE_MUL)) bits |= CAP_WIDE_MUL;
-    if (isMobileWebKit()) {
+    cachedWasmFeatureBits = bits;
+    return bits;
+  }
+
+  function detectFeatureBits(maxTouchPoints = 0) {
+    let bits = detectWasmFeatureBits();
+    if (isMobileWebKit(maxTouchPoints)) {
       bits |= CAP_MOBILE_WEBKIT;
     } else if (isWebKit()) {
       bits |= CAP_WEBKIT_DESKTOP;
     } else if (isSpiderMonkey()) {
       bits |= CAP_SPIDERMONKEY;
     }
-    cachedFeatureBits = bits;
     return bits;
   }
 
@@ -197,8 +380,9 @@
       this.maxRetained = 0;
       this.gcNudges = 0;
       this.refusedCount = 0;
+      this.maxTouchPoints = Number(opts.maxTouchPoints) || 0;
       this.webkit = isWebKit();
-      this.mobileWebKit = isMobileWebKit();
+      this.mobileWebKit = isMobileWebKit(this.maxTouchPoints);
       this.spiderMonkey = isSpiderMonkey();
       this.freedPerNudge = this.webkit
         ? FREED_PER_NUDGE_WEBKIT
@@ -213,6 +397,13 @@
           : NUDGE_BYTES;
       this.freedSinceNudge = 0;
       this.slowCompiles = false;
+      this.costLevel = 1;
+      this.winCompiles = 0;
+      this.winCompileMs = 0;
+      this.winCompileBytes = 0;
+      this.webkitPadScratch = { buf: null };
+      this.webkitOmgBudget = this.mobileWebKit ? WEBKIT_OMG_BUDGET_MOBILE_MAX : WEBKIT_OMG_BUDGET_DESKTOP;
+      this.webkitOmgUsed = 0;
       this.occupiedSlots = new Set();
       this.registry = typeof FinalizationRegistry === 'function'
         ? new FinalizationRegistry(() => {
@@ -232,7 +423,7 @@
 
     caps() {
       if (!this.enabled || !this.table || !this.memory) return 0;
-      let bits = CAP_ENABLED | detectFeatureBits();
+      let bits = CAP_ENABLED | detectFeatureBits(this.maxTouchPoints);
       if (!(this.memory.buffer instanceof ArrayBuffer)) {
         bits |= CAP_SHARED_MEM;
       }
@@ -246,66 +437,135 @@
       const base = this.table.grow(count, stub);
       this.baseSlot = base;
       this.slotCount = count;
+      if (this.mobileWebKit) {
+        this.webkitOmgBudget = Math.max(
+          WEBKIT_OMG_BUDGET_MOBILE_MIN,
+          Math.min(WEBKIT_OMG_BUDGET_MOBILE_MAX, Math.round(count * 0.375)),
+        );
+      } else if (this.webkit) {
+        this.webkitOmgBudget = Math.max(
+          384,
+          Math.min(WEBKIT_OMG_BUDGET_DESKTOP, Math.round(count * 0.5)),
+        );
+      }
       return base | 0;
     }
 
     _nudgeGc() {
       try {
-        const ab = new ArrayBuffer(this.nudgeBytes);
-        if (this.detachNudges && typeof ab.transfer === 'function') {
-          ab.transfer(0);
+        if (!this.webkit && !this.spiderMonkey) {
+          for (let i = 0; i < V8_HEAP_NUDGE_ARRAYS; i += 1) {
+            const arr = new Array(V8_HEAP_NUDGE_ELEMS);
+            arr[0] = i + 0.5;
+            arr[V8_HEAP_NUDGE_ELEMS - 1] = 1.5;
+          }
+          this.gcNudges += 1;
+          return;
+        }
+        const bursts = this.webkit ? NUDGE_BURST_WEBKIT : 1;
+        for (let i = 0; i < bursts; i += 1) {
+          const ab = new ArrayBuffer(this.nudgeBytes);
+          if (this.detachNudges && typeof ab.transfer === 'function') {
+            ab.transfer(0);
+          }
         }
         this.gcNudges += 1;
       } catch (_) {
-        if (this.nudgeBytes > (1 << 20)) this.nudgeBytes >>= 1;
+        if (this.nudgeBytes > (4 << 20)) this.nudgeBytes >>= 1;
       }
     }
 
     _costFeedback() {
-      if (this.mobileWebKit) return 2;
+      // On WebKit, `padWebKitBbqOnly` inflates parsed byte size to 100 KiB while
+      // `compileBytes` records unpadded `len`; Apple Silicon compiles BBQ in ~0.2ms,
+      // so only signal slow compiles if rolling average time exceeds 0.75ms.
+      if (this.webkit) {
+        if (this.compiledCount < COST_MIN_COMPILES) return 0;
+        if (this.winCompiles >= COST_WINDOW_COMPILES) {
+          const avgMs = this.winCompileMs / this.winCompiles;
+          this.slowCompiles = avgMs >= (this.slowCompiles ? 0.55 : 0.75);
+          this.costLevel = this.slowCompiles ? 2 : 1;
+          this.winCompiles = 0;
+          this.winCompileMs = 0;
+          this.winCompileBytes = 0;
+        }
+        return this.costLevel;
+      }
       if (this.compiledCount < COST_MIN_COMPILES || this.compileBytes <= 0) return 0;
-      const usPerKiB = (this.compileMs * 1000) / (this.compileBytes / 1024);
-      this.slowCompiles = usPerKiB >= (this.slowCompiles ? COST_NORMAL_US_PER_KIB : COST_SLOW_US_PER_KIB);
-      return this.slowCompiles ? 2 : 1;
+      if (this.winCompiles >= COST_WINDOW_COMPILES && this.winCompileBytes > 0) {
+        const usPerKiB = (this.winCompileMs * 1000) / (this.winCompileBytes / 1024);
+        if (usPerKiB >= COST_VERY_SLOW_US_PER_KIB) {
+          this.slowCompiles = true;
+          this.costLevel = 3;
+        } else if (usPerKiB >= (this.slowCompiles ? COST_NORMAL_US_PER_KIB : COST_SLOW_US_PER_KIB)) {
+          this.slowCompiles = true;
+          this.costLevel = 2;
+        } else {
+          this.slowCompiles = false;
+          this.costLevel = 1;
+        }
+        this.winCompiles = 0;
+        this.winCompileMs = 0;
+        this.winCompileBytes = 0;
+      } else if (this.compiledCount === COST_MIN_COMPILES) {
+        const usPerKiB = (this.compileMs * 1000) / (this.compileBytes / 1024);
+        this.slowCompiles = usPerKiB >= COST_SLOW_US_PER_KIB;
+        this.costLevel = usPerKiB >= COST_VERY_SLOW_US_PER_KIB ? 3 : (this.slowCompiles ? 2 : 1);
+      }
+      return this.costLevel;
     }
 
-    compile(wasmPtr, wasmLen, tableSlot) {
+    compile(wasmPtr, wasmLen, rawTableSlot) {
       if (!this.enabled || !this.table || !this.memory) return -1;
       try {
+        const ptr = wasmPtr >>> 0;
+        const len = wasmLen >>> 0;
+        const allowOmg = ((rawTableSlot >>> 0) & SLOT_FLAG_ALLOW_OMG) !== 0;
+        const slot = (rawTableSlot >>> 0) & 0x7fffffff;
+        // Unroot any evicted module before nudging GC and compiling its
+        // replacement so WebKit's FixedVMPoolExecutableAllocator can reclaim it.
+        if (this.occupiedSlots.delete(slot)) {
+          this.table.set(slot, getStubFn());
+          this.freedCount += 1;
+          this.freedSinceNudge += 1;
+          this.liveModules = this.occupiedSlots.size;
+          if (this.registry) {
+            this.retained = Math.max(0, this.freedCount - this.collectedCount);
+            if (this.retained > this.maxRetained) this.maxRetained = this.retained;
+          }
+        }
         if (this.freedSinceNudge >= this.freedPerNudge) {
           this.freedSinceNudge = 0;
           this._nudgeGc();
         }
         const t0 = performance.now();
         // WebAssembly.Module rejects a view over SharedArrayBuffer, so copy out.
-        const ptr = wasmPtr >>> 0;
-        const len = wasmLen >>> 0;
-        const slot = tableSlot >>> 0;
         const view = new Uint8Array(this.memory.buffer, ptr, len);
-        const bytes = (this.memory.buffer instanceof ArrayBuffer) ? view : view.slice();
+        let bytes = null;
+        if (this.webkit) {
+          if (allowOmg && this.webkitOmgUsed < this.webkitOmgBudget) {
+            this.webkitOmgUsed += 1;
+          } else {
+            bytes = padWebKitBbqOnly(view, this.webkitPadScratch);
+          }
+        }
+        if (!bytes) {
+          bytes = (this.memory.buffer instanceof ArrayBuffer) ? view : view.slice();
+        }
         const mod = new WebAssembly.Module(bytes);
         const inst = new WebAssembly.Instance(mod, {
           e: { m: this.memory, t: this.table },
         });
         const fn = inst.exports.f;
-        // Warm up with budget=0 (immediate return) on V8/JSC so tiering
-        // initializes cleanly inside the SMP compile window. Skip on
-        // SpiderMonkey so cold regions do not allocate JS call-IC stubs or
-        // queue eager Tier-2 Ion compiles unless entered via Wasm call_indirect.
-        if (!this.spiderMonkey) {
+        // Warm up with budget=0 (immediate return) on V8 so tiering
+        // initializes cleanly inside the SMP compile window. Skip on WebKit
+        // and SpiderMonkey so cold regions do not allocate JSToWasm/IC wrapper
+        // stubs in fixed per-process executable memory pools.
+        if (!this.spiderMonkey && !this.webkit) {
           fn(0, 0, 0, 0);
         }
         this.table.set(slot, fn);
-        if (this.occupiedSlots.has(slot)) {
-          this.freedCount += 1;
-          this.freedSinceNudge += 1;
-          if (this.registry) {
-            this.retained = Math.max(0, this.freedCount - this.collectedCount);
-            if (this.retained > this.maxRetained) this.maxRetained = this.retained;
-          }
-        } else {
-          this.occupiedSlots.add(slot);
-        }
+        this.occupiedSlots.add(slot);
         this.liveModules = this.occupiedSlots.size;
         if (this.liveModules > this.maxLive) this.maxLive = this.liveModules;
         if (this.registry) {
@@ -316,6 +576,9 @@
         this.compileBytes += len;
         const dt = performance.now() - t0;
         this.compileMs += dt;
+        this.winCompiles += 1;
+        this.winCompileBytes += len;
+        this.winCompileMs += dt;
         if (dt > this.maxCompileMs) this.maxCompileMs = dt;
         return this._costFeedback();
       } catch (err) {
@@ -354,6 +617,10 @@
             this.retained = Math.max(0, this.freedCount - this.collectedCount);
             if (this.retained > this.maxRetained) this.maxRetained = this.retained;
           }
+          if (this.freedSinceNudge >= this.freedPerNudge) {
+            this.freedSinceNudge = 0;
+            this._nudgeGc();
+          }
         }
       } catch (_) {}
     }
@@ -361,7 +628,8 @@
     summary() {
       const usPerKiB = this.compileBytes > 0 ? (this.compileMs * 1000) / (this.compileBytes / 1024) : 0;
       const errSuffix = this.compileErrors > 0 ? ` err=${this.compileErrors}(${this.firstErrorMsg || ''})` : '';
-      return `tinyarm-jit-host[cpu${this.cpuIndex}]: compiled=${this.compiledCount} live=${this.liveModules} maxLive=${this.maxLive} freed=${this.freedCount} bytes=${this.compileBytes} compileMs=${this.compileMs.toFixed(1)} (${usPerKiB.toFixed(1)} us/KiB, max=${this.maxCompileMs.toFixed(2)}ms) collected=${this.collectedCount} retained=${this.retained} maxRet=${this.maxRetained} gcNudges=${this.gcNudges} refused=${this.refusedCount}${errSuffix}`;
+      const omgSuffix = this.webkit ? ` omg=${this.webkitOmgUsed}/${this.webkitOmgBudget}` : '';
+      return `tinyarm-jit-host[cpu${this.cpuIndex}]: compiled=${this.compiledCount} live=${this.liveModules} maxLive=${this.maxLive} freed=${this.freedCount} bytes=${this.compileBytes} compileMs=${this.compileMs.toFixed(1)} (${usPerKiB.toFixed(1)} us/KiB, max=${this.maxCompileMs.toFixed(2)}ms) collected=${this.collectedCount} retained=${this.retained} maxRet=${this.maxRetained} gcNudges=${this.gcNudges} refused=${this.refusedCount}${omgSuffix}${errSuffix}`;
     }
 
     imports() {
@@ -378,10 +646,16 @@
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       TinyArmJitHost,
+      CAP_MOBILE_WEBKIT,
+      CAP_WEBKIT_DESKTOP,
       CAP_SPIDERMONKEY,
+      isWebKit,
+      isMobileWebKit,
       isSpiderMonkey,
+      padWebKitBbqOnly,
+      WEBKIT_OMG_COST_LIMIT,
       _resetFeatureBitsForTest: () => {
-        cachedFeatureBits = null;
+        cachedWasmFeatureBits = null;
       },
     };
   }

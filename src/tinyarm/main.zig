@@ -411,6 +411,9 @@ pub fn run(init: std.process.Init) !u8 {
         runtime_devices,
     );
     defer image.deinit(allocator);
+    loaded.config.bios.releaseData(allocator);
+    loaded.config.kernel.releaseData(allocator);
+    loaded.config.initrd.releaseData(allocator);
     try virt.checkDisplays(image.ram.len, loaded.config.displays);
 
     const drive_sizes = try allocator.alloc(u64, loaded.drives.len);

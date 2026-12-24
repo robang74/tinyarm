@@ -60,11 +60,44 @@ pub inline fn xferSetIndex(pc: u64) usize {
 }
 
 pub const ras_size: usize = 16;
-pub const block_sets: usize = 32768;
+pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 16384;
-pub const jit_slot_pool_webkit: u32 = 2560;
-pub const jit_slot_pool_mobile: u32 = 2048;
+/// V8 enforces a hard per-process `WasmCodeManager` ceiling (`1,024 MiB` on
+/// ARM64 macOS / Android where each `NativeModule` commits >= 16–32 KiB of
+/// `MAP_JIT` / RWX pages, `4,096 MiB` on x86_64) shared across all Worker
+/// Isolates. Dividing a 16,384-slot process-wide V8 SMP pool across `smp_cpus`
+/// (`2,048`/core on 8c, `4,096`/core on 4c, `16,384` on 1c) keeps live rooted
+/// `NativeModule`s <= ~320–380 MiB (< 38% of ARM64's 1 GiB ceiling) so multi-core
+/// Clang never pins `WasmCodeManager` at 100% or triggers cross-isolate GC stalls.
+pub const jit_slot_pool_v8_smp_total: u32 = 16384;
+pub const jit_slot_pool_v8_smp_min: u32 = 1024;
+pub const jit_slot_pool_webkit: u32 = 3072;
+pub const jit_slot_pool_mobile: u32 = 1024;
+/// WebKit JSC allocates all Wasm BBQ/OMG machine code across the entire
+/// `WebContent` process out of a fixed `FixedVMPoolExecutableAllocator`
+/// (`128–256 MiB` on iOS/iPadOS ARM64, `512 MiB` on macOS ARM64). `tinyarm-jit.js`
+/// compiles initial regions (including multi-cluster modules) as 100%
+/// synchronously GC-reclaimable BBQ code (~3–9 KiB/slot) and selectively promotes
+/// proven hot inner loops (`>= 16M` retired guest instructions) to pinned B3/Air
+/// OMG code (`compile_flag_allow_omg`).
+/// Divide a 4,096-slot mobile BBQ pool (12,288 on desktop Safari) across `smp_cpus`.
+pub const jit_slot_pool_mobile_webkit_total: u32 = 4096;
+pub const jit_slot_pool_mobile_webkit_min: u32 = 384;
+pub const jit_slot_pool_webkit_total: u32 = 12288;
+pub const jit_slot_pool_webkit_min: u32 = 768;
+/// Per-core JSC `FixedVMPoolExecutableAllocator` OMG promotion budgets (`16M`
+/// retired guest instructions for loops; loopless DAGs stay in BBQ on mobile
+/// WebKit). Keeping budgets per-core prevents Single-Core migration across 3–4
+/// cores from starving remaining cores before Multi-Core begins, while keeping
+/// worst-case process-wide OMG + BBQ code <= ~55 MiB inside iPadOS's 128 MiB pool.
+pub const webkit_omg_pool_mobile_total: u32 = 1536;
+pub const webkit_omg_pool_mobile_max: u32 = 384;
+pub const webkit_omg_pool_mobile_min: u32 = 128;
+pub const webkit_omg_pool_desktop_total: u32 = 6144;
+pub const webkit_omg_pool_desktop_max: u32 = 1536;
+pub const webkit_omg_pool_desktop_min: u32 = 384;
+pub const compile_flag_allow_omg: u32 = 0x8000_0000;
 /// SpiderMonkey (`ProcessExecutableMemory`) enforces a 2,044 MiB per-process
 /// executable ceiling shared across all Web Workers + the main-thread JS JIT,
 /// rounds every Wasm `CodeSegment` up to `ExecutableCodePageSize = 64 KiB`, and
@@ -77,6 +110,55 @@ pub const jit_slot_pool_spidermonkey_total: u32 = 2048;
 pub const jit_slot_pool_spidermonkey_max: u32 = 1536;
 pub const jit_slot_pool_spidermonkey_min: u32 = 64;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
+
+pub inline fn mobileWebkitSlotsForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    return std.math.clamp(
+        jit_slot_pool_mobile_webkit_total / n,
+        jit_slot_pool_mobile_webkit_min,
+        jit_slot_pool_mobile,
+    );
+}
+
+pub inline fn desktopWebkitSlotsForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    return std.math.clamp(
+        jit_slot_pool_webkit_total / n,
+        jit_slot_pool_webkit_min,
+        jit_slot_pool_webkit,
+    );
+}
+
+pub inline fn mobileWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    return std.math.clamp(
+        webkit_omg_pool_mobile_total / n,
+        webkit_omg_pool_mobile_min,
+        webkit_omg_pool_mobile_max,
+    );
+}
+
+pub inline fn desktopWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    return std.math.clamp(
+        webkit_omg_pool_desktop_total / n,
+        webkit_omg_pool_desktop_min,
+        webkit_omg_pool_desktop_max,
+    );
+}
+
+/// Scale per-core `SlotEntry` array size across `smp_cpus` on V8 so multi-core
+/// `wasm32` guests fit `>= 3,864 MiB` guest RAM inside 4 GiB AND stay well
+/// inside V8 ARM64's 1,024 MiB per-process `WasmCodeManager` ceiling.
+pub inline fn desktopSlotsForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    if (n == 1) return jit_slot_pool_desktop;
+    return std.math.clamp(
+        jit_slot_pool_v8_smp_total / n,
+        jit_slot_pool_v8_smp_min,
+        8192,
+    );
+}
 
 pub inline fn spidermonkeySlotsForSmp(smp_cpus: u32) u32 {
     const n = @max(smp_cpus, 1);
@@ -109,8 +191,9 @@ pub inline fn blockFingerprint(pc: u64, pa_page: u64, mode_bits: u8) u8 {
 pub const base_threshold_default: u32 = 8192;
 pub const base_threshold_webkit: u32 = 16384;
 pub const max_cost_shift: u32 = 2;
-pub const max_evict_backoff: u32 = 2;
-pub const max_total_shift: u32 = 4;
+pub const max_evict_backoff: u32 = 4;
+pub const max_evict_backoff_webkit: u32 = 4;
+pub const max_total_shift: u32 = 5;
 pub const evict_window: u32 = 128;
 
 /// `DecodedBlock.jit_st` sentinel values:
@@ -225,6 +308,7 @@ pub const SlotEntry = extern struct {
     slot_gen: u32 = 0,
     marked_xfer_gen: u32 = 0,
     prof_meta: u32 = 0,
+    hot_retired: u32 = 0,
     prof_tlb_exits: u32 = 0,
     prof_br_exits: u32 = 0,
     prof_wasm_len: u16 = 0,
@@ -241,6 +325,7 @@ pub const SlotEntry = extern struct {
     no_coalesce: bool = false,
     inline_slow_mem: bool = false,
     is_self_loop: bool = false,
+    omg_promoted: bool = false,
     no_coal_pc_count: u8 = 0,
     straddle_pc_count: u8 = 0,
     tlb_fill_pc_count: u8 = 0,
@@ -618,6 +703,7 @@ pub const WasmJit = extern struct {
     caps: u32 = 0,
     base_slot: u32 = 0,
     slot_count: u32 = 0,
+    slots_cap: u32 = 0,
     next_slot_cursor: u32 = 0,
     next_slot_gen: u32 = 1,
     block_gen: u32 = 1,
@@ -631,6 +717,9 @@ pub const WasmJit = extern struct {
     evict_win_start_insns: u64 = 0,
     evict_last_ns: u64 = 0,
     pending_compile_pc: u64 = 0,
+    omg_promote_slot: u32 = 0,
+    omg_budget: u32 = 0,
+    omg_count: u32 = 0,
     stats_enabled: bool = false,
     profile_enabled: bool = false,
     is_webkit: bool = false,
@@ -644,7 +733,7 @@ pub const WasmJit = extern struct {
     block_fp: [block_sets]u32 = @splat(0),
     blocks: [block_sets][block_ways]BlockEntry = undefined,
     set_rr: [block_sets]u8 = @splat(0),
-    slots: [jit_slot_pool_max]SlotEntry = undefined,
+    slots: [*]SlotEntry = undefined,
 
     emit_buf: [196608]u8 = undefined,
     stats: Stats = .{},
@@ -657,6 +746,7 @@ pub const WasmJit = extern struct {
 
     pub fn create(allocator: std.mem.Allocator, base_threshold: u32, init_jit_slots: bool, smp_cpus: u32) !*WasmJit {
         const self = try allocator.create(WasmJit);
+        errdefer allocator.destroy(self);
         const eff_base: u32 = if (base_threshold > 0) base_threshold else base_threshold_default;
         self.* = .{
             .allocator_ptr = allocator.ptr,
@@ -674,26 +764,31 @@ pub const WasmJit = extern struct {
         for (&self.blocks) |*set| {
             for (set) |*b| b.* = .{};
         }
-        for (&self.slots) |*s| s.* = .{};
         for (&self.user_spaces) |*space| space.* = .{};
+        var alloc_slots: u32 = 8;
         if (comptime enabled) {
             if (init_jit_slots) {
                 self.caps = host_api.tinyarm_jit_caps();
                 if ((self.caps & cap_enabled) != 0) {
                     const want_slots: u32 = if ((self.caps & cap_mobile_webkit) != 0)
-                        jit_slot_pool_mobile
+                        mobileWebkitSlotsForSmp(smp_cpus)
                     else if ((self.caps & cap_webkit_desktop) != 0)
-                        jit_slot_pool_webkit
+                        desktopWebkitSlotsForSmp(smp_cpus)
                     else if ((self.caps & cap_spidermonkey) != 0)
                         spidermonkeySlotsForSmp(smp_cpus)
                     else
-                        jit_slot_pool_desktop;
+                        desktopSlotsForSmp(smp_cpus);
                     const base = host_api.tinyarm_jit_init_slots(want_slots);
                     if (base >= 0) {
+                        alloc_slots = want_slots;
                         self.base_slot = @intCast(base);
                         self.slot_count = want_slots;
                         if ((self.caps & (cap_mobile_webkit | cap_webkit_desktop)) != 0) {
                             self.is_webkit = true;
+                            self.omg_budget = if ((self.caps & cap_mobile_webkit) != 0)
+                                mobileWebkitOmgBudgetForSmp(smp_cpus)
+                            else
+                                desktopWebkitOmgBudgetForSmp(smp_cpus);
                             if (base_threshold == 0) {
                                 self.base_threshold = base_threshold_webkit;
                                 self.recomputeThreshold();
@@ -730,6 +825,10 @@ pub const WasmJit = extern struct {
                 .crc32c_table_ptr = @intCast(@intFromPtr(&aarch64_cpu.crc32c_s8_table)),
             };
         }
+        const slot_slice = try allocator.alloc(SlotEntry, alloc_slots);
+        for (slot_slice) |*s| s.* = .{};
+        self.slots = slot_slice.ptr;
+        self.slots_cap = alloc_slots;
         return self;
     }
 
@@ -744,6 +843,9 @@ pub const WasmJit = extern struct {
             }
         }
         const alloc = std.mem.Allocator{ .ptr = self.allocator_ptr, .vtable = self.allocator_vtable };
+        if (self.slots_cap > 0) {
+            alloc.free(self.slots[0..self.slots_cap]);
+        }
         alloc.destroy(self);
     }
 
@@ -985,6 +1087,8 @@ pub const WasmJit = extern struct {
         self.evict_win_evictions = 0;
         self.evict_win_start_insns = self.stats.jit_insns;
         self.evict_last_ns = 0;
+        self.omg_promote_slot = 0;
+        self.omg_count = 0;
         self.recomputeThreshold();
         @memset(&self.slot_ppages, 0);
         self.block_gen +%= 1;
@@ -1207,23 +1311,37 @@ pub const WasmJit = extern struct {
 
     fn allocSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu) struct { slot_off: u16, evicted: bool } {
         // 2nd-chance clock eviction over the per-CPU slot pool.
+        // Keep `omg_promoted` loops permanently resident (`omg_budget <= 42%` of
+        // `slot_count`, leaving >= 896..2,048 BBQ slots freely rotating for Clang):
+        // JSC pins OMG code in `FixedVMPoolExecutableAllocator` for the Worker's
+        // lifetime anyway, so keeping promoted loops resident guarantees Clang can
+        // never evict earlier subtests' OMG loops or force duplicate OMG compiles.
         var scanned: u32 = 0;
-        while (scanned < self.slot_count * 2) : (scanned += 1) {
+        while (scanned < self.slot_count * 4) : (scanned += 1) {
             const cand: u16 = @intCast(self.next_slot_cursor);
             self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
             const slot = &self.slots[cand];
             if (!slot.valid) {
                 return .{ .slot_off = cand, .evicted = false };
             }
+            if (slot.omg_promoted) continue;
             if (slot.ref != 0) {
-                slot.ref = 0;
+                slot.ref -= 1;
                 continue;
             }
             self.freeSlot(cpu, cand);
             self.stats.evictions += 1;
             return .{ .slot_off = cand, .evicted = true };
         }
-        unreachable;
+        const fallback: u16 = @intCast(self.next_slot_cursor);
+        self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
+        if (self.slots[fallback].valid) {
+            if (self.slots[fallback].omg_promoted and self.omg_count > 0) self.omg_count -= 1;
+            self.freeSlot(cpu, fallback);
+            self.stats.evictions += 1;
+            return .{ .slot_off = fallback, .evicted = true };
+        }
+        return .{ .slot_off = fallback, .evicted = false };
     }
 
     inline fn currentModeBits(cpu: *const aarch64_cpu.Cpu) u8 {
@@ -1288,7 +1406,7 @@ pub const WasmJit = extern struct {
             if (slot.valid and slot.slot_gen == hint.slot_gen and slot.mode_bits == mode_bits) {
                 const cur_cache_epoch = if ((mode_bits & 3) == 0) cpu.user_cache_epoch else cpu.cache_epoch;
                 if (slot.cache_epoch == cur_cache_epoch and slot.code_gen == self.code_gen) {
-                    slot.ref = 1;
+                    slot.ref = if (slot.omg_promoted) 7 else 1;
                     const cur_xfer_gen = if ((mode_bits & 3) == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
                     if (slot.marked_xfer_gen != cur_xfer_gen) {
                         self.markXferSlotPages(slot);
@@ -1336,7 +1454,7 @@ pub const WasmJit = extern struct {
             const cur_cache_epoch = if ((mode_bits & 3) == 0) cpu.user_cache_epoch else cpu.cache_epoch;
             const cur_xfer_gen = if ((mode_bits & 3) == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
             if (slot.cache_epoch == cur_cache_epoch and slot.code_gen == self.code_gen) {
-                slot.ref = 1;
+                slot.ref = if (slot.omg_promoted) 7 else 1;
                 if (slot.marked_xfer_gen != cur_xfer_gen) {
                     self.markXferSlotPages(slot);
                     slot.marked_xfer_gen = cur_xfer_gen;
@@ -1393,10 +1511,14 @@ pub const WasmJit = extern struct {
         const entry_paddr: u64 = entry_fw.paddr_base | (pc & 0xfff);
         const init_inline_slow: bool = isSharedInlineMemPaddr(entry_paddr);
         var init_extra_seeds: [4]u64 = @splat(0);
-        const init_max_seeds: usize = if (self.hasBoundedCodePool()) 2 else 4;
+        const init_max_seeds: usize = if (self.is_spidermonkey) 2 else 4;
         const init_extra_seed_count = loadSharedNoteHotSeeds(cpu, mem, entry_paddr, pc, init_max_seeds, &init_extra_seeds);
+        const alloc = self.allocSlot(cpu);
+        const slot_off = alloc.slot_off;
+        const table_idx = self.base_slot + slot_off;
+
         const t_zig0 = if (self.profile_enabled) nowNs() else 0;
-        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count]) orelse {
+        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count], slot_off, false) orelse {
             if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
             self.stats.compiles_fail += 1;
             cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
@@ -1411,18 +1533,13 @@ pub const WasmJit = extern struct {
             if (cpu.trackDecodedCodePageWasNew(pa)) self.flushWriteTlbIfCached(pa);
         }
 
-        const alloc = self.allocSlot(cpu);
-        const slot_off = alloc.slot_off;
-        const table_idx = self.base_slot + slot_off;
-
         // Rolling eviction-rate backoff:
-        // - Desktop (V8/SM): gate on true thrashing rate (evictions per retired
-        //   JIT instructions) so full-pool steady state never locks backoff at max.
-        // - Mobile/Safari WebKit: JSC's fixed ExecutableAllocator does not reclaim
-        //   evicted modules mid-worker-loop (`collected=0`), so step threshold up
-        //   on eviction pressure (capped at `max_evict_backoff = 2`, i.e. 131K) to
-        //   stay safely inside JSC's executable pool without hitting LLInt fallback.
-        if (!self.hasBoundedCodePool()) {
+        // - Desktop V8 & WebKit (with synchronous BBQ GC reclamation): gate on
+        //   true thrashing rate (evictions per retired JIT instructions) so
+        //   full-pool steady state never locks backoff at max (131K).
+        // - SpiderMonkey: step threshold up on eviction pressure so background
+        //   TaskController Tier-2 Ion queues never backlog against the 2 GiB cap.
+        if (!self.is_spidermonkey) {
             const now_c = nowNs();
             if (self.evict_backoff > 0 and self.evict_last_ns != 0 and (now_c -| self.evict_last_ns) >= 1_000_000_000) {
                 self.evict_backoff = 0;
@@ -1439,16 +1556,16 @@ pub const WasmJit = extern struct {
         if (alloc.evicted) self.evict_win_evictions += 1;
         if (self.evict_win_compiles >= evict_window) {
             const retired = self.stats.jit_insns -| self.evict_win_start_insns;
-            const bounded_pool = self.hasBoundedCodePool();
-            const high_pressure = if (bounded_pool)
+            const max_eb: u32 = if (self.is_webkit) max_evict_backoff_webkit else max_evict_backoff;
+            const high_pressure = if (self.is_spidermonkey)
                 (self.evict_win_evictions >= evict_window / 2)
             else
-                (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 32_000_000);
-            const low_pressure = if (bounded_pool)
+                (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 512_000_000);
+            const low_pressure = if (self.is_spidermonkey)
                 (self.evict_win_evictions < evict_window / 8)
             else
-                (self.evict_win_evictions < evict_window / 4 or retired >= 64_000_000);
-            if (high_pressure and self.evict_backoff < max_evict_backoff) {
+                (self.evict_win_evictions < evict_window / 4 or retired >= 1_024_000_000);
+            if (high_pressure and self.evict_backoff < max_eb) {
                 self.evict_backoff += 1;
                 self.recomputeThreshold();
             } else if (low_pressure and self.evict_backoff > 0) {
@@ -1599,12 +1716,24 @@ pub const WasmJit = extern struct {
             }
             if (!found_empty) {
                 way = self.set_rr[set_idx] % block_ways;
+                var picked = false;
                 for (0..block_ways) |k| {
                     const cand_way = (way + k) % block_ways;
                     const cand_slot = set[cand_way].slot_offset;
-                    if (cand_slot != slot_off and self.slots[cand_slot].ref == 0) {
+                    if (cand_slot != slot_off and !self.slots[cand_slot].omg_promoted and self.slots[cand_slot].ref == 0) {
                         way = cand_way;
+                        picked = true;
                         break;
+                    }
+                }
+                if (!picked) {
+                    for (0..block_ways) |k| {
+                        const cand_way = (way + k) % block_ways;
+                        const cand_slot = set[cand_way].slot_offset;
+                        if (cand_slot != slot_off and !self.slots[cand_slot].omg_promoted) {
+                            way = cand_way;
+                            break;
+                        }
                     }
                 }
                 // Never clobber an entry belonging to the slot we are currently installing.
@@ -1680,12 +1809,19 @@ pub const WasmJit = extern struct {
     /// Detaches old member entries and bumps `xfer_gen` before re-registering so
     /// changed CFGs / `entry_pos` layouts (e.g. newly demand-paged code pages)
     /// can never leave stale `entry_pos` pointers in `blocks` or `xfer`.
-    fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool) void {
+    fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool, is_omg_promotion: bool) void {
         const slot = &self.slots[slot_off];
         if (!slot.valid) return;
         const pc = slot.entry_pc;
         const mode_bits = slot.mode_bits;
         if (mode_bits != currentModeBits(cpu)) return;
+        if (slot.omg_promoted and !is_omg_promotion) {
+            if (self.omg_count < self.omg_budget) {
+                self.omg_count += 1;
+            } else {
+                slot.omg_promoted = false;
+            }
+        }
         const el: u2 = @truncate(mode_bits & 3);
         const sa_enabled = (mode_bits & (1 << 2)) != 0;
         const uci_enabled = (mode_bits & (1 << 3)) != 0;
@@ -1711,6 +1847,8 @@ pub const WasmJit = extern struct {
             slot.straddle_pcs[0..slot.straddle_pc_count],
             slot.tlb_fill_pcs[0..slot.tlb_fill_pc_count],
             slot.extra_seeds[0..slot.extra_seed_count],
+            slot_off,
+            slot.omg_promoted,
         ) orelse {
             slot.no_coalesce = !allow_coalesce;
             slot.inline_slow_mem = inline_slow_mem;
@@ -1725,7 +1863,8 @@ pub const WasmJit = extern struct {
 
         const shared = cpu.smpShared();
         if (shared) |sh| sh.beginHostWait(cpu.cpu_index);
-        const rc = host_api.tinyarm_jit_compile(self.emit_buf[0..compile_res.wasm_len].ptr, @intCast(compile_res.wasm_len), slot.table_idx);
+        const compile_slot_arg: u32 = if (slot.omg_promoted) (slot.table_idx | compile_flag_allow_omg) else slot.table_idx;
+        const rc = host_api.tinyarm_jit_compile(self.emit_buf[0..compile_res.wasm_len].ptr, @intCast(compile_res.wasm_len), compile_slot_arg);
         if (shared) |sh| {
             sh.endHostWait(cpu.cpu_index);
             cpu.smpServiceTlb();
@@ -1875,6 +2014,24 @@ pub const WasmJit = extern struct {
                         s.prof_entries += 1;
                     }
                 }
+                if (self.is_webkit and self.omg_promote_slot != 0) {
+                    const promo_raw = self.omg_promote_slot;
+                    self.omg_promote_slot = 0;
+                    if (self.omg_count < self.omg_budget) {
+                        const promo_off_u32 = promo_raw - 1;
+                        if (promo_off_u32 < self.slot_count) {
+                            const promo_off: u16 = @intCast(promo_off_u32);
+                            const ps = &self.slots[promo_off];
+                            if (ps.valid and !ps.omg_promoted and ps.mode_bits == currentModeBits(cpu)) {
+                                ps.omg_promoted = true;
+                                ps.ref = 7;
+                                self.omg_count += 1;
+                                self.recompileSlot(cpu, mem, promo_off, !ps.no_coalesce, ps.inline_slow_mem, true);
+                                self.syncSmpPointers(cpu);
+                            }
+                        }
+                    }
+                }
                 if (self.exit_reason >= ExitReason.tlb_miss_r and self.exit_reason <= ExitReason.tlb_miss_coal_w) {
                     const t_tf0 = if (do_sample) nowNs() else 0;
                     defer if (do_sample) {
@@ -1920,7 +2077,7 @@ pub const WasmJit = extern struct {
                                     if (ms.paddr_count > 0) {
                                         recordSharedInlineMemPaddr(ms.paddrs[0] | (ms.entry_pc & 0xfff));
                                     }
-                                    self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, true);
+                                    self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, true, false);
                                     self.syncSmpPointers(cpu);
                                 }
                             } else if (!streams and (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1 or is_coal) and (is_pair or is_uimm or is_unsc or is_struct) and
@@ -1959,7 +2116,7 @@ pub const WasmJit = extern struct {
                                             if (mf_fetched) |fw| {
                                                 recordSharedTlbFillPaddr(fw.paddr_base | (fault_pc & 0xfff));
                                             }
-                                            self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false);
+                                            self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false, false);
                                             self.syncSmpPointers(cpu);
                                         }
                                     }
@@ -2060,14 +2217,14 @@ pub const WasmJit = extern struct {
                                                     s.no_coal_pcs[s.no_coal_pc_count] = fault_pc;
                                                     s.no_coal_pc_count += 1;
                                                     self.stats.recomp_straddle += 1;
-                                                    self.recompileSlot(cpu, mem, fault_slot, true, s.inline_slow_mem);
+                                                    self.recompileSlot(cpu, mem, fault_slot, true, s.inline_slow_mem, false);
                                                     self.syncSmpPointers(cpu);
                                                     promoted_pc = true;
                                                 }
                                             }
                                             if (!promoted_pc) {
                                                 self.stats.recomp_coal += 1;
-                                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
+                                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem, false);
                                                 self.syncSmpPointers(cpu);
                                             }
                                         }
@@ -2090,7 +2247,7 @@ pub const WasmJit = extern struct {
                                                 s.straddle_pc_count += 1;
                                                 recordSharedStraddlePaddr(f_paddr);
                                                 self.stats.recomp_straddle += 1;
-                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
+                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false, false);
                                                 self.syncSmpPointers(cpu);
                                             } else {
                                                 s.straddles = 0;
@@ -2154,7 +2311,7 @@ pub const WasmJit = extern struct {
                             s.faults +|= 1;
                             if (s.faults >= 8) {
                                 self.stats.recomp_coal += 1;
-                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
+                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem, false);
                                 self.syncSmpPointers(cpu);
                             }
                         }
@@ -2218,8 +2375,8 @@ pub const WasmJit = extern struct {
                                 const icnt = (s.prof_meta >> 18) & 0x3ff;
                                 const has_br = (s.prof_meta & compiler.meta_has_br) != 0;
                                 const has_blr = (s.prof_meta & compiler.meta_has_blr) != 0;
-                                const max_seeds: usize = if (self.hasBoundedCodePool()) 2 else s.extra_seeds.len;
-                                if (s.valid and !s.is_self_loop and shape != 1 and (has_br or has_blr) and
+                                const max_seeds: usize = if (self.is_spidermonkey) 2 else s.extra_seeds.len;
+                                if (s.valid and !s.omg_promoted and !s.is_self_loop and shape != 1 and (has_br or has_blr) and
                                     s.extra_seed_count < max_seeds and blks + 4 <= compiler.max_blocks and
                                     icnt + 48 <= compiler.max_region_insns and dst_pc != s.entry_pc)
                                 {
@@ -2247,7 +2404,7 @@ pub const WasmJit = extern struct {
                                                     recordSharedNoteHotEdge(s.paddrs[0] | (s.entry_pc & 0xfff), s.entry_pc, dst_pc);
                                                 }
                                                 self.stats.recomp_notehot += 1;
-                                                self.recompileSlot(cpu, mem, src_slot_off, !s.no_coalesce, s.inline_slow_mem);
+                                                self.recompileSlot(cpu, mem, src_slot_off, !s.no_coalesce, s.inline_slow_mem, false);
                                                 self.syncSmpPointers(cpu);
                                             }
                                         }
@@ -2368,12 +2525,14 @@ pub const WasmJit = extern struct {
             },
         );
         try writer.print(
-            "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) recomp(c={d} s={d} nh={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
+            "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) omg={d}/{d} xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) recomp(c={d} s={d} nh={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
             .{
                 self.stats.el0_jit_insns / 1_000_000,
                 self.stats.el0_interp_insns / 1_000_000,
                 self.stats.el1_jit_insns / 1_000_000,
                 self.stats.el1_interp_insns / 1_000_000,
+                self.omg_count,
+                self.omg_budget,
                 self.stats.xfer_bumps_tlb,
                 self.stats.xfer_bumps_tlbp,
                 self.stats.xfer_bumps_code,
@@ -2844,6 +3003,37 @@ test "spidermonkeySlotsForSmp scales process executable pool budget across SMP c
     try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(32));
     try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(64));
     try std.testing.expectEqual(@as(u32, 64), spidermonkeySlotsForSmp(256));
+}
+
+test "webkit and desktop slot pools scale across SMP cores" {
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 682), mobileWebkitSlotsForSmp(6));
+    try std.testing.expectEqual(@as(u32, 512), mobileWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 384), mobileWebkitSlotsForSmp(64));
+
+    try std.testing.expectEqual(@as(u32, 384), mobileWebkitOmgBudgetForSmp(1));
+    try std.testing.expectEqual(@as(u32, 384), mobileWebkitOmgBudgetForSmp(4));
+    try std.testing.expectEqual(@as(u32, 192), mobileWebkitOmgBudgetForSmp(8));
+    try std.testing.expectEqual(@as(u32, 128), mobileWebkitOmgBudgetForSmp(64));
+
+    try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 1536), desktopWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 768), desktopWebkitSlotsForSmp(64));
+
+    try std.testing.expectEqual(@as(u32, 1536), desktopWebkitOmgBudgetForSmp(1));
+    try std.testing.expectEqual(@as(u32, 1536), desktopWebkitOmgBudgetForSmp(4));
+    try std.testing.expectEqual(@as(u32, 768), desktopWebkitOmgBudgetForSmp(8));
+    try std.testing.expectEqual(@as(u32, 384), desktopWebkitOmgBudgetForSmp(64));
+
+    try std.testing.expectEqual(@as(u32, 16384), desktopSlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 8192), desktopSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 4096), desktopSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 2048), desktopSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 1024), desktopSlotsForSmp(64));
 }
 
 test "a user address space gets back what it had, but no stores to code and no transfers to old code" {

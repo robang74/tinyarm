@@ -137,9 +137,9 @@ const page_fast_slots = if (cpu_profile_options.page_fast_slots_enabled) 2 else 
 /// while growing max superblock length to 48 instructions!
 const wasm_superblocks = builtin.target.cpu.arch.isWasm() and cpu_profile_options.decode_cache_enabled and !cpu_profile_options.threaded_dispatch_enabled;
 const wasm_op_arena = wasm_superblocks and !cpu_profile_options.trace_fusion_enabled and !cpu_profile_options.enabled;
-const wasm_op_arena_size: usize = 524_288;
+const wasm_op_arena_size: usize = if (cpu_profile_options.wasm_jit_enabled) 131_072 else 524_288;
 const wasm_op_arena_mask: u64 = wasm_op_arena_size - 1;
-const decoded_block_cache_sets = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena) 16384 else 8192;
+const decoded_block_cache_sets = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena and !cpu_profile_options.wasm_jit_enabled) 16384 else 8192;
 const decoded_block_cache_ways = 4;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
 const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 65536 else 1;
@@ -3069,7 +3069,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.hasBoundedCodePool())
+                        const charge: u32 = if (wj.is_spidermonkey)
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
@@ -3305,7 +3305,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.hasBoundedCodePool())
+                        const charge: u32 = if (wj.is_spidermonkey)
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
@@ -17404,7 +17404,9 @@ pub const Cpu = struct {
                 if (params.select == 0 and !not_global) {
                     self.user_global_cached = true;
                     // Before the descriptor is read that is cached.
-                    if (self.smpTellUserGlobal()) return error.DescriptorChanged;
+                    if (comptime smp.enabled) {
+                        if (self.smpTellUserGlobal()) return error.DescriptorChanged;
+                    }
                 }
                 const result_page_shift: u6 = @intCast(params.stride * (4 - level) + 3);
                 const offset_mask = maskForBits(result_page_shift);

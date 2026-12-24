@@ -96,38 +96,57 @@ async function handleRequest() {
   }
 
   try {
-    // Wait for any already-in-flight prefetch covering our requested range,
-    // and kick off fetches for any uncovered sub-ranges.
+    // Pop any already-cached chunks in [startChunk, endChunk) before awaiting
+    // missing fetches so putPrefetchChunk LRU eviction cannot drop an earlier
+    // chunk mid-request and truncate the response.
+    const maxChunk = Math.ceil(f.size / CHUNK_SIZE);
+    const actualChunks = Math.max(0, Math.min(numChunks, maxChunk - startChunk));
+    const spanChunks = new Array(actualChunks).fill(null);
     const waits = [];
-    let c = startChunk;
-    const endChunk = startChunk + numChunks;
-    while (c < endChunk) {
+    let i = 0;
+    while (i < actualChunks) {
+      const c = startChunk + i;
       if (f.prefetch.has(c)) {
-        c += 1;
+        spanChunks[i] = f.prefetch.get(c);
+        f.prefetch.delete(c);
+        i += 1;
       } else if (f.inflight.has(c)) {
         const p = f.inflight.get(c);
         if (!waits.includes(p)) waits.push(p);
-        c += 1;
+        i += 1;
       } else {
         let run = 1;
-        while (c + run < endChunk && !f.prefetch.has(c + run) && !f.inflight.has(c + run)) {
+        while (i + run < actualChunks && !f.prefetch.has(c + run) && !f.inflight.has(c + run)) {
           run += 1;
         }
         waits.push(fetchSpanAsync(f, c, run));
-        c += run;
+        i += run;
       }
     }
     if (waits.length > 0) {
       await Promise.all(waits);
     }
 
-    // Copy chunks into shared payload and pop from prefetch map (zero duplicate RAM).
+    for (let j = 0; j < actualChunks; j += 1) {
+      if (!spanChunks[j]) {
+        const cid = startChunk + j;
+        let chunk = f.prefetch.get(cid);
+        if (!chunk) {
+          await fetchSpanAsync(f, cid, 1);
+          chunk = f.prefetch.get(cid);
+        }
+        if (!chunk) {
+          throw new Error(`Missing prefetched chunk ${cid}`);
+        }
+        f.prefetch.delete(cid);
+        spanChunks[j] = chunk;
+      }
+    }
+
+    // Copy chunks into shared payload (zero duplicate RAM).
     let totalBytes = 0;
-    for (let i = 0; i < numChunks; i += 1) {
-      const cid = startChunk + i;
-      const chunk = f.prefetch.get(cid);
-      if (!chunk) break;
-      f.prefetch.delete(cid);
+    for (let j = 0; j < actualChunks; j += 1) {
+      const chunk = spanChunks[j];
       payload.set(chunk, totalBytes);
       totalBytes += chunk.byteLength;
     }

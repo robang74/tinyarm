@@ -78,6 +78,7 @@ const off_jit_xfer_gen_el0: u32 = @offsetOf(rt.WasmJit, "xfer_gen_el0");
 const off_jit_xfer_gen_el1: u32 = @offsetOf(rt.WasmJit, "xfer_gen_el1");
 const off_jit_xfer: u32 = @offsetOf(rt.WasmJit, "xfer");
 const off_jit_temp_v128: u32 = @offsetOf(rt.WasmJit, "temp_v128");
+const off_jit_omg_promote_slot: u32 = @offsetOf(rt.WasmJit, "omg_promote_slot");
 const off_jit_smp_epoch_ptr: u32 = @offsetOf(rt.WasmJit, "smp_epoch_ptr");
 const off_jit_smp_tlb_req_ptr: u32 = @offsetOf(rt.WasmJit, "smp_tlb_req_ptr");
 const off_jit_smp_irq_sig_ptr: u32 = @offsetOf(rt.WasmJit, "smp_irq_sig_ptr");
@@ -219,22 +220,23 @@ pub const EmitCtx = struct {
     pub const l_hoist_mask: u32 = 21;
     pub const l_fl_cc: u32 = 22;
     pub const l_exit_reason: u32 = 23;
-    pub const n_fixed_i32: u32 = 20;
+    pub const l_entry_budget: u32 = 24;
+    pub const n_fixed_i32: u32 = 21;
 
-    // Fixed i64 locals (24..35, count = 12)
-    pub const l_npc: u32 = 24;
-    pub const l_fl_a: u32 = 25;
-    pub const l_fl_b: u32 = 26;
-    pub const l_fl_r: u32 = 27;
-    pub const l_t64_0: u32 = 28;
-    pub const l_t64_1: u32 = 29;
-    pub const l_t64_2: u32 = 30;
-    pub const l_t64_3: u32 = 31;
-    pub const l_va: u32 = 32;
-    pub const l_vpage: u32 = 33;
-    pub const l_hoist_tag0: u32 = 34;
-    pub const l_hoist_tag1: u32 = 35;
-    pub const first_dyn_i64: u32 = 36;
+    // Fixed i64 locals (25..36, count = 12)
+    pub const l_npc: u32 = 25;
+    pub const l_fl_a: u32 = 26;
+    pub const l_fl_b: u32 = 27;
+    pub const l_fl_r: u32 = 28;
+    pub const l_t64_0: u32 = 29;
+    pub const l_t64_1: u32 = 30;
+    pub const l_t64_2: u32 = 31;
+    pub const l_t64_3: u32 = 32;
+    pub const l_va: u32 = 33;
+    pub const l_vpage: u32 = 34;
+    pub const l_hoist_tag0: u32 = 35;
+    pub const l_hoist_tag1: u32 = 36;
+    pub const first_dyn_i64: u32 = 37;
     pub const n_fixed_i64: u32 = 12;
 
     buf: W.Buf,
@@ -253,6 +255,12 @@ pub const EmitCtx = struct {
     has_wide_mul: bool,
     smp_active: bool,
     helpers: rt.HelperIndices,
+    slot_off: u16 = 0,
+    slot_ref_ptr: u32 = 0,
+    slot_ref_val: u8 = 1,
+    slot_hot_ptr: u32 = 0,
+    track_webkit_omg: bool = false,
+    webkit_omg_thresh: u32 = 16_777_216,
 
     // Dynamic register local maps (0xffff_ffff = not allocated)
     x_loc: [32]u32 = @splat(0xffff_ffff),
@@ -3038,10 +3046,41 @@ fn emitInsn(ctx: *EmitCtx, pc: u64, insn: u32) void {
     ctx.emitFallbackStep(pc, insn);
 }
 
+fn emitWebKitOmgAccount(ctx: *EmitCtx) void {
+    if (!ctx.track_webkit_omg or ctx.slot_hot_ptr == 0) return;
+    const b = &ctx.buf;
+    // Edge-trigger at most once (`old_hot < thresh && new_hot >= thresh`) so
+    // unpromoted slots never wrap `u32` or repeatedly write `omg_promote_slot`.
+    b.u32Const(ctx.slot_hot_ptr);
+    b.i32Load(2, 0);
+    b.localTee(EmitCtx.l_t32_3);
+    b.u32Const(ctx.webkit_omg_thresh);
+    b.i32LtU();
+    b.if_(.void);
+    b.u32Const(ctx.slot_hot_ptr);
+    b.localGet(EmitCtx.l_t32_3);
+    b.localGet(EmitCtx.l_entry_budget);
+    b.localGet(EmitCtx.p_budget);
+    b.i32Sub();
+    b.i32Add();
+    b.localTee(EmitCtx.l_t32_3);
+    b.i32Store(2, 0);
+    b.localGet(EmitCtx.l_t32_3);
+    b.u32Const(ctx.webkit_omg_thresh);
+    b.i32GeU();
+    b.if_(.void);
+    b.localGet(EmitCtx.p_jit);
+    b.u32Const(@as(u32, ctx.slot_off) + 1);
+    b.i32Store(2, off_jit_omg_promote_slot);
+    b.end();
+    b.end();
+}
+
 /// Emit the single shared epilogue + inter-module `return_call_indirect` Xfer chain!
 fn emitEpilogue(ctx: *EmitCtx) void {
     const b = &ctx.buf;
     ctx.emitSpillAll();
+    emitWebKitOmgAccount(ctx);
 
     // Inter-module tail-call chain via L1D-resident 2-way 2048-set Xfer cache!
     // Uses `l_exit_reason` in local (zero memory round-trip!) and ONE merged
@@ -3054,6 +3093,12 @@ fn emitEpilogue(ctx: *EmitCtx) void {
         b.u32Const(rt.ExitReason.branch_miss);
         b.i32Eq();
         b.i32And();
+        if (ctx.track_webkit_omg) {
+            b.localGet(EmitCtx.p_jit);
+            b.i32Load(2, off_jit_omg_promote_slot);
+            b.i32Eqz();
+            b.i32And();
+        }
         b.if_(.void);
 
         // l_t32_0 = jit + (xferSetIndex(l_npc) << 6) via Fibonacci multiplicative hash (4-way 64B set, 7 ops)
@@ -3517,6 +3562,8 @@ pub fn compileRegion(
     straddle_pcs: []const u64,
     tlb_fill_pcs: []const u64,
     extra_seeds: []const u64,
+    slot_off: u16,
+    allow_omg: bool,
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
     const smp_active = jit.smp_active != 0;
@@ -3553,14 +3600,16 @@ pub fn compileRegion(
 
     var bl_seed_next: usize = 0;
     var extra_seed_next: usize = 0;
-    var seed_blk_budget: usize = max_blocks;
+    const eff_max_blocks: usize = max_blocks;
+    const eff_max_insns: usize = max_region_insns;
+    var seed_blk_budget: usize = eff_max_blocks;
 
-    while (num_blocks < max_blocks and num_insns < max_region_insns) {
+    while (num_blocks < eff_max_blocks and num_insns < eff_max_insns) {
         if (q_head >= q_tail) {
             if (is_standalone_self_loop) break;
             // Drain Stage 2 (uncompiled BL callees) after caller's own blocks finish!
             var pushed = false;
-            while (bl_seed_next < bl_seed_count and num_blocks + 2 < max_blocks and num_insns + 24 < max_region_insns) {
+            while (bl_seed_next < bl_seed_count and num_blocks + 2 < eff_max_blocks and num_insns + 24 < eff_max_insns) {
                 const spc = bl_seeds[bl_seed_next];
                 bl_seed_next += 1;
                 if (findBlock(blocks[0..num_blocks], spc) >= 0) continue;
@@ -3569,13 +3618,13 @@ pub fn compileRegion(
                 queue[0] = spc;
                 q_anchor[0] = spc;
                 q_stage[0] = 1;
-                seed_blk_budget = @min(max_blocks, num_blocks + 4);
+                seed_blk_budget = @min(eff_max_blocks, num_blocks + 4);
                 pushed = true;
                 break;
             }
             if (!pushed) {
                 // Drain Stage 3 (`extra_seeds` from dynamic `noteHot` merging)!
-                while (extra_seed_next < extra_seeds.len and num_blocks < max_blocks and num_insns + 16 < max_region_insns) {
+                while (extra_seed_next < extra_seeds.len and num_blocks < eff_max_blocks and num_insns + 16 < eff_max_insns) {
                     const spc = extra_seeds[extra_seed_next];
                     extra_seed_next += 1;
                     if (findBlock(blocks[0..num_blocks], spc) >= 0) continue;
@@ -3584,7 +3633,7 @@ pub fn compileRegion(
                     queue[0] = spc;
                     q_anchor[0] = spc;
                     q_stage[0] = 2;
-                    seed_blk_budget = @min(max_blocks, num_blocks + 8);
+                    seed_blk_budget = @min(eff_max_blocks, num_blocks + 8);
                     pushed = true;
                     break;
                 }
@@ -3612,7 +3661,7 @@ pub fn compileRegion(
         var is64 = true;
         var taken_pc: u64 = 0;
 
-        while (b_len < max_block_insns and num_insns < max_region_insns) {
+        while (b_len < max_block_insns and num_insns < eff_max_insns) {
             // Stop before crossing into an existing block header (except on insn 0)
             if (b_len > 0 and findBlock(blocks[0..num_blocks], cur_pc) >= 0) break;
             const fetched = cpu.fetchCodeWordNoFault(mem, cur_pc) orelse break;
@@ -3622,7 +3671,7 @@ pub fn compileRegion(
             const t = decodeTerm(cur_pc, word, el, uci_enabled, smp_active);
             if (t.is_term) {
                 // Optimization A: Inline pure leaf `BL` callees (<= 24 insns ending in `RET X30`)!
-                if (t.kind == .branch_link and b_len + 26 <= max_block_insns and num_insns + 26 <= max_region_insns) {
+                if (t.kind == .branch_link and b_len + 26 <= max_block_insns and num_insns + 26 <= eff_max_insns) {
                     var leaf_words: [24]u32 = undefined;
                     var leaf_pcs: [24]u64 = undefined;
                     var leaf_paddrs: [4]u64 = undefined;
@@ -3687,7 +3736,7 @@ pub fn compileRegion(
                     t.taken_pc > cur_pc +% 4 and t.taken_pc - (cur_pc +% 4) <= 24)
                 {
                     const skip_n: usize = @intCast((t.taken_pc - (cur_pc +% 4)) >> 2);
-                    if (skip_n >= 1 and skip_n <= 6 and b_len + 1 + skip_n < max_block_insns and num_insns + 1 + skip_n < max_region_insns) {
+                    if (skip_n >= 1 and skip_n <= 6 and b_len + 1 + skip_n < max_block_insns and num_insns + 1 + skip_n < eff_max_insns) {
                         var sk_words: [6]u32 = undefined;
                         var sk_pcs: [6]u64 = undefined;
                         var sk_paddrs: [2]u64 = undefined;
@@ -3810,15 +3859,14 @@ pub fn compileRegion(
         }
 
         // Enqueue nearby intra-function branch targets (and record Stage-1 BL callees).
-        // Keep WebKit & SpiderMonkey regions compact (4 KiB BFS) to maximize fixed
-        // executable-pool headroom and prevent background Tier-2 Ion queue buildup.
-        const max_dist: u64 = if (stage == 0) (if (jit.hasBoundedCodePool()) 4096 else 12288) else 2048;
+        // Keep SpiderMonkey regions compact (4 KiB BFS) to prevent background Tier-2 Ion queue buildup.
+        const max_dist: u64 = if (stage == 0) (if (jit.is_spidermonkey) 4096 else 12288) else 2048;
         switch (term_kind) {
             .branch_uncond => {
                 // Always follow 1-instruction tail-jump thunks (e.g. `operator delete` -> `b free`)
                 // regardless of `max_dist`, re-anchoring BFS at `taken_pc`!
                 const is_thunk = (idx == 0 and b_len == 1);
-                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = if (is_thunk) taken_pc else anchor;
                     q_stage[q_tail] = stage;
@@ -3826,7 +3874,7 @@ pub fn compileRegion(
                 }
             },
             .branch_cond, .cbz, .cbnz, .tbz, .tbnz => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -3843,7 +3891,7 @@ pub fn compileRegion(
                     }
                     break :blk_sl false;
                 };
-                if (!skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                if (!skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -3851,7 +3899,7 @@ pub fn compileRegion(
                 }
             },
             .fallthrough => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -3859,7 +3907,7 @@ pub fn compileRegion(
                 }
             },
             .branch_link => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -3874,7 +3922,7 @@ pub fn compileRegion(
                 {
                     bl_seeds[bl_seed_count] = taken_pc;
                     bl_seed_count += 1;
-                } else if (stage == 0 and !jit.hasBoundedCodePool() and bl_seed_count + 2 <= bl_seeds.len and plt_seed_count < plt_seeds.len and
+                } else if (stage == 0 and !jit.is_spidermonkey and bl_seed_count + 2 <= bl_seeds.len and plt_seed_count < plt_seeds.len and
                     !inPcQueue(bl_seeds[0..bl_seed_count], taken_pc))
                 {
                     // Guarded 4-insn PLT -> tiny pure GPR leaf (e.g. `malloc` -> `pthread_getspecific@plt`):
@@ -3897,7 +3945,7 @@ pub fn compileRegion(
                 // Guarded AArch64 4-insn PLT stub devirtualization (`adrp x16; ldr x17, [x16, #off];
                 // add x16, x16, #off; br x17`): peek resolved GOT target at compile time and
                 // follow it into this region with an exact runtime `l_npc == got_target` guard!
-                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < max_blocks and plt_seed_count < plt_seeds.len) {
+                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < eff_max_blocks and plt_seed_count < plt_seeds.len) {
                     if (resolvePltGotTarget(cpu, mem, bpc)) |got_target| {
                         if (findBlock(blocks[0..num_blocks], got_target) < 0) {
                             queue[q_tail] = got_target;
@@ -3910,7 +3958,7 @@ pub fn compileRegion(
                     }
                 }
                 // For BLR (cond == 1), also include the return site so merged callees RET back inline!
-                if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -3922,7 +3970,7 @@ pub fn compileRegion(
                 // one compiled region when `helperStepOne` returns 0 on data-page TLBIs.
                 const term_w = entries[start_idx + b_len - 1].word;
                 if ((term_w & 0xfff8_f000) == 0xd508_8000 and absDiff(cur_pc, anchor) <= max_dist and
-                    q_tail < max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
+                    q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
                 {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
@@ -4498,6 +4546,18 @@ pub fn compileRegion(
         }
     }
 
+    var has_inner_loop0 = false;
+    for (0..cl_info.cl_size[0]) |p| {
+        if (cl_inner[0].end_of[p] != 0xff) {
+            has_inner_loop0 = true;
+            break;
+        }
+    }
+    const shape_code: u32 = if (is_standalone_self_loop) 0 else if (cl_layouts[0].natural) 1 else if (has_inner_loop0) 3 else 2;
+    const slot_ptr_valid = (@as(u32, slot_off) < jit.slots_cap);
+    const slot_ref_ptr: u32 = if (slot_ptr_valid) @intCast(@intFromPtr(&jit.slots[slot_off].ref)) else 0;
+    const slot_hot_ptr: u32 = if (slot_ptr_valid) @intCast(@intFromPtr(&jit.slots[slot_off].hot_retired)) else 0;
+
     const mode_bits: u8 = @as(u8, el) |
         (@as(u8, @intFromBool(sa_enabled)) << 2) |
         (@as(u8, @intFromBool(uci_enabled)) << 3) |
@@ -4521,6 +4581,12 @@ pub fn compileRegion(
         .has_wide_mul = (jit.caps & rt.cap_wide_mul) != 0,
         .smp_active = smp_active,
         .helpers = jit.helpers,
+        .slot_off = slot_off,
+        .slot_ref_ptr = slot_ref_ptr,
+        .slot_ref_val = if (allow_omg) 7 else 1,
+        .slot_hot_ptr = slot_hot_ptr,
+        .track_webkit_omg = jit.is_webkit and !allow_omg and slot_ptr_valid and ((jit.caps & rt.cap_mobile_webkit) == 0 or shape_code != 2),
+        .webkit_omg_thresh = if (shape_code != 2) 16_777_216 else 67_108_864,
         .allow_coalesce = allow_coalesce,
         .inline_slow_mem = inline_slow_mem,
         .no_coal_pcs = no_coal_pcs,
@@ -4538,7 +4604,7 @@ pub fn compileRegion(
     }
 
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
-    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 512, 65536, 1, @intCast(cl_info.nc));
+    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 1, 65536, 1, @intCast(cl_info.nc));
 
     for (0..cl_info.nc) |c| {
         const k: usize = cl_info.cl_size[c];
@@ -4568,13 +4634,6 @@ pub fn compileRegion(
             entry_count += 1;
         }
     }
-    var has_inner_loop0 = false;
-    for (0..cl_info.cl_size[0]) |p| {
-        if (cl_inner[0].end_of[p] != 0xff) {
-            has_inner_loop0 = true;
-            break;
-        }
-    }
     var has_blr_term = false;
     for (blocks[0..num_blocks]) |blk| {
         if (blk.term == .branch_reg and blk.cond == 1) {
@@ -4582,7 +4641,6 @@ pub fn compileRegion(
             break;
         }
     }
-    const shape_code: u32 = if (is_standalone_self_loop) 0 else if (cl_layouts[0].natural) 1 else if (has_inner_loop0) 3 else 2;
     const xregs_used: u32 = @popCount(ctx.x_read_mask | ctx.x_write_mask);
     const rg_used: u32 = @min(@as(u32, ctx.rg_hoist_count), 15);
     const blks_clamped: u32 = @min(@as(u32, @intCast(num_blocks)), 63);
@@ -4986,6 +5044,15 @@ fn emitClusterFunc(
         b.u32Const(0x00ff_ffff);
         b.i32And();
         b.localSet(EmitCtx.p_budget);
+    }
+    if (ctx.slot_ref_ptr != 0) {
+        b.u32Const(ctx.slot_ref_ptr);
+        b.u32Const(ctx.slot_ref_val);
+        b.i32Store8(0);
+    }
+    if (ctx.track_webkit_omg) {
+        b.localGet(EmitCtx.p_budget);
+        b.localSet(EmitCtx.l_entry_budget);
     }
 
     // For multi-cluster modules, func 0 dispatches non-cluster-0 entry IDs
@@ -7978,6 +8045,7 @@ fn emitSelfLoopBody(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEntry
 /// `jit.cur_el` updated to `target_el`, `l_npc` set to target PC.
 fn emitCrossElXferOrExit(ctx: *EmitCtx, target_el: u2) void {
     const b = &ctx.buf;
+    emitWebKitOmgAccount(ctx);
     if (ctx.has_tail_call) {
         b.localGet(EmitCtx.p_budget);
         b.i32Const(0);

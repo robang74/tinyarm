@@ -461,6 +461,7 @@
               packFiles,
               stdinBuffer,
               jitEnabled: els.jitEnabled.checked,
+              maxTouchPoints: (typeof navigator !== 'undefined' && Number(navigator.maxTouchPoints)) || 0,
             },
             transfer,
           );
