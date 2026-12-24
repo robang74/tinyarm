@@ -6,7 +6,7 @@
 //! - 2-way 4,096-set inter-module transfer cache (`xfer`) with packed
 //!   multi-entry `entry_pos` + 1024-bit `xfer_vpages` Bloom filter.
 //! - 4-way 4,096-set compiled block directory backed by a pre-grown pool of
-//!   up to 8,192 Wasm table slots (4,096 on mobile WebKit), sharing ONE Wasm
+//!   up to 16,384 Wasm table slots (2,048 on mobile WebKit), sharing ONE Wasm
 //!   instance across all cluster-0 entry PCs of each compiled region.
 //! - Zero-overhead instruction-count hotness on `DecodedBlock.jit_st` with
 //!   host compile-cost feedback (`costShift`) and rolling eviction-rate backoff.
@@ -73,26 +73,27 @@ pub const jit_slot_pool_desktop: u32 = 16384;
 pub const jit_slot_pool_v8_smp_total: u32 = 16384;
 pub const jit_slot_pool_v8_smp_min: u32 = 1024;
 pub const jit_slot_pool_webkit: u32 = 3072;
-pub const jit_slot_pool_mobile: u32 = 1024;
+pub const jit_slot_pool_mobile: u32 = 2048;
 /// WebKit JSC allocates all Wasm BBQ/OMG machine code across the entire
 /// `WebContent` process out of a fixed `FixedVMPoolExecutableAllocator`
-/// (`128–256 MiB` on iOS/iPadOS ARM64, `512 MiB` on macOS ARM64). `tinyarm-jit.js`
+/// (`512 MiB` on macOS ARM64; an iPad M4 with iPadOS 27.3 still compiled natively
+/// with more than 300 MiB in it). `tinyarm-jit.js`
 /// compiles initial regions (including multi-cluster modules) as 100%
 /// synchronously GC-reclaimable BBQ code (~3–9 KiB/slot) and selectively promotes
-/// proven hot inner loops (`>= 16M` retired guest instructions) to pinned B3/Air
-/// OMG code (`compile_flag_allow_omg`).
-/// Divide a 4,096-slot mobile BBQ pool (12,288 on desktop Safari) across `smp_cpus`.
-pub const jit_slot_pool_mobile_webkit_total: u32 = 4096;
+/// proven hot regions (`webkitOmgThreshold`) to pinned B3/Air OMG code
+/// (`compile_flag_allow_omg`).
+/// Divide an 8,192-slot mobile BBQ pool (12,288 on desktop Safari) across `smp_cpus`.
+pub const jit_slot_pool_mobile_webkit_total: u32 = 8192;
 pub const jit_slot_pool_mobile_webkit_min: u32 = 384;
 pub const jit_slot_pool_webkit_total: u32 = 12288;
 pub const jit_slot_pool_webkit_min: u32 = 768;
-/// Per-core JSC `FixedVMPoolExecutableAllocator` OMG promotion budgets (`16M`
-/// retired guest instructions for loops; loopless DAGs stay in BBQ on mobile
-/// WebKit). Keeping budgets per-core prevents Single-Core migration across 3–4
-/// cores from starving remaining cores before Multi-Core begins, while keeping
-/// worst-case process-wide OMG + BBQ code <= ~55 MiB inside iPadOS's 128 MiB pool.
-pub const webkit_omg_pool_mobile_total: u32 = 1536;
-pub const webkit_omg_pool_mobile_max: u32 = 384;
+/// Per-core JSC `FixedVMPoolExecutableAllocator` OMG promotion budgets. Keeping
+/// budgets per-core prevents Single-Core migration across 3–4 cores from starving
+/// remaining cores before Multi-Core begins. On mobile WebKit half of the slots may
+/// be promoted: up to v1.7.7 all 2,048 slots of a core (2,560 on an iPad) could
+/// reach OMG, so this stays below what iPhones and iPads have run with.
+pub const webkit_omg_pool_mobile_total: u32 = 4096;
+pub const webkit_omg_pool_mobile_max: u32 = 1024;
 pub const webkit_omg_pool_mobile_min: u32 = 128;
 pub const webkit_omg_pool_desktop_total: u32 = 6144;
 pub const webkit_omg_pool_desktop_max: u32 = 1536;
@@ -136,6 +137,28 @@ pub inline fn mobileWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
         webkit_omg_pool_mobile_min,
         webkit_omg_pool_mobile_max,
     );
+}
+
+/// Retired guest instructions after which a region is worth OMG. The loopless
+/// DAGs (`shape_code` 2) are where an interpreter such as CPython's spends nearly
+/// all its time: in BBQ alone it ran at about a third of its speed.
+pub inline fn webkitOmgThreshold(shape_code: u32) u32 {
+    return if (shape_code == 2) 4_194_304 else 16_777_216;
+}
+
+/// A DAG must retire its threshold within this time. The budget is never given
+/// back, and code that is only lukewarm would use it up within minutes.
+pub const webkit_omg_dag_window_ns: u64 = 4_000_000_000;
+
+/// New promotions of DAGs leave a quarter of the OMG budget to loops, which gain
+/// the most and may become hot after the DAGs of an interpreter have. Recompiles
+/// of regions already promoted may still draw on it.
+pub inline fn webkitOmgBudgetForShape(budget: u32, shape_code: u32) u32 {
+    return if (shape_code == 2) budget - budget / 4 else budget;
+}
+
+pub inline fn webkitOmgHotEnough(shape_code: u32, elapsed_ns: u64) bool {
+    return shape_code != 2 or elapsed_ns <= webkit_omg_dag_window_ns;
 }
 
 pub inline fn desktopWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
@@ -302,6 +325,8 @@ pub const SlotEntry = extern struct {
     prof_insns: u64 = 0,
     prof_time_ns: u64 = 0,
     prof_entries: u64 = 0,
+    /// When `hot_retired` last started from 0 (WebKit only).
+    hot_since_ns: u64 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
     vpages: [compiler.max_code_pages]u64 = @splat(0),
     table_idx: u32 = 0,
@@ -1088,7 +1113,6 @@ pub const WasmJit = extern struct {
         self.evict_win_start_insns = self.stats.jit_insns;
         self.evict_last_ns = 0;
         self.omg_promote_slot = 0;
-        self.omg_count = 0;
         self.recomputeThreshold();
         @memset(&self.slot_ppages, 0);
         self.block_gen +%= 1;
@@ -1311,8 +1335,8 @@ pub const WasmJit = extern struct {
 
     fn allocSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu) struct { slot_off: u16, evicted: bool } {
         // 2nd-chance clock eviction over the per-CPU slot pool.
-        // Keep `omg_promoted` loops permanently resident (`omg_budget <= 42%` of
-        // `slot_count`, leaving >= 896..2,048 BBQ slots freely rotating for Clang):
+        // Keep `omg_promoted` regions permanently resident (`omg_budget` is at most
+        // half of `slot_count`, which leaves the others freely rotating for Clang):
         // JSC pins OMG code in `FixedVMPoolExecutableAllocator` for the Worker's
         // lifetime anyway, so keeping promoted loops resident guarantees Clang can
         // never evict earlier subtests' OMG loops or force duplicate OMG compiles.
@@ -1628,6 +1652,7 @@ pub const WasmJit = extern struct {
             .mode_bits = mode_bits,
             .valid = true,
             .ref = 1,
+            .hot_since_ns = if (self.is_webkit) nowNs() else 0,
             .no_coalesce = false,
             .inline_slow_mem = init_inline_slow,
             .is_self_loop = compile_res.is_self_loop,
@@ -1927,6 +1952,11 @@ pub const WasmJit = extern struct {
         slot.paddrs = compile_res.paddrs;
         slot.vpages = compile_res.vpages;
         slot.prof_meta = compile_res.prof_meta;
+        if (self.is_webkit and !slot.omg_promoted) {
+            // The new code may have another threshold, and asks only when it crosses it.
+            slot.hot_retired = 0;
+            slot.hot_since_ns = nowNs();
+        }
         slot.prof_wasm_len = @intCast(@min(compile_res.wasm_len, 65535));
         slot.member_count = 0;
         if (!self.keepsMapping(cpu, mem, slot)) {
@@ -2015,19 +2045,25 @@ pub const WasmJit = extern struct {
                     }
                 }
                 if (self.is_webkit and self.omg_promote_slot != 0) {
-                    const promo_raw = self.omg_promote_slot;
+                    const promo_off_u32 = self.omg_promote_slot - 1;
                     self.omg_promote_slot = 0;
-                    if (self.omg_count < self.omg_budget) {
-                        const promo_off_u32 = promo_raw - 1;
-                        if (promo_off_u32 < self.slot_count) {
-                            const promo_off: u16 = @intCast(promo_off_u32);
-                            const ps = &self.slots[promo_off];
-                            if (ps.valid and !ps.omg_promoted and ps.mode_bits == currentModeBits(cpu)) {
+                    if (promo_off_u32 < self.slot_count) {
+                        const promo_off: u16 = @intCast(promo_off_u32);
+                        const ps = &self.slots[promo_off];
+                        const shape = ps.prof_meta & 0x3;
+                        if (ps.valid and !ps.omg_promoted and self.omg_count < webkitOmgBudgetForShape(self.omg_budget, shape)) {
+                            const now = nowNs();
+                            if (ps.mode_bits == currentModeBits(cpu) and webkitOmgHotEnough(shape, now -% ps.hot_since_ns)) {
                                 ps.omg_promoted = true;
                                 ps.ref = 7;
                                 self.omg_count += 1;
                                 self.recompileSlot(cpu, mem, promo_off, !ps.no_coalesce, ps.inline_slow_mem, true);
                                 self.syncSmpPointers(cpu);
+                            } else {
+                                // Lukewarm, or crossed at an SVC or ERET, after which the other
+                                // EL runs. The code asks only when it crosses: count again.
+                                ps.hot_retired = 0;
+                                ps.hot_since_ns = now;
                             }
                         }
                     }
@@ -3006,17 +3042,23 @@ test "spidermonkeySlotsForSmp scales process executable pool budget across SMP c
 }
 
 test "webkit and desktop slot pools scale across SMP cores" {
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(1));
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(2));
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(4));
-    try std.testing.expectEqual(@as(u32, 682), mobileWebkitSlotsForSmp(6));
-    try std.testing.expectEqual(@as(u32, 512), mobileWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 1365), mobileWebkitSlotsForSmp(6));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 384), mobileWebkitSlotsForSmp(64));
 
-    try std.testing.expectEqual(@as(u32, 384), mobileWebkitOmgBudgetForSmp(1));
-    try std.testing.expectEqual(@as(u32, 384), mobileWebkitOmgBudgetForSmp(4));
-    try std.testing.expectEqual(@as(u32, 192), mobileWebkitOmgBudgetForSmp(8));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitOmgBudgetForSmp(1));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitOmgBudgetForSmp(4));
+    try std.testing.expectEqual(@as(u32, 512), mobileWebkitOmgBudgetForSmp(8));
     try std.testing.expectEqual(@as(u32, 128), mobileWebkitOmgBudgetForSmp(64));
+    // `allocSlot` never evicts a promoted slot: others must always be left.
+    for (1..257) |cpus| {
+        const n: u32 = @intCast(cpus);
+        try std.testing.expect(mobileWebkitOmgBudgetForSmp(n) <= mobileWebkitSlotsForSmp(n) / 2);
+        try std.testing.expect(desktopWebkitOmgBudgetForSmp(n) <= desktopWebkitSlotsForSmp(n) / 2);
+    }
 
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(1));
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(2));
@@ -3034,6 +3076,18 @@ test "webkit and desktop slot pools scale across SMP cores" {
     try std.testing.expectEqual(@as(u32, 4096), desktopSlotsForSmp(4));
     try std.testing.expectEqual(@as(u32, 2048), desktopSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 1024), desktopSlotsForSmp(64));
+}
+
+test "loopless regions reach OMG when hot now, and leave a part of the budget to loops" {
+    const dag = 2;
+    for ([_]u32{ 0, 1, 3 }) |loop| {
+        try std.testing.expect(webkitOmgThreshold(dag) < webkitOmgThreshold(loop));
+        try std.testing.expectEqual(@as(u32, 1024), webkitOmgBudgetForShape(1024, loop));
+        try std.testing.expect(webkitOmgHotEnough(loop, std.math.maxInt(u64)));
+    }
+    try std.testing.expectEqual(@as(u32, 768), webkitOmgBudgetForShape(1024, dag));
+    try std.testing.expect(webkitOmgHotEnough(dag, webkit_omg_dag_window_ns));
+    try std.testing.expect(!webkitOmgHotEnough(dag, webkit_omg_dag_window_ns + 1));
 }
 
 test "a user address space gets back what it had, but no stores to code and no transfers to old code" {

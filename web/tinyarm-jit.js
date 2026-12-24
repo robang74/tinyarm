@@ -71,12 +71,11 @@
   const WEBKIT_OMG_COST_LIMIT = 100000;
   const WEBKIT_PAD_PAIR_BYTES = 10; // `f64.const 0.0` (9 B) + `drop` (1 B), stack-neutral Wasm 1.0
   // `WasmJit` sets `tableSlot | 0x80000000` (`compile_flag_allow_omg`) ONLY when a
-  // compiled region has retired >= 1M guest instructions (4M for non-loop DAGs).
-  // Cap promoted OMG modules per worker so total un-reclaimable OMG code across
-  // all SMP workers stays <= ~20-25 MiB on mobile WebKit (128-256 MiB pool) and
-  // <= ~100 MiB on desktop WebKit (512 MiB pool).
+  // compiled region has retired >= 16M guest instructions (4M within 4 s for
+  // loopless DAGs). The caps on promoted OMG modules per worker are those of
+  // `webkit_omg_pool_*` in wasm_jit/runtime.zig.
   const SLOT_FLAG_ALLOW_OMG = 0x80000000;
-  const WEBKIT_OMG_BUDGET_MOBILE_MAX = 384;
+  const WEBKIT_OMG_BUDGET_MOBILE_MAX = 1024;
   const WEBKIT_OMG_BUDGET_MOBILE_MIN = 128;
   const WEBKIT_OMG_BUDGET_DESKTOP = 1536;
   let cachedWebKitPadSlab = null;
@@ -440,7 +439,7 @@
       if (this.mobileWebKit) {
         this.webkitOmgBudget = Math.max(
           WEBKIT_OMG_BUDGET_MOBILE_MIN,
-          Math.min(WEBKIT_OMG_BUDGET_MOBILE_MAX, Math.round(count * 0.375)),
+          Math.min(WEBKIT_OMG_BUDGET_MOBILE_MAX, Math.round(count * 0.5)),
         );
       } else if (this.webkit) {
         this.webkitOmgBudget = Math.max(
@@ -517,14 +516,17 @@
 
     compile(wasmPtr, wasmLen, rawTableSlot) {
       if (!this.enabled || !this.table || !this.memory) return -1;
+      const slot = (rawTableSlot >>> 0) & 0x7fffffff;
+      let replaced = null;
       try {
         const ptr = wasmPtr >>> 0;
         const len = wasmLen >>> 0;
         const allowOmg = ((rawTableSlot >>> 0) & SLOT_FLAG_ALLOW_OMG) !== 0;
-        const slot = (rawTableSlot >>> 0) & 0x7fffffff;
         // Unroot any evicted module before nudging GC and compiling its
         // replacement so WebKit's FixedVMPoolExecutableAllocator can reclaim it.
-        if (this.occupiedSlots.delete(slot)) {
+        if (this.occupiedSlots.has(slot)) {
+          replaced = this.table.get(slot);
+          this.occupiedSlots.delete(slot);
           this.table.set(slot, getStubFn());
           this.freedCount += 1;
           this.freedSinceNudge += 1;
@@ -582,6 +584,14 @@
         if (dt > this.maxCompileMs) this.maxCompileMs = dt;
         return this._costFeedback();
       } catch (err) {
+        if (replaced !== null) {
+          // `recompileSlot` keeps the slot and its transfers when this fails. The
+          // stub in their place would retire the whole budget without moving PC.
+          this.table.set(slot, replaced);
+          this.occupiedSlots.add(slot);
+          this.freedCount -= 1;
+          this.liveModules = this.occupiedSlots.size;
+        }
         const msg = err && err.message ? err.message : String(err);
         if (/out of memory/i.test(msg)) {
           // Transient executable-memory / GC backpressure: force immediate GC
