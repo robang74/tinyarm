@@ -3069,7 +3069,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.is_spidermonkey)
+                        const charge: u32 = if (wj.is_spidermonkey or (wj.is_android_v8 and wj.evict_backoff > 0))
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
@@ -3305,7 +3305,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.is_spidermonkey)
+                        const charge: u32 = if (wj.is_spidermonkey or (wj.is_android_v8 and wj.evict_backoff > 0))
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))

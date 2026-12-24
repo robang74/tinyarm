@@ -6,7 +6,7 @@
 //! - 2-way 4,096-set inter-module transfer cache (`xfer`) with packed
 //!   multi-entry `entry_pos` + 1024-bit `xfer_vpages` Bloom filter.
 //! - 4-way 4,096-set compiled block directory backed by a pre-grown pool of
-//!   up to 8,192 Wasm table slots (4,096 on mobile WebKit), sharing ONE Wasm
+//!   up to 16,384 Wasm table slots (2,048 on mobile WebKit), sharing ONE Wasm
 //!   instance across all cluster-0 entry PCs of each compiled region.
 //! - Zero-overhead instruction-count hotness on `DecodedBlock.jit_st` with
 //!   host compile-cost feedback (`costShift`) and rolling eviction-rate backoff.
@@ -32,6 +32,7 @@ pub const cap_shared_mem: u32 = 1 << 5;
 pub const cap_mobile_webkit: u32 = 1 << 6;
 pub const cap_webkit_desktop: u32 = 1 << 7;
 pub const cap_spidermonkey: u32 = 1 << 8;
+pub const cap_android_v8: u32 = 1 << 9;
 
 // Split 32K read + 32K write SoftTLBs (512 KiB + 512 KiB = 1 MiB total per core,
 // placed right after the hot header so `off_tlb_r < 256` fits in ARM64 imm12!).
@@ -64,35 +65,36 @@ pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 16384;
 /// V8 enforces a hard per-process `WasmCodeManager` ceiling (`1,024 MiB` on
-/// ARM64 macOS / Android where each `NativeModule` commits >= 16–32 KiB of
-/// `MAP_JIT` / RWX pages, `4,096 MiB` on x86_64) shared across all Worker
-/// Isolates. Dividing a 16,384-slot process-wide V8 SMP pool across `smp_cpus`
-/// (`2,048`/core on 8c, `4,096`/core on 4c, `16,384` on 1c) keeps live rooted
-/// `NativeModule`s <= ~320–380 MiB (< 38% of ARM64's 1 GiB ceiling) so multi-core
-/// Clang never pins `WasmCodeManager` at 100% or triggers cross-isolate GC stalls.
-pub const jit_slot_pool_v8_smp_total: u32 = 16384;
+/// ARM64 macOS / Android where each `NativeModule` + TurboFan tier-up commits
+/// ~32–64 KiB of code space, `4,096 MiB` on x86_64) shared across all Worker
+/// Isolates. Dividing a 12,288-slot process-wide V8 SMP pool across `smp_cpus`
+/// (`1,536`/core on 8c, `3,072`/core on 4c, `16,384` on 1c) leaves ~500 MiB of
+/// `WasmCodeManager` headroom on 8-core ARM64 Chrome so multi-core Clang never
+/// stalls waiting on cross-isolate Wasm code GC.
+pub const jit_slot_pool_v8_smp_total: u32 = 12288;
 pub const jit_slot_pool_v8_smp_min: u32 = 1024;
 pub const jit_slot_pool_webkit: u32 = 3072;
-pub const jit_slot_pool_mobile: u32 = 1024;
+pub const jit_slot_pool_mobile: u32 = 2048;
 /// WebKit JSC allocates all Wasm BBQ/OMG machine code across the entire
 /// `WebContent` process out of a fixed `FixedVMPoolExecutableAllocator`
-/// (`128–256 MiB` on iOS/iPadOS ARM64, `512 MiB` on macOS ARM64). `tinyarm-jit.js`
+/// (`512 MiB` on macOS ARM64; an iPad M4 with iPadOS 27.3 still compiled natively
+/// with more than 300 MiB in it). `tinyarm-jit.js`
 /// compiles initial regions (including multi-cluster modules) as 100%
 /// synchronously GC-reclaimable BBQ code (~3–9 KiB/slot) and selectively promotes
-/// proven hot inner loops (`>= 16M` retired guest instructions) to pinned B3/Air
-/// OMG code (`compile_flag_allow_omg`).
-/// Divide a 4,096-slot mobile BBQ pool (12,288 on desktop Safari) across `smp_cpus`.
-pub const jit_slot_pool_mobile_webkit_total: u32 = 4096;
+/// proven hot regions (`webkitOmgThreshold`) to pinned B3/Air OMG code
+/// (`compile_flag_allow_omg`).
+/// Divide an 8,192-slot mobile BBQ pool (12,288 on desktop Safari) across `smp_cpus`.
+pub const jit_slot_pool_mobile_webkit_total: u32 = 8192;
 pub const jit_slot_pool_mobile_webkit_min: u32 = 384;
 pub const jit_slot_pool_webkit_total: u32 = 12288;
 pub const jit_slot_pool_webkit_min: u32 = 768;
-/// Per-core JSC `FixedVMPoolExecutableAllocator` OMG promotion budgets (`16M`
-/// retired guest instructions for loops; loopless DAGs stay in BBQ on mobile
-/// WebKit). Keeping budgets per-core prevents Single-Core migration across 3–4
-/// cores from starving remaining cores before Multi-Core begins, while keeping
-/// worst-case process-wide OMG + BBQ code <= ~55 MiB inside iPadOS's 128 MiB pool.
-pub const webkit_omg_pool_mobile_total: u32 = 1536;
-pub const webkit_omg_pool_mobile_max: u32 = 384;
+/// Per-core JSC `FixedVMPoolExecutableAllocator` OMG promotion budgets. Keeping
+/// budgets per-core prevents Single-Core migration across 3–4 cores from starving
+/// remaining cores before Multi-Core begins. On mobile WebKit half of the slots may
+/// be promoted: up to v1.7.7 all 2,048 slots of a core (2,560 on an iPad) could
+/// reach OMG, so this stays below what iPhones and iPads have run with.
+pub const webkit_omg_pool_mobile_total: u32 = 4096;
+pub const webkit_omg_pool_mobile_max: u32 = 1024;
 pub const webkit_omg_pool_mobile_min: u32 = 128;
 pub const webkit_omg_pool_desktop_total: u32 = 6144;
 pub const webkit_omg_pool_desktop_max: u32 = 1536;
@@ -109,6 +111,15 @@ pub const compile_flag_allow_omg: u32 = 0x8000_0000;
 pub const jit_slot_pool_spidermonkey_total: u32 = 2048;
 pub const jit_slot_pool_spidermonkey_max: u32 = 1536;
 pub const jit_slot_pool_spidermonkey_min: u32 = 64;
+/// Android V8 (`SandboxedProcessService` renderer on Chrome / Brave / WebView)
+/// shares V8 ARM64's fixed `1,024 MiB` per-process `WasmCodeManager` virtual
+/// code range (~12,000 tiered-up `NativeModule`s max) across all Worker Isolates.
+/// Dividing a 6,144-slot process-wide pool across `smp_cpus` (`2,048` on 1c–3c,
+/// `1,536` on 4c, `768`/core on 8c) paired with sticky eviction backoff keeps
+/// total live modules <= 50% of `WasmCodeManager` even across 8 active cores.
+pub const jit_slot_pool_android_v8_total: u32 = 6144;
+pub const jit_slot_pool_android_v8_max: u32 = 2048;
+pub const jit_slot_pool_android_v8_min: u32 = 512;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
 pub inline fn mobileWebkitSlotsForSmp(smp_cpus: u32) u32 {
@@ -136,6 +147,29 @@ pub inline fn mobileWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
         webkit_omg_pool_mobile_min,
         webkit_omg_pool_mobile_max,
     );
+}
+
+/// Retired guest instructions after which a region is worth OMG. The loopless
+/// DAGs (`shape_code` 2) are where an interpreter such as CPython's spends nearly
+/// all its time: in BBQ alone it ran at about a third of its speed.
+pub inline fn webkitOmgThreshold(shape_code: u32) u32 {
+    return if (shape_code == 2) 4_194_304 else 16_777_216;
+}
+
+/// A DAG must retire its threshold within this time. The budget is never given
+/// back, and code that is only lukewarm would use it up within minutes.
+pub const webkit_omg_dag_window_ns: u64 = 4_000_000_000;
+
+/// New promotions of DAGs use at most a quarter of the OMG budget (CPython +
+/// `_json.c` need ~76 slots), keeping three quarters reserved for loops across
+/// long multi-stage workloads. Recompiles of regions already promoted may still
+/// draw on the full budget.
+pub inline fn webkitOmgBudgetForShape(budget: u32, shape_code: u32) u32 {
+    return if (shape_code == 2) budget / 4 else budget;
+}
+
+pub inline fn webkitOmgHotEnough(shape_code: u32, elapsed_ns: u64) bool {
+    return shape_code != 2 or elapsed_ns <= webkit_omg_dag_window_ns;
 }
 
 pub inline fn desktopWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
@@ -166,6 +200,15 @@ pub inline fn spidermonkeySlotsForSmp(smp_cpus: u32) u32 {
         jit_slot_pool_spidermonkey_total / n,
         jit_slot_pool_spidermonkey_min,
         jit_slot_pool_spidermonkey_max,
+    );
+}
+
+pub inline fn androidV8SlotsForSmp(smp_cpus: u32) u32 {
+    const n = @max(smp_cpus, 1);
+    return std.math.clamp(
+        jit_slot_pool_android_v8_total / n,
+        jit_slot_pool_android_v8_min,
+        jit_slot_pool_android_v8_max,
     );
 }
 
@@ -302,6 +345,8 @@ pub const SlotEntry = extern struct {
     prof_insns: u64 = 0,
     prof_time_ns: u64 = 0,
     prof_entries: u64 = 0,
+    /// When `hot_retired` last started from 0 (WebKit only).
+    hot_since_ns: u64 = 0,
     paddrs: [compiler.max_code_pages]u64 = @splat(0),
     vpages: [compiler.max_code_pages]u64 = @splat(0),
     table_idx: u32 = 0,
@@ -720,10 +765,12 @@ pub const WasmJit = extern struct {
     omg_promote_slot: u32 = 0,
     omg_budget: u32 = 0,
     omg_count: u32 = 0,
+    js_poll_ctr: u32 = 0,
     stats_enabled: bool = false,
     profile_enabled: bool = false,
     is_webkit: bool = false,
     is_spidermonkey: bool = false,
+    is_android_v8: bool = false,
     allocator_ptr: *anyopaque = undefined,
     allocator_vtable: *const std.mem.Allocator.VTable = undefined,
 
@@ -776,6 +823,8 @@ pub const WasmJit = extern struct {
                         desktopWebkitSlotsForSmp(smp_cpus)
                     else if ((self.caps & cap_spidermonkey) != 0)
                         spidermonkeySlotsForSmp(smp_cpus)
+                    else if ((self.caps & cap_android_v8) != 0)
+                        androidV8SlotsForSmp(smp_cpus)
                     else
                         desktopSlotsForSmp(smp_cpus);
                     const base = host_api.tinyarm_jit_init_slots(want_slots);
@@ -799,6 +848,8 @@ pub const WasmJit = extern struct {
                                 self.base_threshold = base_threshold_webkit;
                                 self.recomputeThreshold();
                             }
+                        } else if ((self.caps & cap_android_v8) != 0) {
+                            self.is_android_v8 = true;
                         }
                     } else {
                         self.caps = 0;
@@ -1088,7 +1139,6 @@ pub const WasmJit = extern struct {
         self.evict_win_start_insns = self.stats.jit_insns;
         self.evict_last_ns = 0;
         self.omg_promote_slot = 0;
-        self.omg_count = 0;
         self.recomputeThreshold();
         @memset(&self.slot_ppages, 0);
         self.block_gen +%= 1;
@@ -1311,8 +1361,8 @@ pub const WasmJit = extern struct {
 
     fn allocSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu) struct { slot_off: u16, evicted: bool } {
         // 2nd-chance clock eviction over the per-CPU slot pool.
-        // Keep `omg_promoted` loops permanently resident (`omg_budget <= 42%` of
-        // `slot_count`, leaving >= 896..2,048 BBQ slots freely rotating for Clang):
+        // Keep `omg_promoted` regions permanently resident (`omg_budget` is at most
+        // half of `slot_count`, which leaves the others freely rotating for Clang):
         // JSC pins OMG code in `FixedVMPoolExecutableAllocator` for the Worker's
         // lifetime anyway, so keeping promoted loops resident guarantees Clang can
         // never evict earlier subtests' OMG loops or force duplicate OMG compiles.
@@ -1511,7 +1561,7 @@ pub const WasmJit = extern struct {
         const entry_paddr: u64 = entry_fw.paddr_base | (pc & 0xfff);
         const init_inline_slow: bool = isSharedInlineMemPaddr(entry_paddr);
         var init_extra_seeds: [4]u64 = @splat(0);
-        const init_max_seeds: usize = if (self.is_spidermonkey) 2 else 4;
+        const init_max_seeds: usize = if (self.is_spidermonkey or self.is_android_v8) 2 else 4;
         const init_extra_seed_count = loadSharedNoteHotSeeds(cpu, mem, entry_paddr, pc, init_max_seeds, &init_extra_seeds);
         const alloc = self.allocSlot(cpu);
         const slot_off = alloc.slot_off;
@@ -1537,9 +1587,11 @@ pub const WasmJit = extern struct {
         // - Desktop V8 & WebKit (with synchronous BBQ GC reclamation): gate on
         //   true thrashing rate (evictions per retired JIT instructions) so
         //   full-pool steady state never locks backoff at max (131K).
-        // - SpiderMonkey: step threshold up on eviction pressure so background
-        //   TaskController Tier-2 Ion queues never backlog against the 2 GiB cap.
-        if (!self.is_spidermonkey) {
+        // - SpiderMonkey & Android V8: step threshold up on slot-eviction pressure
+        //   so giant multi-TU compilers (`Clang`/`cc1`/`cc1plus`) keep hot loops
+        //   resident instead of churning the process-wide executable code pool.
+        const sticky_pool = self.is_spidermonkey or self.is_android_v8;
+        if (!sticky_pool) {
             const now_c = nowNs();
             if (self.evict_backoff > 0 and self.evict_last_ns != 0 and (now_c -| self.evict_last_ns) >= 1_000_000_000) {
                 self.evict_backoff = 0;
@@ -1557,14 +1609,14 @@ pub const WasmJit = extern struct {
         if (self.evict_win_compiles >= evict_window) {
             const retired = self.stats.jit_insns -| self.evict_win_start_insns;
             const max_eb: u32 = if (self.is_webkit) max_evict_backoff_webkit else max_evict_backoff;
-            const high_pressure = if (self.is_spidermonkey)
+            const high_pressure = if (sticky_pool)
                 (self.evict_win_evictions >= evict_window / 2)
             else
-                (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 512_000_000);
-            const low_pressure = if (self.is_spidermonkey)
+                (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 4_096_000_000);
+            const low_pressure = if (sticky_pool)
                 (self.evict_win_evictions < evict_window / 8)
             else
-                (self.evict_win_evictions < evict_window / 4 or retired >= 1_024_000_000);
+                (self.evict_win_evictions < evict_window / 4 or retired >= 8_192_000_000);
             if (high_pressure and self.evict_backoff < max_eb) {
                 self.evict_backoff += 1;
                 self.recomputeThreshold();
@@ -1628,6 +1680,7 @@ pub const WasmJit = extern struct {
             .mode_bits = mode_bits,
             .valid = true,
             .ref = 1,
+            .hot_since_ns = if (self.is_webkit) nowNs() else 0,
             .no_coalesce = false,
             .inline_slow_mem = init_inline_slow,
             .is_self_loop = compile_res.is_self_loop,
@@ -1927,6 +1980,11 @@ pub const WasmJit = extern struct {
         slot.paddrs = compile_res.paddrs;
         slot.vpages = compile_res.vpages;
         slot.prof_meta = compile_res.prof_meta;
+        if (self.is_webkit and !slot.omg_promoted) {
+            // The new code may have another threshold, and asks only when it crosses it.
+            slot.hot_retired = 0;
+            slot.hot_since_ns = nowNs();
+        }
         slot.prof_wasm_len = @intCast(@min(compile_res.wasm_len, 65535));
         slot.member_count = 0;
         if (!self.keepsMapping(cpu, mem, slot)) {
@@ -1956,6 +2014,21 @@ pub const WasmJit = extern struct {
         budget: u64,
     ) !u64 {
         if (comptime !enabled) return 0;
+        if (!self.is_webkit and !self.is_spidermonkey) {
+            self.js_poll_ctr +%= 1;
+            if ((self.js_poll_ctr & 15) == 0) {
+                if (cpu.smpShared()) |sh| {
+                    // Busy secondary cores (`hooks == null`) otherwise stay in pure Wasm
+                    // across billions of instructions, preventing V8 from servicing
+                    // cross-isolate `WasmEngine::TriggerGC` `StackGuard` interrupts.
+                    sh.beginHostWait(cpu.cpu_index);
+                    _ = host_api.tinyarm_jit_caps();
+                    sh.endHostWait(cpu.cpu_index);
+                    cpu.smpServiceTlb();
+                    cpu.smpSyncDecodedEpoch();
+                }
+            }
+        }
         var executed: u64 = 0;
         const max_chunk: u64 = if (cpu.smpShared() != null) 131072 else 262144;
         const limit: u64 = @min(budget, max_chunk);
@@ -2015,19 +2088,25 @@ pub const WasmJit = extern struct {
                     }
                 }
                 if (self.is_webkit and self.omg_promote_slot != 0) {
-                    const promo_raw = self.omg_promote_slot;
+                    const promo_off_u32 = self.omg_promote_slot - 1;
                     self.omg_promote_slot = 0;
-                    if (self.omg_count < self.omg_budget) {
-                        const promo_off_u32 = promo_raw - 1;
-                        if (promo_off_u32 < self.slot_count) {
-                            const promo_off: u16 = @intCast(promo_off_u32);
-                            const ps = &self.slots[promo_off];
-                            if (ps.valid and !ps.omg_promoted and ps.mode_bits == currentModeBits(cpu)) {
+                    if (promo_off_u32 < self.slot_count) {
+                        const promo_off: u16 = @intCast(promo_off_u32);
+                        const ps = &self.slots[promo_off];
+                        const shape = ps.prof_meta & 0x3;
+                        if (ps.valid and !ps.omg_promoted and self.omg_count < webkitOmgBudgetForShape(self.omg_budget, shape)) {
+                            const now = nowNs();
+                            if (ps.mode_bits == currentModeBits(cpu) and webkitOmgHotEnough(shape, now -% ps.hot_since_ns)) {
                                 ps.omg_promoted = true;
                                 ps.ref = 7;
                                 self.omg_count += 1;
                                 self.recompileSlot(cpu, mem, promo_off, !ps.no_coalesce, ps.inline_slow_mem, true);
                                 self.syncSmpPointers(cpu);
+                            } else {
+                                // Lukewarm, or crossed at an SVC or ERET, after which the other
+                                // EL runs. The code asks only when it crosses: count again.
+                                ps.hot_retired = 0;
+                                ps.hot_since_ns = now;
                             }
                         }
                     }
@@ -2375,7 +2454,7 @@ pub const WasmJit = extern struct {
                                 const icnt = (s.prof_meta >> 18) & 0x3ff;
                                 const has_br = (s.prof_meta & compiler.meta_has_br) != 0;
                                 const has_blr = (s.prof_meta & compiler.meta_has_blr) != 0;
-                                const max_seeds: usize = if (self.is_spidermonkey) 2 else s.extra_seeds.len;
+                                const max_seeds: usize = if (self.is_spidermonkey or self.is_android_v8) 2 else s.extra_seeds.len;
                                 if (s.valid and !s.omg_promoted and !s.is_self_loop and shape != 1 and (has_br or has_blr) and
                                     s.extra_seed_count < max_seeds and blks + 4 <= compiler.max_blocks and
                                     icnt + 48 <= compiler.max_region_insns and dst_pc != s.entry_pc)
@@ -3006,17 +3085,23 @@ test "spidermonkeySlotsForSmp scales process executable pool budget across SMP c
 }
 
 test "webkit and desktop slot pools scale across SMP cores" {
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(1));
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(2));
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(4));
-    try std.testing.expectEqual(@as(u32, 682), mobileWebkitSlotsForSmp(6));
-    try std.testing.expectEqual(@as(u32, 512), mobileWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 1365), mobileWebkitSlotsForSmp(6));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 384), mobileWebkitSlotsForSmp(64));
 
-    try std.testing.expectEqual(@as(u32, 384), mobileWebkitOmgBudgetForSmp(1));
-    try std.testing.expectEqual(@as(u32, 384), mobileWebkitOmgBudgetForSmp(4));
-    try std.testing.expectEqual(@as(u32, 192), mobileWebkitOmgBudgetForSmp(8));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitOmgBudgetForSmp(1));
+    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitOmgBudgetForSmp(4));
+    try std.testing.expectEqual(@as(u32, 512), mobileWebkitOmgBudgetForSmp(8));
     try std.testing.expectEqual(@as(u32, 128), mobileWebkitOmgBudgetForSmp(64));
+    // `allocSlot` never evicts a promoted slot: others must always be left.
+    for (1..257) |cpus| {
+        const n: u32 = @intCast(cpus);
+        try std.testing.expect(mobileWebkitOmgBudgetForSmp(n) <= mobileWebkitSlotsForSmp(n) / 2);
+        try std.testing.expect(desktopWebkitOmgBudgetForSmp(n) <= desktopWebkitSlotsForSmp(n) / 2);
+    }
 
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(1));
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(2));
@@ -3030,10 +3115,30 @@ test "webkit and desktop slot pools scale across SMP cores" {
     try std.testing.expectEqual(@as(u32, 384), desktopWebkitOmgBudgetForSmp(64));
 
     try std.testing.expectEqual(@as(u32, 16384), desktopSlotsForSmp(1));
-    try std.testing.expectEqual(@as(u32, 8192), desktopSlotsForSmp(2));
-    try std.testing.expectEqual(@as(u32, 4096), desktopSlotsForSmp(4));
-    try std.testing.expectEqual(@as(u32, 2048), desktopSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 6144), desktopSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 3072), desktopSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 1536), desktopSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 1024), desktopSlotsForSmp(64));
+
+    try std.testing.expectEqual(@as(u32, 2048), androidV8SlotsForSmp(0));
+    try std.testing.expectEqual(@as(u32, 2048), androidV8SlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 2048), androidV8SlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 1536), androidV8SlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 768), androidV8SlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 512), androidV8SlotsForSmp(16));
+    try std.testing.expectEqual(@as(u32, 512), androidV8SlotsForSmp(64));
+}
+
+test "loopless regions reach OMG when hot now, and leave three quarters of the budget to loops" {
+    const dag = 2;
+    for ([_]u32{ 0, 1, 3 }) |loop| {
+        try std.testing.expect(webkitOmgThreshold(dag) < webkitOmgThreshold(loop));
+        try std.testing.expectEqual(@as(u32, 1024), webkitOmgBudgetForShape(1024, loop));
+        try std.testing.expect(webkitOmgHotEnough(loop, std.math.maxInt(u64)));
+    }
+    try std.testing.expectEqual(@as(u32, 256), webkitOmgBudgetForShape(1024, dag));
+    try std.testing.expect(webkitOmgHotEnough(dag, webkit_omg_dag_window_ns));
+    try std.testing.expect(!webkitOmgHotEnough(dag, webkit_omg_dag_window_ns + 1));
 }
 
 test "a user address space gets back what it had, but no stores to code and no transfers to old code" {

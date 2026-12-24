@@ -3323,9 +3323,16 @@ fn emitClusterTransfer(ctx: *EmitCtx, target_global_bb: usize, target_pc: u64, c
     b.localGet(EmitCtx.p_budget);
     b.i32Const(0);
     b.i32GtS();
+    if (ctx.track_webkit_omg) {
+        b.localGet(EmitCtx.p_jit);
+        b.i32Load(2, off_jit_omg_promote_slot);
+        b.i32Eqz();
+        b.i32And();
+    }
     b.if_(.void);
     ctx.emitEnsureFlagsMaterializedCold();
     ctx.emitSpillRegsOnly();
+    emitWebKitOmgAccount(ctx);
     b.localGet(EmitCtx.p_cpu);
     b.localGet(EmitCtx.p_mem);
     b.localGet(EmitCtx.p_jit);
@@ -4585,8 +4592,8 @@ pub fn compileRegion(
         .slot_ref_ptr = slot_ref_ptr,
         .slot_ref_val = if (allow_omg) 7 else 1,
         .slot_hot_ptr = slot_hot_ptr,
-        .track_webkit_omg = jit.is_webkit and !allow_omg and slot_ptr_valid and ((jit.caps & rt.cap_mobile_webkit) == 0 or shape_code != 2),
-        .webkit_omg_thresh = if (shape_code != 2) 16_777_216 else 67_108_864,
+        .track_webkit_omg = jit.is_webkit and !allow_omg and slot_ptr_valid,
+        .webkit_omg_thresh = rt.webkitOmgThreshold(shape_code),
         .allow_coalesce = allow_coalesce,
         .inline_slow_mem = inline_slow_mem,
         .no_coal_pcs = no_coal_pcs,
