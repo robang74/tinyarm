@@ -1907,8 +1907,8 @@ fn emitVecLeafStraddle(
     const emitDirectVecLoad = struct {
         fn go(c: *EmitCtx, base_loc: u32, off: u32, elog2: u3, reg: u5) void {
             c.buf.localGet(base_loc);
+            if (elog2 == 2) return c.emitLoadLane0(2, off, reg);
             switch (elog2) {
-                2 => c.buf.v128Load32Zero(0, off),
                 3 => c.buf.v128Load64Zero(0, off),
                 else => c.buf.v128Load(0, off),
             }
@@ -1919,12 +1919,9 @@ fn emitVecLeafStraddle(
     const emitDirectVecStore = struct {
         fn go(c: *EmitCtx, base_loc: u32, off: u32, elog2: u3, reg: u5) void {
             c.buf.localGet(base_loc);
+            if (elog2 != 4) return c.emitStoreLane0(@intCast(elog2), off, reg);
             c.getV(reg);
-            if (elog2 == 4) {
-                c.buf.v128Store(0, off);
-            } else {
-                c.buf.v128StoreLane(@intCast(elog2), 0, off, 0);
-            }
+            c.buf.v128Store(0, off);
         }
     }.go;
 
@@ -2285,8 +2282,7 @@ fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, ho
     }
     if (ptr_loc) |pl| {
         b.localGet(pl);
-        if (size == 2) b.v128Load32Zero(0, hoist_off) else b.v128Load64Zero(0, hoist_off);
-        ctx.setV(vt);
+        ctx.emitLoadLane0(size, hoist_off, vt);
         return;
     }
     const bytes: u32 = @as(u32, 1) << size;
@@ -2300,16 +2296,14 @@ fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, ho
         ctx.emitTlbMissExit(pc, false, false);
         b.end();
         emitComputeHptrOnStack(ctx, false);
-        if (size == 2) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
-        ctx.setV(vt);
+        ctx.emitLoadLane0(size, 0, vt);
         return;
     }
     emitTlbProbe(ctx, false, bytes);
     b.ifHot(.void);
     emitComputeHptr(ctx, false);
     b.localGet(EmitCtx.l_hptr);
-    if (size == 2) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
-    ctx.setV(vt);
+    ctx.emitLoadLane0(size, 0, vt);
     b.else_();
     b.localGet(EmitCtx.p_jit);
     b.u64Const(pc);
@@ -2339,8 +2333,7 @@ fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, h
     const b = &ctx.buf;
     if (ptr_loc) |pl| {
         b.localGet(pl);
-        ctx.getV(vt);
-        b.v128StoreLane(size, 0, hoist_off, 0);
+        ctx.emitStoreLane0(size, hoist_off, vt);
         return;
     }
     const bytes: u32 = @as(u32, 1) << size;
@@ -2354,16 +2347,14 @@ fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, h
         ctx.emitTlbMissExit(pc, true, false);
         b.end();
         emitComputeHptrOnStack(ctx, true);
-        ctx.getV(vt);
-        b.v128StoreLane(size, 0, 0, 0);
+        ctx.emitStoreLane0(size, 0, vt);
         return;
     }
     emitTlbProbe(ctx, true, bytes);
     b.ifHot(.void);
     emitComputeHptr(ctx, true);
     b.localGet(EmitCtx.l_hptr);
-    ctx.getV(vt);
-    b.v128StoreLane(size, 0, 0, 0);
+    ctx.emitStoreLane0(size, 0, vt);
     b.else_();
     b.localGet(EmitCtx.p_jit);
     b.u64Const(pc);
@@ -2962,18 +2953,14 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     const sz: u2 = if (opc == 0) 2 else 3;
                     if (is_load) {
                         b.localGet(ptr_loc);
-                        if (opc == 0) b.v128Load32Zero(0, coal.off) else b.v128Load64Zero(0, coal.off);
-                        ctx.setV(rt1);
+                        ctx.emitLoadLane0(sz, coal.off, rt1);
                         b.localGet(ptr_loc);
-                        if (opc == 0) b.v128Load32Zero(0, coal.off + elem_bytes) else b.v128Load64Zero(0, coal.off + elem_bytes);
-                        ctx.setV(rt2);
+                        ctx.emitLoadLane0(sz, coal.off + elem_bytes, rt2);
                     } else {
                         b.localGet(ptr_loc);
-                        ctx.getV(rt1);
-                        b.v128StoreLane(sz, 0, coal.off, 0);
+                        ctx.emitStoreLane0(sz, coal.off, rt1);
                         b.localGet(ptr_loc);
-                        ctx.getV(rt2);
-                        b.v128StoreLane(sz, 0, coal.off + elem_bytes, 0);
+                        ctx.emitStoreLane0(sz, coal.off + elem_bytes, rt2);
                     }
                 }
                 if (mode == 1 or mode == 3) {
@@ -3020,18 +3007,14 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     const sz: u2 = if (opc == 0) 2 else 3;
                     if (is_load) {
                         b.localGet(EmitCtx.l_hptr);
-                        if (opc == 0) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
-                        ctx.setV(rt1);
+                        ctx.emitLoadLane0(sz, 0, rt1);
                         b.localGet(EmitCtx.l_hptr);
-                        if (opc == 0) b.v128Load32Zero(0, elem_bytes) else b.v128Load64Zero(0, elem_bytes);
-                        ctx.setV(rt2);
+                        ctx.emitLoadLane0(sz, elem_bytes, rt2);
                     } else {
                         b.localGet(EmitCtx.l_hptr);
-                        ctx.getV(rt1);
-                        b.v128StoreLane(sz, 0, 0, 0);
+                        ctx.emitStoreLane0(sz, 0, rt1);
                         b.localGet(EmitCtx.l_hptr);
-                        ctx.getV(rt2);
-                        b.v128StoreLane(sz, 0, elem_bytes, 0);
+                        ctx.emitStoreLane0(sz, elem_bytes, rt2);
                     }
                 }
             } else if (opc == 2) {
@@ -3167,11 +3150,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 emitComputeHptr(ctx, !is_load);
                 if (is_load) {
                     b.localGet(EmitCtx.l_hptr);
-                    if (opc == 0) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
-                    ctx.setV(rt1);
+                    ctx.emitLoadLane0(sz, 0, rt1);
                     b.localGet(EmitCtx.l_hptr);
-                    if (opc == 0) b.v128Load32Zero(0, elem_bytes) else b.v128Load64Zero(0, elem_bytes);
-                    ctx.setV(rt2);
+                    ctx.emitLoadLane0(sz, elem_bytes, rt2);
                 } else {
                     b.localGet(EmitCtx.l_hptr);
                     ctx.getV(rt1);
@@ -3204,11 +3185,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 emitComputeHptr(ctx, !is_load);
                 if (is_load) {
                     b.localGet(EmitCtx.l_hptr);
-                    if (opc == 0) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
-                    ctx.setV(rt1);
+                    ctx.emitLoadLane0(sz, 0, rt1);
                     b.localGet(EmitCtx.l_hptr);
-                    if (opc == 0) b.v128Load32Zero(0, elem_bytes) else b.v128Load64Zero(0, elem_bytes);
-                    ctx.setV(rt2);
+                    ctx.emitLoadLane0(sz, elem_bytes, rt2);
                 } else {
                     b.localGet(EmitCtx.l_hptr);
                     ctx.getV(rt1);

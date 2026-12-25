@@ -110,6 +110,30 @@ pub const FlagState = enum(u8) {
     ccmp_sub32,
     ccmp_add64,
     ccmp_add32,
+    /// FCMP of the floats in `l_fc_a`, `l_fc_b` (`fc32_loc`, `fc64_loc`).
+    fcmp32,
+    fcmp64,
+};
+
+/// Where V registers are, on every way that leads to the code being emitted. One that is in
+/// none of its locals is at home: in `cpu` if `v_in_cpu`, else in its v128 local (`vec` then
+/// says whether that is up to date).
+pub const VState = struct {
+    /// In its v128 local.
+    vec: u32 = 0,
+    /// Its lane 0 is in its f32 or f64 local.
+    s: u32 = 0,
+    d: u32 = 0,
+    /// That local is all of it: the rest is zero.
+    s_all: u32 = 0,
+    d_all: u32 = 0,
+    /// Ahead of `cpu`: only with `v_in_cpu`.
+    dirty: u32 = 0,
+
+    /// Registers that only a scalar local holds.
+    pub inline fn loose(self: VState) u32 {
+        return (self.s_all | self.d_all) & ~self.vec;
+    }
 };
 
 pub const CompileResult = struct {
@@ -290,6 +314,20 @@ pub const EmitCtx = struct {
     v_loc: [32]u32 = @splat(0xffff_ffff),
     v_mask: u32 = 0,
     v_write_mask: u32 = 0,
+    s_loc: [32]u32 = @splat(0xffff_ffff),
+    d_loc: [32]u32 = @splat(0xffff_ffff),
+    /// The operands of `FlagState.fcmp32` and `.fcmp64`: two locals each.
+    fc32_loc: u32 = 0xffff_ffff,
+    fc64_loc: u32 = 0xffff_ffff,
+    vs: VState = .{ .vec = 0xffff_ffff },
+    /// V registers are in `cpu` at every block boundary, like X registers with `mem_home`.
+    v_in_cpu: bool = false,
+    /// Scalars stay in f32 and f64 locals within a block.
+    v_scalars: bool = false,
+    want_scalars: bool = false,
+    /// Code that runs only sometimes wrote a register that a scalar local holds on the other
+    /// ways: what was emitted is wrong. `emitInsnSettled` then emits it differently.
+    v_conflict: bool = false,
     sha256_i32_base: u32 = 0xffff_ffff,
     sha1_sc_base: u32 = 0xffff_ffff,
     pmull_i64_base: u32 = 0xffff_ffff,
@@ -321,6 +359,8 @@ pub const EmitCtx = struct {
     /// The registers that the inner loop around the code being emitted keeps in locals.
     loop_valid: u32 = 0,
     loop_dirty: u32 = 0,
+    loop_v: u32 = 0,
+    loop_v_dirty: u32 = 0,
 
     // Nesting depth of the outermost `$exit` block (always 1 inside a function)
     exit_base: u32 = 1,
@@ -466,10 +506,10 @@ pub const EmitCtx = struct {
         self.x_dirty &= ~mask;
     }
 
-    pub const HomeState = struct { len: usize, hints: usize, valid: u32, dirty: u32, flags: FlagSnapshot };
+    pub const HomeState = struct { len: usize, hints: usize, valid: u32, dirty: u32, v: VState, flags: FlagSnapshot };
 
     pub fn homeState(self: *const EmitCtx) HomeState {
-        return .{ .len = self.buf.len, .hints = self.buf.hint_count, .valid = self.x_valid, .dirty = self.x_dirty, .flags = self.saveFlags() };
+        return .{ .len = self.buf.len, .hints = self.buf.hint_count, .valid = self.x_valid, .dirty = self.x_dirty, .v = self.vs, .flags = self.saveFlags() };
     }
 
     /// Takes back all that was emitted since `st`.
@@ -478,6 +518,7 @@ pub const EmitCtx = struct {
         self.buf.hint_count = @intCast(st.hints);
         self.x_valid = st.valid;
         self.x_dirty = st.dirty;
+        self.vs = st.v;
         self.restoreFlags(st.flags);
     }
 
@@ -488,6 +529,7 @@ pub const EmitCtx = struct {
             self.emitStoreX(self.x_dirty);
             if (self.flag_state == .materialized) self.emitStoreNzcv();
         }
+        self.emitHomeVCold();
         b.br(b.nest - self.exit_base);
     }
 
@@ -500,6 +542,7 @@ pub const EmitCtx = struct {
             return self.emitBrExit();
         }
         self.emitStoreX(self.x_dirty);
+        self.emitHomeVCold();
         if (self.flag_state == .materialized) self.emitStoreNzcv();
         if (target) |pc| {
             b.u32Const(rt.xferSetOffset(pc));
@@ -538,6 +581,10 @@ pub const EmitCtx = struct {
         switch (self.flag_state) {
             .parked => return,
             .materialized => return self.emitStoreNzcv(),
+            .fcmp32, .fcmp64 => {
+                self.emitMaterializeCore(self.flag_state, null);
+                return self.emitStoreNzcv();
+            },
             else => {},
         }
         const base = baseFlagState(self.flag_state);
@@ -756,7 +803,276 @@ pub const EmitCtx = struct {
         self.sha1_sc_lane0_only = 0;
     }
 
+    /// Pushes the flags that FCMP sets for the operands in its two locals.
+    pub fn pushFcmpNzcv(self: *EmitCtx, is_f64: bool) void {
+        const b = &self.buf;
+        const a = if (is_f64) self.fc64_loc else self.fc32_loc;
+        const cmp = struct {
+            fn cmp(buf: *W.Buf, first: u32, op: W.Buf.FloatCmp, f64s: bool) void {
+                buf.localGet(first);
+                buf.localGet(first + 1);
+                buf.fcmp(op, f64s);
+            }
+        }.cmp;
+        // N = a < b, Z = a == b, C = !(a < b), V = neither a < b nor a >= b. No scratch
+        // local: the caller may have something in any of them.
+        cmp(b, a, .lt, is_f64);
+        b.i32Const(31);
+        b.i32Shl();
+        cmp(b, a, .eq, is_f64);
+        b.i32Const(30);
+        b.i32Shl();
+        b.i32Or();
+        cmp(b, a, .lt, is_f64);
+        b.i32Eqz();
+        b.i32Const(29);
+        b.i32Shl();
+        b.i32Or();
+        cmp(b, a, .lt, is_f64);
+        cmp(b, a, .ge, is_f64);
+        b.i32Or();
+        b.i32Eqz();
+        b.i32Const(28);
+        b.i32Shl();
+        b.i32Or();
+    }
+
+    // ---- V registers ---------------------------------------------------------
+
+    inline fn vOffset(reg: u5) u32 {
+        return off_cpu_vregs + @as(u32, reg) * 16;
+    }
+
+    /// Whether `vs` counts at all. Regions with SHA code keep V registers in their v128
+    /// locals throughout.
+    inline fn tracksV(self: *const EmitCtx) bool {
+        return self.v_in_cpu or self.v_scalars;
+    }
+
+    inline fn onStraightCode(self: *const EmitCtx) bool {
+        return self.buf.nest == self.body_nest;
+    }
+
+    /// Every register is at home: so it is at each block's start, unless the block follows one
+    /// other block only.
+    pub fn resetV(self: *EmitCtx) void {
+        self.vs = .{ .vec = if (self.v_in_cpu) 0 else 0xffff_ffff };
+    }
+
+    /// Pushes all of a register. Leaves `vs` alone.
+    fn pushV(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        if ((self.vs.vec & bit) != 0 and self.v_loc[reg] != 0xffff_ffff) {
+            b.localGet(self.v_loc[reg]);
+        } else if ((self.vs.s_all & bit) != 0) {
+            b.v128Const(0, 0);
+            b.localGet(self.s_loc[reg]);
+            b.f32x4ReplaceLane(0);
+        } else if ((self.vs.d_all & bit) != 0) {
+            b.v128Const(0, 0);
+            b.localGet(self.d_loc[reg]);
+            b.f64x2ReplaceLane(0);
+        } else {
+            b.localGet(p_cpu);
+            b.v128Load(4, vOffset(reg));
+        }
+    }
+
+    /// Stores the registers of `mask` in `cpu`. Leaves `vs` alone.
+    pub fn emitStoreV(self: *EmitCtx, mask: u32) void {
+        var m = mask;
+        while (m != 0) : (m &= m - 1) {
+            const r: u5 = @intCast(@ctz(m));
+            self.buf.localGet(p_cpu);
+            self.pushV(r);
+            self.buf.v128Store(4, vOffset(r));
+        }
+    }
+
+    /// Brings the registers of `mask` into their v128 locals. Leaves `vs` alone.
+    pub fn emitLoadV(self: *EmitCtx, mask: u32) void {
+        var m = mask & ~self.vs.vec;
+        while (m != 0) : (m &= m - 1) {
+            const r: u5 = @intCast(@ctz(m));
+            self.pushV(r);
+            self.buf.localSet(self.v_loc[r]);
+        }
+    }
+
+    pub fn flushV(self: *EmitCtx, mask: u32) void {
+        self.emitStoreV(self.vs.dirty & mask);
+        self.vs.dirty &= ~mask;
+    }
+
+    /// Brings every register home on a way out. Leaves `vs` alone.
+    pub fn emitHomeVCold(self: *EmitCtx) void {
+        if (self.v_in_cpu) self.emitStoreV(self.vs.dirty) else self.emitLoadV(self.vs.loose());
+    }
+
+    /// On straight code: no register is in a scalar local only.
+    pub fn settleV(self: *EmitCtx) void {
+        const loose = self.vs.loose();
+        self.emitLoadV(loose);
+        self.vs.vec |= loose;
+    }
+
+    /// Ends a block whose registers are at home in locals.
+    fn endBlockV(self: *EmitCtx) void {
+        if (self.v_in_cpu or !self.v_scalars) return;
+        self.settleV();
+        self.resetV();
+    }
+
+    /// Forgets the scalar locals of `bit`'s register.
+    inline fn dropScalars(self: *EmitCtx, bit: u32) void {
+        self.vs.s &= ~bit;
+        self.vs.d &= ~bit;
+        self.vs.s_all &= ~bit;
+        self.vs.d_all &= ~bit;
+    }
+
+    /// Pushes lane 0 as a float.
+    pub fn getS(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.s_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff) {
+            if ((self.vs.s & bit) != 0) return b.localGet(loc);
+            if (((self.vs.vec | self.vs.d_all) & bit) == 0) {
+                b.localGet(p_cpu);
+                b.f32Load(2, vOffset(reg));
+                if (self.onStraightCode()) {
+                    b.localTee(loc);
+                    self.vs.s |= bit;
+                }
+                return;
+            }
+        }
+        self.getV(reg);
+        b.f32x4ExtractLane(0);
+    }
+
+    /// Pushes lane 0 as a double.
+    pub fn getD(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.d_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff) {
+            if ((self.vs.d & bit) != 0) return b.localGet(loc);
+            if (((self.vs.vec | self.vs.s_all) & bit) == 0) {
+                b.localGet(p_cpu);
+                b.f64Load(3, vOffset(reg));
+                if (self.onStraightCode()) {
+                    b.localTee(loc);
+                    self.vs.d |= bit;
+                }
+                return;
+            }
+        }
+        self.getV(reg);
+        b.f64x2ExtractLane(0);
+    }
+
+    /// Pushes a vector of which only lane 0 counts.
+    pub fn getLane0(self: *EmitCtx, reg: u5, is_f64: bool) void {
+        const bit = @as(u32, 1) << reg;
+        if (self.v_scalars and (self.vs.vec & bit) == 0) {
+            if (is_f64 and (self.vs.d & bit) != 0) {
+                self.buf.localGet(self.d_loc[reg]);
+                self.buf.simdOp(0x14); // f64x2.splat
+                return;
+            }
+            if (!is_f64 and (self.vs.s & bit) != 0) {
+                self.buf.localGet(self.s_loc[reg]);
+                self.buf.simdOp(0x13); // f32x4.splat
+                return;
+            }
+        }
+        self.getV(reg);
+    }
+
+    /// Pops a float into lane 0 and clears the rest.
+    pub fn setS(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.s_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff and (self.onStraightCode() or (self.vs.s_all & bit) != 0)) {
+            b.localSet(loc);
+            self.dropScalars(bit);
+            self.vs.vec &= ~bit;
+            self.vs.s |= bit;
+            self.vs.s_all |= bit;
+            self.vs.dirty |= bit;
+            return;
+        }
+        b.localSet(self.f32_loc1);
+        b.v128Const(0, 0);
+        b.localGet(self.f32_loc1);
+        b.f32x4ReplaceLane(0);
+        self.setV(reg);
+    }
+
+    /// Pops a double into lane 0 and clears the rest.
+    pub fn setD(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.d_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff and (self.onStraightCode() or (self.vs.d_all & bit) != 0)) {
+            b.localSet(loc);
+            self.dropScalars(bit);
+            self.vs.vec &= ~bit;
+            self.vs.d |= bit;
+            self.vs.d_all |= bit;
+            self.vs.dirty |= bit;
+            return;
+        }
+        b.localSet(self.f64_loc1);
+        b.v128Const(0, 0);
+        b.localGet(self.f64_loc1);
+        b.f64x2ReplaceLane(0);
+        self.setV(reg);
+    }
+
+    /// Pops an address, loads an S (`size_log2` 2) or D register from there.
+    pub fn emitLoadLane0(self: *EmitCtx, size_log2: u2, off: u32, reg: u5) void {
+        const b = &self.buf;
+        if (size_log2 == 2 and self.v_scalars and self.s_loc[reg] != 0xffff_ffff) {
+            b.f32Load(0, off);
+            return self.setS(reg);
+        }
+        if (size_log2 == 2) b.v128Load32Zero(0, off) else b.v128Load64Zero(0, off);
+        self.setV(reg);
+    }
+
+    /// Pops an address, stores the low `1 << size_log2` bytes of a register there.
+    pub fn emitStoreLane0(self: *EmitCtx, size_log2: u2, off: u32, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        if (self.v_scalars and (self.vs.vec & bit) == 0) {
+            if (size_log2 == 2 and self.s_loc[reg] != 0xffff_ffff and (self.vs.d_all & bit) == 0) {
+                self.getS(reg);
+                return b.f32Store(0, off);
+            }
+            if (size_log2 == 3 and self.d_loc[reg] != 0xffff_ffff and (self.vs.s_all & bit) == 0) {
+                self.getD(reg);
+                return b.f64Store(0, off);
+            }
+        }
+        self.getV(reg);
+        b.v128StoreLane(size_log2, 0, off, 0);
+    }
+
     pub inline fn getV(self: *EmitCtx, reg: u5) void {
+        if (self.tracksV()) {
+            const bit = @as(u32, 1) << reg;
+            self.pushV(reg);
+            if ((self.vs.vec & bit) == 0 and self.onStraightCode() and self.v_loc[reg] != 0xffff_ffff) {
+                self.buf.localTee(self.v_loc[reg]);
+                self.vs.vec |= bit;
+            }
+            return;
+        }
         if (self.sha1_sc_dirty != 0) {
             if (self.findSha1Slot(reg)) |s| {
                 const bit = @as(u4, 1) << s;
@@ -776,6 +1092,7 @@ pub const EmitCtx = struct {
     }
 
     pub inline fn setV(self: *EmitCtx, reg: u5) void {
+        if (self.tracksV()) return self.setTrackedV(reg);
         if (self.sha1_sc_base != 0xffff_ffff) {
             if (self.findSha1Slot(reg)) |s| {
                 const bit = @as(u4, 1) << s;
@@ -791,6 +1108,25 @@ pub const EmitCtx = struct {
             // Spill directly to cpu.vregs[reg] via scratch? Better: always allocate v_loc when v_mask bit set.
             self.buf.drop();
         }
+    }
+
+    fn setTrackedV(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = if (self.v_loc[reg] != 0xffff_ffff) self.v_loc[reg] else self.v_tmp1;
+        b.localSet(loc);
+        if (self.v_loc[reg] != 0xffff_ffff and (self.onStraightCode() or (self.vs.vec & bit) != 0)) {
+            self.dropScalars(bit);
+            self.vs.vec |= bit;
+            self.vs.dirty |= bit;
+            return;
+        }
+        if (((self.vs.s_all | self.vs.d_all) & bit) != 0) self.v_conflict = true;
+        // Written on this way only: `cpu` gets it at once, and the local serves as a scratch.
+        self.dropScalars(bit);
+        b.localGet(p_cpu);
+        b.localGet(loc);
+        b.v128Store(4, vOffset(reg));
     }
 
     pub fn findHoisted(self: *const EmitCtx, rn: u5, is_write: bool, off: u64, size: u32) ?struct { slot: u8, off: u32 } {
@@ -903,6 +1239,10 @@ pub const EmitCtx = struct {
         const b = &self.buf;
         switch (state) {
             .parked, .materialized, .ccmp_sub64, .ccmp_sub32, .ccmp_add64, .ccmp_add32 => return,
+            .fcmp32, .fcmp64 => {
+                self.pushFcmpNzcv(state == .fcmp64);
+                b.localSet(l_nzcv);
+            },
             .logic64 => {
                 // N = (res >> 63) << 31, Z = (res == 0) << 30, C = 0, V = 0
                 b.localGet(l_fl_r);
@@ -1124,7 +1464,7 @@ pub const EmitCtx = struct {
         if (kind != .branch_cond) return false;
         const is_eq = (cond == 0 and taken) or (cond == 1 and !taken);
         if (!is_eq) return false;
-        if (self.flag_state == .sub64 or self.flag_state == .sub32) {
+        if (self.flag_state == .sub64 or self.flag_state == .sub32 or self.flag_state == .fcmp64 or self.flag_state == .fcmp32) {
             self.buf.u32Const(0x6000_0000);
             self.buf.localSet(l_nzcv);
             self.flag_state = .materialized;
@@ -1149,6 +1489,37 @@ pub const EmitCtx = struct {
     fn emitLazyCondCore(self: *EmitCtx, base: FlagState, imm: ?u64, cond: u4) void {
         const b = &self.buf;
         switch (base) {
+            .fcmp32, .fcmp64 => {
+                const f64s = base == .fcmp64;
+                const a = if (f64s) self.fc64_loc else self.fc32_loc;
+                if (cond == 6 or cond == 7) { // unordered: one of them is not itself
+                    b.localGet(a);
+                    b.localGet(a);
+                    b.fcmp(.eq, f64s);
+                    b.localGet(a + 1);
+                    b.localGet(a + 1);
+                    b.fcmp(.eq, f64s);
+                    b.i32And();
+                    if (cond == 6) b.i32Eqz();
+                    return;
+                }
+                b.localGet(a);
+                b.localGet(a + 1);
+                // C is clear and N set only for "less", and N differs from V for "less" or unordered.
+                b.fcmp(switch (cond) {
+                    0 => .eq,
+                    1 => .ne,
+                    2, 3, 4, 5 => .lt,
+                    8, 9 => .le,
+                    10, 11 => .ge,
+                    12, 13 => .gt,
+                    else => unreachable,
+                }, f64s);
+                switch (cond) {
+                    2, 5, 8, 11, 13 => b.i32Eqz(),
+                    else => {},
+                }
+            },
             .sub64 => switch (cond) {
                 0 => {
                     b.localGet(l_fl_r);
@@ -1730,7 +2101,8 @@ pub const EmitCtx = struct {
             b.localGet(l_nzcv);
             b.i32Store(2, off_cpu_nzcv);
         }
-        if (self.has_simd and self.v_write_mask != 0) {
+        self.emitHomeVCold();
+        if (!self.v_in_cpu and self.has_simd and self.v_write_mask != 0) {
             for (0..32) |v| {
                 if (self.v_loc[v] != 0xffff_ffff and ((self.v_write_mask >> @intCast(v)) & 1) != 0) {
                     b.localGet(p_cpu);
@@ -1774,9 +2146,18 @@ pub const EmitCtx = struct {
             b.i64Load(3, off_cpu_tpidr_el0);
             b.localSet(self.tpidr_loc);
         }
+        if (self.v_in_cpu or self.v_scalars) {
+            if (self.onStraightCode()) {
+                self.resetV();
+            } else {
+                // The helper may have written any of them.
+                if (self.vs.loose() != 0) self.v_conflict = true;
+                self.vs = .{ .vec = self.vs.vec, .dirty = self.vs.dirty };
+            }
+        }
         if (self.has_simd and self.v_mask != 0) {
             for (0..32) |v| {
-                if (self.v_loc[v] != 0xffff_ffff) {
+                if (self.v_loc[v] != 0xffff_ffff and (!self.v_in_cpu or ((self.vs.vec >> @intCast(v)) & 1) != 0)) {
                     b.localGet(p_cpu);
                     b.v128Load(4, off_cpu_vregs + @as(u32, @intCast(v)) * 16);
                     b.localSet(self.v_loc[v]);
@@ -1858,6 +2239,7 @@ pub const EmitCtx = struct {
         const words = @as(i64, @bitCast(pc -% self.entry_pc)) >> 2;
         if (self.fast_chain and words >= -(1 << 23) and words < (1 << 23)) {
             self.emitStoreX(self.x_dirty);
+            self.emitHomeVCold();
             if (self.flag_state == .materialized) self.emitStoreNzcv();
             b.localGet(l_va);
             b.localSet(l_miss_va);
@@ -2129,6 +2511,9 @@ const Usage = struct {
     x_write: u32 = 0,
     v: u32 = 0,
     v_write: u32 = 0,
+    /// V registers that some instruction uses as a float or as a double.
+    s: u32 = 0,
+    d: u32 = 0,
     uses_nzcv: bool = false,
     writes_nzcv: bool = false,
     tpidr: bool = false,
@@ -2145,6 +2530,10 @@ fn scanUsageCluster(
 ) LocalCounts {
     ctx.x_loc = @splat(0xffff_ffff);
     ctx.v_loc = @splat(0xffff_ffff);
+    ctx.s_loc = @splat(0xffff_ffff);
+    ctx.d_loc = @splat(0xffff_ffff);
+    ctx.fc32_loc = 0xffff_ffff;
+    ctx.fc64_loc = 0xffff_ffff;
     ctx.tpidr_loc = 0xffff_ffff;
     ctx.f32_loc0 = 0xffff_ffff;
     ctx.f32_loc1 = 0xffff_ffff;
@@ -2177,6 +2566,10 @@ fn scanUsageCluster(
     ctx.writes_nzcv = usage.writes_nzcv;
     ctx.v_mask = usage.v;
     ctx.v_write_mask = usage.v_write;
+    ctx.v_in_cpu = ctx.has_simd and ctx.mem_home and !usage.sha256;
+    ctx.v_scalars = ctx.has_simd and ctx.want_scalars and !usage.sha256;
+    ctx.v_conflict = false;
+    ctx.resetV();
 
     var next_loc: u32 = EmitCtx.first_dyn_i64;
     var counts: LocalCounts = .{};
@@ -2195,13 +2588,29 @@ fn scanUsageCluster(
     if (ctx.has_simd and usage.v != 0) {
         ctx.f32_loc0 = next_loc;
         ctx.f32_loc1 = next_loc + 1;
-        next_loc += 2;
-        counts.n_f32 = 2;
+        ctx.fc32_loc = next_loc + 2;
+        next_loc += 4;
+        counts.n_f32 = 4;
+        if (ctx.v_scalars) for (0..32) |v| {
+            if (((usage.s >> @intCast(v)) & 1) != 0) {
+                ctx.s_loc[v] = next_loc;
+                next_loc += 1;
+                counts.n_f32 += 1;
+            }
+        };
 
         ctx.f64_loc0 = next_loc;
         ctx.f64_loc1 = next_loc + 1;
-        next_loc += 2;
-        counts.n_f64 = 2;
+        ctx.fc64_loc = next_loc + 2;
+        next_loc += 4;
+        counts.n_f64 = 4;
+        if (ctx.v_scalars) for (0..32) |v| {
+            if (((usage.d >> @intCast(v)) & 1) != 0) {
+                ctx.d_loc[v] = next_loc;
+                next_loc += 1;
+                counts.n_f64 += 1;
+            }
+        };
 
         ctx.v_tmp0 = next_loc;
         ctx.v_tmp1 = next_loc + 1;
@@ -2236,6 +2645,8 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
     var x_write: u32 = 0;
     var v_mask: u32 = 0;
     var v_write: u32 = 0;
+    var s_mask: u32 = 0;
+    var d_mask: u32 = 0;
     var uses_nzcv = false;
     var writes_nzcv = false;
     var uses_tpidr = false;
@@ -2264,6 +2675,12 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
 
             if (is_fp_simd) {
                 if (has_simd) {
+                    if ((insn & 0x5e00_0000) == 0x1e00_0000 or (insn & 0xdf00_0000) == 0x5e00_0000 or (insn & 0xdf00_0000) == 0x5f00_0000) {
+                        const named = (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
+                        const is_cvt = (insn & 0xff3e_7c00) == 0x1e22_4000; // FCVT between the two
+                        if (is_cvt or ((insn >> 22) & 1) == 0) s_mask |= named;
+                        if (is_cvt or ((insn >> 22) & 1) != 0) d_mask |= named;
+                    }
                     const is_scalar_1src = (insn & 0x5f20_7c00) == 0x1e20_4000; // FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*
                     const is_fp_imm = (insn & 0x5f20_1fe0) == 0x1e20_1000; // FMOV #imm
                     const is_fcmp_zero = (insn & 0x5f20_fc07) == 0x1e20_2000 and ((insn >> 3) & 1) != 0; // FCMP Vn, #0.0
@@ -2328,6 +2745,11 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
             if (is_vec_ls) {
                 if (has_simd) {
                     v_mask |= (@as(u32, 1) << r0);
+                    if ((insn & 0x3a00_0000) == 0x2800_0000) { // pair
+                        if ((insn >> 30) == 0) s_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r10);
+                    } else if ((insn >> 30) == 2 or ((insn & 0x3b00_0000) == 0x1800_0000 and (insn >> 30) == 0)) {
+                        s_mask |= @as(u32, 1) << r0;
+                    }
                     if ((insn & 0x3b00_0000) == 0x1800_0000) {
                         // Literal V load: no GPRs touched at all!
                         v_write |= @as(u32, 1) << r0;
@@ -2606,6 +3028,8 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
         .x_write = x_write,
         .v = v_mask,
         .v_write = v_write,
+        .s = s_mask & v_mask,
+        .d = d_mask & v_mask,
         .uses_nzcv = uses_nzcv,
         .writes_nzcv = writes_nzcv,
         .tpidr = uses_tpidr,
@@ -3832,6 +4256,7 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
         .fallthrough => blk.insn_len,
         else => blk.insn_len - 1,
     };
+    if (!ctx.mem_home) ctx.body_nest = b.nest;
     ctx.sp_aligned_known = false;
     ctx.sha1_sc_reg = @splat(0xff);
     ctx.sha1_sc_dirty = 0;
@@ -3881,7 +4306,7 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
                     prev_word = e.word;
                     same_run = 1;
                 }
-                emitInsn(ctx, e.pc, e.word);
+                emitInsnSettled(ctx, body_slice[i..][0..1]);
                 // Prevent host JIT constant-folding of synthetic CPU frequency/latency
                 // calibration loops (e.g. 100 consecutive identical `adds w0, w0, #1`)
                 // which would otherwise report >150 GHz and overflow 16-bit MHz fields.
@@ -3913,15 +4338,12 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
                 const skip_n: usize = e.extra;
                 const saved_fl = ctx.saveFlags();
                 const saved_sp_aligned = ctx.sp_aligned_known;
+                if (skipConflicts(ctx, body_slice[i + 1 ..][0..skip_n])) ctx.settleV();
                 emitCondFor(ctx, t.kind, t.cond, t.reg, t.bit_pos, t.is64);
                 b.i32Eqz(); // Execute skipped body when branch is NOT taken!
                 b.if_(.void);
                 ctx.cur_blk_idx = 0xff;
-                for (0..skip_n) |k| {
-                    const se = body_slice[i + 1 + k];
-                    emitInsn(ctx, se.pc, se.word);
-                    updateSpAlignedState(ctx, se.word);
-                }
+                emitSkippedInsns(ctx, body_slice[i + 1 ..][0..skip_n]);
                 // Account for the conditionally executed instructions!
                 ctx.resetAndFlushSha1Scalar();
                 b.localGet(EmitCtx.p_budget);
@@ -3940,10 +4362,53 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
         }
     }
     ctx.resetAndFlushSha1Scalar();
+    ctx.endBlockV();
     ctx.mem_plan_active = false;
     ctx.dead_flags_mask = 0;
     ctx.cur_blk_idx = 0xff;
     return rg_uncond;
+}
+
+fn emitSkippedInsns(ctx: *EmitCtx, insns: []const InsnEntry) void {
+    for (insns) |se| {
+        emitInsn(ctx, se.pc, se.word);
+        updateSpAlignedState(ctx, se.word);
+    }
+}
+
+/// Whether these instructions, which run only sometimes, write a register that is in a scalar
+/// local only: tries it, and takes everything back.
+fn skipConflicts(ctx: *EmitCtx, insns: []const InsnEntry) bool {
+    if (ctx.vs.loose() == 0 or ctx.v_conflict) return false;
+    const before = ctx.*;
+    ctx.buf.nest += 1;
+    ctx.cur_blk_idx = 0xff;
+    emitSkippedInsns(ctx, insns);
+    const conflict = ctx.v_conflict;
+    ctx.* = before;
+    return conflict;
+}
+
+/// Emits an instruction of a block's straight code. Some write a V register or call a helper
+/// on one of several ways: if that meets a register in a scalar local only, once more with all
+/// of them in their v128 locals.
+fn emitInsnSettled(ctx: *EmitCtx, insn: *const [1]InsnEntry) void {
+    const e = insn[0];
+    if (ctx.vs.loose() == 0 or ctx.v_conflict or !mayBranchInside(e.word)) return emitInsn(ctx, e.pc, e.word);
+    const before = ctx.*;
+    emitInsn(ctx, e.pc, e.word);
+    if (!ctx.v_conflict) return;
+    ctx.* = before;
+    ctx.settleV();
+    emitInsn(ctx, e.pc, e.word);
+}
+
+/// False for instructions that surely emit no code for V registers that runs only sometimes:
+/// scalar floating point and data processing.
+fn mayBranchInside(insn: u32) bool {
+    const op0 = (insn >> 25) & 0xf;
+    if ((insn & 0x5e00_0000) == 0x1e00_0000) return false;
+    return !((op0 & 0xe) == 0x8 or (op0 & 0x7) == 0x5);
 }
 
 /// Compile a multi-block region starting at `entry_pc` into `jit.emit_buf`.
@@ -5035,6 +5500,7 @@ pub fn compileRegion(
         .slot_hot_ptr = slot_hot_ptr,
         .want_home = jit.is_v8 and cl_info.nc == 1,
         .others_park = jit.is_v8,
+        .want_scalars = true,
         .want_tier_up = jit.is_v8 and (jit.caps & rt.cap_simd128) != 0,
         .track_webkit_omg = jit.is_webkit and !allow_omg and slot_ptr_valid,
         .webkit_omg_thresh = rt.webkitOmgThreshold(shape_code),
@@ -5056,11 +5522,20 @@ pub fn compileRegion(
 
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
     if (jit.is_v8) ctx.buf.hints = &jit.hint_buf;
-    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 1, 65536, 1, @intCast(cl_info.nc));
-
-    for (0..cl_info.nc) |c| {
-        const k: usize = cl_info.cl_size[c];
-        emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &cl_inner[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
+    const at_start = ctx;
+    var code_sec_pos: usize = undefined;
+    while (true) {
+        code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 1, 65536, 1, @intCast(cl_info.nc));
+        var conflict = false;
+        for (0..cl_info.nc) |c| {
+            const k: usize = cl_info.cl_size[c];
+            emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &cl_inner[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
+            conflict = conflict or ctx.v_conflict;
+        }
+        if (!conflict) break;
+        ctx = at_start;
+        ctx.want_scalars = false;
+        jit.stats.no_scalars += 1;
     }
 
     ctx.buf.finishMultiModule(code_sec_pos);
@@ -5370,6 +5845,7 @@ const ClusterFlagInfo = struct {
     single_pred_fwd: [max_blocks]bool = @splat(false),
     fwd_valid: [max_blocks]u32 = @splat(0),
     fwd_dirty: [max_blocks]u32 = @splat(0),
+    fwd_v: [max_blocks]VState = @splat(.{}),
     fwd_flags: [max_blocks]EmitCtx.FlagSnapshot = @splat(.{ .state = .materialized, .imm = null, .def_state = .materialized, .def_imm = null }),
 };
 
@@ -5763,6 +6239,12 @@ fn emitClusterFunc(
                     ctx.emitLoadX(lu.x);
                     ctx.loop_valid = lu.x;
                     ctx.loop_dirty = lu.x_write;
+                    if (ctx.v_in_cpu) {
+                        ctx.resetV();
+                        ctx.emitLoadV(lu.v);
+                        ctx.loop_v = lu.v;
+                        ctx.loop_v_dirty = lu.v_write;
+                    }
                 }
                 b.loop(.void);
                 cur_inner_nest = b.nest;
@@ -5784,6 +6266,7 @@ fn emitClusterFunc(
                 ctx.restoreFlags(cfl.fwd_flags[pos]);
                 ctx.x_valid = cfl.fwd_valid[pos];
                 ctx.x_dirty = cfl.fwd_dirty[pos];
+                if (ctx.v_in_cpu) ctx.vs = cfl.fwd_v[pos];
             } else {
                 ctx.flag_state = if (ctx.mem_home) .parked else .materialized;
                 ctx.flag_imm = null;
@@ -5792,6 +6275,8 @@ fn emitClusterFunc(
                 const heads_loop = cur_inner_nest != 0 and pos == cur_inner_h;
                 ctx.x_valid = if (heads_loop) ctx.loop_valid else 0;
                 ctx.x_dirty = if (heads_loop) ctx.loop_dirty else 0;
+                ctx.resetV();
+                if (ctx.v_in_cpu and heads_loop) ctx.vs = .{ .vec = ctx.loop_v, .dirty = ctx.loop_v_dirty };
             }
             // The fast paths for loops have loops of their own, with ways out before their
             // writes: each register that the block names is in its local and to be stored.
@@ -5801,6 +6286,11 @@ fn emitClusterFunc(
                 ctx.emitLoadX(bu.x & ~ctx.x_valid);
                 ctx.x_valid |= bu.x;
                 ctx.x_dirty = ctx.x_valid;
+                if (ctx.v_in_cpu) {
+                    ctx.settleV();
+                    ctx.emitLoadV(bu.v);
+                    ctx.vs = .{ .vec = ctx.vs.vec | bu.v, .dirty = ctx.vs.vec | bu.v };
+                }
                 ctx.materializeFlags();
             }
             const prepared_len = b.len;
@@ -5830,6 +6320,8 @@ fn emitClusterFunc(
                 cur_inner_nest = 0;
                 ctx.loop_valid = 0;
                 ctx.loop_dirty = 0;
+                ctx.loop_v = 0;
+                ctx.loop_v_dirty = 0;
             }
         }
 
@@ -5840,6 +6332,7 @@ fn emitClusterFunc(
     ctx.flag_state = if (ctx.mem_home) .parked else .materialized;
     ctx.x_valid = 0;
     ctx.x_dirty = 0;
+    ctx.resetV();
     ctx.flag_imm = null;
     ctx.deferred_loop_state = .materialized;
     ctx.deferred_loop_imm = null;
@@ -8965,6 +9458,7 @@ fn emitBlockTerminatorSingle(ctx: *EmitCtx, blk: *const Block, entries: []const 
     if (ctx.mem_home and blk.term != .exit_step) {
         emitLinkFirst(ctx, blk);
         ctx.flushX(0xffff_ffff);
+        if (ctx.v_in_cpu) ctx.flushV(0xffff_ffff);
     }
     switch (blk.term) {
         .fallthrough => emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster),
@@ -9023,6 +9517,7 @@ fn emitLinkFirst(ctx: *EmitCtx, blk: *const Block) void {
 const EdgeNeeds = struct {
     /// Registers that may stay ahead of `cpu`.
     keeps: u32 = 0,
+    keeps_v: u32 = 0,
     /// The block takes flags as they are, or sets them before anything needs them.
     flags: bool = true,
 };
@@ -9032,7 +9527,7 @@ fn edgeNeeds(ctx: *const EmitCtx, target_bb: i16, cl_info: *const ClusterInfo, c
     const pos: usize = cl_info.pos_of[@intCast(target_bb)];
     const single = cfl.single_pred_fwd[pos];
     const stays = in_inner and (pos == inner_h or (single and cfl.in_inner[pos] == inner_h));
-    return .{ .keeps = if (stays) ctx.loop_dirty else 0, .flags = !single and !cfl.head_dead[pos] };
+    return .{ .keeps = if (stays) ctx.loop_dirty else 0, .keeps_v = if (stays) ctx.loop_v_dirty else 0, .flags = !single and !cfl.head_dead[pos] };
 }
 
 /// An edge between two blocks of a region whose state is in `cpu` between blocks.
@@ -9054,7 +9549,10 @@ fn emitHomeEdge(
     const need = edgeNeeds(ctx, target_bb, cl_info, cfl, inner_loop_h, inner_loop_nest != 0);
     if (target_pos > cur_pos) {
         ctx.emitStoreX(ctx.x_dirty & ~need.keeps);
+        if (ctx.v_in_cpu) ctx.emitStoreV(ctx.vs.dirty & ~need.keeps_v);
         if (cfl.single_pred_fwd[target_pos]) {
+            cfl.fwd_v[target_pos] = ctx.vs;
+            cfl.fwd_v[target_pos].dirty &= need.keeps_v;
             cfl.fwd_flags[target_pos] = ctx.saveFlags();
             cfl.fwd_valid[target_pos] = ctx.x_valid;
             cfl.fwd_dirty[target_pos] = ctx.x_dirty & need.keeps;
@@ -9065,6 +9563,7 @@ fn emitHomeEdge(
     const direct = inner_loop_nest != 0 and target_pos == inner_loop_h;
     if (!direct) {
         ctx.emitStoreX(ctx.x_dirty);
+        if (ctx.v_in_cpu) ctx.emitStoreV(ctx.vs.dirty);
         if (need.flags) ctx.emitParkFlags();
     }
     b.localGet(EmitCtx.p_budget);
@@ -9074,6 +9573,10 @@ fn emitHomeEdge(
     if (direct) {
         ctx.emitStoreX(ctx.x_dirty & ~need.keeps);
         ctx.emitLoadX(ctx.loop_valid & ~ctx.x_valid);
+        if (ctx.v_in_cpu) {
+            ctx.emitStoreV(ctx.vs.dirty & ~need.keeps_v);
+            ctx.emitLoadV(ctx.loop_v);
+        }
         if (need.flags) ctx.emitParkFlags();
         b.br(b.nest - inner_loop_nest);
     } else {
@@ -9082,7 +9585,10 @@ fn emitHomeEdge(
         b.br(b.nest - dispatch_nest);
     }
     b.else_();
-    if (direct) ctx.emitStoreX(ctx.x_dirty);
+    if (direct) {
+        ctx.emitStoreX(ctx.x_dirty);
+        if (ctx.v_in_cpu) ctx.emitStoreV(ctx.vs.dirty);
+    }
     if (direct or !need.flags) ctx.emitParkFlags();
     b.u64Const(target_pc);
     b.localSet(EmitCtx.l_npc);
@@ -9117,6 +9623,7 @@ fn emitHomeBranch(
             const t = edgeNeeds(ctx, blk.taken_bb, cl_info, cfl, inner_loop_h, in_inner);
             const f = edgeNeeds(ctx, blk.fall_bb, cl_info, cfl, inner_loop_h, in_inner);
             ctx.flushX(~(t.keeps | f.keeps));
+            if (ctx.v_in_cpu) ctx.flushV(~(t.keeps_v | f.keeps_v));
             const pending = ctx.saveFlags();
             const park_first = t.flags and f.flags;
             if (park_first) ctx.emitParkFlags();
@@ -9293,6 +9800,7 @@ fn emitBlockTerminatorMulti(
         .branch_reg => {
             emitLinkFirst(ctx, blk);
             ctx.flushX(0xffff_ffff);
+            if (ctx.v_in_cpu) ctx.flushV(0xffff_ffff);
         },
         .exit_step => {},
         else => return emitHomeBranch(ctx, blk, cur_pos, cl_info, dispatch_nest, bb_nest, cfl, inner_loop_h, inner_loop_nest),
@@ -9401,6 +9909,7 @@ fn emitBlockTerminatorMulti(
             }
             if (ctx.mem_home) {
                 ctx.flushX(~ctx.loop_dirty);
+                if (ctx.v_in_cpu) ctx.flushV(~ctx.loop_v_dirty);
                 return emitHomeEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, dispatch_nest, bb_nest, cfl, inner_loop_h, inner_loop_nest);
             }
             emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
@@ -9545,7 +10054,7 @@ fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
     var stack: [8]u128 = undefined;
     var sp: usize = 0;
     var code: std.Io.Reader = .fixed(ctx.buf.slice());
-    while (true) switch (try code.takeByte()) {
+    while (code.seek < code.end) switch (try code.takeByte()) {
         0x20 => { // local.get
             stack[sp] = locals[try code.takeByte()];
             sp += 1;
@@ -9555,12 +10064,14 @@ fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
             locals[try code.takeByte()] = stack[sp];
         },
         0x22 => locals[try code.takeByte()] = stack[sp - 1], // local.tee
+        0x45 => stack[sp - 1] = @intFromBool(stack[sp - 1] == 0), // i32.eqz
         0x04 => { // if
             _ = try code.takeByte();
             sp -= 1;
-            if (stack[sp] == 0) return null;
+            if (stack[sp] != 0) return null;
+            // The way out ends with a branch out of the function.
+            while (try code.takeByte() != 0x0b) {}
         },
-        0x05 => return locals[0], // else
         0xfd => {
             const op = try code.takeLeb128(u32);
             if (op == 0x0c) { // v128.const
@@ -9597,6 +10108,7 @@ fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
         },
         else => return error.UnknownOp,
     };
+    return locals[0];
 }
 
 test "FRSQRTS rounds after halving: 3 - a*b may overflow where its half does not" {

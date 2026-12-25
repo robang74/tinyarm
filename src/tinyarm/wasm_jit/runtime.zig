@@ -512,6 +512,8 @@ pub const Stats = extern struct {
     recomp_notehot: u64 = 0,
     recipes: u64 = 0,
     left_out: u64 = 0,
+    /// Regions emitted a second time, without scalar locals (`VState`).
+    no_scalars: u64 = 0,
     cold_sides: u64 = 0,
     compiles_shared: u64 = 0,
     trimmed: u64 = 0,

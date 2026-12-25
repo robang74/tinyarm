@@ -334,6 +334,8 @@ pub const Buf = struct {
 
     // ---- f32 / f64 ----------------------------------------------------------
 
+    pub const FloatCmp = enum(u8) { eq, ne, lt, gt, le, ge };
+    pub inline fn fcmp(self: *Buf, op: FloatCmp, is_f64: bool) void { self.byte(@as(u8, if (is_f64) 0x61 else 0x5b) + @intFromEnum(op)); }
     pub inline fn f32Eq(self: *Buf) void { self.byte(0x5b); }
     pub inline fn f32Ne(self: *Buf) void { self.byte(0x5c); }
     pub inline fn f32Lt(self: *Buf) void { self.byte(0x5d); }
