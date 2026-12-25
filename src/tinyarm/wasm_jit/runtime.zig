@@ -74,6 +74,8 @@ pub const jit_slot_pool_desktop: u32 = 16384;
 /// optimized module takes 32-64 KiB. 12,288 different modules stay far below, also with
 /// the dead ones that wait for a worker's garbage collection while Clang runs on all
 /// cores. Modules that several cores have count once: V8 gives them the same code.
+/// Phones get as many: with half of it, eight Clangs compiled nearly three times as often
+/// and took 136 s instead of 80 s.
 pub const jit_slot_pool_v8_smp_total: u32 = 12288;
 pub const jit_slot_pool_v8_smp_min: u32 = 1024;
 pub const jit_slot_pool_webkit: u32 = 3072;
@@ -109,21 +111,15 @@ pub const compile_flag_allow_omg: u32 = 0x8000_0000;
 pub const jit_slot_pool_spidermonkey_total: u32 = 2048;
 pub const jit_slot_pool_spidermonkey_max: u32 = 1536;
 pub const jit_slot_pool_spidermonkey_min: u32 = 64;
-/// Android (Chrome, Brave, WebView) has V8's limit too, but less memory. 6,144 slots for
-/// all cores are at most 384 MiB of live code.
-pub const jit_slot_pool_android_v8_total: u32 = 6144;
-pub const jit_slot_pool_android_v8_max: u32 = 2048;
-pub const jit_slot_pool_android_v8_min: u32 = 512;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
 
 /// The slots that all cores of a machine share, or null on SpiderMonkey, where each core
-/// keeps its even share. A core may have half of its even share in any case; beyond that
-/// the pool goes to the cores that have code to run (`canGrow`).
+/// keeps its even share. A core may have half of its even share in any case (an eighth on
+/// V8); beyond that the pool goes to the cores that have code to run (`canGrow`).
 pub fn slotPoolForCaps(caps: u32) ?u32 {
     if ((caps & cap_spidermonkey) != 0) return null;
     if ((caps & cap_mobile_webkit) != 0) return jit_slot_pool_mobile_webkit_total;
     if ((caps & cap_webkit_desktop) != 0) return jit_slot_pool_webkit_total;
-    if ((caps & cap_android_v8) != 0) return jit_slot_pool_android_v8_total;
     return jit_slot_pool_v8_smp_total;
 }
 
@@ -205,15 +201,6 @@ pub inline fn spidermonkeySlotsForSmp(smp_cpus: u32) u32 {
         jit_slot_pool_spidermonkey_total / n,
         jit_slot_pool_spidermonkey_min,
         jit_slot_pool_spidermonkey_max,
-    );
-}
-
-pub inline fn androidV8SlotsForSmp(smp_cpus: u32) u32 {
-    const n = @max(smp_cpus, 1);
-    return std.math.clamp(
-        jit_slot_pool_android_v8_total / n,
-        jit_slot_pool_android_v8_min,
-        jit_slot_pool_android_v8_max,
     );
 }
 
@@ -528,6 +515,8 @@ pub const Stats = extern struct {
     cold_sides: u64 = 0,
     compiles_shared: u64 = 0,
     trimmed: u64 = 0,
+    /// Garbage collections that this core asked for (V8).
+    collections: u64 = 0,
     t_jit_ns: u64 = 0,
     t_lookup_ns: u64 = 0,
     t_interp_ns: u64 = 0,
@@ -578,6 +567,7 @@ const host_api = if (enabled) struct {
     extern "tinyarm_host" fn tinyarm_jit_init_slots(count: u32) i32;
     extern "tinyarm_host" fn tinyarm_jit_compile(wasm_ptr: [*]const u8, wasm_len: u32, table_slot: u32) i32;
     extern "tinyarm_host" fn tinyarm_jit_free(table_slot: u32) void;
+    extern "tinyarm_host" fn tinyarm_jit_collect() void;
 } else struct {
     fn tinyarm_jit_caps() u32 {
         return 0;
@@ -589,6 +579,7 @@ const host_api = if (enabled) struct {
         return -1;
     }
     fn tinyarm_jit_free(_: u32) void {}
+    fn tinyarm_jit_collect() void {}
 };
 
 pub const RegionFn = *const fn (*aarch64_cpu.Cpu, *memory.MachineMemory, *WasmJit, i32) callconv(.c) i32;
@@ -648,8 +639,28 @@ const shared_module_buckets = 1 << 16;
 var shared_modules: [shared_module_buckets]u16 = @splat(0);
 /// Different modules alive in all cores (on engines that share nothing, all).
 var shared_live: u32 = 0;
+/// Modules that lost the last core that held them.
+var shared_dead: u32 = 0;
+/// 1 while a core collects garbage.
+var shared_collecting: u32 = 0;
 /// Promotions to OMG beyond each core's own share.
 var shared_omg: u32 = 0;
+
+/// V8 frees a dead module only after a full garbage collection of every worker that had it,
+/// and rarely starts one here by itself (`_fullGc` in tinyarm-jit.js). Until then the module
+/// keeps its machine code and its two or three memory mappings, of which Linux and Android
+/// allow a process 65,530. So a core collects after `gc_frees` modules of its own, and after
+/// `gc_dead` that died in all cores together: eight programs that share no code stay below
+/// 12,288 + 2 * 2,048 modules like eight that run the same.
+const gc_frees: u32 = 1024;
+const gc_dead: u32 = 2048;
+const gc_frees_min: u32 = 64;
+const gc_frees_idle: u32 = 256;
+
+pub inline fn collectionDue(frees: u32, dead: u32, idle: bool) bool {
+    if (frees >= gc_frees or (idle and frees >= gc_frees_idle)) return true;
+    return frees >= gc_frees_min and dead >= gc_dead;
+}
 
 const SharedCore = extern struct {
     /// Valid slots of the core.
@@ -879,6 +890,11 @@ pub const WasmJit = extern struct {
     /// Different modules that all cores may have, and slots that are a core's in any case.
     pool_total: u32 = 0,
     slot_min: u32 = 0,
+    /// An even share of the pool.
+    slot_share: u32 = 0,
+    /// Modules this core dropped since its last collection, and `shared_dead` at that time.
+    frees_since_gc: u32 = 0,
+    dead_at_gc: u32 = 0,
     /// Promotions to OMG that are a core's in any case, and those that all share.
     omg_min: u32 = 0,
     omg_shared: u32 = 0,
@@ -962,13 +978,12 @@ pub const WasmJit = extern struct {
                         desktopWebkitSlotsForSmp(smp_cpus)
                     else if ((self.caps & cap_spidermonkey) != 0)
                         spidermonkeySlotsForSmp(smp_cpus)
-                    else if ((self.caps & cap_android_v8) != 0)
-                        androidV8SlotsForSmp(smp_cpus)
                     else
                         desktopSlotsForSmp(smp_cpus);
                     if (slotPoolForCaps(self.caps)) |total| {
                         self.pool_total = @max(total, even_share);
-                        self.slot_min = @max(even_share / 2, 64);
+                        self.slot_share = even_share;
+                        self.slot_min = @max(even_share / @as(u32, if (self.is_v8) 8 else 2), 64);
                     }
                     const want_slots: u32 = if (self.pool_total != 0) self.pool_total else even_share;
                     const base = host_api.tinyarm_jit_init_slots(want_slots);
@@ -1543,9 +1558,26 @@ pub const WasmJit = extern struct {
         self.valid_count -= 1;
         @atomicStore(u32, &shared_cores[self.cpu_index % shared_cores.len].used, self.valid_count -| self.omg_count, .monotonic);
         if (self.is_v8) {
+            self.frees_since_gc += 1;
             if (@atomicRmw(u16, &shared_modules[self.slot_module[slot_off]], .Sub, 1, .monotonic) != 1) return;
+            _ = @atomicRmw(u32, &shared_dead, .Add, 1, .monotonic);
         }
         _ = @atomicRmw(u32, &shared_live, .Sub, 1, .monotonic);
+    }
+
+    /// Collects garbage if it is time. Only while other cores need not wait for this one:
+    /// it takes 10 to 60 ms. One core at a time, as the host needs much memory for a moment;
+    /// the others stay due.
+    fn collectIfDue(self: *WasmJit, idle: bool) void {
+        if (!self.is_v8) return;
+        const dead = @atomicLoad(u32, &shared_dead, .monotonic);
+        if (!collectionDue(self.frees_since_gc, dead -% self.dead_at_gc, idle)) return;
+        if (@cmpxchgStrong(u32, &shared_collecting, 0, 1, .acquire, .monotonic) != null) return;
+        defer @atomicStore(u32, &shared_collecting, 0, .release);
+        host_api.tinyarm_jit_collect();
+        self.stats.collections += 1;
+        self.frees_since_gc = 0;
+        self.dead_at_gc = dead;
     }
 
     pub inline fn slotAt(self: *const WasmJit, slot_off: usize) *SlotEntry {
@@ -1605,6 +1637,13 @@ pub const WasmJit = extern struct {
         }
     }
 
+    /// For a core without work, while no other waits for it. `quiet`: nothing has come for
+    /// it meanwhile that a collection would delay.
+    pub fn whileIdle(self: *WasmJit, cpu: *aarch64_cpu.Cpu, quiet: bool) void {
+        self.trimForOthers(cpu);
+        if (quiet) self.collectIfDue(true);
+    }
+
     /// Second-chance clock over the slots. OMG code stays: JSC keeps it for as long
     /// as the worker lives, so nothing would be gained.
     fn evictOne(self: *WasmJit, cpu: *aarch64_cpu.Cpu) bool {
@@ -1639,7 +1678,7 @@ pub const WasmJit = extern struct {
         var evicted = false;
         for (0..8) |_| {
             if (self.canGrow()) break;
-            if (evicted and self.valid_count -| self.omg_count <= 2 * self.slot_min) break;
+            if (evicted and self.valid_count -| self.omg_count <= self.slot_share) break;
             if (!self.evictOne(cpu)) break;
             evicted = true;
             self.stats.evictions += 1;
@@ -1952,6 +1991,7 @@ pub const WasmJit = extern struct {
         const shared = cpu.smpShared();
         if (shared) |sh| sh.beginHostWait(cpu.cpu_index);
         const t_js0 = if (self.profile_enabled) nowNs() else 0;
+        self.collectIfDue(false);
         const rc = host_api.tinyarm_jit_compile(self.emit_buf[0..compile_res.wasm_len].ptr, @intCast(compile_res.wasm_len), table_idx);
         if (self.profile_enabled) self.stats.t_compile_js_ns += nowNs() -| t_js0;
         if (shared) |sh| {
@@ -2244,6 +2284,7 @@ pub const WasmJit = extern struct {
 
         const shared = cpu.smpShared();
         if (shared) |sh| sh.beginHostWait(cpu.cpu_index);
+        self.collectIfDue(false);
         const compile_slot_arg: u32 = if (slot.omg_promoted) (slot.table_idx | compile_flag_allow_omg) else slot.table_idx;
         const rc = host_api.tinyarm_jit_compile(self.emit_buf[0..compile_res.wasm_len].ptr, @intCast(compile_res.wasm_len), compile_slot_arg);
         if (shared) |sh| {
@@ -2355,6 +2396,8 @@ pub const WasmJit = extern struct {
                     // cross-isolate `WasmEngine::TriggerGC` `StackGuard` interrupts.
                     sh.beginHostWait(cpu.cpu_index);
                     _ = host_api.tinyarm_jit_caps();
+                    // A core that compiles nothing may still have dropped slots for others.
+                    self.collectIfDue(false);
                     sh.endHostWait(cpu.cpu_index);
                     cpu.smpServiceTlb();
                     cpu.smpSyncDecodedEpoch();
@@ -2938,9 +2981,9 @@ pub const WasmJit = extern struct {
                 self.stats.code_flushes,
             },
         );
-        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} trimmed={d} slots={d} live={d}/{d}\n", .{
-            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes,                         self.stats.left_out, self.stats.cold_sides, self.stats.compiles_shared,
-            self.stats.trimmed,       self.valid_count,          @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
+        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} trimmed={d} collections={d} slots={d} live={d}/{d}\n", .{
+            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes, self.stats.left_out,                        self.stats.cold_sides, self.stats.compiles_shared,
+            self.stats.trimmed,       self.stats.collections,    self.valid_count,   @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
         });
         try writer.print(
             "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) omg={d}/{d} xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) recomp(c={d} s={d} nh={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
@@ -3449,20 +3492,12 @@ test "webkit and desktop slot pools scale across SMP cores" {
     try std.testing.expectEqual(@as(u32, 3072), desktopSlotsForSmp(4));
     try std.testing.expectEqual(@as(u32, 1536), desktopSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 1024), desktopSlotsForSmp(64));
-
-    try std.testing.expectEqual(@as(u32, 2048), androidV8SlotsForSmp(0));
-    try std.testing.expectEqual(@as(u32, 2048), androidV8SlotsForSmp(1));
-    try std.testing.expectEqual(@as(u32, 2048), androidV8SlotsForSmp(2));
-    try std.testing.expectEqual(@as(u32, 1536), androidV8SlotsForSmp(4));
-    try std.testing.expectEqual(@as(u32, 768), androidV8SlotsForSmp(8));
-    try std.testing.expectEqual(@as(u32, 512), androidV8SlotsForSmp(16));
-    try std.testing.expectEqual(@as(u32, 512), androidV8SlotsForSmp(64));
 }
 
 test "each engine's pool leaves room for code that is not promoted" {
     try std.testing.expectEqual(null, slotPoolForCaps(cap_spidermonkey));
     try std.testing.expectEqual(jit_slot_pool_v8_smp_total, slotPoolForCaps(cap_simd128).?);
-    try std.testing.expectEqual(jit_slot_pool_android_v8_total, slotPoolForCaps(cap_android_v8).?);
+    try std.testing.expectEqual(jit_slot_pool_v8_smp_total, slotPoolForCaps(cap_android_v8).?);
     // `evictOne` passes over promoted slots: others must always be left.
     try std.testing.expect(webkit_omg_pool_mobile_total <= slotPoolForCaps(cap_mobile_webkit).? / 2);
     try std.testing.expect(webkit_omg_pool_desktop_total <= slotPoolForCaps(cap_webkit_desktop).? / 2);
@@ -3486,6 +3521,8 @@ test "the compile threshold follows churn, not a full pool" {
 fn resetSharedModules() void {
     for (&shared_recipes) |*r| @atomicStore(u32, &r.tag, 0, .monotonic);
     @atomicStore(u32, &shared_live, 0, .monotonic);
+    @atomicStore(u32, &shared_dead, 0, .monotonic);
+    @atomicStore(u32, &shared_collecting, 0, .monotonic);
     for (&shared_modules) |*m| @atomicStore(u16, m, 0, .monotonic);
     shared_cores = @splat(.{});
 }
@@ -3513,6 +3550,7 @@ test "slots get memory as they are needed, and a full pool evicts" {
     for (0..jit.slot_count) |i| jit.free_slots[i] = @intCast(jit.slot_count - 1 - i);
     jit.pool_total = slot_chunk_len + 10;
     jit.slot_min = 4;
+    jit.slot_share = 8;
 
     const take = takeTestSlot;
     try testing.expectEqual(slot_chunk_len, jit.slot_limit);
@@ -3559,7 +3597,8 @@ test "cores that held the same modules stay in the pool with different ones" {
         j.free_top = j.slot_count;
         for (0..j.slot_count) |k| j.free_slots[k] = @intCast(j.slot_count - 1 - k);
         j.pool_total = 2 * slot_chunk_len;
-        j.slot_min = j.pool_total / (2 * cores);
+        j.slot_share = j.pool_total / cores;
+        j.slot_min = j.slot_share / 8;
     }
     const pool = jits[0].pool_total;
     // The kernel, or threads of one process: each core has all of it.
@@ -3595,6 +3634,75 @@ test "cores that held the same modules stay in the pool with different ones" {
     jits[0].trimForOthers(&cpus[0]);
     try testing.expectEqual(had - 64, jits[0].valid_count);
     try testing.expect(jits[1].canGrow());
+}
+
+test "cores collect often enough that few dead modules wait" {
+    const testing = std.testing;
+    // A core that dropped nothing has nothing to find, whatever died elsewhere.
+    try testing.expect(!collectionDue(0, 1 << 20, true));
+    try testing.expect(!collectionDue(gc_frees_min - 1, gc_dead, true));
+    try testing.expect(collectionDue(gc_frees_min, gc_dead, false));
+    try testing.expect(!collectionDue(gc_frees - 1, gc_dead - 1, false));
+    try testing.expect(collectionDue(gc_frees, 0, false));
+    try testing.expect(collectionDue(gc_frees_idle, 0, true));
+
+    const cores = 8;
+    resetSharedModules();
+    defer resetSharedModules();
+    // The counter goes round.
+    @atomicStore(u32, &shared_dead, std.math.maxInt(u32) - 100, .monotonic);
+    var jits: [cores]*WasmJit = undefined;
+    var cpus: [cores]aarch64_cpu.Cpu = undefined;
+    var made: usize = 0;
+    defer for (jits[0..made], cpus[0..made]) |jit, *cpu| {
+        cpu.deinit();
+        jit.destroy();
+    };
+    for (&jits, &cpus, 0..) |*jit, *cpu, i| {
+        jit.* = try WasmJit.create(testing.allocator, 0, false, 1);
+        cpu.* = aarch64_cpu.Cpu.init(0, 0);
+        cpu.cpu_index = @intCast(i);
+        made += 1;
+        const j = jit.*;
+        j.cpu_index = @intCast(i);
+        j.is_v8 = true;
+        j.dead_at_gc = shared_dead;
+        j.slot_count = 2 * slot_chunk_len;
+        j.free_top = j.slot_count;
+        for (0..j.slot_count) |k| j.free_slots[k] = @intCast(j.slot_count - 1 - k);
+        j.pool_total = 2 * slot_chunk_len;
+        j.slot_share = j.pool_total / cores;
+        j.slot_min = j.slot_share / 8;
+    }
+    // Nothing is shared, so that each core alone keeps what it dropped until it collects.
+    var most: u32 = 0;
+    for (0..8 * gc_frees) |i| {
+        for (jits, &cpus, 1..) |jit, *cpu, core| {
+            jit.collectIfDue(false);
+            _ = takeTestSlot(jit, cpu, @intCast(core * 100_000 + i));
+        }
+        var waiting: u32 = 0;
+        for (jits) |jit| waiting += jit.frees_since_gc;
+        most = @max(most, waiting);
+    }
+    try testing.expect(most >= gc_dead and most <= gc_dead + cores * gc_frees_min);
+    for (jits) |jit| try testing.expect(jit.stats.collections > 8 and jit.stats.collections < 40);
+
+    // One at a time: a core that finds another collecting tries again later.
+    const jit = jits[0];
+    jit.frees_since_gc = gc_frees;
+    const collections = jit.stats.collections;
+    @atomicStore(u32, &shared_collecting, 1, .monotonic);
+    jit.collectIfDue(false);
+    try testing.expectEqual(collections, jit.stats.collections);
+    try testing.expectEqual(gc_frees, jit.frees_since_gc);
+    @atomicStore(u32, &shared_collecting, 0, .monotonic);
+    // An idle core that has just been woken does not begin one.
+    jit.whileIdle(&cpus[0], false);
+    try testing.expectEqual(collections, jit.stats.collections);
+    jit.whileIdle(&cpus[0], true);
+    try testing.expectEqual(collections + 1, jit.stats.collections);
+    try testing.expectEqual(@as(u32, 0), jit.frees_since_gc);
 }
 
 test "flags that a region parked come out as the instruction sets them" {

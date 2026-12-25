@@ -44,22 +44,25 @@
   //   across all Workers + main-thread JS JIT: 64 MiB every 16 frees triggers
   //   timely zone GC + background CodeSegment sweep during synchronous Worker
   //   execution so executable memory stays <1 GiB even under 8-core Clang.
-  // - V8/Blink: `WasmCodeManager` tracks executable pages process-wide (at most
-  //   4,095 MiB) rather than in per-isolate `external_memory`,
-  //   while `WasmModuleObject` occupies ~450 B in V8 `OldSpace`. Nudge `OldSpace`
-  //   with two `512 KiB` `FixedDoubleArray`s (`1 MiB`, vs v1.7.8's `16 MiB` burst)
-  //   every 8 frees on Android V8 (`128 KiB`/eviction -> sweeps every ~192-384
-  //   evictions at ~36-48 MiB worker heap) and every 16 frees on desktop V8
-  //   (`64 KiB`/eviction) so dead `NativeModule`s never accumulate past 1 GiB.
+  // - V8 frees a module only after a mark-compact of every worker that had it. It rarely
+  //   has a reason for one here: the heap stays small, and a core whose memory.grow made
+  //   the guest's RAM waits for another tenth of that. Each optimized module costs two or
+  //   three memory mappings, because V8 unmaps the first tier's code in its middle. Linux
+  //   and Android allow a process 65,530 (`vm.max_map_count`), and V8 ends the page beyond
+  //   them. Eight Clangs reached 57,500 before `_fullGc`, and stay below 30,000 with it.
   const COST_VERY_SLOW_US_PER_KIB = 180;
   const COST_WINDOW_COMPILES = 128;
-  const FREED_PER_NUDGE_V8 = 16;
-  const FREED_PER_NUDGE_ANDROID_V8 = 8;
   const V8_SLIM_LO_ARRAYS = 2;
   const V8_SLIM_LO_ELEMS = 65536; // 512 KiB FixedDoubleArray in V8 LargeObjectSpace
+  const V8_GC_STEP_BYTES = 128 << 20;
+  const V8_GC_BYTES_MAX = 8 * 2 ** 30;
+  const V8_GC_START_MS = 0.1;
+  const V8_GC_END_MS = 0.7;
+  const V8_GC_WAIT_MS = 10;
+  const V8_GC_MAX_MS = 100;
+  const V8_GC_ARRAY_LEN = 8192;
   const FREED_PER_NUDGE_WEBKIT = 16;
   const FREED_PER_NUDGE_SPIDERMONKEY = 16;
-  const V8_OOM_NUDGE_BYTES = 32 << 20;
   const NUDGE_BYTES_WEBKIT = 256 << 20;
   const NUDGE_BURST_WEBKIT = 32;
   const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
@@ -396,25 +399,27 @@
       this.retained = 0;
       this.maxRetained = 0;
       this.gcNudges = 0;
+      this.gcMs = 0;
+      this.maxGcMs = 0;
+      this.gcRefused = 0;
+      this.gcMissed = 0;
       this.refusedCount = 0;
       this.maxTouchPoints = Number(opts.maxTouchPoints) || 0;
       this.webkit = isWebKit();
       this.mobileWebKit = isMobileWebKit(this.maxTouchPoints);
       this.spiderMonkey = isSpiderMonkey();
-      this.androidV8 = isAndroidV8();
+      // On V8 the engine asks for a collection when it is due (`collect`).
       this.freedPerNudge = this.webkit
         ? FREED_PER_NUDGE_WEBKIT
         : this.spiderMonkey
           ? FREED_PER_NUDGE_SPIDERMONKEY
-          : this.androidV8
-            ? FREED_PER_NUDGE_ANDROID_V8
-            : FREED_PER_NUDGE_V8;
+          : 0;
       this.detachNudges = detachNudges();
       this.nudgeBytes = this.webkit
         ? NUDGE_BYTES_WEBKIT
         : this.spiderMonkey
           ? NUDGE_BYTES_SPIDERMONKEY
-          : V8_OOM_NUDGE_BYTES;
+          : 0;
       this.freedSinceNudge = 0;
       this.slowCompiles = false;
       this.costLevel = 1;
@@ -470,12 +475,7 @@
     _nudgeGc() {
       try {
         if (!this.webkit && !this.spiderMonkey) {
-          for (let i = 0; i < V8_SLIM_LO_ARRAYS; i += 1) {
-            const arr = new Array(V8_SLIM_LO_ELEMS);
-            arr[0] = this.gcNudges + i + 0.5;
-            arr[V8_SLIM_LO_ELEMS - 1] = 1.5;
-          }
-          this.gcNudges += 1;
+          this._fullGc();
           return;
         }
         const bursts = this.webkit ? NUDGE_BURST_WEBKIT : 1;
@@ -491,18 +491,66 @@
       }
     }
 
-    _emergencyGc() {
-      if (this.webkit || this.spiderMonkey) {
-        this._nudgeGc();
-        this._nudgeGc();
-        return;
+    // Has V8 do a mark-compact; false if it did none. V8 starts marking when a buffer brings
+    // its external memory over a limit, which it derives from what it held at the last
+    // mark-compact. Nobody touches these buffers, but Linux and Windows count them as memory
+    // in use, and Chrome's sandbox on Linux allows a process 8 GB: so each is freed at once,
+    // and the next one is a step larger. Small allocations then end the marking, which V8
+    // advances by as much as is allocated. V8 thus computes its next limit without a buffer,
+    // and the first or second step reaches it again.
+    // A buffer that starts the marking takes far longer than the others, and so does the
+    // moment when it ends.
+    _markCompact() {
+      const start = performance.now();
+      let last = start;
+      for (let bytes = V8_GC_STEP_BYTES; bytes <= V8_GC_BYTES_MAX; bytes += V8_GC_STEP_BYTES) {
+        const t = last;
+        if (t - start > V8_GC_MAX_MS) break;
+        new ArrayBuffer(bytes, { maxByteLength: bytes }).transferToFixedLength(0);
+        last = performance.now();
+        if (last - t < V8_GC_START_MS) continue;
+        const end = last + V8_GC_WAIT_MS;
+        while (last < end) {
+          const arr = new Array(V8_GC_ARRAY_LEN);
+          arr[0] = 0.5;
+          const now = performance.now();
+          if (now - last > V8_GC_END_MS) return true;
+          last = now;
+        }
       }
+      return false;
+    }
+
+    // The first mark-compact finds the dead modules. V8 (since 15.3) lets go of them when the
+    // next one starts, as a worker that never returns to its event loop does not sweep.
+    _fullGc() {
+      const start = performance.now();
       try {
-        const ab = new ArrayBuffer(this.nudgeBytes);
-        if (ab.byteLength > 0) this.gcNudges += 1;
+        if (!this._markCompact() || !this._markCompact()) this.gcMissed += 1;
       } catch (_) {
-        if (this.nudgeBytes > (4 << 20)) this.nudgeBytes >>= 1;
+        // No room. V8 has collected everything it could before it gave up.
+        this.gcRefused += 1;
       }
+      // A minor collection, for what a mark-compact leaves to the start of any other.
+      for (let i = 0; i < V8_SLIM_LO_ARRAYS; i += 1) {
+        const arr = new Array(V8_SLIM_LO_ELEMS);
+        arr[0] = this.gcNudges + i + 0.5;
+        arr[V8_SLIM_LO_ELEMS - 1] = 1.5;
+      }
+      const dt = performance.now() - start;
+      this.gcNudges += 1;
+      this.gcMs += dt;
+      if (dt > this.maxGcMs) this.maxGcMs = dt;
+    }
+
+    collect() {
+      if (!this.webkit && !this.spiderMonkey) this._nudgeGc();
+    }
+
+    // Two cycles: the second one frees what the first one found.
+    _emergencyGc() {
+      this._nudgeGc();
+      this._nudgeGc();
     }
 
     _costFeedback() {
@@ -680,7 +728,7 @@
       const usPerKiB = this.compileBytes > 0 ? (this.compileMs * 1000) / (this.compileBytes / 1024) : 0;
       const errSuffix = this.compileErrors > 0 ? ` err=${this.compileErrors}(${this.firstErrorMsg || ''})` : '';
       const omgSuffix = this.webkit ? ` omg=${this.webkitOmgUsed}/${this.webkitOmgBudget}` : '';
-      return `tinyarm-jit-host[cpu${this.cpuIndex}]: compiled=${this.compiledCount} live=${this.liveModules} maxLive=${this.maxLive} freed=${this.freedCount} bytes=${this.compileBytes} compileMs=${this.compileMs.toFixed(1)} (${usPerKiB.toFixed(1)} us/KiB, max=${this.maxCompileMs.toFixed(2)}ms) collected=${this.collectedCount} retained=${this.retained} maxRet=${this.maxRetained} gcNudges=${this.gcNudges} refused=${this.refusedCount}${omgSuffix}${errSuffix}`;
+      return `tinyarm-jit-host[cpu${this.cpuIndex}]: compiled=${this.compiledCount} live=${this.liveModules} maxLive=${this.maxLive} freed=${this.freedCount} bytes=${this.compileBytes} compileMs=${this.compileMs.toFixed(1)} (${usPerKiB.toFixed(1)} us/KiB, max=${this.maxCompileMs.toFixed(2)}ms) collected=${this.collectedCount} retained=${this.retained} maxRet=${this.maxRetained} gcNudges=${this.gcNudges} gcMs=${this.gcMs.toFixed(0)} maxGc=${this.maxGcMs.toFixed(1)} gcRefused=${this.gcRefused} gcMissed=${this.gcMissed} refused=${this.refusedCount}${omgSuffix}${errSuffix}`;
     }
 
     imports() {
@@ -689,6 +737,7 @@
         tinyarm_jit_init_slots: (count) => this.initSlots(count | 0),
         tinyarm_jit_compile: (ptr, len, slot) => this.compile(ptr, len, slot),
         tinyarm_jit_free: (slot) => this.freeSlot(slot),
+        tinyarm_jit_collect: () => this.collect(),
       };
     }
   }

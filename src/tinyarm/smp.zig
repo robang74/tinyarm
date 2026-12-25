@@ -537,7 +537,7 @@ pub const Shared = struct {
             const seq = per.wake.load(.seq_cst);
             if (per.power.load(.acquire) == .on_pending) break;
             if (comptime is_wasm_smp and wasm_jit.enabled) {
-                if (cpu.wasm_jit) |wj| wj.trimForOthers(cpu);
+                if (cpu.wasm_jit) |wj| wj.whileIdle(cpu, true);
             }
             const timeout_ns: u64 = if (hooks != null) std.time.ns_per_ms else 100 * std.time.ns_per_ms;
             self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }) catch {};
@@ -681,7 +681,8 @@ pub const Shared = struct {
         }
         // While others need not wait for this core.
         if (comptime is_wasm_smp and wasm_jit.enabled) {
-            if (cpu.wasm_jit) |wj| wj.trimForOthers(cpu);
+            const quiet = nothing_pending and per.wake.load(.seq_cst) == seq;
+            if (cpu.wasm_jit) |wj| wj.whileIdle(cpu, quiet);
         }
         per.running.store(1, .seq_cst);
         const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
