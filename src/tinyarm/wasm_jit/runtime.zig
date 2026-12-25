@@ -1567,8 +1567,9 @@ pub const WasmJit = extern struct {
     }
 
     /// Collects garbage if it is time. Only while other cores need not wait for this one: V8
-    /// lets go of the modules that the last collection found, mostly within 10 ms. One core at
-    /// a time, as the host needs much memory for a moment; the others stay due.
+    /// lets go of the modules that the last collection found, which takes 4 ms on a desktop and
+    /// 12 ms on a phone, and at times over 100 ms. One core at a time, as the host needs much
+    /// memory for a moment; the others stay due.
     fn collectIfDue(self: *WasmJit, idle: bool) void {
         if (!self.is_v8) return;
         const dead = @atomicLoad(u32, &shared_dead, .monotonic);
@@ -2024,6 +2025,10 @@ pub const WasmJit = extern struct {
         // If another core modified code while we compiled, discard cleanly.
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
             host_api.tinyarm_jit_free(table_idx);
+            if (self.is_v8) {
+                self.frees_since_gc += 1;
+                _ = @atomicRmw(u32, &shared_dead, .Add, 1, .monotonic);
+            }
             self.unallocSlot(slot_off);
             cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;

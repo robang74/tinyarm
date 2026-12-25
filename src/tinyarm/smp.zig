@@ -679,9 +679,11 @@ pub const Shared = struct {
             }
             per.stats.wfi_sleeps += 1;
         }
-        // While others need not wait for this core.
+        // While others need not wait for this core, and its own timer is not about to end.
         if (comptime is_wasm_smp and wasm_jit.enabled) {
-            const quiet = nothing_pending and per.wake.load(.seq_cst) == seq;
+            const waited = std.Io.Timestamp.now(self.io, .awake).toNanoseconds() - began;
+            const quiet = nothing_pending and per.wake.load(.seq_cst) == seq and
+                waited + 10 * std.time.ns_per_ms < max_ns;
             if (cpu.wasm_jit) |wj| wj.whileIdle(cpu, quiet);
         }
         per.running.store(1, .seq_cst);

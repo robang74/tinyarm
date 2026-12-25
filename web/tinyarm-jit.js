@@ -55,7 +55,7 @@
   const V8_GC_STEP_BYTES = 128 << 20;
   const V8_GC_BYTES_CAP = 2 ** 30;
   const V8_GC_BYTES_MAX = 8 * 2 ** 30;
-  const V8_GC_START_MS = 0.12;
+  const V8_GC_START_MS = 0.05;
   const V8_GC_PAUSE_MS = 0.7;
   const V8_GC_ARRAYS_MS = 2;
   const V8_GC_TRIES = 3;
@@ -500,11 +500,12 @@
     // Has V8 start marking; false if it did not, mostly because it is still marking.
     // V8 starts when a buffer brings its external memory over a limit, a tenth above what it
     // held at the last mark-compact, and looks only if the total is a new maximum: so the
-    // buffers grow. The one that starts the marking takes far longer than the others.
+    // buffers grow. The one that starts the marking takes far longer than another of its size
+    // right after it.
     _startMarking() {
-      const slow = Math.max(V8_GC_START_MS, 3 * Math.min(this._bufferMs(1 << 20), this._bufferMs(1 << 20)));
       for (let bytes = V8_GC_STEP_BYTES; bytes <= this.gcCap; bytes += V8_GC_STEP_BYTES) {
-        if (this._bufferMs(bytes) > slow) return true;
+        const ms = this._bufferMs(bytes);
+        if (ms > V8_GC_START_MS && ms > 3 * this._bufferMs(bytes)) return true;
       }
       return false;
     }
@@ -530,9 +531,9 @@
     // Nobody touches the buffers, but Linux and Windows count them as memory in use, and
     // Chrome's sandbox on Linux allows a process 8 GB: so each is freed at once, and they end
     // at 1 GiB. While V8 marks, one of 2 GiB would make it collect at once and count that
-    // buffer for its next limit, and later ones would grow to 8 GiB. The cap rises only as
-    // long as nothing starts below it. If V8 is still marking after the last try, the next
-    // call comes soon enough.
+    // buffer for its next limit, and later ones would grow to 8 GiB. The cap rises by a step
+    // per call, only as long as nothing starts below it. If V8 is still marking after the last
+    // try, the next call comes soon enough.
     _fullGc() {
       const start = performance.now();
       try {
@@ -542,9 +543,10 @@
           started = this._startMarking();
         }
         if (!started) this.gcMissed += 1;
-        this.gcCap = started ? V8_GC_BYTES_CAP : Math.min(1.25 * this.gcCap, V8_GC_BYTES_MAX);
+        this.gcCap = started ? V8_GC_BYTES_CAP : Math.min(this.gcCap + V8_GC_STEP_BYTES, V8_GC_BYTES_MAX);
       } catch (_) {
-        // No room. V8 has collected everything it could before it gave up.
+        // No room: V8 has collected everything it could before it gave up. Or a V8 before 11.4
+        // (May 2023), which has no way to free a buffer at once.
         this.gcRefused += 1;
       }
       const dt = performance.now() - start;
