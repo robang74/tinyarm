@@ -17,6 +17,8 @@ import {isMainThread, parentPort, Worker, workerData} from 'node:worker_threads'
 const RESULT_SIZE = 848;
 const BATCH = 16384;
 const SHOWN = 12;
+/** `sig` of a result: the program was still running at the engine's limit of steps. */
+const ENDLESS = 14;
 
 if (isMainThread) await compare();
 else serve(workerData);
@@ -96,6 +98,7 @@ async function compare() {
   const from = Number(values.from);
   const end = Math.min(total, from + Number(values.count));
   let differ = 0;
+  let endless = 0;
   for (let at = from; at < end; at += BATCH) {
     const to = Math.min(at + BATCH, end);
     const [compiled, interpreted] = await Promise.all(engines.map(async ({memory, threads, results}) => {
@@ -106,7 +109,13 @@ async function compare() {
     if (compiled.equals(interpreted)) continue;
     for (let i = 0; i < to - at; i++) {
       const [a, b] = [compiled, interpreted].map(all => all.subarray(i * RESULT_SIZE, (i + 1) * RESULT_SIZE));
-      if (a.equals(b) || ++differ > SHOWN) continue;
+      if (a.equals(b)) continue;
+      // The engines have different limits: they leave a program that never ends at different points.
+      if (a[6] === ENDLESS && b[6] === ENDLESS) {
+        endless++;
+        continue;
+      }
+      if (++differ > SHOWN) continue;
       const fields = [];
       for (let o = 0; o < RESULT_SIZE; o += 8) {
         const [x, y] = [a, b].map(one => one.readBigUInt64LE(o));
@@ -116,6 +125,6 @@ async function compare() {
     }
   }
   const sum = async name => (await Promise.all(engines[0].threads.map((thread, index) => call(thread, name, index)))).reduce((a, b) => a + b, 0n);
-  console.log(`${end - from} cases, ${differ} differ; ${await sum('worker_jit_compiles')} regions compiled (${await sum('worker_jit_fails')} refused), ${await sum('worker_jit_insns')} instructions in them`);
+  console.log(`${end - from} cases, ${differ} differ${endless ? `, ${endless} never end` : ''}; ${await sum('worker_jit_compiles')} regions compiled (${await sum('worker_jit_fails')} refused), ${await sum('worker_jit_insns')} instructions in them`);
   process.exit(differ ? 1 : 0);
 }
