@@ -1,7 +1,11 @@
 /* global WASI, ConsoleStdout, Directory, File, Fd, PreopenDirectory, wasi, TinyArmJitHost */
 
-importScripts('./browser_wasi_shim/index.js');
-importScripts('./tinyarm-jit.js');
+// These scripts and tinyarm.wasm only work with files of the same version. A page that adds a
+// query to this worker's address, such as ?v=1.7.11, gets the others by the same query; a
+// `wasmUrl` of its own needs one too.
+const VERSION_QUERY = self.location?.search ?? '';
+importScripts('./browser_wasi_shim/index.js' + VERSION_QUERY);
+importScripts('./tinyarm-jit.js' + VERSION_QUERY);
 
 const textEncoder = new TextEncoder();
 
@@ -172,7 +176,7 @@ async function preSpawnCpuWorkers(wasmModule, memory, smpCount, jitEnabled, jitS
   }
   const readyPromises = [];
   for (let cpuIndex = 1; cpuIndex < smpCount; cpuIndex += 1) {
-    const worker = new Worker('tinyarm-cpu-worker.js');
+    const worker = new Worker('tinyarm-cpu-worker.js' + VERSION_QUERY);
     cpuWorkers.push(worker);
     readyPromises.push(
       new Promise((resolve, reject) => {
@@ -267,7 +271,7 @@ function parseWasmMemoryInitial(wasmBuffer) {
 
 async function boot(message) {
   postStatus('loading', 'loading wasm');
-  const wasmResponse = await fetch(message.wasmUrl || 'tinyarm.wasm', {cache: 'no-store'});
+  const wasmResponse = await fetch(message.wasmUrl || 'tinyarm.wasm' + VERSION_QUERY, {cache: 'no-store'});
   if (!wasmResponse.ok) {
     throw new Error(`failed to fetch wasm: ${wasmResponse.status}`);
   }
@@ -680,7 +684,7 @@ async function startIoPrefetchWorker(httpInodes) {
   const sab = new SharedArrayBuffer(64 + 4 * 262144);
   const ctrl = new Int32Array(sab, 0, 16);
   const payload = new Uint8Array(sab, 64, 4 * 262144);
-  const worker = new Worker('tinyarm-io-worker.js');
+  const worker = new Worker('tinyarm-io-worker.js' + VERSION_QUERY);
   ioWorker = worker;
   const files = httpInodes.map(inode => ({
     url: new URL(inode.url, self.location.href).href,

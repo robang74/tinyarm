@@ -167,8 +167,13 @@ This rebuilds:
 - `zig-out/web/tinyarm.wasm` from this repo
 
 It also copies the pack into `zig-out/web/pack` with a static manifest, so
-`zig-out/web` can be served as a standalone demo directory. Start the localhost
-server with COOP/COEP headers for live terminal input:
+`zig-out/web` can be served as a standalone demo directory. `tinyarm.wasm` and the
+scripts in `web` only work with files of the same version. Browsers may keep scripts for
+hours, so a page should start its worker by a versioned address, such as
+`tinyarm-worker.js?v=1.7.11`; the worker loads the other files by the same query. A page
+that passes its own `wasmUrl` versions that too. A new `tinyarm.wasm` with older scripts does
+not start; an older one with new scripts runs, but on V8 never collects its dead modules.
+Start the localhost server with COOP/COEP headers for live terminal input:
 
 ```sh
 make web-serve

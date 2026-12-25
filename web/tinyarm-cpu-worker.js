@@ -9,7 +9,7 @@
  * Atomics.wait until core 0 spawns it via tinyarm_wasm_spawn_cpu().
  */
 
-importScripts('./tinyarm-jit.js');
+importScripts('./tinyarm-jit.js' + (self.location?.search ?? '')); // of the same version
 
 function makeMinimalWasi(memory, cpuIndex, postLog, baseTimeOrigin) {
   const ERRNO_SUCCESS = 0;
