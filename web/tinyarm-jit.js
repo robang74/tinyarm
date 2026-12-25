@@ -501,8 +501,9 @@
     // V8 starts when a buffer brings its external memory over a limit, a tenth above what it
     // held at the last mark-compact, and looks only if the total is a new maximum: so the
     // buffers grow. The one that starts the marking takes far longer than another of its size
-    // right after it.
+    // right after it. So does the very first one after guest code, of any size.
     _startMarking() {
+      this._bufferMs(1 << 20);
       for (let bytes = V8_GC_STEP_BYTES; bytes <= this.gcCap; bytes += V8_GC_STEP_BYTES) {
         const ms = this._bufferMs(bytes);
         if (ms > V8_GC_START_MS && ms > 3 * this._bufferMs(bytes)) return true;

@@ -228,11 +228,14 @@ The engines differ so much that most of what follows holds for one of them only.
 - Since 15.3 V8 lets go of dead modules only when the next mark-compact starts, because a worker
   that never returns to its event loop does not sweep. That is most of what a start costs: with
   eight Clangs 4 ms on the desktop and 12 ms on the phone, at most 35 and 108 ms; with eight
-  programs that share no code 15 and 46 ms, at most 290 and 340 ms.
+  programs that share no code 15 and 46 ms, at most 290 and 480 ms.
 - V8 charges each worker with the shared memory (4 GiB here), sets its limit a tenth above that,
   and looks only when the total is higher than ever since the last mark-compact. So the buffers
   grow in steps of 128 MiB, and one of 512 MiB starts the marking. It takes several times as
-  long as another of its size right after it, which tells the host that V8 has started.
+  long as another of its size right after it, which tells the host that V8 has started: at
+  least 0.16 ms on the desktop and 0.26 ms on the phone, where others mostly take 0.005 ms. But
+  the first buffer after guest code is slow at any size (0.07 and 0.1 ms), so a small one goes
+  first. Without it the host saw starts that were none, and the phone rose to 51,900 mappings.
 - Linux and Windows count untouched buffers as memory in use, and Chrome's sandbox on Linux
   allows a process 8 GB on machines with up to 16 GB of RAM. So each buffer is freed at once, and
   one core collects at a time.
@@ -248,13 +251,13 @@ The engines differ so much that most of what follows holds for one of them only.
 | 6,144 slots, minor collections (v1.7.10 on Android) | 126 s | 57,500 | 2.8 GiB |
 | 6,144 slots, full collections | 136 s | 21,900 | 2.0 GiB |
 | 12,288 slots, minor collections (v1.7.10 elsewhere) | 79 s | 45,400 | 2.6 GiB |
-| 12,288 slots, full collections | 80 s | 28,400 to 31,800 | 2.1 GiB |
+| 12,288 slots, full collections | 80 s | 28,700 | 2.1 GiB |
 
-- On an Android phone (Snapdragon 8 Elite Gen 5, 8 guest cores) eight Clangs take 187 s instead
-  of 265 s, with at most 34,000 mappings. All of Geekbench 6 runs, with about 36,000; before,
+- On an Android phone (Snapdragon 8 Elite Gen 5, 8 guest cores) eight Clangs take 184 s instead
+  of 265 s, with at most 35,000 mappings. All of Geekbench 6 runs, with about 36,000; before,
   its multi-core part ended the page.
-- Eight programs that share no code, with 4,000 functions each, are the hardest case: 22,000 to
-  27,000 mappings instead of 64,100, and a third more work in the same time.
+- Eight programs that share no code, with 4,000 functions each, are the hardest case: 24,000
+  mappings instead of 64,100, and a third more work in the same time.
 - It needs Chrome 114 (May 2023), whose JavaScript can free a buffer at once.
 - V8's own repair is Chromium change 9044731, still open in December 2026.
 
