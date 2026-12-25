@@ -187,7 +187,7 @@ pub const PerCpu = struct {
     /// TLBIs for one ASID that other cores broadcast. After a skipped one the core
     /// may no longer use what it keeps of address spaces that are not current.
     tlbi_skipped: atomic64.Value = .init(0),
-    /// 1 once the core has cached a global mapping of a user address.
+    /// 1 while the core may hold a global mapping of a user address (cleared by flushTlb).
     user_global: std.atomic.Value(u32) = .init(0),
     /// The idle wait of a secondary core (exact timeouts, see hostwake.zig);
     /// the boot core waits on hostwake's global waker instead.
@@ -614,6 +614,7 @@ pub const Shared = struct {
             // Published on TTBR/TCR writes, which a restored core has not
             // made: without it ASID-scoped shootdowns would skip the core.
             cpu.smpPublishAsid();
+            self.per_cpu[index].user_global.store(0, .seq_cst);
             if (index == 0) continue;
             // One machine clock: the boot core's.
             cpu.timer_started = boot_cpu.timer_started;
@@ -1419,4 +1420,92 @@ test "a core keeps no address space that a TLBI of another core may still be for
     cpu.smpServiceTlb();
     _ = cpu.writeTtbr0Fast(ttbr(6));
     try std.testing.expect(!kept(&cpu, 5));
+}
+
+test "a full TLB flush clears PerCpu.user_global so ASID-scoped TLBIs by VA skip other cores again" {
+    if (comptime !enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const ram_base = @import("boot.zig").ram_base_addr;
+    const ram = try allocator.alignedAlloc(u8, .@"16", 0x10000);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{ .low_ram = &.{}, .ram = ram, .devices = &bus };
+
+    const code_pa: u64 = ram_base + 0x0000;
+    const k_l1: u64 = ram_base + 0x1000;
+    const k_l2: u64 = ram_base + 0x2000;
+    const k_l3: u64 = ram_base + 0x3000;
+    const u_l1: u64 = ram_base + 0x4000;
+    const u_l2: u64 = ram_base + 0x5000;
+    const u_l3: u64 = ram_base + 0x6000;
+    const data_pa: u64 = ram_base + 0x7000;
+    const kernel_code_va: u64 = 0xffff_ff80_0000_0000;
+    const nonglobal_va: u64 = 0x0000;
+    const global_va: u64 = 0x1000;
+
+    const pte_table: u64 = 0x3;
+    const pte_page: u64 = 0x403; // valid | page | AF, EL1 RWX
+    const pte_ng: u64 = 1 << 11;
+
+    try mem.writeInt(u64, k_l1, k_l2 | pte_table);
+    try mem.writeInt(u64, k_l2, k_l3 | pte_table);
+    try mem.writeInt(u64, k_l3, code_pa | pte_page);
+    try mem.writeInt(u64, u_l1, u_l2 | pte_table);
+    try mem.writeInt(u64, u_l2, u_l3 | pte_table);
+    try mem.writeInt(u64, u_l3 + 0, data_pa | pte_page | pte_ng);
+    try mem.writeInt(u64, u_l3 + 8, data_pa | pte_page);
+    try mem.writeInt(u32, code_pa, 0xd508_871f); // tlbi vmalle1
+
+    var cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, kernel_code_va, 0);
+    defer cpu.deinit();
+    const shared = try Shared.create(allocator, std.testing.io, 2, &cpu, &mem, &bus);
+    defer shared.destroy();
+
+    cpu.tcr_el1 = 0x12_b519_3519; // 39-bit 4 KiB TTBR0/TTBR1, 16-bit ASID in TTBR0
+    cpu.ttbr1_el1 = k_l1;
+    cpu.ttbr0_el1 = (@as(u64, 1) << 48) | u_l1;
+    cpu.sctlr_el1 = 1; // MMU on
+    cpu.smpPublishAsid();
+
+    // Non-global TTBR0 walk leaves user_global clear; another ASID's TLBI by VA skips core 0.
+    try std.testing.expectEqual(data_pa, try cpu.translateAddress(&mem, nonglobal_va, .read));
+    try std.testing.expectEqual(@as(u32, 0), shared.per_cpu[0].user_global.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 0), shared.requestTlbFlush(1, .{ .asid = 2 }, nonglobal_va).targets);
+
+    // Global TTBR0 walk (like Linux's boot idmap) sets user_global; by-VA TLBIs of any ASID target core 0.
+    try std.testing.expectEqual(data_pa, try cpu.translateAddress(&mem, global_va, .read));
+    try std.testing.expectEqual(@as(u32, 1), shared.per_cpu[0].user_global.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 1), shared.requestTlbFlush(1, .{ .asid = 2 }, global_va).targets);
+    // ASID-only TLBI (without a VA) still skips core 0.
+    try std.testing.expectEqual(@as(u64, 0), shared.requestTlbFlush(1, .{ .asid = 2 }, null).targets);
+
+    // Switching TTBR0 or servicing a single-page TLBI must NOT clear user_global while a kept space
+    // or another page may still hold a global user mapping.
+    cpu.smpServiceTlb();
+    try std.testing.expectEqual(@as(u32, 1), shared.per_cpu[0].user_global.load(.seq_cst));
+    _ = cpu.writeTtbr0Fast((@as(u64, 3) << 48) | u_l1);
+    try std.testing.expectEqual(@as(u32, 1), shared.per_cpu[0].user_global.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 1), shared.requestTlbFlush(1, .{ .asid = 2 }, nonglobal_va).targets);
+    cpu.smpServiceTlb();
+
+    // Full TLB flush (TLBI VMALLE1) drops all current and kept global entries and clears user_global.
+    try cpu.step(&mem);
+    try std.testing.expectEqual(@as(u32, 0), shared.per_cpu[0].user_global.load(.seq_cst));
+    try std.testing.expectEqual(data_pa, try cpu.translateAddress(&mem, nonglobal_va, .read));
+    try std.testing.expectEqual(@as(u32, 0), shared.per_cpu[0].user_global.load(.seq_cst));
+    // Unrelated ASID skips core 0 again; core 0's current ASID (3) still targets core 0.
+    try std.testing.expectEqual(@as(u64, 0), shared.requestTlbFlush(1, .{ .asid = 2 }, nonglobal_va).targets);
+    try std.testing.expectEqual(@as(u64, 1), shared.requestTlbFlush(1, .{ .asid = 3 }, nonglobal_va).targets);
+    cpu.smpServiceTlb();
+
+    // Walking a global TTBR0 entry again re-arms user_global.
+    try std.testing.expectEqual(data_pa, try cpu.translateAddress(&mem, global_va, .read));
+    try std.testing.expectEqual(@as(u32, 1), shared.per_cpu[0].user_global.load(.seq_cst));
+    try std.testing.expectEqual(@as(u64, 1), shared.requestTlbFlush(1, .{ .asid = 2 }, global_va).targets);
+    cpu.smpServiceTlb();
+
+    // PSCI CPU_ON reset also clears user_global.
+    cpu.powerOnReset(ram_base, 0);
+    try std.testing.expectEqual(@as(u32, 0), shared.per_cpu[0].user_global.load(.seq_cst));
 }
