@@ -650,11 +650,12 @@ var shared_omg: u32 = 0;
 /// and rarely starts one here by itself (`_fullGc` in tinyarm-jit.js). Until then the module
 /// keeps its machine code and its two or three memory mappings, of which Linux and Android
 /// allow a process 65,530. So a core collects after `gc_frees` modules of its own, and after
-/// `gc_dead` that died in all cores together: eight programs that share no code stay below
-/// 12,288 + 2 * 2,048 modules like eight that run the same.
-const gc_frees: u32 = 1024;
-const gc_dead: u32 = 2048;
-const gc_frees_min: u32 = 64;
+/// `gc_dead` that died in all cores together. What one collection finds dead goes with the
+/// next: eight programs that share no code stay near 12,288 + 2 * 1,024 modules, like eight
+/// that run the same.
+const gc_frees: u32 = 512;
+const gc_dead: u32 = 1024;
+const gc_frees_min: u32 = 32;
 const gc_frees_idle: u32 = 256;
 
 pub inline fn collectionDue(frees: u32, dead: u32, idle: bool) bool {
@@ -1565,9 +1566,9 @@ pub const WasmJit = extern struct {
         _ = @atomicRmw(u32, &shared_live, .Sub, 1, .monotonic);
     }
 
-    /// Collects garbage if it is time. Only while other cores need not wait for this one:
-    /// it takes 10 to 60 ms. One core at a time, as the host needs much memory for a moment;
-    /// the others stay due.
+    /// Collects garbage if it is time. Only while other cores need not wait for this one: V8
+    /// lets go of the modules that the last collection found, mostly within 10 ms. One core at
+    /// a time, as the host needs much memory for a moment; the others stay due.
     fn collectIfDue(self: *WasmJit, idle: bool) void {
         if (!self.is_v8) return;
         const dead = @atomicLoad(u32, &shared_dead, .monotonic);

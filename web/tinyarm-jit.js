@@ -52,15 +52,13 @@
   //   them. Eight Clangs reached 57,500 before `_fullGc`, and stay below 30,000 with it.
   const COST_VERY_SLOW_US_PER_KIB = 180;
   const COST_WINDOW_COMPILES = 128;
-  const V8_SLIM_LO_ARRAYS = 2;
-  const V8_SLIM_LO_ELEMS = 65536; // 512 KiB FixedDoubleArray in V8 LargeObjectSpace
   const V8_GC_STEP_BYTES = 128 << 20;
+  const V8_GC_BYTES_CAP = 2 ** 30;
   const V8_GC_BYTES_MAX = 8 * 2 ** 30;
-  const V8_GC_START_MS = 0.1;
-  const V8_GC_END_MS = 0.7;
-  const V8_GC_WAIT_MS = 10;
-  const V8_GC_MAX_MS = 100;
-  const V8_GC_ARRAY_LEN = 8192;
+  const V8_GC_START_MS = 0.12;
+  const V8_GC_PAUSE_MS = 0.7;
+  const V8_GC_ARRAYS_MS = 2;
+  const V8_GC_TRIES = 3;
   const FREED_PER_NUDGE_WEBKIT = 16;
   const FREED_PER_NUDGE_SPIDERMONKEY = 16;
   const NUDGE_BYTES_WEBKIT = 256 << 20;
@@ -403,6 +401,7 @@
       this.maxGcMs = 0;
       this.gcRefused = 0;
       this.gcMissed = 0;
+      this.gcCap = V8_GC_BYTES_CAP;
       this.refusedCount = 0;
       this.maxTouchPoints = Number(opts.maxTouchPoints) || 0;
       this.webkit = isWebKit();
@@ -491,51 +490,62 @@
       }
     }
 
-    // Has V8 do a mark-compact; false if it did none. V8 starts marking when a buffer brings
-    // its external memory over a limit, which it derives from what it held at the last
-    // mark-compact. Nobody touches these buffers, but Linux and Windows count them as memory
-    // in use, and Chrome's sandbox on Linux allows a process 8 GB: so each is freed at once,
-    // and the next one is a step larger. Small allocations then end the marking, which V8
-    // advances by as much as is allocated. V8 thus computes its next limit without a buffer,
-    // and the first or second step reaches it again.
-    // A buffer that starts the marking takes far longer than the others, and so does the
-    // moment when it ends.
-    _markCompact() {
+    // An untouched buffer that is freed at once, and how long it took.
+    _bufferMs(bytes) {
       const start = performance.now();
-      let last = start;
-      for (let bytes = V8_GC_STEP_BYTES; bytes <= V8_GC_BYTES_MAX; bytes += V8_GC_STEP_BYTES) {
-        const t = last;
-        if (t - start > V8_GC_MAX_MS) break;
-        new ArrayBuffer(bytes, { maxByteLength: bytes }).transferToFixedLength(0);
-        last = performance.now();
-        if (last - t < V8_GC_START_MS) continue;
-        const end = last + V8_GC_WAIT_MS;
-        while (last < end) {
-          const arr = new Array(V8_GC_ARRAY_LEN);
-          arr[0] = 0.5;
-          const now = performance.now();
-          if (now - last > V8_GC_END_MS) return true;
-          last = now;
-        }
+      new ArrayBuffer(bytes, { maxByteLength: bytes }).transferToFixedLength(0);
+      return performance.now() - start;
+    }
+
+    // Has V8 start marking; false if it did not, mostly because it is still marking.
+    // V8 starts when a buffer brings its external memory over a limit, a tenth above what it
+    // held at the last mark-compact, and looks only if the total is a new maximum: so the
+    // buffers grow. The one that starts the marking takes far longer than the others.
+    _startMarking() {
+      const slow = Math.max(V8_GC_START_MS, 3 * Math.min(this._bufferMs(1 << 20), this._bufferMs(1 << 20)));
+      for (let bytes = V8_GC_STEP_BYTES; bytes <= this.gcCap; bytes += V8_GC_STEP_BYTES) {
+        if (this._bufferMs(bytes) > slow) return true;
       }
       return false;
     }
 
-    // The first mark-compact finds the dead modules. V8 (since 15.3) lets go of them when the
-    // next one starts, as a worker that never returns to its event loop does not sweep.
+    // Small arrays advance the marking by as much as they take, until a pause may have been
+    // its end.
+    _advanceMarking() {
+      const start = performance.now();
+      for (let last = start; last - start < V8_GC_ARRAYS_MS;) {
+        const arr = new Array(8192);
+        arr[0] = 0.5;
+        const now = performance.now();
+        if (now - last > V8_GC_PAUSE_MS) return;
+        last = now;
+      }
+    }
+
+    // Has V8 start a mark-compact. V8's threads mark while the guest runs on, and later
+    // compiles end the collection, in about 3 ms. V8 (since 15.3) lets go of the dead modules
+    // when the next one starts, as a worker that never returns to its event loop does not
+    // sweep.
+    //
+    // Nobody touches the buffers, but Linux and Windows count them as memory in use, and
+    // Chrome's sandbox on Linux allows a process 8 GB: so each is freed at once, and they end
+    // at 1 GiB. While V8 marks, one of 2 GiB would make it collect at once and count that
+    // buffer for its next limit, and later ones would grow to 8 GiB. The cap rises only as
+    // long as nothing starts below it. If V8 is still marking after the last try, the next
+    // call comes soon enough.
     _fullGc() {
       const start = performance.now();
       try {
-        if (!this._markCompact() || !this._markCompact()) this.gcMissed += 1;
+        let started = this._startMarking();
+        for (let i = 1; i < V8_GC_TRIES && !started; i += 1) {
+          this._advanceMarking();
+          started = this._startMarking();
+        }
+        if (!started) this.gcMissed += 1;
+        this.gcCap = started ? V8_GC_BYTES_CAP : Math.min(1.25 * this.gcCap, V8_GC_BYTES_MAX);
       } catch (_) {
         // No room. V8 has collected everything it could before it gave up.
         this.gcRefused += 1;
-      }
-      // A minor collection, for what a mark-compact leaves to the start of any other.
-      for (let i = 0; i < V8_SLIM_LO_ARRAYS; i += 1) {
-        const arr = new Array(V8_SLIM_LO_ELEMS);
-        arr[0] = this.gcNudges + i + 0.5;
-        arr[V8_SLIM_LO_ELEMS - 1] = 1.5;
       }
       const dt = performance.now() - start;
       this.gcNudges += 1;

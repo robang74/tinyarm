@@ -210,6 +210,46 @@ The engines differ so much that most of what follows holds for one of them only.
 | Optimizing a region at once | V8 tiers a function up after thousands of visits in slow code. A loop that only the warm-up call runs uses up that budget in microseconds. |
 | `sp`, `nzcv`, `x0`... first in `Cpu` | One-byte offsets on x86-64. |
 
+### The limit that ends pages on V8
+
+- Linux and Android allow a process 65,530 memory mappings (`vm.max_map_count`). When a change of
+  V8's code space needs one more, V8 ends the page ("Decommit Wasm code space" and similar),
+  which looks like a lack of memory and is none.
+- An optimized module takes two or three mappings, because V8 unmaps the code of its first
+  compiler, which lies in the middle. V8 returns all of them with the module.
+- That needs a full garbage collection (mark-compact) of *every* worker that had the module. V8
+  hardly starts one here: to it a module is a few hundred bytes. Minor collections, which v1.7.10
+  caused, never find a module dead. One worker was found to hold 13,500 modules, of which at most
+  6,144 were in use.
+- So the engine counts what it drops, and has the host start a collection when it is time
+  (`collectIfDue`, `_fullGc` in `web/tinyarm-jit.js`). An untouched resizable buffer that brings
+  V8's external memory over its limit starts the marking. V8's threads mark while the guest runs
+  on, and later compiles end the collection, with a pause of 3 ms.
+- Since 15.3 V8 lets go of dead modules only when the next mark-compact starts, because a worker
+  that never returns to its event loop does not sweep. A start takes 2 ms then, and up to 40 ms.
+- V8 charges each worker with the shared memory (4 GiB here), sets its limit a tenth above that,
+  and looks only when the total is higher than ever since the last mark-compact. So the buffers
+  grow in steps of 128 MiB, and one of 512 MiB starts the marking.
+- Linux and Windows count untouched buffers as memory in use, and Chrome's sandbox on Linux
+  allows a process 8 GB on machines with up to 16 GB of RAM. So each buffer is freed at once, and
+  one core collects at a time.
+- While V8 marks, another buffer does nothing until 2.3 GiB. Then V8 collects within the
+  allocation and counts the buffer for its next limit. From there the buffers climbed to 8 GiB,
+  and ended the page where that is all it may have. So they stop at 1 GiB. If none started the
+  marking, small arrays for 2 ms mostly end the one that runs, and the buffers start again.
+
+| Eight Clangs on the desktop, as a phone | Time | Mappings | Memory |
+|---|---|---|---|
+| 6,144 slots, minor collections (v1.7.10 on Android) | 126 s | 57,500 | 2.8 GiB |
+| 6,144 slots, full collections | 136 s | 21,900 | 2.0 GiB |
+| 12,288 slots, minor collections (v1.7.10 elsewhere) | 79 s | 45,400 | 2.6 GiB |
+| 12,288 slots, full collections | 79 s | 28,700 | 2.1 GiB |
+
+- @PHONE@
+- Eight programs that share no code, with 4,000 functions each, are the hardest case: 22,700
+  mappings instead of 64,100, and a fifth more work in the same time.
+- V8's own repair is Chromium change 9044731. Where it is in, the limit is not reached any more.
+
 ### What worked on WebKit
 
 - JavaScriptCore keeps optimized (OMG) code until the worker ends, and its memory for
@@ -240,6 +280,10 @@ The engines differ so much that most of what follows holds for one of them only.
 | A typed table of fixed size | No gain | The checks it saves are predicted. |
 | Several regions in one module | 10 s slower | More code per hot path, and a module is freed only as a whole. |
 | Raising the compile threshold while the pool churns (V8) | Slower | Interpreting costs more than compiling. |
+| One large buffer, or one that cannot be had, to make V8 collect | No collection, or an exception | V8 starts marking only at a new maximum, and ends it at a later allocation. |
+| Ending V8's collection at once, with small arrays | Eight Clangs 83 s instead of 79 s, 0.5 GiB more memory | V8 marks 64 KiB per array of 64 KiB, and its heap grows by the arrays. |
+| Buffers of 512 MiB that V8 frees itself | Pages with 8 GB of memory at most ended | Each core held 1 to 5 GiB, some of it until its next collection. |
+| Half the slots on Android | Eight Clangs 136 s instead of 79 s | The cores compile nearly three times as often. |
 | Guest state in `Cpu` between blocks on WebKit | Not used | Its first compiler keeps locals in memory anyway. |
 | Raising WebKit's threshold by one step at most | One Clang 81 s instead of 83 s, eight Clangs 336 s instead of 259 s | With many busy cores, compiling costs more than interpreting. |
 
@@ -249,13 +293,6 @@ The engines differ so much that most of what follows holds for one of them only.
 - A load pair or a group of accesses that crosses a page ends in a second compile without
   grouping: 6,000 in one Clang run.
 - V registers still travel in locals through a whole region.
-- Android has a pool of 6,144 slots. On the desktop with a phone's user agent, 12,288 took
-  eight Clangs from 126 s to 79 s, and 16,384 gained nothing more. The larger pool even
-  needs less memory (2.6 GiB instead of 2.9 for the whole process) and fewer mappings
-  (45,000 instead of 61,000; a module takes two, and Linux allows a process 65,530 by
-  default), because fewer dead modules wait for a worker's garbage collection. That limit
-  may be what ends pages on phones in the multi-core part of Geekbench 6. The larger pool
-  has not run there with several cores yet.
 - Firefox keeps its even share of 2,048 slots per core, and one busy core interprets about
   half of Clang. With a common pool of 4,096 slots, the back-off of WebKit and a warm-up
   call that has Ion optimize a region at once, Clang took 143 s instead of 165 s. That
