@@ -11,6 +11,7 @@
 //!
 //! Case files of version 2 hold instruction streams (see tools/isa-diff); the
 //! interpreter and threaded engines run them in whole blocks, as for a guest.
+//! Those of version 3 have streams that loop and make system calls, which return.
 //!
 //! Built with -Daot-blocks, `--engine aot` is the threaded engine with the
 //! compiled regions on (tools/isa-diff/aot.py makes regions of streams).
@@ -60,9 +61,13 @@ const pte_pxn: u64 = 1 << 53;
 const pte_uxn: u64 = 1 << 54;
 
 /// Instructions a case may retire, the exception entry included (streams are
-/// at most 256 words and branch forward only).
-const max_steps = 4096;
+/// at most 256 words; those of version 2 branch forward only).
+const max_steps_forward = 4096;
+const max_steps_loops = 40_000;
 const max_stream = 256;
+/// The 64-bit EL0 vector of version 3: SVC returns, anything else ends the case as
+/// elsewhere. mrs x18, esr_el1; lsr x18, x18, #26; sub x18, x18, #0x15; cbnz x18, 1f; eret; 1:
+const syscall_handler = [_]u32{ 0xd538_5212, 0xd35a_fe52, 0xd100_5652, 0xb500_0052, 0xd69f_03e0 };
 
 const State = extern struct {
     x: [31]u64,
@@ -169,6 +174,8 @@ const Worker = struct {
     x86_jit_eng: if (x86_jit.enabled) ?*x86_jit.X86Jit else void = if (x86_jit.enabled) null else {},
     wasm_jit_eng: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else void = if (wasm_jit.enabled) null else {},
     template: [data_size]u8,
+    /// Runs streams of version 3.
+    loops: bool = false,
     serial: u64 = 1,
     engine: Engine,
     /// Words of the previous case still in the code page.
@@ -231,10 +238,17 @@ const Worker = struct {
         // UDF #0 around the tested word; `wfi` (for fast/aot_fast/jit non-exact exit)
         // or `b .` throughout the vector page.
         @memset(self.ram[code_off..][0..0x1000], 0);
-        const vec_word: u32 = if (engine == .fast or engine == .aot_fast or engine == .jit) 0xd503_207f else 0x1400_0000;
+        self.setVectors(false);
+        return self;
+    }
+
+    /// Before the first case.
+    fn setVectors(self: *Worker, loops: bool) void {
+        self.loops = loops;
+        const vec_word: u32 = if (self.engine == .fast or self.engine == .aot_fast or self.engine == .jit) 0xd503_207f else 0x1400_0000;
         var off: usize = 0;
         while (off < 0x1000) : (off += 4) std.mem.writeInt(u32, self.ram[vec_off + off ..][0..4], vec_word, .little);
-        return self;
+        if (loops) for (syscall_handler, 0..) |word, i| std.mem.writeInt(u32, self.ram[vec_off + 0x400 + i * 4 ..][0..4], word, .little);
     }
 
     fn pa(off: usize) u64 {
@@ -276,6 +290,11 @@ const Worker = struct {
         const fpcr_rn: u64 = @intFromBool((fpcr & (3 << 22)) == 0);
         const fpcr_fz: u64 = @intFromBool((fpcr & (1 << 24)) != 0);
         return fpcr_rn | (fpcr_fz << 1);
+    }
+
+    /// At EL0, or in a system call that returns there.
+    fn running(self: *const Worker, cpu: *const Cpu) bool {
+        return cpu.current_el == 0 or (self.loops and (cpu.esr_el1 >> 26) & 0x3f == 0x15);
     }
 
     fn run(self: *Worker, case: CaseView, state: *const State, out: *Result) void {
@@ -375,11 +394,12 @@ const Worker = struct {
         // M, C, SA, SA0, I, DZE, UCT, nTWI, nTWE, UCI (Linux's EL0 view).
         cpu.sctlr_el1 = 1 | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 12) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 18) | (1 << 26);
 
+        const max_steps: u64 = if (self.loops) max_steps_loops else max_steps_forward;
         var err_name: ?[]const u8 = null;
         switch (self.engine) {
             .reference => {
                 var steps: usize = 0;
-                while (steps < max_steps and cpu.current_el == 0) : (steps += 1) {
+                while (steps < max_steps and self.running(&cpu)) : (steps += 1) {
                     cpu.step(&self.mem) catch |err| {
                         err_name = @errorName(err);
                         break;
@@ -390,7 +410,7 @@ const Worker = struct {
                 // Whole blocks at a time, as the emulator runs a guest: the
                 // exception lands on the `b .` vectors, which use up the
                 // rest of the budget without touching the syndrome.
-                while (cpu.insn_counter < max_steps and cpu.current_el == 0) {
+                while (cpu.insn_counter < max_steps and self.running(&cpu)) {
                     const before = cpu.insn_counter;
                     cpu.runForWithHooks(&self.mem, max_steps - cpu.insn_counter, wfi_hooks) catch |err| {
                         err_name = @errorName(err);
@@ -407,7 +427,7 @@ const Worker = struct {
                 // exercised. Exceptions land on WFI in the vector page and exit
                 // immediately; infinite loops (e.g. `b .`) hit chunk budget and stop.
                 var iters: usize = 0;
-                while (iters < 16 and cpu.insn_counter < 200_000 and cpu.current_el == 0) : (iters += 1) {
+                while (iters < 16 and cpu.insn_counter < 200_000 and self.running(&cpu)) : (iters += 1) {
                     const before = cpu.insn_counter;
                     cpu.runForWithHooks(&self.mem, 2_000_000, wfi_hooks) catch |err| {
                         err_name = @errorName(err);
@@ -416,7 +436,7 @@ const Worker = struct {
                     const was_wfi = cpu.wfi_wait;
                     cpu.power_down = false;
                     cpu.wfi_wait = false;
-                    if (!was_wfi and cpu.current_el == 0) break;
+                    if (!was_wfi and self.running(&cpu)) break;
                     if (cpu.insn_counter == before) break;
                 }
             },
@@ -496,6 +516,7 @@ const Worker = struct {
             }
         }
         out.x = cpu.regs;
+        if (self.loops) out.x[18] = 0; // syscall_handler, which not every engine runs at the end
         out.sp = cpu.sp_el0;
         out.fpcr = cpu.fpcr;
         out.fpsr = @truncate(cpu.fpsr);
@@ -529,8 +550,9 @@ const wfi_hooks: Cpu.StepHooks = .{
     .interval = std.math.maxInt(u64),
 };
 
-fn workerMain(engine: Engine, states: []const State, cases: Cases, results: []Result, next: *std.atomic.Value(usize)) void {
+fn workerMain(engine: Engine, loops: bool, states: []const State, cases: Cases, results: []Result, next: *std.atomic.Value(usize)) void {
     const w = Worker.init(engine) catch @panic("worker init failed");
+    w.setVectors(loops);
     const chunk = 256;
     while (true) {
         const start = next.fetchAdd(chunk, .monotonic);
@@ -601,7 +623,8 @@ fn mainNative(init: std.process.Init) !void {
 
     const file = try std.Io.Dir.cwd().readFileAllocOptions(io, paths[0], arena, .unlimited, .of(u128), null);
     if (file.len < 16) return error.NotACaseFile;
-    const streams = std.mem.eql(u8, file[0..8], "ISADIFF2");
+    const loops = std.mem.eql(u8, file[0..8], "ISADIFF3");
+    const streams = loops or std.mem.eql(u8, file[0..8], "ISADIFF2");
     if (!streams and !std.mem.eql(u8, file[0..8], "ISADIFF1")) return error.NotACaseFile;
     const nstates = std.mem.readInt(u32, file[8..12], .little);
     const ncases = std.mem.readInt(u32, file[12..16], .little);
@@ -623,7 +646,7 @@ fn mainNative(init: std.process.Init) !void {
     var next: std.atomic.Value(usize) = .init(0);
     threads = @max(1, @min(threads, 256));
     var pool: [256]std.Thread = undefined;
-    for (pool[0..threads]) |*t| t.* = try std.Thread.spawn(.{}, workerMain, .{ engine, states, cases, results, &next });
+    for (pool[0..threads]) |*t| t.* = try std.Thread.spawn(.{}, workerMain, .{ engine, loops, states, cases, results, &next });
     for (pool[0..threads]) |t| t.join();
 
     var out = try std.Io.Dir.cwd().createFile(io, paths[1], .{ .truncate = true });
@@ -731,7 +754,8 @@ const wasm_smp_harness = if (builtin.target.cpu.arch.isWasm() and !builtin.singl
     fn loadSuite(cases_len: usize) callconv(.c) i32 {
         if (cases_len < 16 or cases_len > g_cases_buf.len) return -1;
         const file = g_cases_buf[0..cases_len];
-        const streams = std.mem.eql(u8, file[0..8], "ISADIFF2");
+        const loops = std.mem.eql(u8, file[0..8], "ISADIFF3");
+        const streams = loops or std.mem.eql(u8, file[0..8], "ISADIFF2");
         if (!streams and !std.mem.eql(u8, file[0..8], "ISADIFF1")) return -2;
         const nstates = std.mem.readInt(u32, file[8..12], .little);
         const ncases = std.mem.readInt(u32, file[12..16], .little);
@@ -775,6 +799,7 @@ const wasm_smp_harness = if (builtin.target.cpu.arch.isWasm() and !builtin.singl
 
         for (g_workers[0..g_num_workers]) |w_opt| {
             if (w_opt) |worker| {
+                worker.setVectors(loops);
                 worker.prev_len = 0;
                 worker.prev_fpcr = std.math.maxInt(u64);
                 worker.compiles_since_reset = 0;
