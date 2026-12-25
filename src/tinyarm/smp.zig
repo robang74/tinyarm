@@ -32,6 +32,7 @@ const gicv3 = @import("gicv3.zig");
 const virt = @import("virt.zig");
 const hostwake = @import("hostwake.zig");
 const atomic64 = @import("atomic64.zig");
+const wasm_jit = @import("wasm_jit/runtime.zig");
 
 pub const max_cpus = gicv3.max_cpus;
 pub const code_inv_ring_size: usize = 64;
@@ -535,6 +536,9 @@ pub const Shared = struct {
             per.running.store(0, .seq_cst);
             const seq = per.wake.load(.seq_cst);
             if (per.power.load(.acquire) == .on_pending) break;
+            if (comptime is_wasm_smp and wasm_jit.enabled) {
+                if (cpu.wasm_jit) |wj| wj.trimForOthers(cpu);
+            }
             const timeout_ns: u64 = if (hooks != null) std.time.ns_per_ms else 100 * std.time.ns_per_ms;
             self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }) catch {};
             if (hooks) |step_hooks| try step_hooks.after_step(step_hooks.context, cpu, self.mem);
@@ -674,6 +678,10 @@ pub const Shared = struct {
                 self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(wait_ns), .clock = .awake } }) catch {};
             }
             per.stats.wfi_sleeps += 1;
+        }
+        // While others need not wait for this core.
+        if (comptime is_wasm_smp and wasm_jit.enabled) {
+            if (cpu.wasm_jit) |wj| wj.trimForOthers(cpu);
         }
         per.running.store(1, .seq_cst);
         const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();

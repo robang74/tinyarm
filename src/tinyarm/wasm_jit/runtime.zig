@@ -60,17 +60,20 @@ pub inline fn xferSetIndex(pc: u64) usize {
     return @intCast(h >> (32 - xfer_bits));
 }
 
+/// Where the set of a transfer to `pc` starts in `xfer`.
+pub inline fn xferSetOffset(pc: u64) u32 {
+    return @intCast(xferSetIndex(pc) * @sizeOf([xfer_ways]XferEntry));
+}
+
 pub const ras_size: usize = 16;
 pub const block_sets: usize = 16384;
 pub const block_ways: usize = 4;
 pub const jit_slot_pool_desktop: u32 = 16384;
-/// V8 enforces a hard per-process `WasmCodeManager` ceiling (`1,024 MiB` on
-/// ARM64 macOS / Android where each `NativeModule` + TurboFan tier-up commits
-/// ~32–64 KiB of code space, `4,096 MiB` on x86_64) shared across all Worker
-/// Isolates. Dividing a 12,288-slot process-wide V8 SMP pool across `smp_cpus`
-/// (`1,536`/core on 8c, `3,072`/core on 4c, `16,384` on 1c) leaves ~500 MiB of
-/// `WasmCodeManager` headroom on 8-core ARM64 Chrome so multi-core Clang never
-/// stalls waiting on cross-isolate Wasm code GC.
+/// V8 limits the machine code of all workers of a process (`kMaxCommittedWasmCodeMB`:
+/// 4,095 MiB on every 64-bit target in V8 15.9) and ends the process beyond it. An
+/// optimized module takes 32-64 KiB. 12,288 different modules stay far below, also with
+/// the dead ones that wait for a worker's garbage collection while Clang runs on all
+/// cores. Modules that several cores have count once: V8 gives them the same code.
 pub const jit_slot_pool_v8_smp_total: u32 = 12288;
 pub const jit_slot_pool_v8_smp_min: u32 = 1024;
 pub const jit_slot_pool_webkit: u32 = 3072;
@@ -83,22 +86,17 @@ pub const jit_slot_pool_mobile: u32 = 2048;
 /// synchronously GC-reclaimable BBQ code (~3–9 KiB/slot) and selectively promotes
 /// proven hot regions (`webkitOmgThreshold`) to pinned B3/Air OMG code
 /// (`compile_flag_allow_omg`).
-/// Divide an 8,192-slot mobile BBQ pool (12,288 on desktop Safari) across `smp_cpus`.
+/// All cores share a pool of 8,192 slots on mobile, 12,288 on desktop Safari.
 pub const jit_slot_pool_mobile_webkit_total: u32 = 8192;
 pub const jit_slot_pool_mobile_webkit_min: u32 = 384;
 pub const jit_slot_pool_webkit_total: u32 = 12288;
 pub const jit_slot_pool_webkit_min: u32 = 768;
-/// Per-core JSC `FixedVMPoolExecutableAllocator` OMG promotion budgets. Keeping
-/// budgets per-core prevents Single-Core migration across 3–4 cores from starving
-/// remaining cores before Multi-Core begins. On mobile WebKit half of the slots may
-/// be promoted: up to v1.7.7 all 2,048 slots of a core (2,560 on an iPad) could
-/// reach OMG, so this stays below what iPhones and iPads have run with.
+/// Promotions to OMG, which JSC pins, for all cores together: each core may have half of
+/// its even share in any case, the rest goes to whoever has hot code. On mobile WebKit
+/// half of the slots may be promoted: up to v1.7.7 all 2,048 slots of a core (2,560 on an
+/// iPad) could reach OMG, so this stays below what iPhones and iPads have run with.
 pub const webkit_omg_pool_mobile_total: u32 = 4096;
-pub const webkit_omg_pool_mobile_max: u32 = 1024;
-pub const webkit_omg_pool_mobile_min: u32 = 128;
 pub const webkit_omg_pool_desktop_total: u32 = 6144;
-pub const webkit_omg_pool_desktop_max: u32 = 1536;
-pub const webkit_omg_pool_desktop_min: u32 = 384;
 pub const compile_flag_allow_omg: u32 = 0x8000_0000;
 /// SpiderMonkey (`ProcessExecutableMemory`) enforces a 2,044 MiB per-process
 /// executable ceiling shared across all Web Workers + the main-thread JS JIT,
@@ -111,16 +109,23 @@ pub const compile_flag_allow_omg: u32 = 0x8000_0000;
 pub const jit_slot_pool_spidermonkey_total: u32 = 2048;
 pub const jit_slot_pool_spidermonkey_max: u32 = 1536;
 pub const jit_slot_pool_spidermonkey_min: u32 = 64;
-/// Android V8 (`SandboxedProcessService` renderer on Chrome / Brave / WebView)
-/// shares V8 ARM64's fixed `1,024 MiB` per-process `WasmCodeManager` virtual
-/// code range (~12,000 tiered-up `NativeModule`s max) across all Worker Isolates.
-/// Dividing a 6,144-slot process-wide pool across `smp_cpus` (`2,048` on 1c–3c,
-/// `1,536` on 4c, `768`/core on 8c) paired with sticky eviction backoff keeps
-/// total live modules <= 50% of `WasmCodeManager` even across 8 active cores.
+/// Android (Chrome, Brave, WebView) has V8's limit too, but less memory. 6,144 slots for
+/// all cores are at most 384 MiB of live code.
 pub const jit_slot_pool_android_v8_total: u32 = 6144;
 pub const jit_slot_pool_android_v8_max: u32 = 2048;
 pub const jit_slot_pool_android_v8_min: u32 = 512;
 pub const jit_slot_pool_max: usize = jit_slot_pool_desktop;
+
+/// The slots that all cores of a machine share, or null on SpiderMonkey, where each core
+/// keeps its even share. A core may have half of its even share in any case; beyond that
+/// the pool goes to the cores that have code to run (`canGrow`).
+pub fn slotPoolForCaps(caps: u32) ?u32 {
+    if ((caps & cap_spidermonkey) != 0) return null;
+    if ((caps & cap_mobile_webkit) != 0) return jit_slot_pool_mobile_webkit_total;
+    if ((caps & cap_webkit_desktop) != 0) return jit_slot_pool_webkit_total;
+    if ((caps & cap_android_v8) != 0) return jit_slot_pool_android_v8_total;
+    return jit_slot_pool_v8_smp_total;
+}
 
 pub inline fn mobileWebkitSlotsForSmp(smp_cpus: u32) u32 {
     const n = @max(smp_cpus, 1);
@@ -140,15 +145,6 @@ pub inline fn desktopWebkitSlotsForSmp(smp_cpus: u32) u32 {
     );
 }
 
-pub inline fn mobileWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
-    const n = @max(smp_cpus, 1);
-    return std.math.clamp(
-        webkit_omg_pool_mobile_total / n,
-        webkit_omg_pool_mobile_min,
-        webkit_omg_pool_mobile_max,
-    );
-}
-
 /// Retired guest instructions after which a region is worth OMG. The loopless
 /// DAGs (`shape_code` 2) are where an interpreter such as CPython's spends nearly
 /// all its time: in BBQ alone it ran at about a third of its speed.
@@ -160,30 +156,39 @@ pub inline fn webkitOmgThreshold(shape_code: u32) u32 {
 /// back, and code that is only lukewarm would use it up within minutes.
 pub const webkit_omg_dag_window_ns: u64 = 4_000_000_000;
 
-/// New promotions of DAGs use at most a quarter of the OMG budget (CPython +
-/// `_json.c` need ~76 slots), keeping three quarters reserved for loops across
-/// long multi-stage workloads. Recompiles of regions already promoted may still
-/// draw on the full budget.
+/// DAGs use at most a quarter of the OMG budget (CPython + `_json.c` need ~76
+/// slots), which leaves three quarters to loops across long multi-stage
+/// workloads. Compare it with the count of promoted DAGs, not with all
+/// promotions: else a few loops lock out every interpreter that starts later.
+/// Recompiles of regions already promoted may still draw on the full budget.
 pub inline fn webkitOmgBudgetForShape(budget: u32, shape_code: u32) u32 {
     return if (shape_code == 2) budget / 4 else budget;
+}
+
+pub const EvictPressure = enum { up, hold, down };
+
+/// What one window of `evict_window` compiles says about the slot pool, on the engines
+/// whose compile threshold goes up with it (not V8). Once the pool is full every compile
+/// evicts, so evictions alone say nothing about churn: `retired`, the JIT instructions
+/// since the last window, does. SpiderMonkey still goes by evictions alone, for its
+/// Tier-2 Ion queues.
+pub inline fn evictPressure(is_spidermonkey: bool, evictions: u32, retired: u64) EvictPressure {
+    if (is_spidermonkey) {
+        if (evictions >= evict_window / 2) return .up;
+        return if (evictions < evict_window / 8) .down else .hold;
+    }
+    const busy: u64 = 512_000_000;
+    if (evictions >= (evict_window * 3) / 4 and retired < busy) return .up;
+    return if (evictions < evict_window / 4 or retired >= 2 * busy) .down else .hold;
 }
 
 pub inline fn webkitOmgHotEnough(shape_code: u32, elapsed_ns: u64) bool {
     return shape_code != 2 or elapsed_ns <= webkit_omg_dag_window_ns;
 }
 
-pub inline fn desktopWebkitOmgBudgetForSmp(smp_cpus: u32) u32 {
-    const n = @max(smp_cpus, 1);
-    return std.math.clamp(
-        webkit_omg_pool_desktop_total / n,
-        webkit_omg_pool_desktop_min,
-        webkit_omg_pool_desktop_max,
-    );
-}
-
 /// Scale per-core `SlotEntry` array size across `smp_cpus` on V8 so multi-core
 /// `wasm32` guests fit `>= 3,864 MiB` guest RAM inside 4 GiB AND stay well
-/// inside V8 ARM64's 1,024 MiB per-process `WasmCodeManager` ceiling.
+/// inside V8's per-process limit for machine code.
 pub inline fn desktopSlotsForSmp(smp_cpus: u32) u32 {
     const n = @max(smp_cpus, 1);
     if (n == 1) return jit_slot_pool_desktop;
@@ -235,7 +240,6 @@ pub const base_threshold_default: u32 = 8192;
 pub const base_threshold_webkit: u32 = 16384;
 pub const max_cost_shift: u32 = 2;
 pub const max_evict_backoff: u32 = 4;
-pub const max_evict_backoff_webkit: u32 = 4;
 pub const max_total_shift: u32 = 5;
 pub const evict_window: u32 = 128;
 
@@ -366,7 +370,6 @@ pub const SlotEntry = extern struct {
     member_ways: [compiler.max_blocks]u8 = @splat(0),
     mode_bits: u8 = 0,
     valid: bool = false,
-    ref: u8 = 0,
     no_coalesce: bool = false,
     inline_slow_mem: bool = false,
     is_self_loop: bool = false,
@@ -378,6 +381,11 @@ pub const SlotEntry = extern struct {
     paddr_count: u8 = 0,
     member_count: u8 = 0,
 };
+
+/// Slots get their memory in chunks. Every core may fill the pool that they share, but few
+/// do, and the guest wants nearly all of wasm32's 4 GiB.
+pub const slot_chunk_len = 512;
+const SlotChunk = [slot_chunk_len]SlotEntry;
 
 pub const CompiledTarget = struct {
     table_idx: u32,
@@ -410,7 +418,62 @@ pub const HelperIndices = extern struct {
     recip_est_ptr: u32 = 0,
     crc32_table_ptr: u32 = 0,
     crc32c_table_ptr: u32 = 0,
+    unpark_flags: u32 = 0,
 };
+
+/// What `cpu.nzcv` holds below the flags' own bits when a region leaves the flags
+/// uncomputed: the kind of the instruction that sets them, whose operands are in
+/// `WasmJit.fl_a` and `fl_b`. With `has_imm`, `fl_a` is the result and the second
+/// operand is in the word itself. `unparkFlags` computes the flags.
+pub const parked = struct {
+    pub const kind_mask: u32 = 0xf;
+    pub const sub64: u32 = 1;
+    pub const sub32: u32 = 2;
+    pub const add64: u32 = 3;
+    pub const add32: u32 = 4;
+    pub const logic64: u32 = 5;
+    pub const logic32: u32 = 6;
+    pub const has_imm: u32 = 8;
+    pub const imm_shift = 4;
+    pub const imm_bits = 24;
+};
+
+fn nzcvOf(comptime T: type, r: T, c: bool, v: bool) u32 {
+    const top = @bitSizeOf(T) - 1;
+    return (@as(u32, @truncate(r >> top)) << 31) | (@as(u32, @intFromBool(r == 0)) << 30) |
+        (@as(u32, @intFromBool(c)) << 29) | (@as(u32, @intFromBool(v)) << 28);
+}
+
+fn unparkedNzcv(comptime T: type, kind: u32, fl_a: u64, fl_b: u64, imm: ?u32) u32 {
+    const top = @bitSizeOf(T) - 1;
+    const x: T = @truncate(fl_a);
+    const b: T = if (imm) |k| k else @truncate(fl_b);
+    switch (kind) {
+        parked.sub64, parked.sub32 => {
+            const a = if (imm != null) x +% b else x;
+            const r = a -% b;
+            return nzcvOf(T, r, a >= b, ((a ^ b) & (a ^ r)) >> top != 0);
+        },
+        parked.add64, parked.add32 => {
+            const a = if (imm != null) x -% b else x;
+            const r = a +% b;
+            return nzcvOf(T, r, r < a, (~(a ^ b) & (a ^ r)) >> top != 0);
+        },
+        else => return nzcvOf(T, x, false, false),
+    }
+}
+
+/// Computes the flags that a region left parked. Everything but regions reads `cpu.nzcv` as flags.
+pub fn unparkFlags(self: *const WasmJit, cpu: *aarch64_cpu.Cpu) void {
+    const word = cpu.nzcv;
+    if ((word & parked.kind_mask) == 0) return;
+    const imm: ?u32 = if ((word & parked.has_imm) != 0) (word >> parked.imm_shift) & ((1 << parked.imm_bits) - 1) else null;
+    const kind = word & (parked.kind_mask & ~parked.has_imm);
+    cpu.nzcv = switch (kind) {
+        parked.sub64, parked.add64, parked.logic64 => unparkedNzcv(u64, kind, self.fl_a, self.fl_b, imm),
+        else => unparkedNzcv(u32, kind, self.fl_a, self.fl_b, imm),
+    };
+}
 
 pub const OpHistEntry = extern struct {
     count: u64 = 0,
@@ -460,6 +523,11 @@ pub const Stats = extern struct {
     recomp_coal: u64 = 0,
     recomp_straddle: u64 = 0,
     recomp_notehot: u64 = 0,
+    recipes: u64 = 0,
+    left_out: u64 = 0,
+    cold_sides: u64 = 0,
+    compiles_shared: u64 = 0,
+    trimmed: u64 = 0,
     t_jit_ns: u64 = 0,
     t_lookup_ns: u64 = 0,
     t_interp_ns: u64 = 0,
@@ -569,6 +637,43 @@ pub inline fn isSharedTlbFillPaddr(paddr: u64) bool {
     return @atomicLoad(u32, &shared_tlb_fill_paddrs[idx], .monotonic) == tag;
 }
 
+// -- What the cores of a machine share about their regions ----------------------
+//
+// Each core compiles for itself, into its own worker. V8 gives equal modules of one
+// process the same machine code, so on V8 only different modules take up code space,
+// and a region that another core has costs little to compile.
+
+const shared_module_buckets = 1 << 16;
+/// How many cores hold a module, by a hash of its bytes.
+var shared_modules: [shared_module_buckets]u16 = @splat(0);
+/// Different modules alive in all cores (on engines that share nothing, all).
+var shared_live: u32 = 0;
+/// Promotions to OMG beyond each core's own share.
+var shared_omg: u32 = 0;
+
+const SharedCore = extern struct {
+    /// Valid slots of the core.
+    used: u32 = 0,
+    /// When it last compiled, in ms.
+    last_ms: u32 = 0,
+    /// Slots that other cores ask it to give up.
+    trim: u32 = 0,
+    _pad: u32 = 0,
+};
+var shared_cores: [64]SharedCore = @splat(.{});
+
+/// The choices behind a region's shape that depend on what a core has run and compiled
+/// so far. A core that follows another's builds the same module. No choice is wrong,
+/// so a record that two cores write at once does no harm.
+const Recipe = extern struct {
+    tag: u32 = 0,
+    module: u16 = 0,
+    count: u16 = 0,
+    bits: [6]u32 = @splat(0),
+};
+const recipe_bits = 14;
+var shared_recipes: [1 << recipe_bits]Recipe = @splat(.{});
+
 /// Lockless cross-core `noteHot` edge table (`entry_paddr >> 2` -> up to 4 signed
 /// PC deltas for hot indirect `BR`/`BLR` targets) so sibling cores and post-eviction
 /// recompiles merge hot bytecode/switch handlers immediately on compile #1!
@@ -674,27 +779,40 @@ pub fn resetSharedStraddlePaddrs() void {
 }
 
 pub const WasmJit = extern struct {
-    // Hot fields placed first in `extern struct` so `@offsetOf(WasmJit, "tlb_r") < 256`
-    // fits in ARM64 imm12 and 2-byte LEB128 (instead of Zig reordering `blocks`/`slots` ahead!).
+    // `extern struct` keeps this order: what regions name most comes first.
+    // The operands of the instruction that `cpu.nzcv` names (`parked`).
+    fl_a: u64 = 0,
+    fl_b: u64 = 0,
     exit_pc: u64 = 0,
     exit_va: u64 = 0,
+    /// Takes the tags of failed probes. V8 loads a tag twice when only the compare uses it.
+    probe_sink: u64 = 0,
+    probe_sink_gen: u32 = 0,
+    xfer_gen_el0: u32 = 128, // shifted left by 7; low 7 bits hold full mode_bits!
+    xfer_gen_el1: u32 = 128, // separate EL1 gen so MSR TTBR0_EL1 never wipes kernel xfer!
+    exit_reason: u32 = 0,
+    faulted: u32 = 0,
+    smp_poll_ptr: u32 = 0,
+
+    /// Split 16K read + 16K write SoftTLBs. The read one starts within the 128 bytes that
+    /// x86-64's short offsets reach.
+    tlb_r: [tlb_size]TlbEntry = undefined,
+    tlb_w: [tlb_size]TlbEntry = undefined,
+
+    xfer: [xfer_sets][xfer_ways]XferEntry = undefined,
+
     fault_entry_pc: u64 = 0,
     seen_epoch: u64 = 1,
     seen_tlb_req: u64 = 0,
     seen_cache_epoch: u64 = 0,
     last_ic_vpage: u64 = tlb_invalid_tag,
-    exit_reason: u32 = 0,
     exit_insn: u32 = 0,
-    faulted: u32 = 0,
-    xfer_gen_el0: u32 = 128, // shifted left by 7; low 7 bits hold full mode_bits!
-    xfer_gen_el1: u32 = 128, // separate EL1 gen so MSR TTBR0_EL1 never wipes kernel xfer!
     ras_sp: u32 = 0,
     smp_active: u32 = 0,
     smp_epoch_ptr: u32 = 0,
     smp_tlb_req_ptr: u32 = 0,
     smp_irq_sig_ptr: u32 = 0,
     smp_stop_ptr: u32 = 0,
-    smp_poll_ptr: u32 = 0,
     up_irq_pending: u32 = 0,
     cur_el: u32 = 0,
     entry_budget: i32 = 0,
@@ -703,13 +821,6 @@ pub const WasmJit = extern struct {
     _pad_hdr: [3]u8 = @splat(0),
     /// Where what crosses a page is put together: LDP Q (32 bytes) and LD1..LD4, ST1..ST4 (64).
     temp_v128: [64]u8 align(16) = @splat(0),
-
-    /// Split 16K read + 16K write SoftTLBs placed right after the hot header so
-    /// `off_tlb_r < 256` fits in ARM64 imm12 and 2-byte LEB128!
-    tlb_r: [tlb_size]TlbEntry = undefined,
-    tlb_w: [tlb_size]TlbEntry = undefined,
-
-    xfer: [xfer_sets][xfer_ways]XferEntry = undefined,
 
     helpers: HelperIndices = .{},
     ras_pc: [ras_size]u64 = undefined,
@@ -748,7 +859,8 @@ pub const WasmJit = extern struct {
     caps: u32 = 0,
     base_slot: u32 = 0,
     slot_count: u32 = 0,
-    slots_cap: u32 = 0,
+    /// The slots that have memory: chunks are added in order, as they are needed.
+    slot_limit: u32 = 0,
     next_slot_cursor: u32 = 0,
     next_slot_gen: u32 = 1,
     block_gen: u32 = 1,
@@ -756,6 +868,23 @@ pub const WasmJit = extern struct {
     cur_threshold: u32 = base_threshold_default,
     host_cost_shift: u32 = 0,
     evict_backoff: u32 = 0,
+    /// The engine is V8. It alone gives equal modules of a process the same machine code
+    /// and reads branch hints, and its optimizing compiler gets what suits it: guest state
+    /// in `cpu` between the blocks, and regions without the code that never ran.
+    is_v8: bool = false,
+    recipe: Recipe = .{},
+    /// Choices taken so far, and how many of them are another core's.
+    recipe_at: u32 = 0,
+    recipe_known: u32 = 0,
+    /// Different modules that all cores may have, and slots that are a core's in any case.
+    pool_total: u32 = 0,
+    slot_min: u32 = 0,
+    /// Promotions to OMG that are a core's in any case, and those that all share.
+    omg_min: u32 = 0,
+    omg_shared: u32 = 0,
+    valid_count: u32 = 0,
+    free_top: u32 = 0,
+    cpu_index: u32 = 0,
     evict_grace: u32 = 0,
     evict_win_compiles: u32 = 0,
     evict_win_evictions: u32 = 0,
@@ -765,6 +894,8 @@ pub const WasmJit = extern struct {
     omg_promote_slot: u32 = 0,
     omg_budget: u32 = 0,
     omg_count: u32 = 0,
+    /// The DAGs among `omg_count`.
+    omg_dag_count: u32 = 0,
     js_poll_ctr: u32 = 0,
     stats_enabled: bool = false,
     profile_enabled: bool = false,
@@ -780,9 +911,16 @@ pub const WasmJit = extern struct {
     block_fp: [block_sets]u32 = @splat(0),
     blocks: [block_sets][block_ways]BlockEntry = undefined,
     set_rr: [block_sets]u8 = @splat(0),
-    slots: [*]SlotEntry = undefined,
+    slot_chunks: [jit_slot_pool_max / slot_chunk_len]?*SlotChunk = @splat(null),
+    /// Second-chance mark per slot. The caller of a region sets it, not the region:
+    /// the regions of all cores then have the same bytes, and V8 gives equal modules
+    /// of one process the same machine code.
+    slot_ref: [jit_slot_pool_max]u8 = @splat(0),
+    slot_module: [jit_slot_pool_max]u16 = @splat(0),
+    free_slots: [jit_slot_pool_max]u16 = undefined,
 
     emit_buf: [196608]u8 = undefined,
+    hint_buf: [4096]u32 = undefined,
     stats: Stats = .{},
 
     comptime {
@@ -812,12 +950,13 @@ pub const WasmJit = extern struct {
             for (set) |*b| b.* = .{};
         }
         for (&self.user_spaces) |*space| space.* = .{};
-        var alloc_slots: u32 = 8;
         if (comptime enabled) {
             if (init_jit_slots) {
                 self.caps = host_api.tinyarm_jit_caps();
                 if ((self.caps & cap_enabled) != 0) {
-                    const want_slots: u32 = if ((self.caps & cap_mobile_webkit) != 0)
+                    const engines = cap_mobile_webkit | cap_webkit_desktop | cap_spidermonkey;
+                    self.is_v8 = (self.caps & engines) == 0;
+                    const even_share: u32 = if ((self.caps & cap_mobile_webkit) != 0)
                         mobileWebkitSlotsForSmp(smp_cpus)
                     else if ((self.caps & cap_webkit_desktop) != 0)
                         desktopWebkitSlotsForSmp(smp_cpus)
@@ -827,17 +966,22 @@ pub const WasmJit = extern struct {
                         androidV8SlotsForSmp(smp_cpus)
                     else
                         desktopSlotsForSmp(smp_cpus);
+                    if (slotPoolForCaps(self.caps)) |total| {
+                        self.pool_total = @max(total, even_share);
+                        self.slot_min = @max(even_share / 2, 64);
+                    }
+                    const want_slots: u32 = if (self.pool_total != 0) self.pool_total else even_share;
                     const base = host_api.tinyarm_jit_init_slots(want_slots);
                     if (base >= 0) {
-                        alloc_slots = want_slots;
                         self.base_slot = @intCast(base);
                         self.slot_count = want_slots;
                         if ((self.caps & (cap_mobile_webkit | cap_webkit_desktop)) != 0) {
                             self.is_webkit = true;
-                            self.omg_budget = if ((self.caps & cap_mobile_webkit) != 0)
-                                mobileWebkitOmgBudgetForSmp(smp_cpus)
-                            else
-                                desktopWebkitOmgBudgetForSmp(smp_cpus);
+                            const n = @max(smp_cpus, 1);
+                            const total: u32 = if ((self.caps & cap_mobile_webkit) != 0) webkit_omg_pool_mobile_total else webkit_omg_pool_desktop_total;
+                            self.omg_min = total / n / 2;
+                            self.omg_shared = total - self.omg_min * n;
+                            self.omg_budget = self.omg_min + self.omg_shared;
                             if (base_threshold == 0) {
                                 self.base_threshold = base_threshold_webkit;
                                 self.recomputeThreshold();
@@ -868,6 +1012,7 @@ pub const WasmJit = extern struct {
                 .float_est = @intCast(@intFromPtr(&helperFloatEst)),
                 .ic_ivau = @intCast(@intFromPtr(&helperIcIvau)),
                 .read_cntvct = @intCast(@intFromPtr(&helperReadCntvct)),
+                .unpark_flags = @intCast(@intFromPtr(&helperUnparkFlags)),
                 .write_ttbr0 = @intCast(@intFromPtr(&helperWriteTtbr0)),
                 .aes_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_sbox_table)),
                 .aes_inv_sbox_ptr = @intCast(@intFromPtr(&aarch64_cpu.aes_inv_sbox_table)),
@@ -876,27 +1021,25 @@ pub const WasmJit = extern struct {
                 .crc32c_table_ptr = @intCast(@intFromPtr(&aarch64_cpu.crc32c_s8_table)),
             };
         }
-        const slot_slice = try allocator.alloc(SlotEntry, alloc_slots);
-        for (slot_slice) |*s| s.* = .{};
-        self.slots = slot_slice.ptr;
-        self.slots_cap = alloc_slots;
+        if (!self.addSlots()) return error.OutOfMemory;
+        self.free_top = self.slot_count;
+        for (0..self.slot_count) |i| self.free_slots[i] = @intCast(self.slot_count - 1 - i);
         return self;
     }
 
     pub fn destroy(self: *WasmJit) void {
         if (comptime enabled) {
             if (self.slot_count > 0) {
-                for (0..self.slot_count) |i| {
-                    if (self.slots[i].valid) {
+                for (0..self.slot_limit) |i| {
+                    if (self.slotAt(i).valid) {
                         host_api.tinyarm_jit_free(self.base_slot + @as(u32, @intCast(i)));
+                        self.releaseModule(@intCast(i));
                     }
                 }
             }
         }
         const alloc = std.mem.Allocator{ .ptr = self.allocator_ptr, .vtable = self.allocator_vtable };
-        if (self.slots_cap > 0) {
-            alloc.free(self.slots[0..self.slots_cap]);
-        }
+        for (self.slot_chunks) |chunk| if (chunk) |c| alloc.destroy(c);
         alloc.destroy(self);
     }
 
@@ -916,6 +1059,20 @@ pub const WasmJit = extern struct {
     /// pool churn so cold code never starves the process executable pool.
     pub inline fn hasBoundedCodePool(self: *const WasmJit) bool {
         return self.is_webkit or self.is_spidermonkey;
+    }
+
+    inline fn canPromote(self: *const WasmJit) bool {
+        return self.omg_count < self.omg_min or @atomicLoad(u32, &shared_omg, .monotonic) < self.omg_shared;
+    }
+
+    inline fn countPromotion(self: *WasmJit) void {
+        self.omg_count += 1;
+        if (self.omg_count > self.omg_min) _ = @atomicRmw(u32, &shared_omg, .Add, 1, .monotonic);
+    }
+
+    inline fn omgBudgetLeft(self: *const WasmJit, shape_code: u32) bool {
+        if (!self.canPromote()) return false;
+        return shape_code != 2 or self.omg_dag_count < webkitOmgBudgetForShape(self.omg_budget, shape_code);
     }
 
     inline fn recomputeThreshold(self: *WasmJit) void {
@@ -1117,12 +1274,15 @@ pub const WasmJit = extern struct {
         if (self.smp_active == 0) resetSharedStraddlePaddrs();
         self.flushTlb();
         self.invalidateCode();
-        for (0..self.slot_count) |i| {
-            if (self.slots[i].valid) {
+        for (0..self.slot_limit) |i| {
+            if (self.slotAt(i).valid) {
                 host_api.tinyarm_jit_free(self.base_slot + @as(u32, @intCast(i)));
-                self.slots[i].valid = false;
-                self.slots[i].member_count = 0;
-                self.slots[i].ref = 0;
+                self.releaseModule(@intCast(i));
+                self.free_slots[self.free_top] = @intCast(i);
+                self.free_top += 1;
+                self.slotAt(i).valid = false;
+                self.slotAt(i).member_count = 0;
+                self.slot_ref[i] = 0;
             }
         }
         for (&self.blocks) |*set| {
@@ -1182,7 +1342,7 @@ pub const WasmJit = extern struct {
     /// Generations come again from here on: none may be taken for one in which
     /// the pages of a slot were marked, as those marks may be gone.
     fn forgetXferMarks(self: *WasmJit) void {
-        for (self.slots[0..self.slot_count]) |*slot| slot.marked_xfer_gen = 0;
+        for (0..self.slot_limit) |i| self.slotAt(i).marked_xfer_gen = 0;
     }
 
     inline fn bumpXferGenEl1(self: *WasmJit) void {
@@ -1338,7 +1498,7 @@ pub const WasmJit = extern struct {
     }
 
     fn freeSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, slot_off: u16) void {
-        const slot = &self.slots[slot_off];
+        const slot = self.slotAt(slot_off);
         if (!slot.valid) return;
         for (0..slot.member_count) |m| {
             const mset = slot.member_sets[m];
@@ -1354,44 +1514,145 @@ pub const WasmJit = extern struct {
             }
         }
         host_api.tinyarm_jit_free(self.base_slot + slot_off);
+        self.releaseModule(slot_off);
+        self.free_slots[self.free_top] = slot_off;
+        self.free_top += 1;
         slot.valid = false;
         slot.member_count = 0;
-        slot.ref = 0;
+        self.slot_ref[slot_off] = 0;
     }
 
-    fn allocSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu) struct { slot_off: u16, evicted: bool } {
-        // 2nd-chance clock eviction over the per-CPU slot pool.
-        // Keep `omg_promoted` regions permanently resident (`omg_budget` is at most
-        // half of `slot_count`, which leaves the others freely rotating for Clang):
-        // JSC pins OMG code in `FixedVMPoolExecutableAllocator` for the Worker's
-        // lifetime anyway, so keeping promoted loops resident guarantees Clang can
-        // never evict earlier subtests' OMG loops or force duplicate OMG compiles.
-        var scanned: u32 = 0;
-        while (scanned < self.slot_count * 4) : (scanned += 1) {
-            const cand: u16 = @intCast(self.next_slot_cursor);
-            self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
-            const slot = &self.slots[cand];
-            if (!slot.valid) {
-                return .{ .slot_off = cand, .evicted = false };
+    /// The module in `slot_off` as one that this core uses. Its bytes are in `emit_buf`.
+    fn retainModule(self: *WasmJit, slot_off: u16, len: usize) void {
+        self.valid_count += 1;
+        const me = &shared_cores[self.cpu_index % shared_cores.len];
+        @atomicStore(u32, &me.used, self.valid_count -| self.omg_count, .monotonic);
+        @atomicStore(u32, &me.last_ms, @truncate(nowNs() / 1_000_000), .monotonic);
+        if (self.is_v8) {
+            const bucket: u16 = @truncate(std.hash.Wyhash.hash(0, self.emit_buf[0..len]));
+            self.slot_module[slot_off] = bucket;
+            if (@atomicRmw(u16, &shared_modules[bucket], .Add, 1, .monotonic) != 0) {
+                self.stats.compiles_shared += 1;
+                return;
             }
-            if (slot.omg_promoted) continue;
-            if (slot.ref != 0) {
-                slot.ref -= 1;
+        }
+        _ = @atomicRmw(u32, &shared_live, .Add, 1, .monotonic);
+    }
+
+    fn releaseModule(self: *WasmJit, slot_off: u16) void {
+        self.valid_count -= 1;
+        @atomicStore(u32, &shared_cores[self.cpu_index % shared_cores.len].used, self.valid_count -| self.omg_count, .monotonic);
+        if (self.is_v8) {
+            if (@atomicRmw(u16, &shared_modules[self.slot_module[slot_off]], .Sub, 1, .monotonic) != 1) return;
+        }
+        _ = @atomicRmw(u32, &shared_live, .Sub, 1, .monotonic);
+    }
+
+    pub inline fn slotAt(self: *const WasmJit, slot_off: usize) *SlotEntry {
+        return &self.slot_chunks[slot_off / slot_chunk_len].?[slot_off % slot_chunk_len];
+    }
+
+    /// Memory for the next `slot_chunk_len` slots; false without any.
+    fn addSlots(self: *WasmJit) bool {
+        const alloc = std.mem.Allocator{ .ptr = self.allocator_ptr, .vtable = self.allocator_vtable };
+        const chunk = alloc.create(SlotChunk) catch return false;
+        for (chunk) |*slot| slot.* = .{};
+        self.slot_chunks[self.slot_limit / slot_chunk_len] = chunk;
+        self.slot_limit += slot_chunk_len;
+        return true;
+    }
+
+    /// Whether one more module fits: while all cores together stay below `pool_total`, and
+    /// the first `slot_min` of a core in any case.
+    fn canGrow(self: *WasmJit) bool {
+        if (self.free_top == 0) return false;
+        if (self.free_slots[self.free_top - 1] >= self.slot_limit and !self.addSlots()) return false;
+        if (self.pool_total == 0 or @atomicLoad(u32, &shared_live, .monotonic) < self.pool_total) return true;
+        self.askOthers();
+        return self.valid_count -| self.omg_count < self.slot_min;
+    }
+
+    /// The pool is full. The regions of a core that has not compiled for a while are worth
+    /// less than this one's: ask the core with the most to give up some.
+    fn askOthers(self: *WasmJit) void {
+        const now: u32 = @truncate(nowNs() / 1_000_000);
+        var best: ?*SharedCore = null;
+        var best_used: u32 = self.slot_min;
+        for (&shared_cores, 0..) |*core, i| {
+            if (i == self.cpu_index % shared_cores.len) continue;
+            const used = @atomicLoad(u32, &core.used, .monotonic);
+            if (used <= best_used) continue;
+            const idle_ms = now -% @atomicLoad(u32, &core.last_ms, .monotonic);
+            // One that is busy itself gives only what it has more than this one.
+            if (idle_ms < 250 and used < self.valid_count -| self.omg_count + 256) continue;
+            best = core;
+            best_used = used;
+        }
+        if (best) |core| @atomicStore(u32, &core.trim, 64, .monotonic);
+    }
+
+    /// Gives up the slots that other cores asked for (between regions, or idle).
+    pub fn trimForOthers(self: *WasmJit, cpu: *aarch64_cpu.Cpu) void {
+        if (self.pool_total == 0) return;
+        self.cpu_index = cpu.cpu_index;
+        const me = &shared_cores[self.cpu_index % shared_cores.len];
+        if (@atomicLoad(u32, &me.trim, .monotonic) == 0) return;
+        const n = @atomicRmw(u32, &me.trim, .Xchg, 0, .monotonic);
+        for (0..n) |_| {
+            if (self.valid_count -| self.omg_count <= self.slot_min) return;
+            if (!self.evictOne(cpu)) return;
+            self.stats.trimmed += 1;
+        }
+    }
+
+    /// Second-chance clock over the slots. OMG code stays: JSC keeps it for as long
+    /// as the worker lives, so nothing would be gained.
+    fn evictOne(self: *WasmJit, cpu: *aarch64_cpu.Cpu) bool {
+        var scanned: u32 = 0;
+        while (scanned < self.slot_limit * 4) : (scanned += 1) {
+            const cand: u16 = @intCast(self.next_slot_cursor);
+            self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_limit;
+            const slot = self.slotAt(cand);
+            if (!slot.valid or slot.omg_promoted) continue;
+            if (self.slot_ref[cand] != 0) {
+                self.slot_ref[cand] -= 1;
                 continue;
             }
             self.freeSlot(cpu, cand);
-            self.stats.evictions += 1;
-            return .{ .slot_off = cand, .evicted = true };
+            return true;
         }
         const fallback: u16 = @intCast(self.next_slot_cursor);
-        self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_count;
-        if (self.slots[fallback].valid) {
-            if (self.slots[fallback].omg_promoted and self.omg_count > 0) self.omg_count -= 1;
-            self.freeSlot(cpu, fallback);
-            self.stats.evictions += 1;
-            return .{ .slot_off = fallback, .evicted = true };
+        self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_limit;
+        if (!self.slotAt(fallback).valid) return false;
+        if (self.slotAt(fallback).omg_promoted and self.omg_count > 0) {
+            self.omg_count -= 1;
+            if (self.slotAt(fallback).prof_meta & 0x3 == 2) self.omg_dag_count -|= 1;
         }
-        return .{ .slot_off = fallback, .evicted = false };
+        self.freeSlot(cpu, fallback);
+        return true;
+    }
+
+    /// Takes a free slot; without one, or with the pool full, evicts for it. On V8 an
+    /// eviction makes no room in the pool while another core holds the same module: a core
+    /// with more than its even share then gives up some more, so that the pool keeps its size.
+    fn allocSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu) struct { slot_off: u16, evicted: bool } {
+        var evicted = false;
+        for (0..8) |_| {
+            if (self.canGrow()) break;
+            if (evicted and self.valid_count -| self.omg_count <= 2 * self.slot_min) break;
+            if (!self.evictOne(cpu)) break;
+            evicted = true;
+            self.stats.evictions += 1;
+        }
+        self.free_top -= 1;
+        const slot_off = self.free_slots[self.free_top];
+        std.debug.assert(slot_off < self.slot_limit);
+        return .{ .slot_off = slot_off, .evicted = evicted };
+    }
+
+    fn unallocSlot(self: *WasmJit, slot_off: u16) void {
+        self.free_slots[self.free_top] = slot_off;
+        self.free_top += 1;
     }
 
     inline fn currentModeBits(cpu: *const aarch64_cpu.Cpu) u8 {
@@ -1422,7 +1683,7 @@ pub const WasmJit = extern struct {
             match_mask &= match_mask - 1;
             const b = &set[bit >> 3];
             if (b.matches(pc, pa_page, mode_bits)) {
-                const slot = &self.slots[b.slot_offset];
+                const slot = self.slotAt(b.slot_offset);
                 if (slot.valid) {
                     return .{
                         .slot_offset = b.slot_offset,
@@ -1442,6 +1703,12 @@ pub const WasmJit = extern struct {
         return self.findCompiledHint(cpu, pc, pa_page);
     }
 
+    /// See `Cpu.interpretedEnd`.
+    pub fn ranEnd(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) u64 {
+        const pa_page = cpu.codePhysicalPage(mem, pc) orelse return 0;
+        return cpu.interpretedEnd(pc, pa_page);
+    }
+
     /// Fast O(1) check used by `fillDecodedBlock` / `runDecodedBlockOnceHot`.
     pub fn hasCompiledPc(self: *const WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) bool {
         return self.compiledHintAt(cpu, mem, pc) != null;
@@ -1452,11 +1719,11 @@ pub const WasmJit = extern struct {
     inline fn directCompiledTarget(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, hint: CompiledHint) ?CompiledTarget {
         const mode_bits = currentModeBits(cpu);
         if (hint.mode_bits == mode_bits and hint.slot_offset < self.slot_count) {
-            const slot = &self.slots[hint.slot_offset];
+            const slot = self.slotAt(hint.slot_offset);
             if (slot.valid and slot.slot_gen == hint.slot_gen and slot.mode_bits == mode_bits) {
                 const cur_cache_epoch = if ((mode_bits & 3) == 0) cpu.user_cache_epoch else cpu.cache_epoch;
                 if (slot.cache_epoch == cur_cache_epoch and slot.code_gen == self.code_gen) {
-                    slot.ref = if (slot.omg_promoted) 7 else 1;
+                    self.slot_ref[hint.slot_offset] = if (slot.omg_promoted) 7 else 1;
                     const cur_xfer_gen = if ((mode_bits & 3) == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
                     if (slot.marked_xfer_gen != cur_xfer_gen) {
                         self.markXferSlotPages(slot);
@@ -1494,7 +1761,7 @@ pub const WasmJit = extern struct {
             const way: usize = bit >> 3;
             const b = &set[way];
             if (!b.matches(pc, pa_page, mode_bits)) continue;
-            const slot = &self.slots[b.slot_offset];
+            const slot = self.slotAt(b.slot_offset);
             if (!slot.valid) {
                 b.valid = false;
                 b.pc = tlb_invalid_tag;
@@ -1504,7 +1771,7 @@ pub const WasmJit = extern struct {
             const cur_cache_epoch = if ((mode_bits & 3) == 0) cpu.user_cache_epoch else cpu.cache_epoch;
             const cur_xfer_gen = if ((mode_bits & 3) == 0) self.xfer_gen_el0 else self.xfer_gen_el1;
             if (slot.cache_epoch == cur_cache_epoch and slot.code_gen == self.code_gen) {
-                slot.ref = if (slot.omg_promoted) 7 else 1;
+                self.slot_ref[b.slot_offset] = if (slot.omg_promoted) 7 else 1;
                 if (slot.marked_xfer_gen != cur_xfer_gen) {
                     self.markXferSlotPages(slot);
                     slot.marked_xfer_gen = cur_xfer_gen;
@@ -1518,7 +1785,7 @@ pub const WasmJit = extern struct {
                 slot.cache_epoch = cur_cache_epoch;
                 slot.decoded_epoch = cpu.decoded_epoch;
                 slot.code_gen = self.code_gen;
-                slot.ref = 1;
+                self.slot_ref[b.slot_offset] = 1;
                 self.markSlotPages(slot);
                 if (slot.marked_xfer_gen != cur_xfer_gen) {
                     self.markXferSlotPages(slot);
@@ -1538,9 +1805,103 @@ pub const WasmJit = extern struct {
         return null;
     }
 
+    fn recipeTag(pc: u64, pa_page: u64, mode_bits: u8, seeds: []const u64) u32 {
+        const at = ((pc >> 2) ^ ((pa_page >> 12) *% 0x9e37_79b9_7f4a_7c15)) *% 0xff51_afd7_ed55_8ccd;
+        var h = @as(u32, @truncate((at ^ (at >> 32)) *% 0xc4ce_b9fe_1a85_ec53 >> 32)) ^ (@as(u32, mode_bits) *% 0x0101_0101);
+        for (seeds) |s| h = (h ^ @as(u32, @truncate(s -% pc))) *% 0x9e37_79b1;
+        return h | 1;
+    }
+
+    /// Before a compile: follow the core that holds this region, if there is one.
+    fn takeRecipe(self: *WasmJit, tag: u32) void {
+        self.recipe = .{ .tag = tag };
+        self.recipe_at = 0;
+        self.recipe_known = 0;
+        if (!self.is_v8) return;
+        const r = &shared_recipes[tag >> (32 - recipe_bits)];
+        if (@atomicLoad(u32, &r.tag, .acquire) != tag) return;
+        if (@atomicLoad(u16, &shared_modules[@atomicLoad(u16, &r.module, .monotonic)], .monotonic) == 0) return;
+        for (&self.recipe.bits, &r.bits) |*to, *from| to.* = @atomicLoad(u32, from, .monotonic);
+        self.recipe_known = @atomicLoad(u16, &r.count, .monotonic);
+        self.stats.recipes += 1;
+    }
+
+    fn giveRecipe(self: *WasmJit, slot_off: u16) void {
+        if (!self.is_v8) return;
+        const r = &shared_recipes[self.recipe.tag >> (32 - recipe_bits)];
+        @atomicStore(u32, &r.tag, 0, .monotonic);
+        @atomicStore(u16, &r.module, self.slot_module[slot_off], .monotonic);
+        @atomicStore(u16, &r.count, @intCast(@min(self.recipe_at, 192)), .monotonic);
+        for (&r.bits, &self.recipe.bits) |*to, *from| @atomicStore(u32, to, from.*, .monotonic);
+        @atomicStore(u32, &r.tag, self.recipe.tag, .release);
+    }
+
+    /// The other core's next choice, or null for one of our own (`choose`).
+    pub fn followed(self: *WasmJit) ?bool {
+        const at = self.recipe_at;
+        if (at >= self.recipe_known or at >= 192) return null;
+        self.recipe_at += 1;
+        return (self.recipe.bits[at >> 5] >> @intCast(at & 31)) & 1 != 0;
+    }
+
+    pub fn choose(self: *WasmJit, yes: bool) bool {
+        const at = self.recipe_at;
+        if (at < 192) {
+            const bit = @as(u32, 1) << @intCast(at & 31);
+            if (yes) self.recipe.bits[at >> 5] |= bit else self.recipe.bits[at >> 5] &= ~bit;
+            self.recipe_at += 1;
+        }
+        return yes;
+    }
+
+    /// Whether a region other than the one in `slot_off` can be entered at `pc`.
+    pub fn compiledElsewhere(self: *const WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, slot_off: u16) bool {
+        const hint = self.compiledHintAt(cpu, mem, pc) orelse return false;
+        return hint.slot_offset != slot_off;
+    }
+
+    /// Counts a compile. The compile threshold goes up while the pool churns and comes
+    /// down again, see `evictPressure`. A second without a compile ends the churn at once
+    /// (except on SpiderMonkey), so that what starts after a big compile job is not
+    /// interpreted for its sake. V8 does without: interpreting costs it more than compiling.
+    fn backOff(self: *WasmJit, evicted: bool) void {
+        if (!self.is_spidermonkey) {
+            const now = nowNs();
+            if (self.evict_backoff > 0 and self.evict_last_ns != 0 and (now -| self.evict_last_ns) >= 1_000_000_000) {
+                self.evict_backoff = 0;
+                self.evict_grace = 512;
+                self.evict_win_compiles = 0;
+                self.evict_win_evictions = 0;
+                self.evict_win_start_insns = self.stats.jit_insns;
+                self.recomputeThreshold();
+            }
+            self.evict_last_ns = now;
+            if (self.evict_grace > 0) self.evict_grace -= 1;
+        }
+        self.evict_win_compiles += 1;
+        if (evicted) self.evict_win_evictions += 1;
+        if (self.evict_win_compiles < evict_window) return;
+        const retired = self.stats.jit_insns -| self.evict_win_start_insns;
+        switch (evictPressure(self.is_spidermonkey, self.evict_win_evictions, retired)) {
+            .up => if (self.evict_grace == 0 and self.evict_backoff < max_evict_backoff) {
+                self.evict_backoff += 1;
+                self.recomputeThreshold();
+            },
+            .down => if (self.evict_backoff > 0) {
+                self.evict_backoff -= 1;
+                self.recomputeThreshold();
+            },
+            .hold => {},
+        }
+        self.evict_win_compiles = 0;
+        self.evict_win_evictions = 0;
+        self.evict_win_start_insns = self.stats.jit_insns;
+    }
+
     /// Compile a multi-block region at `pc` and register ALL cluster-0 member PCs
     /// against one shared Wasm table slot.
     fn compileAt(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?CompiledTarget {
+        self.cpu_index = cpu.cpu_index;
         const el = cpu.current_el;
         const mode_bits = currentModeBits(cpu);
         const sa_enabled = (mode_bits & (1 << 2)) != 0;
@@ -1568,9 +1929,11 @@ pub const WasmJit = extern struct {
         const table_idx = self.base_slot + slot_off;
 
         const t_zig0 = if (self.profile_enabled) nowNs() else 0;
+        self.takeRecipe(recipeTag(pc, pa_page orelse 0, mode_bits, init_extra_seeds[0..init_extra_seed_count]));
         const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count], slot_off, false) orelse {
             if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
             self.stats.compiles_fail += 1;
+            self.unallocSlot(slot_off);
             cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
             return null;
         };
@@ -1583,51 +1946,7 @@ pub const WasmJit = extern struct {
             if (cpu.trackDecodedCodePageWasNew(pa)) self.flushWriteTlbIfCached(pa);
         }
 
-        // Rolling eviction-rate backoff:
-        // - Desktop V8 & WebKit (with synchronous BBQ GC reclamation): gate on
-        //   true thrashing rate (evictions per retired JIT instructions) so
-        //   full-pool steady state never locks backoff at max (131K).
-        // - SpiderMonkey & Android V8: step threshold up on slot-eviction pressure
-        //   so giant multi-TU compilers (`Clang`/`cc1`/`cc1plus`) keep hot loops
-        //   resident instead of churning the process-wide executable code pool.
-        const sticky_pool = self.is_spidermonkey or self.is_android_v8;
-        if (!sticky_pool) {
-            const now_c = nowNs();
-            if (self.evict_backoff > 0 and self.evict_last_ns != 0 and (now_c -| self.evict_last_ns) >= 1_000_000_000) {
-                self.evict_backoff = 0;
-                self.evict_grace = 512;
-                self.evict_win_compiles = 0;
-                self.evict_win_evictions = 0;
-                self.evict_win_start_insns = self.stats.jit_insns;
-                self.recomputeThreshold();
-            }
-            self.evict_last_ns = now_c;
-            if (self.evict_grace > 0) self.evict_grace -= 1;
-        }
-        self.evict_win_compiles += 1;
-        if (alloc.evicted) self.evict_win_evictions += 1;
-        if (self.evict_win_compiles >= evict_window) {
-            const retired = self.stats.jit_insns -| self.evict_win_start_insns;
-            const max_eb: u32 = if (self.is_webkit) max_evict_backoff_webkit else max_evict_backoff;
-            const high_pressure = if (sticky_pool)
-                (self.evict_win_evictions >= evict_window / 2)
-            else
-                (self.evict_grace == 0 and self.evict_win_evictions >= (evict_window * 3) / 4 and retired < 4_096_000_000);
-            const low_pressure = if (sticky_pool)
-                (self.evict_win_evictions < evict_window / 8)
-            else
-                (self.evict_win_evictions < evict_window / 4 or retired >= 8_192_000_000);
-            if (high_pressure and self.evict_backoff < max_eb) {
-                self.evict_backoff += 1;
-                self.recomputeThreshold();
-            } else if (low_pressure and self.evict_backoff > 0) {
-                self.evict_backoff -= 1;
-                self.recomputeThreshold();
-            }
-            self.evict_win_compiles = 0;
-            self.evict_win_evictions = 0;
-            self.evict_win_start_insns = self.stats.jit_insns;
-        }
+        if (!self.is_v8) self.backOff(alloc.evicted);
 
         // SMP compile window: mark core as not running guest code during JS/V8 compile.
         const shared = cpu.smpShared();
@@ -1643,11 +1962,13 @@ pub const WasmJit = extern struct {
         if (rc == -2) {
             // Transient GC backpressure: do NOT blacklist; retry once GC catches up.
             self.stats.compiles_refused += 1;
+            self.unallocSlot(slot_off);
             cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
         if (rc < 0) {
             self.stats.compiles_fail += 1;
+            self.unallocSlot(slot_off);
             cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
             return null;
         }
@@ -1662,13 +1983,16 @@ pub const WasmJit = extern struct {
         // If another core modified code while we compiled, discard cleanly.
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
             host_api.tinyarm_jit_free(table_idx);
+            self.unallocSlot(slot_off);
             cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
 
+        self.retainModule(slot_off, compile_res.wasm_len);
         self.next_slot_gen +%= 1;
         if (self.next_slot_gen == 0) self.next_slot_gen = 1;
-        const slot = &self.slots[slot_off];
+        const slot = self.slotAt(slot_off);
+        self.slot_ref[slot_off] = 1;
         slot.* = .{
             .entry_pc = pc,
             .table_idx = table_idx,
@@ -1679,7 +2003,6 @@ pub const WasmJit = extern struct {
             .code_gen = self.code_gen,
             .mode_bits = mode_bits,
             .valid = true,
-            .ref = 1,
             .hot_since_ns = if (self.is_webkit) nowNs() else 0,
             .no_coalesce = false,
             .inline_slow_mem = init_inline_slow,
@@ -1705,6 +2028,8 @@ pub const WasmJit = extern struct {
         };
         if (!self.keepsMapping(cpu, mem, slot)) {
             host_api.tinyarm_jit_free(table_idx);
+            self.releaseModule(slot_off);
+            self.unallocSlot(slot_off);
             slot.valid = false;
             cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
@@ -1714,6 +2039,7 @@ pub const WasmJit = extern struct {
         // Register ALL enterable member PCs of this region against `slot_off`!
         const primary_pos = self.registerSlotMembers(cpu, slot_off, mode_bits, table_idx, &compile_res);
 
+        self.giveRecipe(slot_off);
         self.stats.compiles_ok += 1;
         self.stats.compile_bytes += compile_res.wasm_len;
         self.stats.compile_blocks += compile_res.block_count;
@@ -1739,7 +2065,7 @@ pub const WasmJit = extern struct {
         table_idx: u32,
         compile_res: *const compiler.CompileResult,
     ) u8 {
-        const slot = &self.slots[slot_off];
+        const slot = self.slotAt(slot_off);
         var primary_pos: u8 = 0;
         for (0..compile_res.entry_count) |mi| {
             const mpc = compile_res.entry_pcs[mi];
@@ -1751,7 +2077,7 @@ pub const WasmJit = extern struct {
             // Skip secondary member if already registered in `blocks` for this mode_bits.
             var already_exists = false;
             for (set) |*b| {
-                if (b.matches(mpc, pa_page, mode_bits) and self.slots[b.slot_offset].valid) {
+                if (b.matches(mpc, pa_page, mode_bits) and self.slotAt(b.slot_offset).valid) {
                     already_exists = true;
                     break;
                 }
@@ -1761,7 +2087,7 @@ pub const WasmJit = extern struct {
             var way: usize = 0;
             var found_empty = false;
             for (set, 0..) |*b, i| {
-                if (!b.valid or !self.slots[b.slot_offset].valid) {
+                if (!b.valid or !self.slotAt(b.slot_offset).valid) {
                     way = i;
                     found_empty = true;
                     break;
@@ -1773,7 +2099,7 @@ pub const WasmJit = extern struct {
                 for (0..block_ways) |k| {
                     const cand_way = (way + k) % block_ways;
                     const cand_slot = set[cand_way].slot_offset;
-                    if (cand_slot != slot_off and !self.slots[cand_slot].omg_promoted and self.slots[cand_slot].ref == 0) {
+                    if (cand_slot != slot_off and !self.slotAt(cand_slot).omg_promoted and self.slot_ref[cand_slot] == 0) {
                         way = cand_way;
                         picked = true;
                         break;
@@ -1783,7 +2109,7 @@ pub const WasmJit = extern struct {
                     for (0..block_ways) |k| {
                         const cand_way = (way + k) % block_ways;
                         const cand_slot = set[cand_way].slot_offset;
-                        if (cand_slot != slot_off and !self.slots[cand_slot].omg_promoted) {
+                        if (cand_slot != slot_off and !self.slotAt(cand_slot).omg_promoted) {
                             way = cand_way;
                             break;
                         }
@@ -1797,7 +2123,7 @@ pub const WasmJit = extern struct {
                 const old = &set[way];
                 if (old.valid) {
                     const old_pc = old.pc;
-                    const old_pa = slotPhysicalPage(&self.slots[old.slot_offset], old_pc);
+                    const old_pa = slotPhysicalPage(self.slotAt(old.slot_offset), old_pc);
                     old.valid = false;
                     old.pc = tlb_invalid_tag;
                     self.clearBlockFp(set_idx, way);
@@ -1842,7 +2168,7 @@ pub const WasmJit = extern struct {
         const set_idx = blockSetIndex(entry_pc, pa_page);
         for (&self.blocks[set_idx]) |*b| {
             if (b.matches(entry_pc, pa_page, mode_bits)) {
-                if (self.slots[b.slot_offset].valid and self.slots[b.slot_offset].entry_pc == entry_pc) {
+                if (self.slotAt(b.slot_offset).valid and self.slotAt(b.slot_offset).entry_pc == entry_pc) {
                     return b.slot_offset;
                 }
             }
@@ -1863,14 +2189,15 @@ pub const WasmJit = extern struct {
     /// changed CFGs / `entry_pos` layouts (e.g. newly demand-paged code pages)
     /// can never leave stale `entry_pos` pointers in `blocks` or `xfer`.
     fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool, is_omg_promotion: bool) void {
-        const slot = &self.slots[slot_off];
+        const slot = self.slotAt(slot_off);
         if (!slot.valid) return;
         const pc = slot.entry_pc;
         const mode_bits = slot.mode_bits;
         if (mode_bits != currentModeBits(cpu)) return;
         if (slot.omg_promoted and !is_omg_promotion) {
-            if (self.omg_count < self.omg_budget) {
-                self.omg_count += 1;
+            if (self.canPromote()) {
+                self.countPromotion();
+                if (slot.prof_meta & 0x3 == 2) self.omg_dag_count += 1;
             } else {
                 slot.omg_promoted = false;
             }
@@ -1883,6 +2210,7 @@ pub const WasmJit = extern struct {
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
         const translation_epoch = cpu.translationEpoch(el);
+        self.takeRecipe(recipeTag(pc, cpu.codePhysicalPage(mem, pc) orelse 0, mode_bits, slot.extra_seeds[0..slot.extra_seed_count]));
         const compile_res = compiler.compileRegion(
             self,
             cpu,
@@ -1935,6 +2263,9 @@ pub const WasmJit = extern struct {
             slot.straddles = 0;
             return;
         }
+
+        self.releaseModule(slot_off);
+        self.retainModule(slot_off, compile_res.wasm_len);
 
         // If another core modified code during recompile, discard the slot cleanly.
         if (!compilePagesStillFresh(cpu, compile_res.paddrs[0..compile_res.paddr_count], compile_res.start_decoded_epoch)) {
@@ -1995,6 +2326,7 @@ pub const WasmJit = extern struct {
         self.markSlotPages(slot);
 
         _ = self.registerSlotMembers(cpu, slot_off, mode_bits, slot.table_idx, &compile_res);
+        self.giveRecipe(slot_off);
         self.stats.compiles_ok += 1;
         self.stats.compile_bytes += compile_res.wasm_len;
     }
@@ -2034,6 +2366,7 @@ pub const WasmJit = extern struct {
         const limit: u64 = @min(budget, max_chunk);
 
         self.syncSmpPointers(cpu);
+        self.trimForOthers(cpu);
         var prev_was_br = false;
         var pending_target: ?CompiledTarget = null;
         var last_tlb_retry_pc: u64 = tlb_invalid_tag;
@@ -2070,6 +2403,7 @@ pub const WasmJit = extern struct {
                 self.live_budget = rem;
                 const t_j0 = if (do_sample) nowNs() else 0;
                 const left = func(cpu, mem, self, arg_budget);
+                unparkFlags(self, cpu);
                 self.entry_budget = 0;
                 const dt_j_ns: u64 = if (do_sample) (nowNs() -| t_j0) * 256 else 0;
                 if (do_sample) self.stats.t_jit_ns += dt_j_ns;
@@ -2081,7 +2415,7 @@ pub const WasmJit = extern struct {
                     self.stats.jit_insns += ran;
                     if (entry_el == 0) self.stats.el0_jit_insns += ran else self.stats.el1_jit_insns += ran;
                     if (self.profile_enabled) {
-                        const s = &self.slots[target.slot_offset];
+                        const s = self.slotAt(target.slot_offset);
                         s.prof_insns += ran;
                         s.prof_time_ns += dt_j_ns;
                         s.prof_entries += 1;
@@ -2092,14 +2426,15 @@ pub const WasmJit = extern struct {
                     self.omg_promote_slot = 0;
                     if (promo_off_u32 < self.slot_count) {
                         const promo_off: u16 = @intCast(promo_off_u32);
-                        const ps = &self.slots[promo_off];
+                        const ps = self.slotAt(promo_off);
                         const shape = ps.prof_meta & 0x3;
-                        if (ps.valid and !ps.omg_promoted and self.omg_count < webkitOmgBudgetForShape(self.omg_budget, shape)) {
+                        if (ps.valid and !ps.omg_promoted and self.omgBudgetLeft(shape)) {
                             const now = nowNs();
                             if (ps.mode_bits == currentModeBits(cpu) and webkitOmgHotEnough(shape, now -% ps.hot_since_ns)) {
                                 ps.omg_promoted = true;
-                                ps.ref = 7;
-                                self.omg_count += 1;
+                                self.slot_ref[promo_off] = 7;
+                                self.countPromotion();
+                                if (shape == 2) self.omg_dag_count += 1;
                                 self.recompileSlot(cpu, mem, promo_off, !ps.no_coalesce, ps.inline_slow_mem, true);
                                 self.syncSmpPointers(cpu);
                             } else {
@@ -2118,7 +2453,7 @@ pub const WasmJit = extern struct {
                     };
                     self.stats.exits_tlb_miss += 1;
                     if (self.profile_enabled) {
-                        self.slots[target.slot_offset].prof_tlb_exits +|= 1;
+                        self.slotAt(target.slot_offset).prof_tlb_exits +|= 1;
                     }
                     const fault_pc = self.exit_pc;
                     const miss_va = self.exit_va;
@@ -2134,7 +2469,7 @@ pub const WasmJit = extern struct {
                     // promote promptly instead of taking hundreds of thousands of exits!
                     if (!was_cached and filled and ran < 16384 and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
                         const miss_slot = self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc) orelse target.slot_offset;
-                        const ms = &self.slots[miss_slot];
+                        const ms = self.slotAt(miss_slot);
                         const m_icnt = (ms.prof_meta >> 18) & 0x3ff;
                         if (ms.valid and !ms.inline_slow_mem) {
                             const mf_fetched = cpu.fetchCodeWordNoFault(mem, fault_pc);
@@ -2235,7 +2570,7 @@ pub const WasmJit = extern struct {
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
                         if (was_cached or (is_coal and !filled)) {
                             const fault_slot = self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc) orelse target.slot_offset;
-                            const s = &self.slots[fault_slot];
+                            const s = self.slotAt(fault_slot);
                             if (s.valid) {
                                 const f_fetched = cpu.fetchCodeWordNoFault(mem, fault_pc);
                                 const f_word = if (f_fetched) |fw| fw.insn else 0;
@@ -2385,7 +2720,7 @@ pub const WasmJit = extern struct {
                     self.stats.interp_insns += 1;
                     if (!cpu.power_down and !cpu.wfi_wait and !cpu.irq_window and cpu.pc == fault_pc +% 4) {
                         const fault_slot = self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc) orelse target.slot_offset;
-                        const s = &self.slots[fault_slot];
+                        const s = self.slotAt(fault_slot);
                         if (s.valid and !s.no_coalesce) {
                             s.faults +|= 1;
                             if (s.faults >= 8) {
@@ -2437,7 +2772,7 @@ pub const WasmJit = extern struct {
                 } else {
                     self.stats.exits_branch += 1;
                     if (self.profile_enabled) {
-                        self.slots[target.slot_offset].prof_br_exits +|= 1;
+                        self.slotAt(target.slot_offset).prof_br_exits +|= 1;
                     }
                     if ((self.stats.exits_branch & 63) == 0) {
                         const dst_pc = cpu.pc;
@@ -2448,7 +2783,7 @@ pub const WasmJit = extern struct {
                         // loops (eliminates ~190K wasted recompiles & dead caller code bloat!).
                         if (self.evict_backoff == 0) {
                             if (self.findSlotByEntryPc(cpu, mem, self.fault_entry_pc)) |src_slot_off| {
-                                const s = &self.slots[src_slot_off];
+                                const s = self.slotAt(src_slot_off);
                                 const shape = s.prof_meta & 3;
                                 const blks = (s.prof_meta >> 12) & 0x3f;
                                 const icnt = (s.prof_meta >> 18) & 0x3ff;
@@ -2603,6 +2938,10 @@ pub const WasmJit = extern struct {
                 self.stats.code_flushes,
             },
         );
+        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} trimmed={d} slots={d} live={d}/{d}\n", .{
+            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes,                         self.stats.left_out, self.stats.cold_sides, self.stats.compiles_shared,
+            self.stats.trimmed,       self.valid_count,          @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
+        });
         try writer.print(
             "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) omg={d}/{d} xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) recomp(c={d} s={d} nh={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
             .{
@@ -2702,7 +3041,8 @@ pub const WasmJit = extern struct {
             var top: [20]TopItem = undefined;
             var top_n: usize = 0;
             var tot_slot_ns: u64 = 0;
-            for (self.slots[0..self.slot_count], 0..) |*s, si| {
+            for (0..self.slot_limit) |si| {
+                const s = self.slotAt(si);
                 if (!s.valid or s.prof_insns == 0) continue;
                 tot_slot_ns += s.prof_time_ns;
                 const cand = TopItem{ .slot_idx = @intCast(si), .time_ns = s.prof_time_ns, .insns = s.prof_insns };
@@ -2734,7 +3074,7 @@ pub const WasmJit = extern struct {
             const sh_names = [_][]const u8{ "self", "nat", "brtbl", "br+in" };
             var cum_ns: u64 = 0;
             for (top[0..top_n], 0..) |it, hp| {
-                const s = &self.slots[it.slot_idx];
+                const s = self.slotAt(it.slot_idx);
                 cum_ns += s.prof_time_ns;
                 const sh = sh_names[s.prof_meta & 3];
                 const xr = (s.prof_meta >> 2) & 0x3f;
@@ -2798,6 +3138,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, ins
     const fpcr_before = cpu.fpcr;
     const sctlr_before = cpu.sctlr_el1;
     const cnt_before = cpu.insn_counter;
+    unparkFlags(jit, cpu);
     jit.stats.recordFallbackOp(insn);
     cpu.pc = pc;
     cpu.stepInstructionHot(mem) catch |err| {
@@ -2866,6 +3207,11 @@ fn helperCrypto(cpu: *aarch64_cpu.Cpu, insn: u32) callconv(.c) void {
 
 fn helperFloatEst(cpu: *aarch64_cpu.Cpu, insn: u32) callconv(.c) void {
     cpu.execFloatEstFast(insn);
+}
+
+fn helperUnparkFlags(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
+    unparkFlags(cpu.wasm_jit.?, cpu);
+    return cpu.nzcv;
 }
 
 fn helperReadCntvct(cpu: *aarch64_cpu.Cpu) callconv(.c) u64 {
@@ -3092,27 +3438,11 @@ test "webkit and desktop slot pools scale across SMP cores" {
     try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 384), mobileWebkitSlotsForSmp(64));
 
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitOmgBudgetForSmp(1));
-    try std.testing.expectEqual(@as(u32, 1024), mobileWebkitOmgBudgetForSmp(4));
-    try std.testing.expectEqual(@as(u32, 512), mobileWebkitOmgBudgetForSmp(8));
-    try std.testing.expectEqual(@as(u32, 128), mobileWebkitOmgBudgetForSmp(64));
-    // `allocSlot` never evicts a promoted slot: others must always be left.
-    for (1..257) |cpus| {
-        const n: u32 = @intCast(cpus);
-        try std.testing.expect(mobileWebkitOmgBudgetForSmp(n) <= mobileWebkitSlotsForSmp(n) / 2);
-        try std.testing.expect(desktopWebkitOmgBudgetForSmp(n) <= desktopWebkitSlotsForSmp(n) / 2);
-    }
-
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(1));
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(2));
     try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(4));
     try std.testing.expectEqual(@as(u32, 1536), desktopWebkitSlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 768), desktopWebkitSlotsForSmp(64));
-
-    try std.testing.expectEqual(@as(u32, 1536), desktopWebkitOmgBudgetForSmp(1));
-    try std.testing.expectEqual(@as(u32, 1536), desktopWebkitOmgBudgetForSmp(4));
-    try std.testing.expectEqual(@as(u32, 768), desktopWebkitOmgBudgetForSmp(8));
-    try std.testing.expectEqual(@as(u32, 384), desktopWebkitOmgBudgetForSmp(64));
 
     try std.testing.expectEqual(@as(u32, 16384), desktopSlotsForSmp(1));
     try std.testing.expectEqual(@as(u32, 6144), desktopSlotsForSmp(2));
@@ -3127,6 +3457,252 @@ test "webkit and desktop slot pools scale across SMP cores" {
     try std.testing.expectEqual(@as(u32, 768), androidV8SlotsForSmp(8));
     try std.testing.expectEqual(@as(u32, 512), androidV8SlotsForSmp(16));
     try std.testing.expectEqual(@as(u32, 512), androidV8SlotsForSmp(64));
+}
+
+test "each engine's pool leaves room for code that is not promoted" {
+    try std.testing.expectEqual(null, slotPoolForCaps(cap_spidermonkey));
+    try std.testing.expectEqual(jit_slot_pool_v8_smp_total, slotPoolForCaps(cap_simd128).?);
+    try std.testing.expectEqual(jit_slot_pool_android_v8_total, slotPoolForCaps(cap_android_v8).?);
+    // `evictOne` passes over promoted slots: others must always be left.
+    try std.testing.expect(webkit_omg_pool_mobile_total <= slotPoolForCaps(cap_mobile_webkit).? / 2);
+    try std.testing.expect(webkit_omg_pool_desktop_total <= slotPoolForCaps(cap_webkit_desktop).? / 2);
+}
+
+test "the compile threshold follows churn, not a full pool" {
+    const full = evict_window; // every compile evicts
+    const webkit = false;
+    const spidermonkey = true;
+    // WebKit: up while compiles come thick, down when they are rare.
+    try std.testing.expectEqual(EvictPressure.up, evictPressure(webkit, full, 100_000_000));
+    try std.testing.expectEqual(EvictPressure.hold, evictPressure(webkit, full, 600_000_000));
+    try std.testing.expectEqual(EvictPressure.down, evictPressure(webkit, full, 1_100_000_000));
+    try std.testing.expectEqual(EvictPressure.hold, evictPressure(webkit, evict_window / 2, 100_000_000));
+    try std.testing.expectEqual(EvictPressure.down, evictPressure(webkit, 0, 100_000_000));
+    // SpiderMonkey looks at evictions only.
+    try std.testing.expectEqual(EvictPressure.up, evictPressure(spidermonkey, full, 9_000_000_000));
+    try std.testing.expectEqual(EvictPressure.down, evictPressure(spidermonkey, evict_window / 8 - 1, 0));
+}
+
+fn resetSharedModules() void {
+    for (&shared_recipes) |*r| @atomicStore(u32, &r.tag, 0, .monotonic);
+    @atomicStore(u32, &shared_live, 0, .monotonic);
+    for (&shared_modules) |*m| @atomicStore(u16, m, 0, .monotonic);
+    shared_cores = @splat(.{});
+}
+
+/// A slot with a module of these bytes, as a compile takes it.
+fn takeTestSlot(jit: *WasmJit, cpu: *aarch64_cpu.Cpu, bytes: u32) struct { slot: u16, evicted: bool } {
+    const got = jit.allocSlot(cpu);
+    std.mem.writeInt(u32, jit.emit_buf[0..4], bytes, .little);
+    jit.retainModule(got.slot_off, 4);
+    jit.slotAt(got.slot_off).* = .{ .valid = true };
+    return .{ .slot = got.slot_off, .evicted = got.evicted };
+}
+
+test "slots get memory as they are needed, and a full pool evicts" {
+    const testing = std.testing;
+    const jit = try WasmJit.create(testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    var cpu = aarch64_cpu.Cpu.init(0, 0);
+    defer cpu.deinit();
+    resetSharedModules();
+    defer resetSharedModules();
+    jit.is_v8 = true;
+    jit.slot_count = 3 * slot_chunk_len;
+    jit.free_top = jit.slot_count;
+    for (0..jit.slot_count) |i| jit.free_slots[i] = @intCast(jit.slot_count - 1 - i);
+    jit.pool_total = slot_chunk_len + 10;
+    jit.slot_min = 4;
+
+    const take = takeTestSlot;
+    try testing.expectEqual(slot_chunk_len, jit.slot_limit);
+    for (0..slot_chunk_len) |i| try testing.expectEqual(@as(u16, @intCast(i)), take(jit, &cpu, @intCast(i)).slot);
+    try testing.expectEqual(slot_chunk_len, jit.slot_limit);
+    // A module that is there already does not count again.
+    for (0..100) |_| try testing.expect(!take(jit, &cpu, 7).evicted);
+    try testing.expectEqual(2 * slot_chunk_len, jit.slot_limit);
+    for (0..10) |i| try testing.expect(!take(jit, &cpu, @intCast(100_000 + i)).evicted);
+    const used = jit.valid_count;
+    for (0..50) |i| try testing.expect(take(jit, &cpu, @intCast(200_000 + i)).evicted);
+    // One of the 101 slots with the same module made no room, so that another went as well.
+    try testing.expect(jit.valid_count <= used);
+    try testing.expectEqual(jit.pool_total, shared_live);
+    try testing.expectEqual(2 * slot_chunk_len, jit.slot_limit);
+    // Another core asks for some of them.
+    const before = jit.valid_count;
+    @atomicStore(u32, &shared_cores[jit.cpu_index].trim, 64, .monotonic);
+    jit.trimForOthers(&cpu);
+    try testing.expectEqual(before - 64, jit.valid_count);
+}
+
+test "cores that held the same modules stay in the pool with different ones" {
+    const testing = std.testing;
+    const cores = 4;
+    resetSharedModules();
+    defer resetSharedModules();
+    var jits: [cores]*WasmJit = undefined;
+    var cpus: [cores]aarch64_cpu.Cpu = undefined;
+    var made: usize = 0;
+    defer for (jits[0..made], cpus[0..made]) |jit, *cpu| {
+        cpu.deinit();
+        jit.destroy();
+    };
+    for (&jits, &cpus, 0..) |*jit, *cpu, i| {
+        jit.* = try WasmJit.create(testing.allocator, 0, false, 1);
+        cpu.* = aarch64_cpu.Cpu.init(0, 0);
+        cpu.cpu_index = @intCast(i);
+        made += 1;
+        const j = jit.*;
+        j.cpu_index = @intCast(i);
+        j.is_v8 = true;
+        j.slot_count = 4 * slot_chunk_len;
+        j.free_top = j.slot_count;
+        for (0..j.slot_count) |k| j.free_slots[k] = @intCast(j.slot_count - 1 - k);
+        j.pool_total = 2 * slot_chunk_len;
+        j.slot_min = j.pool_total / (2 * cores);
+    }
+    const pool = jits[0].pool_total;
+    // The kernel, or threads of one process: each core has all of it.
+    for (0..pool - 100) |i| for (jits, &cpus) |jit, *cpu| {
+        _ = takeTestSlot(jit, cpu, @intCast(i));
+    };
+    // The count is of hash buckets, so that a few of them have two modules.
+    try testing.expect(shared_live <= pool - 100 and shared_live > pool - 120);
+    var slots: u32 = 0;
+    for (jits) |jit| slots += jit.valid_count;
+    try testing.expectEqual(cores * (pool - 100), slots);
+    // Then a process of its own on each.
+    for (0..2 * pool) |i| for (jits, &cpus, 1..) |jit, *cpu, core| {
+        _ = takeTestSlot(jit, cpu, @intCast(core * 100_000 + i));
+        try testing.expect(shared_live < 2 * pool);
+    };
+    try testing.expect(shared_live <= pool);
+    for (jits) |jit| try testing.expect(jit.valid_count >= jit.slot_min);
+
+    // The first core has the most and pauses: another one asks it, and it gives up some. A
+    // core that has compiled nothing yet does not take that request for its own.
+    for (jits[1..]) |jit| {
+        while (jit.valid_count > jit.slot_min) std.debug.assert(jit.evictOne(&cpus[jit.cpu_index]));
+    }
+    while (jits[0].canGrow()) _ = takeTestSlot(jits[0], &cpus[0], jits[0].valid_count + 900_000);
+    shared_cores[0].last_ms -%= 1000;
+    try testing.expect(!jits[1].canGrow());
+    try testing.expectEqual(@as(u32, 64), shared_cores[0].trim);
+    jits[2].cpu_index = 0;
+    jits[2].trimForOthers(&cpus[2]);
+    try testing.expectEqual(@as(u32, 64), shared_cores[0].trim);
+    const had = jits[0].valid_count;
+    jits[0].trimForOthers(&cpus[0]);
+    try testing.expectEqual(had - 64, jits[0].valid_count);
+    try testing.expect(jits[1].canGrow());
+}
+
+test "flags that a region parked come out as the instruction sets them" {
+    const jit = try WasmJit.create(std.testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    var cpu = aarch64_cpu.Cpu.init(0, 0);
+    defer cpu.deinit();
+    // Flags that are there already stay.
+    cpu.nzcv = 0x6000_0000;
+    unparkFlags(jit, &cpu);
+    try std.testing.expectEqual(@as(u32, 0x6000_0000), cpu.nzcv);
+
+    const values = [_]u64{
+        0,                     1,                     2,                     0xfff,                 0xff_ffff,
+        0x7fff_fffe,           0x7fff_ffff,           0x8000_0000,           0x8000_0001,           0xffff_ffff,
+        0x1_0000_0000,         0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, 0x8000_0000_0000_0001, 0xffff_ffff_ffff_ffff,
+        0x1234_5678_9abc_def0,
+    };
+    inline for (.{ u32, u64 }) |T| {
+        const wide = T == u64;
+        const S = if (wide) i64 else i32;
+        for (values) |lhs| for (values) |rhs| for ([_]bool{ false, true }) |has_imm| {
+            if (has_imm and rhs >= 1 << parked.imm_bits) continue;
+            const a: T = @truncate(lhs);
+            const b: T = @truncate(rhs);
+            const sa: i128 = @as(S, @bitCast(a));
+            const sb: i128 = @as(S, @bitCast(b));
+            for ([_]u32{ if (wide) parked.sub64 else parked.sub32, if (wide) parked.add64 else parked.add32, if (wide) parked.logic64 else parked.logic32 }, 0..) |kind, op| {
+                const r: T = switch (op) {
+                    0 => a -% b,
+                    1 => a +% b,
+                    else => a,
+                };
+                const exact: i128 = if (op == 0) sa - sb else sa + sb;
+                const c = switch (op) {
+                    0 => a >= b,
+                    1 => @as(u128, a) + b > std.math.maxInt(T),
+                    else => false,
+                };
+                const v = op != 2 and (exact < std.math.minInt(S) or exact > std.math.maxInt(S));
+                const want = (@as(u32, @intFromBool(@as(S, @bitCast(r)) < 0)) << 31) | (@as(u32, @intFromBool(r == 0)) << 30) |
+                    (@as(u32, @intFromBool(c)) << 29) | (@as(u32, @intFromBool(v)) << 28);
+                // An immediate leaves room for the result alone.
+                jit.fl_a = if (has_imm) r else lhs;
+                jit.fl_b = if (has_imm) 0xdead_beef_dead_beef else rhs;
+                cpu.nzcv = kind | (if (has_imm) parked.has_imm | (@as(u32, @intCast(rhs)) << parked.imm_shift) else 0);
+                unparkFlags(jit, &cpu);
+                try std.testing.expectEqual(want, cpu.nzcv);
+            }
+        };
+    }
+}
+
+test "a core follows the choices of one that holds the region, and makes the rest itself" {
+    const testing = std.testing;
+    resetSharedModules();
+    defer resetSharedModules();
+    const a = try WasmJit.create(testing.allocator, 0, false, 2);
+    defer a.destroy();
+    const b = try WasmJit.create(testing.allocator, 0, false, 2);
+    defer b.destroy();
+    for ([_]*WasmJit{ a, b }) |j| {
+        j.is_v8 = true;
+        j.slot_count = 8;
+    }
+    const tag = WasmJit.recipeTag(0x40_1000, 0x8000_1000, 0, &.{0x40_2000});
+    try testing.expect(tag != WasmJit.recipeTag(0x40_1000, 0x8000_1000, 0, &.{0x40_2004}));
+    try testing.expect(tag != WasmJit.recipeTag(0x40_1000, 0x8000_2000, 0, &.{0x40_2000}));
+    try testing.expect(tag != WasmJit.recipeTag(0x40_1000, 0x8000_1000, 4, &.{0x40_2000}));
+
+    var choices: [45]bool = undefined;
+    for (&choices, 0..) |*yes, i| yes.* = i % 3 == 0 or i % 7 == 4;
+    a.takeRecipe(tag);
+    for (choices) |yes| {
+        try testing.expectEqual(@as(?bool, null), a.followed());
+        try testing.expectEqual(yes, a.choose(yes));
+    }
+    std.mem.writeInt(u32, a.emit_buf[0..4], 1, .little);
+    a.retainModule(0, 4);
+    a.giveRecipe(0);
+
+    b.takeRecipe(tag);
+    for (choices) |yes| try testing.expectEqual(@as(?bool, yes), b.followed());
+    try testing.expectEqual(@as(?bool, null), b.followed());
+    // Another region: nothing to follow.
+    b.takeRecipe(tag ^ 2);
+    try testing.expectEqual(@as(?bool, null), b.followed());
+    // No core holds it any more.
+    a.releaseModule(0);
+    b.takeRecipe(tag);
+    try testing.expectEqual(@as(?bool, null), b.followed());
+}
+
+test "promoted loops do not use up the share of the DAGs" {
+    var j: WasmJit = undefined;
+    j.omg_budget = 512;
+    j.omg_min = 512;
+    j.omg_shared = 0;
+    j.omg_count = 300;
+    j.omg_dag_count = 10;
+    try std.testing.expect(j.omgBudgetLeft(2));
+    j.omg_dag_count = 128;
+    try std.testing.expect(!j.omgBudgetLeft(2));
+    try std.testing.expect(j.omgBudgetLeft(1));
+    j.omg_count = 512;
+    try std.testing.expect(!j.omgBudgetLeft(1));
+    j.omg_dag_count = 10;
+    try std.testing.expect(!j.omgBudgetLeft(2));
 }
 
 test "loopless regions reach OMG when hot now, and leave three quarters of the budget to loops" {
@@ -3189,10 +3765,9 @@ test "when the transfer generations start again, no slot counts as marked" {
     const testing = std.testing;
     const jit = try WasmJit.create(testing.allocator, 0, false, 1);
     defer jit.destroy();
-    jit.slot_count = 2;
     for ([_]bool{ false, true }) |el1| {
         // As marked in the first generation that is handed out after the wrap.
-        for (jit.slots[0..2]) |*slot| slot.marked_xfer_gen = 128;
+        for (0..2) |i| jit.slotAt(i).marked_xfer_gen = 128;
         if (el1) {
             jit.xfer_gen_el1 = 0 -% @as(u32, 256);
             jit.bumpXferGenEl1();
@@ -3200,9 +3775,9 @@ test "when the transfer generations start again, no slot counts as marked" {
             jit.xfer_gen_el0_last = 0 -% @as(u32, 256);
             jit.newXferGenEl0();
         }
-        for (jit.slots[0..2]) |slot| try testing.expectEqual(128, slot.marked_xfer_gen);
+        for (0..2) |i| try testing.expectEqual(128, jit.slotAt(i).marked_xfer_gen);
         if (el1) jit.bumpXferGenEl1() else jit.newXferGenEl0();
         try testing.expectEqual(128, if (el1) jit.xfer_gen_el1 else jit.xfer_gen_el0);
-        for (jit.slots[0..2]) |slot| try testing.expectEqual(0, slot.marked_xfer_gen);
+        for (0..2) |i| try testing.expectEqual(0, jit.slotAt(i).marked_xfer_gen);
     }
 }

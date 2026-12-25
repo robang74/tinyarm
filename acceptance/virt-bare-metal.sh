@@ -5,8 +5,9 @@
 # transports, entropy, disks, a framebuffer, power-off (docs/VIRT.md). Others are
 # for what the JITs take shortcuts in: remap.S changes pages of code and data that
 # are in use, loops.zig has the copy and fill loops that the web build shortens,
-# crossing.zig loads and stores of up to 64 bytes across pages, and spaces.zig
-# goes round more address spaces than are kept, on one core and on two.
+# crossing.zig loads and stores of up to 64 bytes across pages, spaces.zig goes
+# round more address spaces than are kept, on one core and on two, and syscalls.S
+# makes system calls while flags are in use.
 # With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
@@ -33,9 +34,11 @@ guest loops
 guest crossing
 guest spaces spaces.ld
 printf 'hello' > "$dir/hello.bin"
-"$ZIG" cc -target aarch64-freestanding-none -nostdlib -Wl,-T,"$SCRIPT_DIR/virt-guest/guest.ld" \
-  "$SCRIPT_DIR/virt-guest/remap.S" -o "$dir/remap.elf"
-"$ZIG" objcopy -O binary "$dir/remap.elf" "$dir/remap.bin"
+for name in remap syscalls; do
+  "$ZIG" cc -target aarch64-freestanding-none -nostdlib -Wl,-T,"$SCRIPT_DIR/virt-guest/guest.ld" \
+    "$SCRIPT_DIR/virt-guest/$name.S" -o "$dir/$name.elf"
+  "$ZIG" objcopy -O binary "$dir/$name.elf" "$dir/$name.bin"
+done
 
 python3 - "$dir" "$TINYARM_BIN" ${TINYARM_FLAGS:-} <<'PY'
 import binascii, os, re, struct, subprocess, sys, threading, time
@@ -56,7 +59,7 @@ with open(path('config'), 'w') as config:
     drive1: { file: "readonly.img", readonly: true, slot: 28 },
     rng: { slot: 30 },
 }''')
-for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('loops', 'loops', 128, 1), ('crossing', 'crossing', 128, 1),
+for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('syscalls', 'syscalls', 64, 1), ('loops', 'loops', 128, 1), ('crossing', 'crossing', 128, 1),
                                   ('spaces1', 'spaces', 128, 1), ('spaces2', 'spaces', 128, 2)):
     with open(path(name + '-config'), 'w') as config:
         config.write(f'''{{
@@ -117,6 +120,8 @@ def output(config):
     ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
     return b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', ran.stdout)).decode()
 check('hot pages of code and data are followed when they are remapped', output('remap-config') == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
+syscalls = output('syscalls-config')
+check(f'system calls find and leave the flags ({syscalls.strip()})', syscalls == 'syscalls=493e0 wrong=00000\n')
 loops = output('loops-config')
 check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n')
 crossing = output('crossing-config')

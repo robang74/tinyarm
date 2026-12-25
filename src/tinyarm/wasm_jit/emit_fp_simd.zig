@@ -192,7 +192,7 @@ fn commitScalarF32(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5) void {
         b.i32Ne();
         b.i32And();
     }
-    b.if_(.void);
+    b.ifHot(.void);
     setSFromLocal(ctx, vd, ctx.f32_loc0);
     b.else_();
     _ = insn;
@@ -235,7 +235,7 @@ fn commitScalarF64(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5) void {
         b.i64Ne();
         b.i32And();
     }
-    b.if_(.void);
+    b.ifHot(.void);
     setDFromLocal(ctx, vd, ctx.f64_loc0);
     b.else_();
     _ = insn;
@@ -286,7 +286,7 @@ fn commitVecFpResult(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5, is_f64: bool, q:
         }
         b.simdOp(0xa3); // i32x4.all_true
     }
-    b.if_(.void);
+    b.ifHot(.void);
     b.localGet(ctx.v_tmp0);
     ctx.setV(vd);
     b.else_();
@@ -506,7 +506,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.u64Const(@bitCast(@as(f64, 0x1p63)));
         b.i64LtU();
         b.i32Eqz();
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitStepOneExit(pc);
         b.end();
 
@@ -2278,7 +2278,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 b.simdOp(0x4e);
             }
             b.simdOp(0xa3); // i32x4.all_true
-            b.if_(.void);
+            b.ifHot(.void);
             if (!q) {
                 b.localGet(ctx.v_tmp0);
                 ctx.setV(rd);
@@ -4776,7 +4776,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 b.v128Const(0x7e00_0000_7e00_0000, 0x7e00_0000_7e00_0000); // 252 << 23
                 b.simdOp(0x40); // i32x4.ge_u (non-zero if exp==0 or exp>=253)
                 b.simdOp(0x53); // v128.any_true
-                b.if_(.void);
+                b.ifCold(.void);
                 // Rare edge lane (0/subnormal/Inf/NaN/overflow): 1-reg helper!
                 b.localGet(EmitCtx.p_cpu);
                 b.localGet(ctx.v_tmp0);

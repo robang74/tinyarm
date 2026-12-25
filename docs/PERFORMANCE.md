@@ -179,6 +179,89 @@ one.
 | `storeToCodePage` out of line and fewer post-store checks | Neutral | Kept, and superseded by deferring the check to block ends. |
 | 48,000 AOT blocks (2026-10-16) | Not measured then | The build ran for hours. The cause was not a shard: the main module's comptime copied its tables on every read (14abeca, 3a3e97f). Since then 48,000 blocks build in 10.4 min and 96,000 in 19.6 min; VibeDuo ships 96,000 (its docs/RUNTIME.md: `cargo install voff` on the iPhone Duo 18% faster than with 48,000, short commands unchanged). |
 
+## The browser JIT (December 2026)
+
+Notes on the WebAssembly JIT (`src/tinyarm/wasm_jit`, `web/tinyarm-jit.js`). Every guest
+core is a worker with a table of its own, and every compiled region is one wasm module.
+The engines differ so much that most of what follows holds for one of them only.
+
+### How it was measured
+
+- **Guest work:** Clang 21 compiling one large C file at `-O2` (22,000 regions, a flat
+  profile: the hardest case), a build of 16 programs with GCC and LTO on 8 cores,
+  PractRand, and Geekbench 6.
+- **Hosts:** Chromium on an x86-64 desktop (Core i9), Brave on an Android phone, Safari on an
+  iPad (M4).
+- A phone needs minutes to cool between runs, or the second run looks slower than it is.
+- V8 with `--perf-prof`, and `perf stat` with the top-down events, show what the machine
+  code waits for. On the desktop it was the front end: instruction cache, instruction TLB
+  and branch predictors, not the execution units.
+
+### What worked on V8
+
+| Change | Effect on Clang (desktop) and why |
+|---|---|
+| One pool of slots for all cores | A single busy core had 1,536 of 12,288 slots and evicted all the time: 105 s, and 78 s with room. |
+| Same bytes on every core | V8 gives equal modules of one process the same machine code. A region therefore holds nothing that depends on its core (the caller marks its slot as used), and a core that compiles a region another one has follows that core's choices. |
+| Leaving out code that never ran, and blocks another region has | Less code for the same work: about a tenth of the blocks were in another region already. |
+| Guest state in `Cpu` between blocks | Locals that live across a region's blocks cost V8 spills, moves and phi nodes at every join. Now a register is in a local only within its block or its inner loop, and flags are left as operands (`parked`). |
+| Exits that go straight to the next region | A constant place in the transfer cache instead of a common epilogue. |
+| Branch hints | `metadata.code.branch_hint` moves slow paths out of the hot code. |
+| Optimizing a region at once | V8 tiers a function up after thousands of visits in slow code. A loop that only the warm-up call runs uses up that budget in microseconds. |
+| `sp`, `nzcv`, `x0`... first in `Cpu` | One-byte offsets on x86-64. |
+
+### What worked on WebKit
+
+- JavaScriptCore keeps optimized (OMG) code until the worker ends, and its memory for
+  machine code is fixed. When that is full, new code runs 4 to 20 times slower, for good.
+  So regions are padded beyond the size that JavaScriptCore optimizes, and only hot ones
+  are compiled again without padding.
+- One pool of slots and one of promotions for all cores help here too, but the sums must
+  stay as they are: with 15,360 slots and 7,680 promotions Safari on an iPad fell off that
+  cliff in the ninth test of Geekbench 6, and without padding in the fifteenth.
+
+### What the rules cost when they are wrong
+
+- The pool's limit on V8 counts different modules. Counting slots instead refuses room that
+  equal modules do not take; counting nothing lets the live modules grow to several times
+  the pool. A core above its even share gives up more than one slot when it needs one.
+- "Never ran" must be true. Code before a system call, or behind a branch in the middle of
+  a block, once counted as never run: loops through it were up to nine times slower.
+- A region that leaves with parked flags must say so to whoever stores the guest's flags
+  next. `SVC` did not, and wrote the marker into `SPSR_EL1`. Streams of single instructions
+  cannot find such errors; `tools/isa-diff/loops.py` and
+  `acceptance/virt-guest/syscalls.S` can.
+
+### What did not work
+
+| Attempt | Result | Why |
+|---|---|---|
+| Direct links between regions (V8) | No gain | The transfer cache hits nearly always, and its load is cheap next to the indirect call. |
+| A typed table of fixed size | No gain | The checks it saves are predicted. |
+| Several regions in one module | 10 s slower | More code per hot path, and a module is freed only as a whole. |
+| Raising the compile threshold while the pool churns (V8) | Slower | Interpreting costs more than compiling. |
+| Guest state in `Cpu` between blocks on WebKit | Not used | Its first compiler keeps locals in memory anyway. |
+| Raising WebKit's threshold by one step at most | One Clang 81 s instead of 83 s, eight Clangs 336 s instead of 259 s | With many busy cores, compiling costs more than interpreting. |
+
+### Where to continue
+
+- The interpreter and the runtime still take a fifth of Clang's time, compiling a seventh.
+- A load pair or a group of accesses that crosses a page ends in a second compile without
+  grouping: 6,000 in one Clang run.
+- V registers still travel in locals through a whole region.
+- Android has a pool of 6,144 slots. On the desktop with a phone's user agent, 12,288 took
+  eight Clangs from 126 s to 79 s, and 16,384 gained nothing more. The larger pool even
+  needs less memory (2.6 GiB instead of 2.9 for the whole process) and fewer mappings
+  (45,000 instead of 61,000; a module takes two, and Linux allows a process 65,530 by
+  default), because fewer dead modules wait for a worker's garbage collection. That limit
+  may be what ends pages on phones in the multi-core part of Geekbench 6. The larger pool
+  has not run there with several cores yet.
+- Firefox keeps its even share of 2,048 slots per core, and one busy core interprets about
+  half of Clang. With a common pool of 4,096 slots, the back-off of WebKit and a warm-up
+  call that has Ion optimize a region at once, Clang took 143 s instead of 165 s. That
+  doubles the machine code in a process that may have 2,044 MiB of it, so it needs long
+  runs on many cores first.
+
 ## Tools
 
 - **Code-size attribution per guest instruction form:**
