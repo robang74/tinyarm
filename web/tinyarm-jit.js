@@ -49,7 +49,7 @@
   //   the guest's RAM waits for another tenth of that. Each optimized module costs two or
   //   three memory mappings, because V8 unmaps the first tier's code in its middle. Linux
   //   and Android allow a process 65,530 (`vm.max_map_count`), and V8 ends the page beyond
-  //   them. Eight Clangs reached 57,500 before `_fullGc`, and stay below 30,000 with it.
+  //   them. Eight Clangs reached 57,500 before `_fullGc`, and stay below 35,000 with it.
   const COST_VERY_SLOW_US_PER_KIB = 180;
   const COST_WINDOW_COMPILES = 128;
   const V8_GC_STEP_BYTES = 128 << 20;

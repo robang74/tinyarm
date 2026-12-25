@@ -212,53 +212,57 @@ The engines differ so much that most of what follows holds for one of them only.
 
 ### The limit that ends pages on V8
 
-- Linux and Android allow a process 65,530 memory mappings (`vm.max_map_count`). When a change of
-  V8's code space needs one more, V8 ends the page ("Decommit Wasm code space" and similar),
-  which looks like a lack of memory and is none.
+- Linux by default, and Android, allow a process 65,530 memory mappings (`vm.max_map_count`). When
+  a change of V8's code space needs one more, V8 ends the page ("Decommit Wasm code space" and
+  similar), which looks like a lack of memory and is none.
 - An optimized module takes two or three mappings, because V8 unmaps the code of its first
   compiler, which lies in the middle. V8 returns all of them with the module.
 - That needs a full garbage collection (mark-compact) of *every* worker that had the module. V8
   hardly starts one here: to it a module is a few hundred bytes. Minor collections, which v1.7.10
-  caused, never find a module dead. One worker was found to hold 13,500 modules, of which at most
-  6,144 were in use.
+  caused, never find a module dead. A crash record showed about 13,500 modules in one worker, of
+  which at most 6,144 were in use.
 - So the engine counts what it drops, and has the host start a collection when it is time
   (`collectIfDue`, `_fullGc` in `web/tinyarm-jit.js`). An untouched resizable buffer that brings
   V8's external memory over its limit starts the marking. V8's threads mark while the guest runs
   on, and later compiles end the collection, with a pause of 3 ms.
 - Since 15.3 V8 lets go of dead modules only when the next mark-compact starts, because a worker
   that never returns to its event loop does not sweep. That is most of what a start costs: with
-  eight Clangs 4 ms on the desktop and 12 ms on the phone, at most 35 and 108 ms; with eight
-  programs that share no code 15 and 46 ms, at most 290 and 480 ms.
-- V8 charges each worker with the shared memory (4 GiB here), sets its limit a tenth above that,
-  and looks only when the total is higher than ever since the last mark-compact. So the buffers
-  grow in steps of 128 MiB, and one of 512 MiB starts the marking. It takes several times as
-  long as another of its size right after it, which tells the host that V8 has started: at
-  least 0.16 ms on the desktop and 0.26 ms on the phone, where others mostly take 0.005 ms. But
-  the first buffer after guest code is slow at any size (0.07 and 0.1 ms), so a small one goes
-  first. Without it the host saw starts that were none, and the phone rose to 51,900 mappings.
-- Linux and Windows count untouched buffers as memory in use, and Chrome's sandbox on Linux
-  allows a process 8 GB on machines with up to 16 GB of RAM. So each buffer is freed at once, and
-  one core collects at a time.
-- While V8 marks, another buffer does nothing until 2.3 GiB. Then V8 collects within the
-  allocation and counts the buffer for its next limit. From there the buffers climbed to 8 GiB,
-  and ended the page where that is all it may have. So they stop at 1 GiB. If none started the
-  marking, small arrays for 2 ms mostly end the one that runs, and the buffers start again.
-  Each call that still started nothing lets the next one go 128 MiB further, in case V8's limit
-  is higher for another reason.
+  eight Clangs 4 ms on the desktop and 11 ms on the phone, at most 37 and 78 ms; with eight
+  programs that share no code 14 and 46 ms, at most 172 and 478 ms, or 7% and 9% of the time.
+- V8 charges each worker with the shared memory (4 GiB here), sets its limit at least a tenth
+  above that (more, the faster the worker allocates), and looks only when the total is higher than
+  ever since the last mark-compact. So the buffers grow in steps of 128 MiB, and one of 512 MiB
+  starts the marking. It takes several times as long as another of its size right after it, which
+  tells the host that V8 has started: with eight Clangs at least 0.16 ms on the desktop and 0.26
+  ms on the phone, where others mostly take 0.005 ms. But the first buffer after guest code is
+  slow at any size (0.07 and 0.1 ms), so a small one goes first. Without it the host saw starts
+  that were none, and the phone rose to 51,900 mappings.
+- Linux and Windows count untouched buffers as memory in use, and Chrome's sandbox on Linux allows
+  a process 8 GB on machines with up to 16 GB of RAM. So each buffer is freed at once, and one
+  core collects at a time.
+- While V8 marks, another buffer does nothing until 2.3 GiB (with 4 GiB of guest memory; 640 MiB
+  with 256 MiB). Then V8 collects within the allocation and counts the buffer for its next limit.
+  From there the buffers climbed to 8 GiB, and ended the page where that is all it may have. So
+  they stop at 1 GiB. If none started the marking, small arrays for 2 ms mostly end the one that
+  runs, and the buffers start again. Each call that still started nothing lets the next one go 128
+  MiB further, in case V8's limit is higher for another reason.
 
 | Eight Clangs on the desktop, as a phone | Time | Mappings | Memory |
 |---|---|---|---|
-| 6,144 slots, minor collections (v1.7.10 on Android) | 126 s | 57,500 | 2.8 GiB |
-| 6,144 slots, full collections | 136 s | 21,900 | 2.0 GiB |
-| 12,288 slots, minor collections (v1.7.10 elsewhere) | 79 s | 45,400 | 2.6 GiB |
+| 6,144 slots, minor collections (v1.7.10 on Android) | 126 s | 57,600 | 2.8 GiB |
+| 6,144 slots, full collections (an early version) | 136 s | 21,900 | 2.0 GiB |
+| 12,288 slots, minor collections (v1.7.10 elsewhere) | 79 s | 46,200 | 2.6 GiB |
 | 12,288 slots, full collections | 80 s | 28,700 | 2.1 GiB |
 
-- On an Android phone (Snapdragon 8 Elite Gen 5, 8 guest cores) eight Clangs take 184 s instead
-  of 265 s, with at most 35,000 mappings. All of Geekbench 6 runs, with about 36,000; before,
-  its multi-core part ended the page.
+- On an Android phone (Snapdragon 8 Elite Gen 5, 8 guest cores) eight Clangs take 184 s instead of
+  265 s, with at most 35,000 mappings. All of Geekbench 6 runs; before, its multi-core part ended
+  the page.
 - Eight programs that share no code, with 4,000 functions each, are the hardest case: 24,000
   mappings instead of 64,100, and a third more work in the same time.
-- It needs Chrome 114 (May 2023), whose JavaScript can free a buffer at once.
+- Not every call starts a collection: with those programs one in six found V8 still marking. And
+  one start in twenty was none, only a slow buffer. The next call makes up for both.
+- It needs Chrome 114 (May 2023), whose JavaScript can free a buffer at once. In older ones the
+  limit can still end the page (not tested).
 - V8's own repair is Chromium change 9044731, still open in December 2026.
 
 ### What worked on WebKit
