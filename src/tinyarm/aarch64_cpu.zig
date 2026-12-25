@@ -17503,6 +17503,13 @@ pub const Cpu = struct {
         for (&self.tlb_write) |*entry| entry.tag = tlb_invalid_tag;
         for (&self.tlb_execute) |*entry| entry.tag = tlb_invalid_tag;
         self.bumpPageCacheEpoch();
+        // Neither the current space nor any kept space holds cached global user
+        // entries after a full flush, so other cores' ASID-scoped TLBIs by VA
+        // can skip this core again until it walks another global TTBR0 mapping.
+        if (self.smpShared()) |shared| {
+            const told = &shared.per_cpu[self.cpu_index].user_global;
+            if (told.load(.monotonic) != 0) told.store(0, .seq_cst);
+        }
     }
 
     /// Drops the user (VA[55] == 0) translations of the current address space; the
@@ -18260,6 +18267,7 @@ pub const Cpu = struct {
         per.tlb_done.store(self.smp_tlb_done, .seq_cst);
         per.code_done.store(self.decoded_epoch, .seq_cst);
         per.asid.store(0, .seq_cst);
+        per.user_global.store(0, .seq_cst);
     }
 
     /// Between chunks: TLB requests, code other cores changed, machine stop,
@@ -18705,9 +18713,9 @@ pub const Cpu = struct {
         smp.fenceFull();
     }
 
-    /// This core has global mappings of user addresses, so from now on a TLBI by
-    /// address of any ASID is for it (Shared.requestTlbFlush). False if that is
-    /// known already.
+    /// This core has global mappings of user addresses, so until the next full
+    /// TLB flush a TLBI by address of any ASID is for it (Shared.requestTlbFlush).
+    /// False if that is known already.
     fn smpTellUserGlobal(self: *Cpu) bool {
         const shared = self.smpShared() orelse return false;
         const told = &shared.per_cpu[self.cpu_index].user_global;
