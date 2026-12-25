@@ -5064,6 +5064,10 @@ pub fn compileRegion(
     }
 
     ctx.buf.finishMultiModule(code_sec_pos);
+    if (cpu_profile_options.jit_names) {
+        var name_buf: [40]u8 = undefined;
+        ctx.buf.nameFunctions(std.fmt.bufPrint(&name_buf, "el{d}_{x}_{d}", .{ el, entry_pc, num_insns }) catch unreachable, @intCast(cl_info.nc));
+    }
 
     if (ctx.buf.overflow) return null;
     // Register enterable blocks across EVERY cluster!
