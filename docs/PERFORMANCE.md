@@ -249,6 +249,13 @@ The engines differ so much that most of what follows holds for one of them only.
 - A load pair or a group of accesses that crosses a page ends in a second compile without
   grouping: 6,000 in one Clang run.
 - V registers still travel in locals through a whole region.
+- Android has a pool of 6,144 slots. On the desktop with a phone's user agent, 12,288 took
+  eight Clangs from 126 s to 79 s, and 16,384 gained nothing more. The larger pool even
+  needs less memory (2.6 GiB instead of 2.9 for the whole process) and fewer mappings
+  (45,000 instead of 61,000; a module takes two, and Linux allows a process 65,530 by
+  default), because fewer dead modules wait for a worker's garbage collection. That limit
+  may be what ends pages on phones in the multi-core part of Geekbench 6. The larger pool
+  has not run there with several cores yet.
 - Firefox keeps its even share of 2,048 slots per core, and one busy core interprets about
   half of Clang. With a common pool of 4,096 slots, the back-off of WebKit and a warm-up
   call that has Ion optimize a region at once, Clang took 143 s instead of 165 s. That
