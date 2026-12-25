@@ -8,6 +8,8 @@
  */
 
 (function initTinyArmJitHost(globalScope) {
+  // Enough for V8's first tier to use up the budget after which a function is optimized.
+  const WARM_UP_TURNS = 12500;
   const CAP_ENABLED = 1 << 0;
   const CAP_SIMD128 = 1 << 1;
   const CAP_TAIL_CALL = 1 << 2;
@@ -42,8 +44,8 @@
   //   across all Workers + main-thread JS JIT: 64 MiB every 16 frees triggers
   //   timely zone GC + background CodeSegment sweep during synchronous Worker
   //   execution so executable memory stays <1 GiB even under 8-core Clang.
-  // - V8/Blink: `WasmCodeManager` tracks executable pages process-wide (`1 GiB`
-  //   on ARM64, `4 GiB` on x86_64) rather than in per-isolate `external_memory`,
+  // - V8/Blink: `WasmCodeManager` tracks executable pages process-wide (at most
+  //   4,095 MiB) rather than in per-isolate `external_memory`,
   //   while `WasmModuleObject` occupies ~450 B in V8 `OldSpace`. Nudge `OldSpace`
   //   with two `512 KiB` `FixedDoubleArray`s (`1 MiB`, vs v1.7.8's `16 MiB` burst)
   //   every 8 frees on Android V8 (`128 KiB`/eviction -> sweeps every ~192-384
@@ -73,12 +75,9 @@
   const WEBKIT_PAD_PAIR_BYTES = 10; // `f64.const 0.0` (9 B) + `drop` (1 B), stack-neutral Wasm 1.0
   // `WasmJit` sets `tableSlot | 0x80000000` (`compile_flag_allow_omg`) ONLY when a
   // compiled region has retired >= 16M guest instructions (4M within 4 s for
-  // loopless DAGs). The caps on promoted OMG modules per worker are those of
-  // `webkit_omg_pool_*` in wasm_jit/runtime.zig.
+  // loopless DAGs). `webkit_omg_pool_*` in wasm_jit/runtime.zig bounds the
+  // promotions of all workers together.
   const SLOT_FLAG_ALLOW_OMG = 0x80000000;
-  const WEBKIT_OMG_BUDGET_MOBILE_MAX = 1024;
-  const WEBKIT_OMG_BUDGET_MOBILE_MIN = 128;
-  const WEBKIT_OMG_BUDGET_DESKTOP = 1536;
   let cachedWebKitPadSlab = null;
 
   function getWebKitPadSlab() {
@@ -225,8 +224,11 @@
     }
   }
 
+  // Chrome (CriOS), Firefox (FxiOS) and Edge (EdgiOS) on iPhone and iPad run on
+  // WebKit: only their names are those of V8 and SpiderMonkey browsers.
   function isWebKit() {
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    if (/AppleWebKit\/.*\b(?:CriOS|FxiOS|EdgiOS)\//.test(ua)) return true;
     return /AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|CriOS\/|Edg\/|Firefox\/|FxiOS\//.test(ua);
   }
 
@@ -243,18 +245,21 @@
   }
 
   function isSpiderMonkey() {
+    if (isWebKit()) return false;
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
     return /\b(?:Firefox|FxiOS)\//.test(ua) || (/\bGecko\/\d/.test(ua) && !/\blike Gecko\b/i.test(ua));
   }
 
-  // Android V8 (Chrome, Brave, Edge, WebView on Android, including desktop-site
-  // UA mode where `navigator.userAgentData.platform` remains `"Android"`).
+  // Android V8 (Chrome, Brave, Edge, WebView on Android). With "Desktop site" on,
+  // both the user agent and `userAgentData.platform` say Linux; only
+  // `navigator.platform` still names the ARM CPU ("Linux armv81").
   function isAndroidV8() {
     if (isWebKit() || isSpiderMonkey()) return false;
     const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
     if (/\bAndroid\b/i.test(ua)) return true;
     const uaPlatform = (typeof navigator !== 'undefined' && navigator.userAgentData && navigator.userAgentData.platform) || '';
-    return /^Android$/i.test(uaPlatform);
+    if (/^Android$/i.test(uaPlatform)) return true;
+    return typeof navigator !== 'undefined' && /^Linux armv/i.test(navigator.platform || '');
   }
 
   function detachNudges() {
@@ -419,7 +424,7 @@
       this.webkitPadScratch = { buf: null };
       this.copyScratch = null;
       this._cachedCaps = null;
-      this.webkitOmgBudget = this.mobileWebKit ? WEBKIT_OMG_BUDGET_MOBILE_MAX : WEBKIT_OMG_BUDGET_DESKTOP;
+      this.webkitOmgBudget = 0;
       this.webkitOmgUsed = 0;
       this.occupiedSlots = new Set();
       this.registry = (opts.trackFinalization === true && typeof FinalizationRegistry === 'function')
@@ -457,17 +462,8 @@
       const base = this.table.grow(count, stub);
       this.baseSlot = base;
       this.slotCount = count;
-      if (this.mobileWebKit) {
-        this.webkitOmgBudget = Math.max(
-          WEBKIT_OMG_BUDGET_MOBILE_MIN,
-          Math.min(WEBKIT_OMG_BUDGET_MOBILE_MAX, Math.round(count * 0.5)),
-        );
-      } else if (this.webkit) {
-        this.webkitOmgBudget = Math.max(
-          384,
-          Math.min(WEBKIT_OMG_BUDGET_DESKTOP, Math.round(count * 0.5)),
-        );
-      }
+      // The engine counts the promotions of all cores (`canPromote`); this bounds one core's.
+      if (this.webkit) this.webkitOmgBudget = count >> 1;
       return base | 0;
     }
 
@@ -605,13 +601,15 @@
           e: { m: this.memory, t: this.table },
         });
         const fn = inst.exports.f;
-        // Warm up with budget=0 (immediate return) on V8 so tiering
-        // initializes cleanly inside the SMP compile window. Skip on WebKit
-        // and SpiderMonkey so cold regions do not allocate JSToWasm/IC wrapper
-        // stubs in fixed per-process executable memory pools.
-        if (!this.spiderMonkey && !this.webkit) {
-          fn(0, 0, 0, 0);
-        }
+        // V8 compiles the function at its first call. Skip on WebKit and SpiderMonkey so
+        // cold regions do not allocate JSToWasm/IC wrapper stubs in fixed per-process
+        // executable memory pools.
+        const v8 = !this.spiderMonkey && !this.webkit;
+        if (v8) fn(0, 0, 0, 0);
+        const dt = performance.now() - t0;
+        // The warm-up loop has V8 optimize it at once (`emitTierUp`). Its time says nothing
+        // about the cost of compiles.
+        if (v8) fn(0, WARM_UP_TURNS, 0, 0);
         this.table.set(slot, fn);
         this.occupiedSlots.add(slot);
         this.liveModules = this.occupiedSlots.size;
@@ -622,7 +620,6 @@
         }
         this.compiledCount += 1;
         this.compileBytes += len;
-        const dt = performance.now() - t0;
         this.compileMs += dt;
         this.winCompiles += 1;
         this.winCompileBytes += len;

@@ -1011,7 +1011,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     ctx.getX(rm);
                     b.localTee(EmitCtx.l_t64_1);
                     b.i64Eqz();
-                    b.if_(.i64);
+                    b.ifCold(.i64);
                     b.i64Const(0);
                     b.else_();
                     ctx.getX(rn);
@@ -1022,7 +1022,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     ctx.getW(rm);
                     b.localTee(EmitCtx.l_t32_1);
                     b.i32Eqz();
-                    b.if_(.i64);
+                    b.ifCold(.i64);
                     b.i64Const(0);
                     b.else_();
                     ctx.getW(rn);
@@ -1042,7 +1042,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     ctx.getX(rm);
                     b.localTee(EmitCtx.l_t64_1);
                     b.i64Eqz();
-                    b.if_(.i64);
+                    b.ifCold(.i64);
                     b.i64Const(0);
                     b.else_();
                     // Check INT64_MIN / -1 -> INT64_MIN
@@ -1053,7 +1053,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i64Const(-1);
                     b.i64Eq();
                     b.i32And();
-                    b.if_(.i64);
+                    b.ifCold(.i64);
                     b.i64Const(std.math.minInt(i64));
                     b.else_();
                     b.localGet(EmitCtx.l_t64_0);
@@ -1067,7 +1067,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     ctx.getW(rm);
                     b.localTee(EmitCtx.l_t32_1);
                     b.i32Eqz();
-                    b.if_(.i64);
+                    b.ifCold(.i64);
                     b.i64Const(0);
                     b.else_();
                     b.localGet(EmitCtx.l_t32_0);
@@ -1077,7 +1077,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i32Const(-1);
                     b.i32Eq();
                     b.i32And();
-                    b.if_(.i64);
+                    b.ifCold(.i64);
                     b.u64Const(0x8000_0000);
                     b.else_();
                     b.localGet(EmitCtx.l_t32_0);

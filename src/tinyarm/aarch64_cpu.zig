@@ -616,6 +616,9 @@ const DecodedBlock = struct {
     validity: u64 = 0,
     current_el: u2 = 0,
     len: u8 = 0,
+    /// Most instructions of the block that one execution got to (WasmJit): what lies
+    /// behind a branch that was always taken has never run.
+    ran: if (wasm_jit.enabled) u8 else void = if (wasm_jit.enabled) 0 else {},
     trace_kind: DecodedTraceKind = .none,
     exec_kind: DecodedExecKind = .general,
     dispatch: DecodedBlockDispatch = .empty,
@@ -639,6 +642,26 @@ const DecodedBlock = struct {
     /// Threaded code for user-scalar blocks: one handler per instruction plus
     /// a block-end handler at index `len`. Unset for other dispatch kinds.
     handlers: [if (threaded_dispatch) decoded_block_max_insns + 1 else 0]ThreadedHandler = undefined,
+
+    inline fn noteRan(self: *DecodedBlock, steps: u32) void {
+        if (comptime wasm_jit.enabled) {
+            if (steps > self.ran) self.ran = @intCast(steps);
+        }
+    }
+
+    /// An exception ends the block after `steps` instructions. The one that raised it counts
+    /// as run where it is the last (SVC). Such a run brings the block closer to its compile
+    /// like any other: without that, code that ends in a system call was interpreted for ever.
+    fn noteException(self: *DecodedBlock, steps: u32, wj_opt: ?*wasm_jit.WasmJit) void {
+        if (comptime !wasm_jit.enabled) return;
+        const ran = if (steps + 1 == self.len) steps + 1 else steps;
+        self.noteRan(ran);
+        const wj = wj_opt orelse return;
+        const st = self.jit_st;
+        if (st == wasm_jit.jit_st_never or st == wasm_jit.jit_st_compiled or st == wasm_jit.jit_st_trigger) return;
+        const charge = if (wj.is_spidermonkey) @min(ran, 8) else ran;
+        self.jit_st = if (st <= charge) wasm_jit.jit_st_trigger else st - charge;
+    }
 };
 
 const threaded_dispatch = cpu_profile_options.threaded_dispatch_enabled and
@@ -1731,10 +1754,12 @@ pub const DecodedCacheStorage = struct {
 
 pub const Cpu = struct {
     pc: u64 = boot.kernel_load_addr,
-    regs: [31]u64 = @splat(0),
-    sp: u64 = 0,
+    // Zig orders fields by alignment. `nzcv`, `sp` and the low registers come first: compiled
+    // code names them in nearly every instruction, and x86-64 has short offsets below 128 only.
+    sp: u64 align(16) = 0,
+    regs: [31]u64 align(16) = @splat(0),
     sp_el0: u64 = 0,
-    nzcv: u32 = 0,
+    nzcv: u32 align(128) = 0,
     daif: u64 = 0x3c0,
     dit: bool = false,
     current_el: u2 = 1,
@@ -2665,6 +2690,18 @@ pub const Cpu = struct {
         }
     }
 
+    /// How far the interpreter has executed the code at `pc`: the address behind the last
+    /// instruction of its decoded block that ever ran, 0 without a record.
+    pub fn interpretedEnd(self: *Cpu, pc: u64, pa_page: u64) u64 {
+        if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return 0;
+        const set_base = decodedBlockSetIndex(pc) * decoded_block_cache_ways;
+        inline for (0..decoded_block_cache_ways) |way| {
+            const entry = &self.decoded_cache.blocks[set_base + way];
+            if (entry.tag == pc and entry.paddr & ~min_page_mask == pa_page and entry.ran != 0) return pc +% @as(u64, entry.ran) * 4;
+        }
+        return 0;
+    }
+
     pub fn setDecodedBlockCompiled(self: *Cpu, pc: u64, pa_page: ?u64, gen: u32, hint: wasm_jit.CompiledHint) void {
         if (comptime !wasm_jit.enabled or !cpu_profile_options.decode_cache_enabled) return;
         const cache = self.decoded_cache;
@@ -3020,6 +3057,7 @@ pub const Cpu = struct {
                     @branchHint(.unlikely);
                     self.pc = pc;
                     total_steps += steps;
+                    cur_block.noteException(steps, wj_opt);
                     out_last_block.* = cur_block;
                     return self.handleDecodedBlockExecutionErrorWasm(mem, decoded_ptr.insn, pc_before, @as(u64, total_steps));
                 }
@@ -3041,6 +3079,7 @@ pub const Cpu = struct {
                         self.decoded_epoch != block_decoded_epoch)
                     {
                         total_steps += steps;
+                        cur_block.noteRan(steps);
                         out_last_block.* = cur_block;
                         return @as(u64, total_steps);
                     }
@@ -3053,6 +3092,7 @@ pub const Cpu = struct {
                     {
                         self.pc = pc;
                         total_steps += steps;
+                        cur_block.noteRan(steps);
                         out_last_block.* = cur_block;
                         return @as(u64, total_steps);
                     }
@@ -3060,6 +3100,7 @@ pub const Cpu = struct {
             }
             if (!did_branch) self.pc = pc;
             total_steps += steps;
+            cur_block.noteRan(steps);
 
             const next_pc = self.pc;
             const self_loop = did_branch and next_pc == cur_pc;
@@ -3069,7 +3110,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.is_spidermonkey or (wj.is_android_v8 and wj.evict_backoff > 0))
+                        const charge: u32 = if (wj.is_spidermonkey)
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
@@ -3276,6 +3317,7 @@ pub const Cpu = struct {
                     @branchHint(.unlikely);
                     self.pc = pc;
                     total_steps += steps;
+                    cur_block.noteException(steps, wj_opt);
                     out_last_block.* = cur_block;
                     return self.handleDecodedBlockExecutionErrorWasm(mem, decoded_ptr.insn, pc_before, @as(u64, total_steps));
                 }
@@ -3289,6 +3331,7 @@ pub const Cpu = struct {
                     if (self.user_cache_epoch != block_cache_epoch or self.decoded_epoch != block_decoded_epoch) {
                         self.pc = pc;
                         total_steps += steps;
+                        cur_block.noteRan(steps);
                         out_last_block.* = cur_block;
                         return @as(u64, total_steps);
                     }
@@ -3296,6 +3339,7 @@ pub const Cpu = struct {
             }
             if (!did_branch) self.pc = pc;
             total_steps += steps;
+            cur_block.noteRan(steps);
 
             const next_pc = self.pc;
             const self_loop = did_branch and next_pc == cur_pc;
@@ -3305,7 +3349,7 @@ pub const Cpu = struct {
                 if (wj_opt) |wj| {
                     const st = cur_block.jit_st;
                     if (st != wasm_jit.jit_st_never and st != wasm_jit.jit_st_compiled and st != wasm_jit.jit_st_trigger) {
-                        const charge: u32 = if (wj.is_spidermonkey or (wj.is_android_v8 and wj.evict_backoff > 0))
+                        const charge: u32 = if (wj.is_spidermonkey)
                             (if (self_loop) steps else @min(steps, 8))
                         else if (self_loop)
                             (steps << 1) << @as(u5, @intCast(wj.evict_backoff))
@@ -5951,6 +5995,9 @@ pub const Cpu = struct {
         const prev_paddr = block.paddr;
         const prev_jit_st = if (comptime wasm_jit.enabled) block.jit_st else {};
         const prev_jit_gen = if (comptime wasm_jit.enabled) block.jit_gen else {};
+        if (comptime wasm_jit.enabled) {
+            if (prev_tag != pc) block.ran = 0;
+        }
         block.tag = tlb_invalid_tag;
         block.len = 0;
         // Before the code is read, so a TLBI for this page from here on

@@ -55,6 +55,10 @@ pub const Buf = struct {
     len: usize = 0,
     overflow: bool = false,
     nest: u32 = 0,
+    /// Where the marked branches are: the offset of each in `data`, and in the top bit
+    /// whether it is likely taken. Empty: no marks. In rising order.
+    hints: []u32 = &.{},
+    hint_count: usize = 0,
 
     pub fn init(storage: []u8) Buf {
         return .{ .data = storage, .len = 0, .overflow = false, .nest = 0 };
@@ -167,6 +171,17 @@ pub const Buf = struct {
     pub inline fn loop(self: *Buf, bt: BlockType) void { self.byte(0x03); self.byte(@intFromEnum(bt)); self.nest += 1; }
     pub inline fn if_(self: *Buf, bt: BlockType) void { self.byte(0x04); self.byte(@intFromEnum(bt)); self.nest += 1; }
     pub inline fn else_(self: *Buf) void { self.byte(0x05); }
+    /// `if` and `br_if` whose condition is nearly always true (`Hot`) or false (`Cold`). An engine
+    /// that reads `metadata.code.branch_hint` moves the rare side out of the way.
+    pub fn ifHot(self: *Buf, bt: BlockType) void { self.hint(true); self.if_(bt); }
+    pub fn ifCold(self: *Buf, bt: BlockType) void { self.hint(false); self.if_(bt); }
+    pub fn brIfHot(self: *Buf, depth: u32) void { self.hint(true); self.brIf(depth); }
+    pub fn brIfCold(self: *Buf, depth: u32) void { self.hint(false); self.brIf(depth); }
+    fn hint(self: *Buf, likely: bool) void {
+        if (self.hint_count >= self.hints.len) return;
+        self.hints[self.hint_count] = @as(u32, @intCast(self.len)) | (@as(u32, @intFromBool(likely)) << 31);
+        self.hint_count += 1;
+    }
     pub inline fn end(self: *Buf) void {
         self.byte(0x0b);
         if (self.nest > 0) self.nest -= 1;
@@ -664,6 +679,55 @@ pub const Buf = struct {
 
     pub fn finishMultiModule(self: *Buf, code_sec_pos: usize) void {
         self.endSection(code_sec_pos);
+        if (self.hint_count != 0 and !self.overflow) self.addBranchHints(code_sec_pos);
+    }
+
+    /// Puts the section `metadata.code.branch_hint` in front of the Code section, where it must be.
+    fn addBranchHints(self: *Buf, code_sec_pos: usize) void {
+        const code_start = code_sec_pos - 1;
+        const code_end = self.len;
+        const hints = self.hints[0..self.hint_count];
+        // The section is written behind the Code section, then the two change places.
+        const sec_pos = self.beginSection(0);
+        self.str("metadata.code.branch_hint");
+        const n_funcs = self.data[code_sec_pos + 5]; // at most `max_clusters`: one byte
+        std.debug.assert(n_funcs < 0x80);
+        var with_hints: u8 = 0;
+        const count_pos = self.len;
+        self.byte(0);
+        var body_len_pos: usize = code_sec_pos + 6;
+        var h: usize = 0;
+        for (0..n_funcs) |func| {
+            const start = body_len_pos + 5;
+            const end_ = start + self.readU32Leb5(body_len_pos);
+            const first = h;
+            while (h < hints.len and (hints[h] & 0x7fff_ffff) < end_) h += 1;
+            if (h != first) {
+                with_hints += 1;
+                self.u32Leb(@intCast(func));
+                self.u32Leb(@intCast(h - first));
+                for (hints[first..h]) |mark| {
+                    self.u32Leb(@intCast((mark & 0x7fff_ffff) - start));
+                    self.bytes(&.{ 1, @truncate(mark >> 31) });
+                }
+            }
+            body_len_pos = end_;
+        }
+        self.endSection(sec_pos);
+        if (self.overflow) {
+            // No room for the marks: the module is right without them.
+            self.overflow = false;
+            self.len = code_end;
+            return;
+        }
+        self.data[count_pos] = with_hints;
+        std.mem.rotate(u8, self.data[code_start..self.len], code_end - code_start);
+    }
+
+    fn readU32Leb5(self: *const Buf, pos: usize) u32 {
+        var v: u32 = 0;
+        inline for (0..5) |i| v |= @as(u32, self.data[pos + i] & 0x7f) << (7 * i);
+        return v;
     }
 
     pub const ModuleFrame = struct {

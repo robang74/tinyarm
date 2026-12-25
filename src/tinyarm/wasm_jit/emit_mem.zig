@@ -999,7 +999,7 @@ fn resolveCoalescedPtr(ctx: *EmitCtx, pc: u64) ?CachedPtr {
             const ptr_loc = EmitCtx.l_hoist_ptr0 + @as(u32, p.slot);
             if (!ctx.useInlineSlowMem(pc)) {
                 emitTlbProbeMiss(ctx, p.is_write, p.head_span);
-                b.if_(.void);
+                b.ifCold(.void);
                 ctx.emitTlbMissExit(pc, p.is_write, true);
                 b.end();
                 emitComputeHptrOnStack(ctx, p.is_write);
@@ -1034,7 +1034,7 @@ fn resolveCoalescedPtr(ctx: *EmitCtx, pc: u64) ?CachedPtr {
             b.localSet(EmitCtx.l_va);
             if (!ctx.useInlineSlowMem(pc)) {
                 emitTlbProbeMiss(ctx, h.is_write, h.span);
-                b.if_(.void);
+                b.ifCold(.void);
                 ctx.emitTlbMissExit(pc, h.is_write, true);
                 b.end();
                 emitComputeHptrOnStack(ctx, h.is_write);
@@ -1067,6 +1067,20 @@ inline fn emitScalarLoadToReg(
     hoist_off: u32,
     rt_reg: u5,
 ) void {
+    if (ctx.mem_home and rt_reg != 31) {
+        const b = &ctx.buf;
+        const bit = @as(u32, 1) << rt_reg;
+        if (b.nest == ctx.body_nest or (ctx.x_valid & bit) != 0) {
+            emitScalarLoad(ctx, pc, size_log2, signed, sx64, ptr_loc, hoist_off, ctx.x_loc[rt_reg]);
+            ctx.x_valid |= bit;
+            ctx.x_dirty |= bit;
+        } else {
+            emitScalarLoad(ctx, pc, size_log2, signed, sx64, ptr_loc, hoist_off, EmitCtx.l_t64_0);
+            b.localGet(EmitCtx.l_t64_0);
+            ctx.setX(rt_reg);
+        }
+        return;
+    }
     const dst_loc: u32 = if (rt_reg != 31 and ctx.x_loc[rt_reg] != 0xffff_ffff) ctx.x_loc[rt_reg] else EmitCtx.l_t64_0;
     emitScalarLoad(ctx, pc, size_log2, signed, sx64, ptr_loc, hoist_off, dst_loc);
 }
@@ -1096,7 +1110,7 @@ fn emitScalarStoreReg(
     }
     if (!ctx.useInlineSlowMem(pc)) {
         emitTlbProbeMiss(ctx, true, bytes);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, true, false);
         b.end();
         emitComputeHptrOnStack(ctx, true);
@@ -1123,7 +1137,7 @@ fn emitScalarStoreLeafStraddle(
     const bytes: u32 = @as(u32, 1) << size_log2;
 
     emitTlbProbe(ctx, true, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptrOnStack(ctx, true);
     ctx.getX(rt_reg);
     emitDirectStoreOp(b, size_log2, 0);
@@ -1147,13 +1161,13 @@ fn emitScalarStoreLeafStraddle(
     b.i64GeU();
     b.i32And();
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, true, false);
     b.end();
 
     // Probe page 1 in tlb_w (bytes=1) -> host_page_1 in l_hptr.
     emitTlbProbeMiss(ctx, true, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, true, false);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -1169,7 +1183,7 @@ fn emitScalarStoreLeafStraddle(
     b.localGet(EmitCtx.l_t64_2);
     b.localSet(EmitCtx.l_va);
     emitTlbProbeMiss(ctx, true, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     // Leaves l_va = va2 so runChunk fills page 2 into tlb_w!
     ctx.emitTlbMissExit(pc, true, false);
     b.end();
@@ -1265,7 +1279,7 @@ fn emitSpAlignCheck(ctx: *EmitCtx, pc: u64, rn: u5) void {
     b.i32WrapI64();
     b.i32Const(15);
     b.i32And();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExit(pc);
     b.end();
     ctx.sp_aligned_known = true;
@@ -1295,6 +1309,7 @@ fn emitTlbProbeCore(ctx: *EmitCtx, is_write: bool, bytes: u32, probe_el: u2, inv
 
     // Zero-mask EL0 tag check: entry.tag == (el << 52) | ((va + bytes - 1) >> 12)
     b.i64Load(3, tlb_off);
+    if (ctx.fast_chain) b.localTee(EmitCtx.l_tag);
     b.localGet(EmitCtx.l_va);
     if (bytes > 1) {
         b.u64Const(bytes - 1);
@@ -1354,7 +1369,7 @@ fn emitEnsureTlbAndHptrFull(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32, 
     const b = &ctx.buf;
     if (!force_el0 and !ctx.useInlineSlowMem(pc)) {
         emitTlbProbeMiss(ctx, is_write, bytes);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, is_write, is_coal);
         b.end();
         emitComputeHptr(ctx, is_write);
@@ -1363,7 +1378,7 @@ fn emitEnsureTlbAndHptrFull(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32, 
     const probe_el: u2 = if (force_el0) 0 else ctx.el;
     emitTlbProbeEl(ctx, is_write, bytes, probe_el);
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     if (bytes > 1) {
         b.localGet(EmitCtx.l_va);
         b.i32WrapI64();
@@ -1381,7 +1396,7 @@ fn emitEnsureTlbAndHptrFull(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32, 
     b.u32Const(ctx.helpers.fill_tlb);
     b.callIndirect(W.TypeIdx.fill_tlb);
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExit(pc);
     b.end();
     if (bytes > 1) {
@@ -1422,7 +1437,7 @@ fn emitScalarLoad(
     }
     if (!ctx.useInlineSlowMem(pc)) {
         emitTlbProbeMiss(ctx, false, bytes);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, false, false);
         b.end();
         emitComputeHptrOnStack(ctx, false);
@@ -1432,7 +1447,7 @@ fn emitScalarLoad(
     }
 
     emitTlbProbe(ctx, false, bytes);
-    b.if_(.i64);
+    b.ifHot(.i64);
     emitComputeHptr(ctx, false);
     b.localGet(EmitCtx.l_hptr);
     emitDirectLoadOp(b, size_log2, signed, sx64, 0);
@@ -1455,7 +1470,7 @@ fn emitScalarLoad(
     b.localSet(EmitCtx.l_t64_0);
     b.localGet(EmitCtx.p_jit);
     b.i32Load(2, off_faulted);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.localGet(EmitCtx.l_t64_0);
@@ -1478,7 +1493,7 @@ fn emitScalarLoadLeafStraddle(
     const bytes: u32 = @as(u32, 1) << size_log2;
 
     emitTlbProbe(ctx, false, bytes);
-    b.if_(.i64);
+    b.ifHot(.i64);
     emitComputeHptrOnStack(ctx, false);
     emitDirectLoadOp(b, size_log2, signed, sx64, 0);
     b.else_();
@@ -1501,14 +1516,14 @@ fn emitScalarLoadLeafStraddle(
     b.i64GeU();
     b.i32And();
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     // Not a crossing (or wraps 2^64): normal TLB miss exit on page 1.
     ctx.emitTlbMissExit(pc, false, false);
     b.end();
 
     // Probe page 1 (bytes=1) -> host_page_1 in l_hptr.
     emitTlbProbeMiss(ctx, false, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, false, false);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -1524,7 +1539,7 @@ fn emitScalarLoadLeafStraddle(
     b.localGet(EmitCtx.l_t64_2);
     b.localSet(EmitCtx.l_va);
     emitTlbProbeMiss(ctx, false, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     // Leaves l_va = va2 so runChunk fills page 2 into tlb_r!
     ctx.emitTlbMissExit(pc, false, false);
     b.end();
@@ -1663,7 +1678,7 @@ fn emitScalarStore(
 
     if (!ctx.useInlineSlowMem(pc)) {
         emitTlbProbeMiss(ctx, true, bytes);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, true, false);
         b.end();
         emitComputeHptrOnStack(ctx, true);
@@ -1673,7 +1688,7 @@ fn emitScalarStore(
     }
 
     emitTlbProbe(ctx, true, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, true);
     b.localGet(EmitCtx.l_hptr);
     b.localGet(val_local);
@@ -1690,7 +1705,7 @@ fn emitScalarStore(
     b.u32Const(@as(u32, size_log2));
     b.u32Const(ctx.helpers.store_slow);
     b.callIndirect(W.TypeIdx.store_slow);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.end();
@@ -1723,7 +1738,7 @@ fn emitScalarPairLeafStraddle(
     const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
 
     emitTlbProbe(ctx, is_write, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, is_write);
     if (is_write) {
         b.localGet(EmitCtx.l_hptr);
@@ -1768,13 +1783,13 @@ fn emitScalarPairLeafStraddle(
     b.i64GeU();
     b.i32And();
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
 
     // Probe page 1 (bytes=1) -> host_page_1 in l_hptr.
     emitTlbProbeMiss(ctx, is_write, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -1790,7 +1805,7 @@ fn emitScalarPairLeafStraddle(
     b.localGet(EmitCtx.l_t64_2);
     b.localSet(EmitCtx.l_va);
     emitTlbProbeMiss(ctx, is_write, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -1914,7 +1929,7 @@ fn emitVecLeafStraddle(
     }.go;
 
     emitTlbProbe(ctx, is_write, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, is_write);
     if (is_write) {
         emitDirectVecStore(ctx, EmitCtx.l_hptr, 0, elem_log2, rt1);
@@ -1943,13 +1958,13 @@ fn emitVecLeafStraddle(
     b.i64GeU();
     b.i32And();
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
 
     // Probe page 1 (bytes=1) -> host_page_1 in l_hptr.
     emitTlbProbeMiss(ctx, is_write, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -1965,7 +1980,7 @@ fn emitVecLeafStraddle(
     b.localGet(EmitCtx.l_t64_2);
     b.localSet(EmitCtx.l_va);
     emitTlbProbeMiss(ctx, is_write, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -2047,7 +2062,7 @@ fn emitStructStraddleHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) vo
     const tlb_off: u32 = if (is_write) off_tlb_w else off_tlb_r;
     std.debug.assert(bytes <= @sizeOf(@FieldType(rt.WasmJit, "temp_v128")));
     emitTlbProbe(ctx, is_write, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, is_write);
     b.else_();
     b.localGet(EmitCtx.l_va);
@@ -2065,11 +2080,11 @@ fn emitStructStraddleHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) vo
     b.i64GeU();
     b.i32And();
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     // One page, or the last and the first of all.
     emitFillOrMissExit(ctx, pc, is_write);
     emitTlbProbeMiss(ctx, is_write, bytes);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
     emitComputeHptr(ctx, is_write);
@@ -2077,7 +2092,7 @@ fn emitStructStraddleHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) vo
 
     // Probe page 1 -> host_page_1 in l_hptr
     emitTlbProbeMiss(ctx, is_write, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     emitFillOrMissExit(ctx, pc, is_write);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -2093,7 +2108,7 @@ fn emitStructStraddleHptr(ctx: *EmitCtx, pc: u64, is_write: bool, bytes: u32) vo
     b.localGet(EmitCtx.l_t64_2);
     b.localSet(EmitCtx.l_va);
     emitTlbProbeMiss(ctx, is_write, 1);
-    b.if_(.void);
+    b.ifCold(.void);
     emitFillOrMissExit(ctx, pc, is_write);
     b.end();
     b.localGet(EmitCtx.l_va);
@@ -2154,7 +2169,7 @@ fn emitFillOrMissExit(ctx: *EmitCtx, pc: u64, is_write: bool) void {
     b.u32Const(ctx.helpers.fill_tlb);
     b.callIndirect(W.TypeIdx.fill_tlb);
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitTlbMissExit(pc, is_write, false);
     b.end();
 }
@@ -2197,7 +2212,7 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) vo
     }
     if (!ctx.inline_slow_mem and !ctx.isTlbFillPc(pc)) {
         emitTlbProbeMiss(ctx, false, 16);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, false, false);
         b.end();
         emitComputeHptrOnStack(ctx, false);
@@ -2206,7 +2221,7 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) vo
         return;
     }
     emitTlbProbe(ctx, false, 16);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, false);
     b.localGet(EmitCtx.l_hptr);
     b.v128Load(0, 0);
@@ -2227,7 +2242,7 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) vo
     b.u32Const(ctx.helpers.fill_tlb);
     b.callIndirect(W.TypeIdx.fill_tlb);
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExit(pc);
     b.end();
     emitComputeHptrOnStack(ctx, false);
@@ -2247,7 +2262,7 @@ fn emitLoad128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) vo
     b.i32Const(0);
     b.u32Const(ctx.helpers.ld128_slow);
     b.callIndirect(W.TypeIdx.mem128_slow);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.localGet(EmitCtx.p_jit);
@@ -2281,7 +2296,7 @@ fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, ho
     }
     if (!ctx.inline_slow_mem and !ctx.isTlbFillPc(pc)) {
         emitTlbProbeMiss(ctx, false, bytes);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, false, false);
         b.end();
         emitComputeHptrOnStack(ctx, false);
@@ -2290,7 +2305,7 @@ fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, ho
         return;
     }
     emitTlbProbe(ctx, false, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, false);
     b.localGet(EmitCtx.l_hptr);
     if (size == 2) b.v128Load32Zero(0, 0) else b.v128Load64Zero(0, 0);
@@ -2309,7 +2324,7 @@ fn emitLoadVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, ho
     b.localSet(EmitCtx.l_t64_0);
     b.localGet(EmitCtx.p_jit);
     b.i32Load(2, off_faulted);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.v128Const(0, 0);
@@ -2335,7 +2350,7 @@ fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, h
     }
     if (!ctx.inline_slow_mem and !ctx.isTlbFillPc(pc)) {
         emitTlbProbeMiss(ctx, true, bytes);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, true, false);
         b.end();
         emitComputeHptrOnStack(ctx, true);
@@ -2344,7 +2359,7 @@ fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, h
         return;
     }
     emitTlbProbe(ctx, true, bytes);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, true);
     b.localGet(EmitCtx.l_hptr);
     ctx.getV(vt);
@@ -2362,7 +2377,7 @@ fn emitStoreVecScalar(ctx: *EmitCtx, pc: u64, size: u2, vt: u5, ptr_loc: ?u32, h
     b.u32Const(@as(u32, size));
     b.u32Const(ctx.helpers.store_slow);
     b.callIndirect(W.TypeIdx.store_slow);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.end();
@@ -2383,7 +2398,7 @@ fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) v
     }
     if (!ctx.inline_slow_mem and !ctx.isTlbFillPc(pc)) {
         emitTlbProbeMiss(ctx, true, 16);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, true, false);
         b.end();
         emitComputeHptrOnStack(ctx, true);
@@ -2392,7 +2407,7 @@ fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) v
         return;
     }
     emitTlbProbe(ctx, true, 16);
-    b.if_(.void);
+    b.ifHot(.void);
     emitComputeHptr(ctx, true);
     b.localGet(EmitCtx.l_hptr);
     ctx.getV(vt);
@@ -2413,7 +2428,7 @@ fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) v
     b.u32Const(ctx.helpers.fill_tlb);
     b.callIndirect(W.TypeIdx.fill_tlb);
     b.i32Eqz();
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExit(pc);
     b.end();
     emitComputeHptrOnStack(ctx, true);
@@ -2436,7 +2451,7 @@ fn emitStore128(ctx: *EmitCtx, pc: u64, vt: u5, ptr_loc: ?u32, hoist_off: u32) v
     b.i32Const(0);
     b.u32Const(ctx.helpers.st128_slow);
     b.callIndirect(W.TypeIdx.mem128_slow);
-    b.if_(.void);
+    b.ifCold(.void);
     ctx.emitFaultExitFromHelper(pc);
     b.end();
     b.end();
@@ -2466,14 +2481,14 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.localSet(EmitCtx.l_va);
         if (!ctx.inline_slow_mem) {
             emitTlbProbeMiss(ctx, false, 1);
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitTlbMissExit(pc, false, false);
             b.end();
             return true;
         }
         emitTlbProbe(ctx, false, 1);
         b.i32Eqz();
-        b.if_(.void);
+        b.ifCold(.void);
         b.localGet(EmitCtx.p_cpu);
         b.localGet(EmitCtx.p_mem);
         b.localGet(EmitCtx.p_jit);
@@ -2482,7 +2497,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.u32Const(ctx.helpers.fill_tlb);
         b.callIndirect(W.TypeIdx.fill_tlb);
         b.i32Eqz();
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitFaultExit(pc);
         b.end();
         b.end();
@@ -2509,7 +2524,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.localGet(EmitCtx.l_va);
         b.u32Const(ctx.helpers.ic_ivau);
         b.callIndirect(W.TypeIdx.dc_zva);
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitFaultExit(pc);
         b.end();
         b.end();
@@ -2527,7 +2542,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.u64Const(1 << 14);
             b.i64And();
             b.i64Eqz();
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
         }
@@ -2536,7 +2551,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.i64And();
         b.localSet(EmitCtx.l_va);
         emitTlbProbeMiss(ctx, true, 64);
-        b.if_(.void);
+        b.ifCold(.void);
         b.localGet(EmitCtx.p_cpu);
         b.localGet(EmitCtx.p_mem);
         b.localGet(EmitCtx.p_jit);
@@ -2545,7 +2560,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.u32Const(ctx.helpers.fill_tlb);
         b.callIndirect(W.TypeIdx.fill_tlb);
         b.i32Eqz();
-        b.if_(.void);
+        b.ifCold(.void);
         ctx.emitTlbMissExit(pc, true, false);
         b.end();
         b.end();
@@ -2808,7 +2823,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 const ptr_loc = EmitCtx.l_hoist_ptr0 + @as(u32, p.slot);
                 if (!ctx.useInlineSlowMem(pc)) {
                     emitTlbProbeMiss(ctx, p.is_write, p.head_span);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitTlbMissExit(pc, p.is_write, true);
                     b.end();
                     emitComputeHptrOnStack(ctx, p.is_write);
@@ -2981,7 +2996,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 emitVecLeafStraddle(ctx, pc, !is_load, true, @as(u3, opc) + 2, rt1, rt2);
             } else if (!ctx.useInlineSlowMem(pc)) {
                 emitTlbProbeMiss(ctx, !is_load, total_bytes);
-                b.if_(.void);
+                b.ifCold(.void);
                 ctx.emitTlbMissExit(pc, !is_load, false);
                 b.end();
                 emitComputeHptr(ctx, !is_load);
@@ -3022,7 +3037,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             } else if (opc == 2) {
                 // LDP/STP Q (32 bytes total!) with SoftTLB fill + page-crossing LDP Q support!
                 emitTlbProbe(ctx, !is_load, 32);
-                b.if_(.void);
+                b.ifHot(.void);
                 emitComputeHptr(ctx, !is_load);
                 if (is_load) {
                     b.localGet(EmitCtx.l_hptr);
@@ -3056,7 +3071,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 b.u32Const(ctx.helpers.fill_tlb);
                 b.callIndirect(W.TypeIdx.fill_tlb);
                 b.i32Eqz();
-                b.if_(.void);
+                b.ifCold(.void);
                 ctx.emitFaultExit(pc);
                 b.end();
                 emitComputeHptr(ctx, !is_load);
@@ -3091,7 +3106,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i32Const(0);
                     b.u32Const(ctx.helpers.ld128_slow);
                     b.callIndirect(W.TypeIdx.mem128_slow);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitFaultExit(pc);
                     b.end();
                     b.localGet(EmitCtx.p_jit);
@@ -3110,7 +3125,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i32Const(0);
                     b.u32Const(ctx.helpers.ld128_slow);
                     b.callIndirect(W.TypeIdx.mem128_slow);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitFaultExit(pc);
                     b.end();
                     b.localGet(ctx.v_tmp0);
@@ -3139,7 +3154,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i32Const(1); // meta=1 -> 32-byte atomic pair store!
                     b.u32Const(ctx.helpers.st128_slow);
                     b.callIndirect(W.TypeIdx.mem128_slow);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitFaultExit(pc);
                     b.end();
                 }
@@ -3148,7 +3163,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             } else {
                 const sz: u2 = if (opc == 0) 2 else 3;
                 emitTlbProbe(ctx, !is_load, total_bytes);
-                b.if_(.void);
+                b.ifHot(.void);
                 emitComputeHptr(ctx, !is_load);
                 if (is_load) {
                     b.localGet(EmitCtx.l_hptr);
@@ -3183,7 +3198,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 b.u32Const(ctx.helpers.fill_tlb);
                 b.callIndirect(W.TypeIdx.fill_tlb);
                 b.i32Eqz();
-                b.if_(.void);
+                b.ifCold(.void);
                 ctx.emitFaultExit(pc);
                 b.end();
                 emitComputeHptr(ctx, !is_load);
@@ -3220,7 +3235,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.localSet(EmitCtx.l_t64_0);
                     b.localGet(EmitCtx.p_jit);
                     b.i32Load(2, off_faulted);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitFaultExit(pc);
                     b.end();
                     b.localGet(EmitCtx.p_cpu);
@@ -3235,7 +3250,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.localSet(EmitCtx.l_t64_1);
                     b.localGet(EmitCtx.p_jit);
                     b.i32Load(2, off_faulted);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitFaultExit(pc);
                     b.end();
                     b.v128Const(0, 0);
@@ -3269,7 +3284,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     b.i32Const(if (opc == 0) 2 else 0);
                     b.u32Const(ctx.helpers.st128_slow);
                     b.callIndirect(W.TypeIdx.mem128_slow);
-                    b.if_(.void);
+                    b.ifCold(.void);
                     ctx.emitFaultExit(pc);
                     b.end();
                 }
@@ -3356,7 +3371,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
 
         if (!ctx.useInlineSlowMem(pc)) {
             emitTlbProbeMiss(ctx, !is_load, total_bytes);
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitTlbMissExit(pc, !is_load, false);
             b.end();
             emitComputeHptr(ctx, !is_load);
@@ -3393,7 +3408,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
 
         emitTlbProbe(ctx, !is_load, total_bytes);
-        b.if_(.void);
+        b.ifHot(.void);
         emitComputeHptr(ctx, !is_load);
         if (is_load) {
             b.localGet(EmitCtx.l_hptr);
@@ -3427,7 +3442,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.localSet(EmitCtx.l_t64_0);
             b.localGet(EmitCtx.p_jit);
             b.i32Load(2, off_faulted);
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
             b.localGet(EmitCtx.p_cpu);
@@ -3442,7 +3457,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.localSet(EmitCtx.l_t64_1);
             b.localGet(EmitCtx.p_jit);
             b.i32Load(2, off_faulted);
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
         } else {
@@ -3463,7 +3478,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.u32Const(ctx.helpers.fill_tlb);
             b.callIndirect(W.TypeIdx.fill_tlb);
             b.i32Eqz();
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
             emitComputeHptr(ctx, true);
@@ -3493,7 +3508,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i32Const(if (is64) 0 else 2);
             b.u32Const(ctx.helpers.st128_slow);
             b.callIndirect(W.TypeIdx.mem128_slow);
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
             b.end();
@@ -4023,7 +4038,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i32WrapI64();
             b.u32Const(bytes - 1);
             b.i32And();
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
         }
@@ -4152,7 +4167,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i32WrapI64();
             b.u32Const(bytes - 1);
             b.i32And();
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
         }
@@ -4209,7 +4224,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i32WrapI64();
             b.u32Const(bytes - 1);
             b.i32And();
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
         }
@@ -4286,7 +4301,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             b.i32WrapI64();
             b.u32Const(bytes - 1);
             b.i32And();
-            b.if_(.void);
+            b.ifCold(.void);
             ctx.emitFaultExit(pc);
             b.end();
         }
