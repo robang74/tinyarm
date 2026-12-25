@@ -241,6 +241,7 @@ The engines differ so much that most of what follows holds for one of them only.
 | Several regions in one module | 10 s slower | More code per hot path, and a module is freed only as a whole. |
 | Raising the compile threshold while the pool churns (V8) | Slower | Interpreting costs more than compiling. |
 | Guest state in `Cpu` between blocks on WebKit | Not used | Its first compiler keeps locals in memory anyway. |
+| Raising WebKit's threshold by one step at most | One Clang 81 s instead of 83 s, eight Clangs 336 s instead of 259 s | With many busy cores, compiling costs more than interpreting. |
 
 ### Where to continue
 
@@ -248,6 +249,11 @@ The engines differ so much that most of what follows holds for one of them only.
 - A load pair or a group of accesses that crosses a page ends in a second compile without
   grouping: 6,000 in one Clang run.
 - V registers still travel in locals through a whole region.
+- Firefox keeps its even share of 2,048 slots per core, and one busy core interprets about
+  half of Clang. With a common pool of 4,096 slots, the back-off of WebKit and a warm-up
+  call that has Ion optimize a region at once, Clang took 143 s instead of 165 s. That
+  doubles the machine code in a process that may have 2,044 MiB of it, so it needs long
+  runs on many cores first.
 
 ## Tools
 
