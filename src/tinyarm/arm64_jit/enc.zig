@@ -279,6 +279,11 @@ pub const CodeBuf = struct {
         self.emit(0xaa00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
     }
 
+    /// `ORR Xd, Xn, Xm, LSR #amount`
+    pub inline fn orrRegLsr64(self: *CodeBuf, rd: u5, rn: u5, rm: u5, amount: u6) void {
+        self.emit(0xaa40_0000 | (@as(u32, rm) << 16) | (@as(u32, amount) << 10) | (@as(u32, rn) << 5) | rd);
+    }
+
     pub inline fn lsrImm64(self: *CodeBuf, rd: u5, rn: u5, shift: u6) void {
         self.emit(0xd340_fc00 | (@as(u32, shift) << 16) | (@as(u32, rn) << 5) | rd); // UBFM Xd, Xn, #shift, #63
     }

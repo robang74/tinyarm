@@ -33,6 +33,7 @@ const virt = @import("virt.zig");
 const hostwake = @import("hostwake.zig");
 const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
+const arm64_jit = @import("arm64_jit/runtime.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
 
 pub const max_cpus = gicv3.max_cpus;
@@ -1442,25 +1443,20 @@ fn runSmpCounterTest(engine: enum { interpreter, fast, jit }) !void {
     boot_cpu.jit_enabled = engine == .jit;
     boot_cpu.jit_threshold = 2;
     boot_cpu.updateTimer(io);
-    const start = boot_cpu.genericTimerCounter();
     const began = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    const start = boot_cpu.genericTimerCounter();
 
     const shared = try Shared.create(allocator, io, 2, &boot_cpu, &mem, &bus);
     defer shared.destroy();
     try shared.start();
 
     const Host = struct {
-        const jumps = 60;
+        const changes = 60;
 
         fn run(host_io: std.Io, stop_word: *u64) void {
-            for (0..jumps) |i| {
+            for (0..changes) |i| {
                 host_io.sleep(.fromMilliseconds(3), .awake) catch {};
-                switch (i % 4) {
-                    0 => host_clock.testing.reset(),
-                    1 => host_clock.testing.jump(1 << 42),
-                    2 => host_clock.testing.jump(-(1 << 41)),
-                    else => host_clock.testing.jump(1 << 20),
-                }
+                host_clock.testing.change(i, changes);
             }
             @atomicStore(u64, stop_word, 1, .release);
         }
@@ -1474,14 +1470,14 @@ fn runSmpCounterTest(engine: enum { interpreter, fast, jit }) !void {
     try std.testing.expectEqual(@as(u64, 0), try mem.readInt(u64, went_back, .read));
     const reads = try mem.readInt(u64, rounds, .read);
     try std.testing.expect(reads > 1000);
-    if (engine == .jit) {
-        if (boot_cpu.arm64_jit) |aj| try std.testing.expect(aj.stats.jit_insns > reads);
+    if (comptime arm64_jit.enabled) {
+        if (engine == .jit) try std.testing.expect(boot_cpu.arm64_jit.?.stats.jit_insns > reads);
     }
     // The counter never stood still: it has all the time the host was awake.
     const counted = @as(i96, boot_cpu.genericTimerCounter() - start) * 16;
     const awake = std.Io.Timestamp.now(io, .awake).toNanoseconds() - began;
-    try std.testing.expect(counted >= Host.jumps * 3 * std.time.ns_per_ms - 16);
-    try std.testing.expect(counted <= awake + (Host.jumps + 1) * host_clock.testing.windowNs());
+    try std.testing.expect(counted >= Host.changes * 3 * std.time.ns_per_ms - 16);
+    try std.testing.expect(counted <= awake + (Host.changes + 1) * host_clock.testing.windowNs());
 }
 
 test "smp cores never read the counter behind each other while the host's counter jumps" {

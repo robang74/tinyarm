@@ -74,8 +74,10 @@ const off_jit_faulted: u32 = @offsetOf(rt.Arm64Jit, "faulted");
 const off_jit_xfer_gen_el0: u32 = @offsetOf(rt.Arm64Jit, "xfer_gen_el0");
 const off_jit_cur_el: u32 = @offsetOf(rt.Arm64Jit, "cur_el");
 const off_jit_mem_ptr: u32 = @offsetOf(rt.Arm64Jit, "mem_ptr");
-/// Pairs: the window's start and the anchor's counter, the time and the ticks to add.
-const off_jit_timer_anchor: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "checked_cnt");
+/// Pairs: where the number of the clock's window is and that of the core's, where that starts and
+/// the counter at its base, the time and the ticks to add.
+const off_jit_timer_number: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "current_number");
+const off_jit_timer_window: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "opened_cnt");
 const off_jit_timer_bias: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "bias_ns");
 const off_jit_helpers: u32 = @offsetOf(rt.Arm64Jit, "helpers");
 const off_jit_temp_v128: u32 = @offsetOf(rt.Arm64Jit, "temp_v128");
@@ -92,7 +94,8 @@ comptime {
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "current_el")) == 1);
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "exclusive_valid")) == 1);
     std.debug.assert(@offsetOf(rt.Arm64Jit, "xfer_gen_el1") == off_jit_xfer_gen_el0 + 8);
-    std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "base_cnt") == off_jit_timer_anchor + 8);
+    std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "number") == off_jit_timer_number + 8);
+    std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "base_cnt") == off_jit_timer_window + 8);
     std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "start_insn") == off_jit_timer_bias + 8);
     std.debug.assert(off_jit_timer_bias < 512); // An LDP's reach.
 }
@@ -2256,11 +2259,15 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
                     ctx.cb.ldr64(r_tmp1, r_tmp1, 0);
                     ctx.cb.addReg64(r_tmp0, r_tmp0, r_tmp1, 0);
                 }
-                // Outside the window of the core's copy of the anchor, the interpreter reads it:
-                // that checks the clock, and brings a new copy.
-                ctx.cb.ldp64(r_tmp1, r_tmp2, r_jit, off_jit_timer_anchor);
+                // As Clock.now does it (host_clock.zig): the core's copy of the window must still
+                // be the clock's, and the counter in it. If not, the interpreter reads the
+                // counter: that opens a window if there is none, and brings a new copy.
+                ctx.cb.ldp64(r_scr0, r_scr1, r_jit, off_jit_timer_number);
+                ctx.cb.ldp64(r_tmp1, r_tmp2, r_jit, off_jit_timer_window);
+                ctx.cb.ldr64(r_scr0, r_scr0, 0);
                 ctx.cb.subReg64(r_tmp1, r_tmp0, r_tmp1);
-                ctx.cb.lsrImm64(r_tmp1, r_tmp1, @intCast(tf.scale.window_shift));
+                ctx.cb.eorReg64(r_scr0, r_scr0, r_scr1);
+                ctx.cb.orrRegLsr64(r_tmp1, r_scr0, r_tmp1, @intCast(tf.scale.window_shift));
                 const outside = ctx.cb.pos;
                 ctx.cb.cbnz64(r_tmp1, 0);
                 ctx.cb.subReg64(r_tmp0, r_tmp0, r_tmp2);

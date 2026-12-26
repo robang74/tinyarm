@@ -122,10 +122,13 @@ pub const Stats = struct {
 ///   enter(cpu: *Cpu, mem: *MachineMemory, jit: *Arm64Jit, budget: i64, entry_ptr: usize) -> i64
 pub const EnterFn = *const fn (*aarch64_cpu.Cpu, *memory.MachineMemory, *Arm64Jit, i64, usize) callconv(.c) i64;
 
-/// The clock's anchor and this guest's place in it, for compiled reads of the counter, which
-/// load these as two pairs (Arm64Jit.syncTimer).
+/// The clock's window and this guest's place in its time, for compiled reads of the counter,
+/// which load these as pairs (Arm64Jit.syncTimer).
 pub const Timer = extern struct {
-    checked_cnt: u64 = host_clock.never,
+    /// Where the clock has the number of its window, and that of this one.
+    current_number: *const u64 = host_clock.current_number,
+    number: u64 = host_clock.no_window,
+    opened_cnt: u64 = 0,
     base_cnt: u64 = 0,
     bias_ns: i64 = 0,
     start_insn: u64 = 0,
@@ -559,12 +562,12 @@ pub const Arm64Jit = struct {
         }
     }
 
-    /// Gives compiled code the anchor the clock has now. An older one does no harm: it is
-    /// whole, and the code finds the counter outside its window once another has followed.
+    /// Gives compiled code the window the clock has now. It does not use an older one.
     inline fn syncTimer(self: *Arm64Jit, cpu: *const aarch64_cpu.Cpu) void {
         self.timer = if (cpu.hostTimerFastParams()) |params| .{
-            .checked_cnt = params.checked_cnt,
-            .base_cnt = params.base_cnt,
+            .number = params.window.number,
+            .opened_cnt = params.window.opened_cnt,
+            .base_cnt = params.window.base_cnt,
             .bias_ns = params.bias_ns,
             .start_insn = params.start_insn,
         } else .{};
@@ -883,7 +886,7 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64J
         return 1;
     };
     cpu.insn_counter = cnt_before;
-    // MRS of the counter: compiled code found it outside its window, and the clock has a new one.
+    // MRS of the counter: compiled code could not use its window, and the clock has a new one.
     if (insn & 0xffff_ff80 == 0xd53b_e000) jit.syncTimer(cpu);
     if (cpu.pc == pc +% 4 and
         !cpu.power_down and
