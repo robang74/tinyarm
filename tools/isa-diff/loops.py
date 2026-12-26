@@ -180,7 +180,7 @@ class Generator:
         head, out = s.label(), s.label()
         inside = 3 if function else depth + 1
         length = rng.randint(1, 4)
-        kind = rng.randrange(5)
+        kind = rng.randrange(6)
         s.emit(movz(count, rng.randint(1, 5 if depth == 0 else 3)))
         if kind == 0:  # tested at the top
             s.place(head)
@@ -200,6 +200,16 @@ class Generator:
             s.place(head)
             self.use_flags(s)
             self.parts(s, inside, length, function, out)
+            s.emit(add_imm(count, count, 1, sub=True))
+            self.set_flags(s)
+            s.cbz(count, head, nonzero=True)
+        elif kind == 5:  # the same in one block, with a store that the JIT looks up ahead of the loop
+            at = rng.choice((0xb2402c00, 0xb27d2000, 0xb2400000))  # ORR with 0xfff, 0xff8 or 1
+            s.emit(at | rng.choice(WALKERS) << 5 | TARGET)
+            self.set_flags(s)
+            s.place(head)
+            self.use_flags(s)
+            s.emit(rng.choice((0xf9000000, 0xb9000000, 0xf9400000)) | TARGET << 5 | self.reg())
             s.emit(add_imm(count, count, 1, sub=True))
             self.set_flags(s)
             s.cbz(count, head, nonzero=True)

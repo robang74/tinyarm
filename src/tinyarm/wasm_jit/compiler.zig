@@ -6199,11 +6199,13 @@ fn emitClusterFunc(
                 b.end();
             }
             b.localGet(EmitCtx.l_t32_2);
+            const flags = ctx.saveFlags();
             b.if_(.void);
             ctx.hoists_active = true;
             emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
             ctx.hoists_active = false;
             b.else_();
+            ctx.restoreFlags(flags);
             emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
             b.end();
         } else {
