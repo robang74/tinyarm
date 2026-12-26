@@ -23,6 +23,7 @@ test {
     _ = @import("virtio_runtime.zig");
     _ = @import("gicv3.zig");
     _ = @import("smp.zig");
+    _ = @import("snapshot.zig");
     _ = @import("hostwake.zig");
     _ = @import("host_clock.zig");
     _ = @import("virt.zig");

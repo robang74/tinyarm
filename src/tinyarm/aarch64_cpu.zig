@@ -2135,6 +2135,20 @@ pub const Cpu = struct {
         self.wfi_wait = false;
     }
 
+    /// The boot core's `timer_last_ns` for a snapshot, which the guest clock goes on
+    /// from (rebaseTimer): the time now, with every core stopped. The time this core
+    /// last looked at the clock does not do: until they stopped, the other cores gave
+    /// the guest later ones, which it has in its memory.
+    pub fn snapshotTimerNs(self: *Cpu, io: std.Io) i96 {
+        if (!self.timer_started) return self.timer_last_ns;
+        const now_ns = @max(self.timer_last_ns, host_clock.awakeNs(io));
+        // In a browser the counter may be ahead of the clock, by less than one of the
+        // clock's steps (genericTimerCounter).
+        var given = self.timer_local_max_ticks;
+        if (self.smpShared()) |shared| given = @max(given, shared.timer_max_ticks.load(.seq_cst));
+        return @max(now_ns, self.timer_start_ns + @as(i96, given -| self.timer_start_insn) * 16);
+    }
+
     /// Continues the guest clock from where the snapshot left it: guest time
     /// does not jump by however long the snapshot sat on disk.
     pub fn rebaseTimer(self: *Cpu, now_ns: i96) void {

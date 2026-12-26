@@ -32,6 +32,7 @@ const boot = @import("boot.zig");
 const devmod = @import("devices.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
 const gicv3 = @import("gicv3.zig");
+const memory = @import("memory.zig");
 const smp = @import("smp.zig");
 
 const magic = "TASNAP01".*;
@@ -176,7 +177,13 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     const w = &blob.writer;
     const cores: u32 = if (smpOf(machine)) |shared| shared.cpu_count else 1;
     try w.writeInt(u32, cores, .little);
-    try w.writeAll(std.mem.asBytes(machine.cpu));
+    {
+        // Only in the file: the machine may go on after the save.
+        const last_ns = machine.cpu.timer_last_ns;
+        defer machine.cpu.timer_last_ns = last_ns;
+        machine.cpu.timer_last_ns = machine.cpu.snapshotTimerNs(io);
+        try w.writeAll(std.mem.asBytes(machine.cpu));
+    }
     if (smpOf(machine)) |shared| {
         for (1..cores) |index| {
             try w.writeAll(std.mem.asBytes(shared.cpus[index]));
@@ -593,4 +600,95 @@ test "packed sparse RAM roundtrip preserves non-zero runs and holes" {
     @memset(dst, 0);
     try readRamSparse(io, file, ram_alignment, dst);
     try std.testing.expectEqualSlices(u8, src, dst);
+}
+
+/// A machine without a guest, for save and restore.
+const TestMachine = struct {
+    cpu: aarch64_cpu.Cpu,
+    bus: devmod.DeviceBus,
+    mem: memory.MachineMemory,
+    runtime: virtio_runtime.Runtime,
+    machine: Machine,
+
+    fn init(self: *TestMachine, cores: u32, image: boot.LoadedImage) !void {
+        const allocator = std.testing.allocator;
+        const io = std.testing.io;
+        self.bus = try .init(allocator, &.{}, &.{});
+        errdefer self.bus.deinit(allocator);
+        self.mem = .{ .low_ram = image.low_ram, .ram = image.ram, .devices = &self.bus };
+        self.runtime = try .init(allocator, io, &.{}, null, &.{}, .{});
+        errdefer self.runtime.deinit();
+        self.cpu = try .initWithAllocator(allocator, boot.ram_base_addr, 0);
+        errdefer self.cpu.deinit();
+        self.machine = .{
+            .cpu = &self.cpu,
+            .smp = if (cores > 1) try smp.Shared.create(allocator, io, cores, &self.cpu, &self.mem, &self.bus) else null,
+            .image = image,
+            .devices = &self.bus,
+            .runtime = &self.runtime,
+        };
+    }
+
+    fn deinit(self: *TestMachine) void {
+        if (self.machine.smp) |shared| shared.destroy();
+        self.cpu.deinit();
+        self.runtime.deinit();
+        self.bus.deinit(std.testing.allocator);
+    }
+
+    /// The counter when the boot core last looked at the clock.
+    fn counterThen(cpu: *const aarch64_cpu.Cpu) u64 {
+        return cpu.timer_start_insn + @as(u64, @intCast((cpu.timer_last_ns - cpu.timer_start_ns) >> 4));
+    }
+};
+
+test "the counter of a restored machine is not behind any that the saved one gave its guest" {
+    if (comptime !smp.enabled) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "session.snap" });
+    defer allocator.free(path);
+    const ram = try allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 1 << 20);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+    const image: boot.LoadedImage = .{ .ram = ram, .low_ram = &.{}, .layout = .{
+        .ram_size = ram.len,
+        .kernel_offset = 0,
+        .kernel_addr = 0,
+        .kernel_size = 0,
+        .initrd_offset = 0,
+        .initrd_addr = 0,
+        .initrd_size = 0,
+        .fdt_addr = 0,
+        .virtio_count = 0,
+    } };
+
+    for ([_]u64{ 0, 500_000 }) |ahead| {
+        var saved: TestMachine = undefined;
+        try saved.init(2, image);
+        defer saved.deinit();
+        // The boot core looks at the clock, and then the other one goes on for a while.
+        saved.cpu.updateTimer(io);
+        const shared = saved.machine.smp.?;
+        try shared.afterRestore(&.{ shared.savedCore(0), shared.savedCore(0) });
+        var given: u64 = 0;
+        while (given < TestMachine.counterThen(&saved.cpu) + 1000) given = shared.cpus[1].genericTimerCounter();
+        // In a browser it may be ahead of the clock.
+        given += ahead;
+        if (ahead != 0) shared.timer_max_ticks.store(given, .seq_cst);
+        const last_ns = saved.cpu.timer_last_ns;
+        _ = try save(allocator, io, path, saved.machine, 7);
+        try std.testing.expectEqual(last_ns, saved.cpu.timer_last_ns);
+
+        var snapshot = try Snapshot.open(allocator, io, path, 7);
+        defer snapshot.close(allocator, io);
+        var restored: TestMachine = undefined;
+        try restored.init(2, image);
+        defer restored.deinit();
+        try snapshot.restore(io, restored.machine);
+        try std.testing.expect(TestMachine.counterThen(&restored.cpu) >= given);
+        for (restored.machine.smp.?.cpus[0..2]) |cpu| try std.testing.expect(cpu.genericTimerCounter() >= given);
+    }
 }
