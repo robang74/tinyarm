@@ -296,6 +296,358 @@ fn commitVecFpResult(ctx: *EmitCtx, pc: u64, insn: u32, vd: u5, is_f64: bool, q:
     ctx.setV(vd);
 }
 
+/// How many lanes of a fused operation on floats count; the others hold anything.
+const FmaLanes = enum { one, two, four };
+
+/// v128 locals that `emitFma` needs from `ctx.fma_loc` where the browser has no relaxed SIMD.
+pub const fma_locals: u32 = 11;
+/// f64 locals that `emitScalarFma32` needs from `ctx.fma64_loc`.
+pub const fma_f64_locals: u32 = 4;
+
+/// Does the emitter of `insn` call `emitFma`?
+pub fn isFused(insn: u32) bool {
+    return (insn & 0xff00_0000) == 0x1f00_0000 or // FMADD, FMSUB, FNMADD, FNMSUB
+        (insn & 0xbf20_fc00) == 0x0e20_cc00 or // FMLA, FMLS
+        (insn & 0xbf20_fc00) == 0x0e20_fc00 or // FRECPS, FRSQRTS
+        (insn & 0xff20_fc00) == 0x5e20_fc00 or // the same of one lane
+        (insn & 0xbf80_b400) == 0x0f80_1000 or // FMLA, FMLS by element
+        (insn & 0xff80_b400) == 0x5f80_1000; // the same of one lane
+}
+
+/// Of the vectors a, b, c on the stack: a*b + c (`op` is that of relaxed_madd: 0x105 for f32x4,
+/// 0x107 for f64x2) or c - a*b (relaxed_nmadd: 0x106, 0x108), rounded once.
+///
+/// Safari has relaxed SIMD only since 27.3. Without it this is put together from ordinary
+/// operations, exactly. A lane that they cannot do becomes NaN, and what is NaN goes to
+/// the interpreter.
+fn emitFma(ctx: *EmitCtx, op: u32, lanes: FmaLanes) void {
+    const b = &ctx.buf;
+    if (ctx.has_relaxed_fma) return b.simdOp(op);
+    const is_f64 = op >= 0x107;
+    const negate = (op & 1) == 0;
+    const t = ctx.fma_loc;
+    b.localSet(t + 2);
+    b.localSet(t + 1);
+    if (negate) b.simdOp(if (is_f64) 0xed else 0xe1);
+    b.localSet(t);
+    if (is_f64) emitFma64(b, t) else emitFma32(b, t, lanes);
+}
+
+/// In doubles a product of two floats is exact, and so nearly always is what a float keeps of the
+/// sum: only a sum that lies in the middle between two floats, as far as a double can tell, needs
+/// the double's own rounding error. That is the way out of line.
+fn emitFma32(b: *W.Buf, t: u32, lanes: FmaLanes) void {
+    // Each half: the product, c, their sum.
+    const low = t + 3;
+    const high = t + 6;
+    const tmp = t + 9;
+    const upper = [_]u8{ 8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15 };
+    for ([_]u32{ low, high }) |half| {
+        if (half == high and lanes != .four) break;
+        for (0..3) |i| {
+            const from = t + @as(u32, @intCast(i));
+            b.localGet(from);
+            if (half == high) {
+                b.localGet(from);
+                b.i8x16Shuffle(upper);
+            }
+            b.simdOp(0x5f); // f64x2.promote_low_f32x4
+            if (i == 1) {
+                b.simdOp(0xf2); // f64x2.mul
+                b.localTee(half);
+            }
+        }
+        b.localTee(half + 1);
+        b.simdOp(0xf0); // f64x2.add
+        b.localSet(half + 2);
+    }
+
+    // A float has 29 bits less than a double: in the middle are those with 1 and 28 zeros there.
+    // Below 2^-126 it has fewer still; zero itself is exact.
+    if (lanes == .one) {
+        b.localGet(low + 2);
+        b.i64x2ExtractLane(0);
+        b.localTee(EmitCtx.l_t64_0);
+        b.u64Const(0x1fff_ffff);
+        b.i64And();
+        b.u64Const(0x1000_0000);
+        b.i64Eq();
+        b.localGet(EmitCtx.l_t64_0);
+        b.i64Const(1);
+        b.i64Shl();
+        b.i64Const(1);
+        b.i64Sub();
+        b.u64Const((@as(u64, @bitCast(@as(f64, 0x1p-126))) << 1) - 1);
+        b.i64LtU();
+        b.i32Or();
+    } else {
+        const other = if (lanes == .four) high + 2 else low + 2;
+        const splat = struct {
+            fn splat(word: u32) u64 {
+                return (@as(u64, word) << 32) | word;
+            }
+        }.splat;
+        b.localGet(low + 2);
+        b.localGet(other);
+        b.i8x16Shuffle(makePairwiseLanes(4, false));
+        b.v128Const(splat(0x1fff_ffff), splat(0x1fff_ffff));
+        b.simdOp(0x4e); // v128.and
+        b.v128Const(splat(0x1000_0000), splat(0x1000_0000));
+        b.simdOp(0x37); // i32x4.eq
+        b.localGet(low + 2);
+        b.localGet(other);
+        b.i8x16Shuffle(makePairwiseLanes(4, true));
+        b.i32Const(1);
+        b.simdOp(0xab); // i32x4.shl
+        b.v128Const(splat(1), splat(1));
+        b.simdOp(0xb1); // i32x4.sub
+        // The upper word of 2^-126. That of a sum is zero only when all of it is.
+        b.v128Const(splat((0x3810_0000 << 1) - 1), splat((0x3810_0000 << 1) - 1));
+        b.simdOp(0x3a); // i32x4.lt_u
+        b.simdOp(0x50); // v128.or
+        b.simdOp(0x53); // v128.any_true
+    }
+    b.ifCold(.void);
+    emitOddSum(b, low, low + 1, low + 2, tmp);
+    if (lanes == .four) emitOddSum(b, high, high + 1, high + 2, tmp);
+    b.end();
+
+    b.localGet(low + 2);
+    b.simdOp(0x5e); // f32x4.demote_f64x2_zero
+    if (lanes == .four) {
+        b.localGet(high + 2);
+        b.simdOp(0x5e);
+        b.i8x16Shuffle(.{ 0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23 });
+    }
+}
+
+/// `emitFma32` for one lane, which nearly all fused operations of compilers are. Pushes
+/// n*m + a as a float, the product or `a` negated as asked.
+fn emitScalarFma32(ctx: *EmitCtx, rn: u5, rm: u5, ra: u5, negate_product: bool, negate_a: bool) void {
+    const b = &ctx.buf;
+    const product = ctx.fma64_loc;
+    const a = product + 1;
+    const sum = product + 2;
+    const tmp = product + 3;
+    const bits = EmitCtx.l_t64_0;
+    getSFp(ctx, rn);
+    if (negate_product) b.f32Neg();
+    b.f64PromoteF32();
+    getSFp(ctx, rm);
+    b.f64PromoteF32();
+    b.f64Mul();
+    b.localTee(product);
+    getSFp(ctx, ra);
+    if (negate_a) b.f32Neg();
+    b.f64PromoteF32();
+    b.localTee(a);
+    b.f64Add();
+    b.localTee(sum);
+    b.i64ReinterpretF64();
+    b.localTee(bits);
+    b.u64Const(0x1fff_ffff);
+    b.i64And();
+    b.u64Const(0x1000_0000);
+    b.i64Eq();
+    b.localGet(bits);
+    b.i64Const(1);
+    b.i64Shl();
+    b.i64Const(1);
+    b.i64Sub();
+    b.u64Const((@as(u64, @bitCast(@as(f64, 0x1p-126))) << 1) - 1);
+    b.i64LtU();
+    b.i32Or();
+    b.ifCold(.void);
+    // The error of the sum, then the sum rounded to odd, as in `emitOddSum`.
+    b.localGet(sum);
+    b.localGet(product);
+    b.f64Sub();
+    b.localSet(tmp);
+    b.localGet(product);
+    b.localGet(sum);
+    b.localGet(tmp);
+    b.f64Sub();
+    b.f64Sub();
+    b.localGet(a);
+    b.localGet(tmp);
+    b.f64Sub();
+    b.f64Add();
+    b.localSet(tmp);
+    b.localGet(bits);
+    b.localGet(tmp);
+    b.i64ReinterpretF64();
+    b.localGet(bits);
+    b.i64Xor();
+    b.i64Const(63);
+    b.i64ShrS();
+    b.i64Const(1);
+    b.i64Or();
+    b.i64Const(0);
+    b.localGet(tmp);
+    b.f64Abs();
+    b.f64Const(0);
+    b.fcmp(.gt, true);
+    b.i64ExtendI32U();
+    b.i64Sub();
+    b.i64And();
+    b.localGet(bits);
+    b.i64Const(1);
+    b.i64And();
+    b.i64Const(1);
+    b.i64Sub();
+    b.i64And();
+    b.i64Add();
+    b.f64ReinterpretI64();
+    b.localSet(sum);
+    b.end();
+    b.localGet(sum);
+    b.f32DemoteF64();
+}
+
+/// S. Boldo and G. Melquiond, "Emulation of a FMA and Correctly Rounded Sums: Proved Algorithms
+/// Using Rounding to Odd": the product is the sum of two doubles (Dekker), and all that lies below
+/// the leading part of the whole sum is rounded to odd, so that the last addition rounds correctly.
+fn emitFma64(b: *W.Buf, t: u32) void {
+    const mul = 0xf2;
+    const add = 0xf0;
+    const sub = 0xf1;
+    const a = t;
+    const f = t + 1;
+    const c = t + 2;
+    const uh = t + 3;
+    const ul = t + 4;
+    const tmp = t + 9;
+    const splat = struct {
+        fn splat(buf: *W.Buf, value: f64) void {
+            const bits: u64 = @bitCast(value);
+            buf.v128Const(bits, bits);
+        }
+    }.splat;
+
+    // Each factor as the sum of two halves with 26 bits.
+    for ([_]u32{ a, f }, [_]u32{ t + 5, t + 7 }) |x, half| {
+        b.localGet(x);
+        splat(b, 0x1p27 + 1);
+        b.simdOp(mul);
+        b.localTee(tmp);
+        b.localGet(tmp);
+        b.localGet(x);
+        b.simdOp(sub);
+        b.simdOp(sub);
+        b.localSet(half);
+        b.localGet(x);
+        b.localGet(half);
+        b.simdOp(sub);
+        b.localSet(half + 1);
+    }
+    b.localGet(t + 5);
+    b.localGet(t + 7);
+    b.simdOp(mul);
+    b.localGet(a);
+    b.localGet(f);
+    b.simdOp(mul);
+    b.localTee(uh);
+    b.simdOp(sub);
+    for ([_][2]u32{ .{ 5, 8 }, .{ 6, 7 }, .{ 6, 8 } }) |pair| {
+        b.localGet(t + pair[0]);
+        b.localGet(t + pair[1]);
+        b.simdOp(mul);
+        b.simdOp(add);
+    }
+    b.localSet(ul);
+
+    // c + ul, then uh + that: each a sum and its error.
+    for ([_][3]u32{ .{ c, ul, t + 5 }, .{ uh, t + 5, t + 7 } }) |two| {
+        b.localGet(two[0]);
+        b.localGet(two[1]);
+        b.simdOp(add);
+        b.localSet(two[2]);
+        emitSumError(b, two[0], two[1], two[2], tmp);
+        b.localSet(two[2] + 1);
+    }
+    const rest = t + 10;
+    b.localGet(t + 6);
+    b.localGet(t + 8);
+    b.simdOp(add);
+    b.localSet(rest);
+    emitOddSum(b, t + 6, t + 8, rest, tmp);
+
+    // A zero product is exact.
+    b.localGet(uh);
+    b.localGet(c);
+    b.simdOp(add);
+    // Of numbers so large or so small that a step could overflow or lose bits: NaN.
+    b.localGet(t + 7);
+    b.localGet(rest);
+    b.simdOp(add);
+    for ([_]u32{ a, f, c, uh }, [_]f64{ 0x1p480, 0x1p480, 0x1p960, 0x1p-900 }, 0..) |x, limit, i| {
+        b.localGet(x);
+        b.simdOp(0xec); // f64x2.abs
+        splat(b, limit);
+        b.simdOp(if (x == uh) 0x4c else 0x49); // f64x2.ge, f64x2.lt
+        if (i != 0) b.simdOp(0x4e); // v128.and
+    }
+    b.simdOp(0x4d); // v128.not
+    b.simdOp(0x50); // v128.or
+    for ([_]u32{ a, f }) |x| {
+        b.localGet(x);
+        b.v128Const(0, 0);
+        b.simdOp(0x47); // f64x2.eq
+    }
+    b.simdOp(0x50); // v128.or
+    b.simdOp(0x52); // v128.bitselect
+}
+
+/// Push the error of `sum` = x + y in doubles, itself a double: sum + error is x + y exactly.
+fn emitSumError(b: *W.Buf, x: u32, y: u32, sum: u32, tmp: u32) void {
+    const sub = 0xf1; // f64x2.sub
+    b.localGet(sum);
+    b.localGet(x);
+    b.simdOp(sub);
+    b.localSet(tmp);
+    b.localGet(x);
+    b.localGet(sum);
+    b.localGet(tmp);
+    b.simdOp(sub);
+    b.simdOp(sub);
+    b.localGet(y);
+    b.localGet(tmp);
+    b.simdOp(sub);
+    b.simdOp(0xf0); // f64x2.add
+}
+
+/// Make `sum` = x + y in doubles, rounded to nearest, the one that is rounded to odd: of the two
+/// doubles around an inexact sum the one whose last bit is 1. Rounded again, to less than a double
+/// has, it gives what rounding x + y once gives.
+fn emitOddSum(b: *W.Buf, x: u32, y: u32, sum: u32, tmp: u32) void {
+    emitSumError(b, x, y, sum, tmp);
+    b.localSet(tmp);
+    b.localGet(sum);
+    // One step away from zero, or towards it: 1 or -1 in the integer that a double is.
+    b.localGet(tmp);
+    b.localGet(sum);
+    b.simdOp(0x51); // v128.xor
+    b.i32Const(63);
+    b.simdOp(0xcc); // i64x2.shr_s
+    b.v128Const(1, 1);
+    b.simdOp(0x50); // v128.or
+    // Only an inexact sum. The error of an infinity is NaN.
+    b.localGet(tmp);
+    b.simdOp(0xec); // f64x2.abs
+    b.v128Const(0, 0);
+    b.simdOp(0x4a); // f64x2.gt
+    b.simdOp(0x4e); // v128.and
+    // Only an even one.
+    b.localGet(sum);
+    b.v128Const(1, 1);
+    b.simdOp(0x4e);
+    b.v128Const(1, 1);
+    b.simdOp(0xd1); // i64x2.sub
+    b.simdOp(0x4e);
+    b.simdOp(0xce); // i64x2.add
+    b.localSet(sum);
+}
+
 /// Halve FRSQRTS's 3 - a*b on top of the stack. Arm rounds once, after halving, so where
 /// 3 - a*b overflowed, its half may not have. x - x/2 is x/2, but NaN for an infinity,
 /// and what is NaN goes to the interpreter.
@@ -832,7 +1184,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // ---- Scalar FP 3-source: FMADD / FMSUB / FNMADD / FNMSUB (relaxed FMA!) -
-    if ((insn & 0xff00_0000) == 0x1f00_0000 and ctx.has_relaxed_fma) {
+    if ((insn & 0xff00_0000) == 0x1f00_0000 and ctx.canFuse()) {
         if (!ctx.fpcr_rn) return false;
         const ftype: u2 = @truncate((insn >> 22) & 3);
         if (ftype > 1) return false;
@@ -843,17 +1195,22 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
 
+        if (ftype == 0 and !ctx.has_relaxed_fma) {
+            emitScalarFma32(ctx, rn, rm, ra, o1 != o0, o1);
+            commitScalarF32(ctx, pc, insn, rd);
+            return true;
+        }
         getLane0Fp(ctx, rn, ftype == 1);
         getLane0Fp(ctx, rm, ftype == 1);
         getLane0Fp(ctx, ra, ftype == 1);
         if (ftype == 1) {
             if (o1) b.simdOp(0xed); // f64x2.neg(ra)
-            b.simdOp(if (o1 == o0) 0x107 else 0x108); // f64x2.relaxed_madd / relaxed_nmadd
+            emitFma(ctx, if (o1 == o0) 0x107 else 0x108, .one);
             b.f64x2ExtractLane(0);
             commitScalarF64(ctx, pc, insn, rd);
         } else {
             if (o1) b.simdOp(0xe1); // f32x4.neg(ra)
-            b.simdOp(if (o1 == o0) 0x105 else 0x106); // f32x4.relaxed_madd / relaxed_nmadd
+            emitFma(ctx, if (o1 == o0) 0x105 else 0x106, .one);
             b.f32x4ExtractLane(0);
             commitScalarF32(ctx, pc, insn, rd);
         }
@@ -1652,7 +2009,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
 
         // FMLA (u=0, sz_hi=0, op=25) / FMLS (u=0, sz_hi=1, op=25) via relaxed_madd / nmadd!
-        if (!u and opcode == 0b11001 and ctx.has_relaxed_fma) {
+        if (!u and opcode == 0b11001 and ctx.canFuse()) {
             if (!ctx.fpcr_rn) return false;
             getVFp(ctx, rn, is_f64);
             getVFp(ctx, rm, is_f64);
@@ -1661,27 +2018,27 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                 (if (is_f64) 0x107 else 0x105) // relaxed_madd: a*b + c
             else
                 (if (is_f64) 0x108 else 0x106); // relaxed_nmadd: c - a*b
-            b.simdOp(fma_op);
+            emitFma(ctx, fma_op, if (q) .four else .two);
             b.localSet(ctx.v_tmp0);
             commitVecFpResult(ctx, pc, insn, rd, is_f64, q);
             return true;
         }
 
         // FRECPS (u=0, sz_hi=0, op=31): 2.0 - a*b; FRSQRTS (u=0, sz_hi=1, op=31): (3.0 - a*b) * 0.5
-        if (!u and opcode == 0b11111 and ctx.has_relaxed_fma) {
+        if (!u and opcode == 0b11111 and ctx.canFuse()) {
             if (!ctx.fpcr_rn) return false;
             getVFp(ctx, rn, is_f64);
             getVFp(ctx, rm, is_f64);
             if (is_f64) {
                 const c: u64 = if (sz_hi == 0) @bitCast(@as(f64, 2.0)) else @bitCast(@as(f64, 3.0));
                 b.v128Const(c, c);
-                b.simdOp(0x108); // f64x2.relaxed_nmadd: c - a*b
+                emitFma(ctx, 0x108, .two);
                 if (sz_hi != 0) emitHalveStep(ctx, true);
             } else {
                 const c32: u32 = if (sz_hi == 0) @bitCast(@as(f32, 2.0)) else @bitCast(@as(f32, 3.0));
                 const c64: u64 = @as(u64, c32) | (@as(u64, c32) << 32);
                 b.v128Const(c64, c64);
-                b.simdOp(0x106); // f32x4.relaxed_nmadd: c - a*b
+                emitFma(ctx, 0x106, if (q) .four else .two);
                 if (sz_hi != 0) emitHalveStep(ctx, false);
             }
             b.localSet(ctx.v_tmp0);
@@ -3208,7 +3565,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             if (!ctx.fpcr_rn) return false;
             const is_f64 = (size & 1) != 0;
             if (is_f64 and (l_bit != 0 or !q)) return false;
-            if (opcode != 0b1001 and !ctx.has_relaxed_fma) return false;
+            if (opcode != 0b1001 and !ctx.canFuse()) return false;
             const rm: u5 = @truncate((insn >> 16) & 0x1f);
             const idx: u8 = if (is_f64) h_bit else ((h_bit << 1) | l_bit);
             const esz: u8 = if (is_f64) 8 else 4;
@@ -3224,7 +3581,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     (if (is_f64) 0x107 else 0x105)
                 else
                     (if (is_f64) 0x108 else 0x106);
-                b.simdOp(fma_op);
+                emitFma(ctx, fma_op, if (q) .four else .two);
             }
             b.localSet(ctx.v_tmp0);
             commitVecFpResult(ctx, pc, insn, rd, is_f64, q);
@@ -3289,7 +3646,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const l_bit: u8 = @truncate((insn >> 21) & 1);
             const h_bit: u8 = @truncate((insn >> 11) & 1);
             if (is_f64 and l_bit != 0) return false;
-            if (opcode != 0b1001 and !ctx.has_relaxed_fma) return false;
+            if (opcode != 0b1001 and !ctx.canFuse()) return false;
             const rm: u5 = @truncate((insn >> 16) & 0x1f);
             const rn: u5 = @truncate((insn >> 5) & 0x1f);
             const rd: u5 = @truncate(insn & 0x1f);
@@ -3307,7 +3664,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
                     (if (is_f64) 0x107 else 0x105)
                 else
                     (if (is_f64) 0x108 else 0x106);
-                b.simdOp(fma_op);
+                emitFma(ctx, fma_op, .one);
             }
             if (is_f64) {
                 b.f64x2ExtractLane(0);
@@ -4550,7 +4907,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
     }
 
     // ---- Scalar AdvSIMD FRECPS / FRSQRTS Sd/Dd, Sn/Dn, Sm/Dm ----------------
-    if (ctx.has_relaxed_fma and ctx.fpcr_rn and ((insn & 0xffa0_fc00) == 0x5e20_fc00 or (insn & 0xffa0_fc00) == 0x5ea0_fc00)) {
+    if (ctx.canFuse() and ctx.fpcr_rn and ((insn & 0xffa0_fc00) == 0x5e20_fc00 or (insn & 0xffa0_fc00) == 0x5ea0_fc00)) {
         const is_rsqrts = ((insn >> 23) & 1) != 0;
         const is_f64 = ((insn >> 22) & 1) != 0;
         const rm: u5 = @truncate((insn >> 16) & 0x1f);
@@ -4561,7 +4918,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (is_f64) {
             const c: u64 = if (is_rsqrts) @bitCast(@as(f64, 3.0)) else @bitCast(@as(f64, 2.0));
             b.v128Const(c, c);
-            b.simdOp(0x108);
+            emitFma(ctx, 0x108, .one);
             if (is_rsqrts) emitHalveStep(ctx, true);
             b.f64x2ExtractLane(0);
             commitScalarF64(ctx, pc, insn, rd);
@@ -4569,7 +4926,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const c32: u32 = if (is_rsqrts) @bitCast(@as(f32, 3.0)) else @bitCast(@as(f32, 2.0));
             const c64: u64 = @as(u64, c32) | (@as(u64, c32) << 32);
             b.v128Const(c64, c64);
-            b.simdOp(0x106);
+            emitFma(ctx, 0x106, .one);
             if (is_rsqrts) emitHalveStep(ctx, false);
             b.f32x4ExtractLane(0);
             commitScalarF32(ctx, pc, insn, rd);

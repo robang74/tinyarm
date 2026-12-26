@@ -317,6 +317,9 @@ pub const EmitCtx = struct {
     f64_loc1: u32 = 0xffff_ffff,
     v_tmp0: u32 = 0xffff_ffff,
     v_tmp1: u32 = 0xffff_ffff,
+    /// Locals of `emitFma` in code with fused operations, where the browser has none.
+    fma_loc: u32 = 0xffff_ffff,
+    fma64_loc: u32 = 0xffff_ffff,
     v_loc: [32]u32 = @splat(0xffff_ffff),
     v_mask: u32 = 0,
     v_write_mask: u32 = 0,
@@ -981,6 +984,11 @@ pub const EmitCtx = struct {
     }
 
     /// Pushes a vector of which only lane 0 counts.
+    /// Can `emit_fp_simd.emitFma` be used here?
+    pub fn canFuse(self: *const EmitCtx) bool {
+        return self.has_relaxed_fma or self.fma_loc != 0xffff_ffff;
+    }
+
     pub fn getLane0(self: *EmitCtx, reg: u5, is_f64: bool) void {
         const bit = @as(u32, 1) << reg;
         if (self.v_scalars and (self.vs.vec & bit) == 0) {
@@ -2525,6 +2533,7 @@ const Usage = struct {
     tpidr: bool = false,
     sha256: bool = false,
     pmull: bool = false,
+    fused: bool = false,
 };
 
 /// Reset dynamic locals & scan register usage ONLY for the blocks in `blk_indices`.
@@ -2547,6 +2556,8 @@ fn scanUsageCluster(
     ctx.f64_loc1 = 0xffff_ffff;
     ctx.v_tmp0 = 0xffff_ffff;
     ctx.v_tmp1 = 0xffff_ffff;
+    ctx.fma_loc = 0xffff_ffff;
+    ctx.fma64_loc = 0xffff_ffff;
     ctx.sha256_i32_base = 0xffff_ffff;
     ctx.sha1_sc_base = 0xffff_ffff;
     ctx.pmull_i64_base = 0xffff_ffff;
@@ -2618,10 +2629,22 @@ fn scanUsageCluster(
             }
         };
 
+        const emulates_fma = usage.fused and !ctx.has_relaxed_fma;
+        if (emulates_fma) {
+            ctx.fma64_loc = next_loc;
+            next_loc += emit_fp.fma_f64_locals;
+            counts.n_f64 += emit_fp.fma_f64_locals;
+        }
+
         ctx.v_tmp0 = next_loc;
         ctx.v_tmp1 = next_loc + 1;
         next_loc += 2;
         counts.n_v128 = 2;
+        if (emulates_fma) {
+            ctx.fma_loc = next_loc;
+            next_loc += emit_fp.fma_locals;
+            counts.n_v128 += emit_fp.fma_locals;
+        }
 
         for (0..32) |v| {
             if (((usage.v >> @intCast(v)) & 1) != 0) {
@@ -2658,6 +2681,7 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
     var uses_tpidr = false;
     var needs_sha256 = false;
     var needs_pmull = false;
+    var fused = false;
 
     for (blk_indices) |bi| {
         const blk = &blocks[bi];
@@ -2681,6 +2705,7 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
 
             if (is_fp_simd) {
                 if (has_simd) {
+                    if (emit_fp.isFused(insn)) fused = true;
                     if ((insn & 0x5e00_0000) == 0x1e00_0000 or (insn & 0xdf00_0000) == 0x5e00_0000 or (insn & 0xdf00_0000) == 0x5f00_0000) {
                         const named = (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
                         const is_cvt = (insn & 0xff3e_7c00) == 0x1e22_4000; // FCVT between the two
@@ -3041,6 +3066,7 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
         .tpidr = uses_tpidr,
         .sha256 = needs_sha256,
         .pmull = needs_pmull,
+        .fused = fused,
     };
 }
 
@@ -10068,78 +10094,314 @@ test "MSR FPCR leaves flags pending: the way through that keeps the mode does no
     try std.testing.expect(!ctx.buf.overflow);
 }
 
-/// What the code of a vector FP instruction leaves in local 0, from what is in locals 1 and 2.
+/// What the code of a vector FP instruction leaves in V0, from what is in V1 and V2.
 /// Null when it leaves the instruction to the interpreter.
 fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
+    return testRunFused(insn, 0, rn, rm, true);
+}
+
+/// The same with `rd` in V0 before, in a browser with fused operations or without.
+fn testRunFused(insn: u32, rd: u128, rn: u128, rm: u128, relaxed: bool) !?u128 {
     var storage: [4096]u8 = undefined;
     var ctx = testContext(&storage);
-    for (0..3) |v| ctx.v_loc[v] = @intCast(v);
-    ctx.v_tmp0 = 3;
-    ctx.v_tmp1 = 4;
+    ctx.has_relaxed_fma = relaxed;
+    const regs = EmitCtx.first_dyn_i64;
+    for (0..3) |v| ctx.v_loc[v] = regs + @as(u32, @intCast(v));
+    ctx.v_tmp0 = regs + 3;
+    ctx.v_tmp1 = regs + 4;
+    ctx.f32_loc0 = regs + 5;
+    ctx.f32_loc1 = regs + 6;
+    ctx.f64_loc0 = regs + 7;
+    ctx.f64_loc1 = regs + 8;
+    if (!relaxed) {
+        ctx.fma64_loc = regs + 9;
+        ctx.fma_loc = regs + 9 + emit_fp.fma_f64_locals;
+    }
     emitInsn(&ctx, 0x1000, insn);
     try std.testing.expect(!ctx.buf.overflow);
 
     const S = @Vector(4, f32);
     const D = @Vector(2, f64);
-    var locals = [_]u128{ 0, rn, rm, 0, 0 };
+    const L = @Vector(2, u64);
+    const W4 = @Vector(4, u32);
+    const mask = struct {
+        fn s(v: @Vector(4, bool)) u128 {
+            return @bitCast(@select(u32, v, @as(W4, @splat(~@as(u32, 0))), @as(W4, @splat(0))));
+        }
+        fn d(v: @Vector(2, bool)) u128 {
+            return @bitCast(@select(u64, v, @as(L, @splat(~@as(u64, 0))), @as(L, @splat(0))));
+        }
+    };
+    var locals: [regs + 9 + emit_fp.fma_f64_locals + emit_fp.fma_locals]u128 = @splat(0);
+    locals[regs..][0..3].* = .{ rd, rn, rm };
     var stack: [8]u128 = undefined;
     var sp: usize = 0;
     var code: std.Io.Reader = .fixed(ctx.buf.slice());
-    while (code.seek < code.end) switch (try code.takeByte()) {
-        0x20 => { // local.get
-            stack[sp] = locals[try code.takeByte()];
-            sp += 1;
-        },
-        0x21 => { // local.set
-            sp -= 1;
-            locals[try code.takeByte()] = stack[sp];
-        },
-        0x22 => locals[try code.takeByte()] = stack[sp - 1], // local.tee
-        0x45 => stack[sp - 1] = @intFromBool(stack[sp - 1] == 0), // i32.eqz
-        0x04 => { // if
-            _ = try code.takeByte();
-            sp -= 1;
-            if (stack[sp] != 0) return null;
-            // The way out ends with a branch out of the function.
-            while (try code.takeByte() != 0x0b) {}
-        },
-        0xfd => {
-            const op = try code.takeLeb128(u32);
-            if (op == 0x0c) { // v128.const
-                stack[sp] = try code.takeInt(u128, .little);
+    var last: u8 = 0;
+    // Within an `if` that is not taken nothing is written. What it leaves on the stack is dropped.
+    var skipped_from: ?usize = null;
+    while (code.seek < code.end) {
+        const opcode = try code.takeByte();
+        defer last = opcode;
+        switch (opcode) {
+            0x20 => { // local.get
+                stack[sp] = locals[try code.takeByte()];
                 sp += 1;
-                continue;
-            }
-            if (op == 0xa3 or op == 0xc3) { // i32x4.all_true, i64x2.all_true
-                const lanes: u128 = stack[sp - 1];
-                stack[sp - 1] = @intFromBool(if (op == 0xa3)
-                    @reduce(.And, @as(@Vector(4, u32), @bitCast(lanes)) != @as(@Vector(4, u32), @splat(0)))
-                else
-                    @reduce(.And, @as(@Vector(2, u64), @bitCast(lanes)) != @as(@Vector(2, u64), @splat(0))));
-                continue;
-            }
-            const operands: usize = if (op == 0x106 or op == 0x108) 3 else 2;
-            sp -= operands;
-            const a = stack[sp];
-            const b = stack[sp + 1];
-            const s: [2]S = .{ @bitCast(a), @bitCast(b) };
-            const d: [2]D = .{ @bitCast(a), @bitCast(b) };
-            stack[sp] = switch (op) {
-                0x41 => @bitCast(@as(@Vector(4, i32), @intCast(-@as(@Vector(4, i2), @intFromBool(s[0] == s[1]))))),
-                0x47 => @bitCast(@as(@Vector(2, i64), @intCast(-@as(@Vector(2, i2), @intFromBool(d[0] == d[1]))))),
-                0xe5 => @bitCast(s[0] - s[1]),
-                0xe6 => @bitCast(s[0] * s[1]),
-                0xf1 => @bitCast(d[0] - d[1]),
-                0xf2 => @bitCast(d[0] * d[1]),
-                0x106 => @bitCast(@mulAdd(S, -s[0], s[1], @bitCast(stack[sp + 2]))),
-                0x108 => @bitCast(@mulAdd(D, -d[0], d[1], @bitCast(stack[sp + 2]))),
-                else => return error.UnknownSimdOp,
+            },
+            0x21 => { // local.set
+                sp -= 1;
+                const local = try code.takeByte();
+                if (skipped_from == null) locals[local] = stack[sp];
+            },
+            0x22 => { // local.tee
+                const local = try code.takeByte();
+                if (skipped_from == null) locals[local] = stack[sp - 1];
+            },
+            0x41, 0x42 => { // i32.const, i64.const
+                stack[sp] = @as(u64, @bitCast(try code.takeLeb128(i64)));
+                sp += 1;
+            },
+            0x45 => stack[sp - 1] = @intFromBool(stack[sp - 1] == 0), // i32.eqz
+            0x44 => { // f64.const
+                stack[sp] = try code.takeInt(u64, .little);
+                sp += 1;
+            },
+            0x8c => stack[sp - 1] ^= 0x8000_0000, // f32.neg
+            0x99 => stack[sp - 1] &= 0x7fff_ffff_ffff_ffff, // f64.abs
+            0xad, 0xbd, 0xbf => {}, // i64.extend_i32_u and the two reinterpretations
+            0xb6 => stack[sp - 1] = @as(u32, @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(@as(u64, @truncate(stack[sp - 1])))))))), // f32.demote_f64
+            0xbb => stack[sp - 1] = @as(u64, @bitCast(@as(f64, @as(f32, @bitCast(@as(u32, @truncate(stack[sp - 1]))))))), // f64.promote_f32
+            0xa0, 0xa1, 0xa2, 0x64 => {
+                sp -= 1;
+                const x: f64 = @bitCast(@as(u64, @truncate(stack[sp - 1])));
+                const y: f64 = @bitCast(@as(u64, @truncate(stack[sp])));
+                stack[sp - 1] = switch (opcode) {
+                    0xa0 => @as(u64, @bitCast(x + y)), // f64.add
+                    0xa1 => @as(u64, @bitCast(x - y)), // f64.sub
+                    0xa2 => @as(u64, @bitCast(x * y)), // f64.mul
+                    else => @intFromBool(x > y), // f64.gt
+                };
+            },
+            0x51, 0x54, 0x5b, 0x61, 0x72, 0x7c, 0x7d, 0x83, 0x84, 0x85, 0x86, 0x87 => {
+                sp -= 1;
+                const x: u64 = @truncate(stack[sp - 1]);
+                const y: u64 = @truncate(stack[sp]);
+                stack[sp - 1] = switch (opcode) {
+                    0x51 => @intFromBool(x == y), // i64.eq
+                    0x54 => @intFromBool(x < y), // i64.lt_u
+                    0x5b => @intFromBool(@as([2]f32, @bitCast(x))[0] == @as([2]f32, @bitCast(y))[0]), // f32.eq
+                    0x61 => @intFromBool(@as(f64, @bitCast(x)) == @as(f64, @bitCast(y))), // f64.eq
+                    0x72 => x | y, // i32.or
+                    0x7d => x -% y, // i64.sub
+                    0x7c => x +% y, // i64.add
+                    0x83 => x & y, // i64.and
+                    0x84 => x | y, // i64.or
+                    0x85 => x ^ y, // i64.xor
+                    0x87 => @as(u64, @bitCast(@as(i64, @bitCast(x)) >> @intCast(y))), // i64.shr_s
+                    else => x << @intCast(y), // i64.shl
+                };
+            },
+            0x04 => { // if
+                _ = try code.takeByte();
+                sp -= 1;
+                if (last == 0x45) {
+                    if (stack[sp] != 0) return null;
+                    // The way out ends with a branch out of the function.
+                    while (try code.takeByte() != 0x0b) {}
+                } else if (stack[sp] == 0) skipped_from = sp;
+            },
+            0x0b => { // end
+                if (skipped_from) |before| sp = before;
+                skipped_from = null;
+            },
+            0xfd => {
+                const op = try code.takeLeb128(u32);
+                if (op == 0x0c) { // v128.const
+                    stack[sp] = try code.takeInt(u128, .little);
+                    sp += 1;
+                    continue;
+                }
+                if (op == 0x0d) { // i8x16.shuffle
+                    const lanes: [16]u8 = (try code.takeArray(16)).*;
+                    sp -= 1;
+                    const from: [32]u8 = @bitCast([2]u128{ stack[sp - 1], stack[sp] });
+                    var to: [16]u8 = undefined;
+                    for (&to, lanes) |*byte, lane| byte.* = from[lane];
+                    stack[sp - 1] = @bitCast(to);
+                    continue;
+                }
+                if (op == 0x1d or op == 0x1f or op == 0x21) { // extract_lane of i64x2, f32x4, f64x2
+                    const lane = try code.takeByte();
+                    const v = stack[sp - 1];
+                    stack[sp - 1] = if (op == 0x1f) @as([4]u32, @bitCast(v))[lane] else @as([2]u64, @bitCast(v))[lane];
+                    continue;
+                }
+                if (op == 0x1e or op == 0x22) { // replace_lane of i64x2, f64x2
+                    const lane = try code.takeByte();
+                    sp -= 1;
+                    var v: [2]u64 = @bitCast(stack[sp - 1]);
+                    v[lane] = @truncate(stack[sp]);
+                    stack[sp - 1] = @bitCast(v);
+                    continue;
+                }
+                if (op == 0x20) { // f32x4.replace_lane
+                    const lane = try code.takeByte();
+                    sp -= 1;
+                    var v: [4]u32 = @bitCast(stack[sp - 1]);
+                    v[lane] = @truncate(stack[sp]);
+                    stack[sp - 1] = @bitCast(v);
+                    continue;
+                }
+                if (op == 0x52) { // v128.bitselect
+                    sp -= 2;
+                    stack[sp - 1] = (stack[sp - 1] & stack[sp + 1]) | (stack[sp] & ~stack[sp + 1]);
+                    continue;
+                }
+                const one: ?u128 = one: {
+                    const v = stack[sp - 1];
+                    const s: S = @bitCast(v);
+                    const d: D = @bitCast(v);
+                    break :one switch (op) {
+                        0x4d => ~v,
+                        0x53 => @intFromBool(v != 0),
+                        0x5e => @bitCast([4]f32{ @floatCast(d[0]), @floatCast(d[1]), 0, 0 }),
+                        0x5f => @bitCast([2]f64{ s[0], s[1] }),
+                        0xe1 => @bitCast(-s),
+                        0xec => @bitCast(@abs(d)),
+                        0xed => @bitCast(-d),
+                        else => null,
+                    };
+                };
+                if (one) |v| {
+                    stack[sp - 1] = v;
+                    continue;
+                }
+                if (op == 0xa3 or op == 0xc3) { // i32x4.all_true, i64x2.all_true
+                    const lanes: u128 = stack[sp - 1];
+                    stack[sp - 1] = @intFromBool(if (op == 0xa3)
+                        @reduce(.And, @as(@Vector(4, u32), @bitCast(lanes)) != @as(@Vector(4, u32), @splat(0)))
+                    else
+                        @reduce(.And, @as(@Vector(2, u64), @bitCast(lanes)) != @as(@Vector(2, u64), @splat(0))));
+                    continue;
+                }
+                const operands: usize = if (op >= 0x105 and op <= 0x108) 3 else 2;
+                sp -= operands;
+                const a = stack[sp];
+                const b = stack[sp + 1];
+                const s: [2]S = .{ @bitCast(a), @bitCast(b) };
+                const d: [2]D = .{ @bitCast(a), @bitCast(b) };
+                const w: [2]W4 = .{ @bitCast(a), @bitCast(b) };
+                const l: [2]L = .{ @bitCast(a), @bitCast(b) };
+                stack[sp] = switch (op) {
+                    0x37 => mask.s(w[0] == w[1]),
+                    0x3a => mask.s(w[0] < w[1]),
+                    0x41 => mask.s(s[0] == s[1]),
+                    0x47 => mask.d(d[0] == d[1]),
+                    0x49 => mask.d(d[0] < d[1]),
+                    0x4a => mask.d(d[0] > d[1]),
+                    0x4c => mask.d(d[0] >= d[1]),
+                    0x4e => a & b,
+                    0x50 => a | b,
+                    0x51 => a ^ b,
+                    0xab => @bitCast(w[0] << @splat(@as(u5, @intCast(b)))),
+                    0xb1 => @bitCast(w[0] -% w[1]),
+                    0xcc => @bitCast(@as(@Vector(2, i64), @bitCast(l[0])) >> @splat(@as(u6, @intCast(b)))),
+                    0xce => @bitCast(l[0] +% l[1]),
+                    0xd1 => @bitCast(l[0] -% l[1]),
+                    0xf0 => @bitCast(d[0] + d[1]),
+                    0xe5 => @bitCast(s[0] - s[1]),
+                    0xe6 => @bitCast(s[0] * s[1]),
+                    0xf1 => @bitCast(d[0] - d[1]),
+                    0xf2 => @bitCast(d[0] * d[1]),
+                    0x105 => @bitCast(@mulAdd(S, s[0], s[1], @bitCast(stack[sp + 2]))),
+                    0x106 => @bitCast(@mulAdd(S, -s[0], s[1], @bitCast(stack[sp + 2]))),
+                    0x107 => @bitCast(@mulAdd(D, d[0], d[1], @bitCast(stack[sp + 2]))),
+                    0x108 => @bitCast(@mulAdd(D, -d[0], d[1], @bitCast(stack[sp + 2]))),
+                    else => return error.UnknownSimdOp,
+                };
+                sp += 1;
+            },
+            else => return error.UnknownOp,
+        }
+    }
+    return locals[regs];
+}
+
+test "FMADD, FMLA and FMLS without fused operations of the browser round once" {
+    // Numbers whose sums and products come to lie in the middle between two others, and beside it.
+    const pick = struct {
+        fn number(comptime F: type, random: std.Random, near: i32) F {
+            const digits = std.math.floatMantissaBits(F) + 1;
+            const U = @Int(.unsigned, digits);
+            const bits: U = switch (random.uintLessThan(u8, 6)) {
+                0 => 1,
+                1 => random.uintLessThan(U, 16),
+                2 => (@as(U, 1) << (digits - 1)) | random.uintLessThan(U, 4),
+                3 => std.math.maxInt(U) - random.uintLessThan(U, 4),
+                4 => (@as(U, 1) << (digits - 1)) | (@as(U, 1) << random.uintLessThan(std.math.Log2Int(U), digits - 1)),
+                else => random.int(U),
             };
-            sp += 1;
+            const value = std.math.scalbn(@as(F, @floatFromInt(bits)), near + random.intRangeAtMost(i32, -4, 4));
+            return if (random.boolean()) -value else value;
+        }
+    }.number;
+    var prng: std.Random.DefaultPrng = .init(0x7e1f);
+    const random = prng.random();
+    var left: usize = 0;
+    const Form = struct { insn: u32, lanes: usize, can_subtract: bool = true };
+    inline for (.{ f32, f64 }, .{
+        [_]Form{
+            .{ .insn = 0x4e22_cc20, .lanes = 4 }, // fmla v0.4s, v1.4s, v2.4s
+            .{ .insn = 0x0e22_cc20, .lanes = 2 }, // fmla v0.2s, v1.2s, v2.2s
+            .{ .insn = 0x5f82_1020, .lanes = 1, .can_subtract = false }, // fmla s0, s1, v2.s[0]
+            .{ .insn = 0x1f02_0020, .lanes = 1, .can_subtract = false }, // fmadd s0, s1, s2, s0
         },
-        else => return error.UnknownOp,
-    };
-    return locals[0];
+        [_]Form{
+            .{ .insn = 0x4e62_cc20, .lanes = 2 }, // fmla v0.2d, v1.2d, v2.2d
+            .{ .insn = 0x5fc2_1020, .lanes = 1, .can_subtract = false }, // fmla d0, d1, v2.d[0]
+            .{ .insn = 0x1f42_0020, .lanes = 1, .can_subtract = false }, // fmadd d0, d1, d2, d0
+        },
+    }) |F, forms| {
+        const digits = std.math.floatMantissaBits(F) + 1;
+        const lowest = std.math.floatExponentMin(F) - digits;
+        const V = @Vector(16 / @sizeOf(F), F);
+        for (0..60_000) |round| {
+            // How far apart c and the product are, and how small they are.
+            const at: i32 = if (round % 3 == 0) @divTrunc(lowest, 2) else random.intRangeAtMost(i32, -digits, 0);
+            const apart = random.intRangeAtMost(i32, -2 * digits - 2, digits + 2);
+            var lanes: [3][16 / @sizeOf(F)]F = undefined;
+            for (&lanes[0], &lanes[1], &lanes[2]) |*a, *b, *c| {
+                a.* = pick(F, random, at);
+                b.* = pick(F, random, at);
+                c.* = if (random.uintLessThan(u8, 8) == 0) -a.* * b.* else pick(F, random, 2 * at + digits + apart);
+                // The product is a hair less than half of the smallest float, too little for the double that is
+                // the sum: that lies in the middle between two floats.
+                if (F == f32 and random.uintLessThan(u8, 16) == 0) {
+                    a.* = 0x1.000002p-75;
+                    b.* = if (random.boolean()) 0x1.fffffcp-76 else -0x1.fffffcp-76;
+                    c.* = std.math.scalbn(@as(f32, @floatFromInt((1 << 22) + random.uintLessThan(u32, 16))), -149);
+                }
+            }
+            const a: V = lanes[0];
+            const b: V = lanes[1];
+            const c: V = lanes[2];
+            const form = forms[random.uintLessThan(usize, forms.len)];
+            const minus = form.can_subtract and random.boolean();
+            const insn = form.insn | if (minus) @as(u32, 1 << 23) else 0; // fmls
+            const got = try testRunFused(insn, @bitCast(c), @bitCast(a), @bitCast(b), false) orelse {
+                left += 1;
+                continue;
+            };
+            var expected: [16 / @sizeOf(F)]F = @mulAdd(V, if (minus) -a else a, b, c);
+            @memset(expected[form.lanes..], 0);
+            std.testing.expectEqual(@as(u128, @bitCast(expected)), got) catch |err| {
+                std.debug.print("{x}: {any} * {any} + {any}\n", .{ insn, a, b, c });
+                return err;
+            };
+        }
+    }
+    // Only products of doubles near the ends of their range are left to the interpreter.
+    try std.testing.expect(left < 25_000);
 }
 
 test "FRSQRTS rounds after halving: 3 - a*b may overflow where its half does not" {

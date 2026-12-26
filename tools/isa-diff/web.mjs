@@ -3,10 +3,11 @@
 //
 //   zig build isa-diff-web -Dwasm-jit=true
 //   node --experimental-wasm-branch-hinting tools/isa-diff/web.mjs CASES [--web DIR]
-//     [--from N] [--count N] [--workers N] [--user-agent TEXT]
+//     [--from N] [--count N] [--workers N] [--user-agent TEXT] [--without-fma]
 //
 // The engine emits other code for Safari and for Firefox than for Chrome: a user agent
 // of theirs selects it. Node's V8 runs that too, so that all of it can be tested here.
+// `--without-fma` hides relaxed SIMD from it, which Safari has only since 27.3.
 import {closeSync, fstatSync, openSync, readFileSync, readSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {dirname, join} from 'node:path';
@@ -19,12 +20,14 @@ const BATCH = 16384;
 const SHOWN = 12;
 /** `sig` of a result: the program was still running at the engine's limit of steps. */
 const ENDLESS = 14;
+/** `cap_relaxed_fma` of src/tinyarm/wasm_jit/runtime.zig. */
+const CAP_RELAXED_FMA = 1 << 3;
 
 if (isMainThread) await compare();
 else serve(workerData);
 
 /** One worker of one engine: answers each {call, args} with the result of that export. */
-function serve({module, memory, index, jit, web, userAgent}) {
+function serve({module, memory, index, jit, web, userAgent, withoutFma}) {
   if (userAgent) Object.defineProperty(globalThis, 'navigator', {value: {userAgent, platform: ''}, configurable: true});
   const {TinyArmJitHost} = createRequire(import.meta.url)(join(web, 'tinyarm-jit.js'));
   const host = new TinyArmJitHost({memory, cpuIndex: index, enabled: jit, maxTouchPoints: 0});
@@ -34,7 +37,12 @@ function serve({module, memory, index, jit, web, userAgent}) {
     new DataView(memory.buffer).setBigUint64(at, process.hrtime.bigint(), true);
     return 0;
   };
-  const {exports} = new WebAssembly.Instance(module, {env: {memory}, tinyarm_host: host.imports(), wasi_snapshot_preview1: wasi});
+  const imports = host.imports();
+  if (withoutFma) {
+    const caps = imports.tinyarm_jit_caps;
+    imports.tinyarm_jit_caps = () => caps() & ~CAP_RELAXED_FMA;
+  }
+  const {exports} = new WebAssembly.Instance(module, {env: {memory}, tinyarm_host: imports, wasi_snapshot_preview1: wasi});
   host.table = exports.__indirect_function_table;
   parentPort.on('message', ({call, args}) => {
     if (call === 'worker_thread_init') exports.__stack_pointer.value = exports.wasm_isadiff_worker_stack_top(index);
@@ -49,9 +57,10 @@ async function compare() {
     count: {type: 'string', default: 'Infinity'},
     workers: {type: 'string', default: '4'},
     'user-agent': {type: 'string', default: ''},
+    'without-fma': {type: 'boolean', default: false},
   }});
-  if (!cases) throw new Error('usage: web.mjs CASES [--web DIR] [--from N] [--count N] [--workers N] [--user-agent TEXT]');
-  const {web, 'user-agent': userAgent} = values;
+  if (!cases) throw new Error('usage: web.mjs CASES [--web DIR] [--from N] [--count N] [--workers N] [--user-agent TEXT] [--without-fma]');
+  const {web, 'user-agent': userAgent, 'without-fma': withoutFma} = values;
   const workers = Number(values.workers);
   const module = new WebAssembly.Module(readFileSync(join(web, 'isa-diff-runner.wasm')));
   const file = openSync(cases, 'r');
@@ -77,7 +86,7 @@ async function compare() {
   async function start(jit) {
     const memory = new WebAssembly.Memory({initial: 1024, maximum: 65536, shared: true});
     const threads = Array.from({length: workers}, (_, index) =>
-      new Worker(new URL(import.meta.url), {workerData: {module, memory, index, jit, web, userAgent}}));
+      new Worker(new URL(import.meta.url), {workerData: {module, memory, index, jit, web, userAgent, withoutFma}}));
     const [first] = threads;
     if (await call(first, 'alloc_shared', size, total, BATCH, workers)) throw new Error('no memory for the cases');
     const at = await call(first, 'cases_ptr') >>> 0;
