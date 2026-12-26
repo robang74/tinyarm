@@ -10,6 +10,7 @@ All are for the folders shared with the guest (9p, mounted with `cache=none`):
 | `0001-9p-lookup-keeps-a-watched-inode` | A program that watches files (inotify: Vite, webpack, chokidar, `tsc --watch`) hears what happens in every folder that it watches. Stock Linux says so only of the mount's root and of processes' working directories. |
 | `0002-9p-times-to-the-nanosecond` | `cp -p`, `tar -x` and `touch -d` keep fractions of a second. |
 | `0003-9p-a-file-that-grew-has-data` | A mapped or watched file that grew on the host shows what was added, not zeros. |
+| `0004-9p-a-name-that-is-gone-is-free` | A file or folder deleted on the host can be made again at once, also while a process has it open or stands in it. Stock Linux says "File exists" until its last user is gone. |
 
 A change made on the host makes no inotify event by itself in any kernel: the
 guest hears of it when something in it touches the file (VibeDuo's guest

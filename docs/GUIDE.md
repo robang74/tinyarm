@@ -73,9 +73,15 @@ end of a path nor on the way to it.
 The host may change the workspace while the guest runs. The guest caches
 nothing of it, so `stat`, `open`, `read` and `readdir` show each change at once
 and a file replaced under an open descriptor is the old one, as on a local
-disk. Two things differ: inotify in the guest only reports what the guest did
-(with a stock kernel not even that, below the share's root), and a memory
-mapping keeps the pages it has read.
+disk. What differs:
+
+- inotify in the guest only reports what the guest did (with a stock kernel not
+  even that, below the share's root);
+- a memory mapping keeps the pages it has read;
+- a process that stands in a folder which the host replaced goes on in the new
+  one: only open files are held, a folder is found by its path;
+- with a stock kernel, a name that the host deleted cannot be made again while a
+  process has the file open or stands in the folder.
 
 A saved machine resumes when files it had open were changed, moved or deleted
 meanwhile. A descriptor goes on with its own file (the same inode number at the

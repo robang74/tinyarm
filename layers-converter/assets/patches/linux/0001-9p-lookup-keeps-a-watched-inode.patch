@@ -12,8 +12,12 @@ qid) while that inode has a watch. It gets the attributes that the lookup
 read, and its pages are dropped, so it shows the file as it is on the server,
 as a new inode would. Without a watch nothing changes.
 
---- a/fs/9p/v9fs.h	2026-12-26 16:52:29
-+++ b/fs/9p/v9fs.h	2026-12-26 16:52:29
+An inode that is in use under another name is left alone: the file was renamed
+on the server, and the fids of a dentry that moved to the new name would still
+lead to the old one.
+
+--- a/fs/9p/v9fs.h
++++ b/fs/9p/v9fs.h
 @@ -277,4 +277,27 @@
  		return v9fs_inode_from_fid(v9ses, fid, sb, 1);
  }
@@ -42,8 +46,8 @@ as a new inode would. Without a watch nothing changes.
 +}
 +
  #endif
---- a/fs/9p/vfs_inode.c	2026-12-26 16:52:29
-+++ b/fs/9p/vfs_inode.c	2026-12-26 16:52:29
+--- a/fs/9p/vfs_inode.c
++++ b/fs/9p/vfs_inode.c
 @@ -751,7 +751,7 @@
  	} else if (v9ses->cache & (CACHE_META|CACHE_LOOSE)) {
  		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
@@ -53,9 +57,9 @@ as a new inode would. Without a watch nothing changes.
  	}
  	/*
  	 * If we had a rename on the server and a parallel lookup
---- a/fs/9p/vfs_inode_dotl.c	2026-12-26 16:52:29
-+++ b/fs/9p/vfs_inode_dotl.c	2026-12-26 16:52:29
-@@ -83,6 +83,43 @@
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -83,6 +83,50 @@
  	return 0;
  }
  
@@ -63,6 +67,12 @@ as a new inode would. Without a watch nothing changes.
 + * Get a new inode, unless somebody watches (inotify) the one that an earlier
 + * lookup of the same file made: events go to an inode's marks, so a watch
 + * would hear nothing of what is done through another inode.
++ *
++ * If that inode has a dentry, something uses it under a name that is not the
++ * one looked up now: the file was renamed on the server. d_splice_alias() would
++ * then move a directory's dentry to the new name, while its fids, and those of
++ * all below it, were walked to by the old one: they would lead to nothing, or
++ * to what has the old name now.
 + */
 +static int v9fs_test_watched_inode_dotl(struct inode *inode, void *data)
 +{
@@ -71,6 +81,7 @@ as a new inode would. Without a watch nothing changes.
 +	struct p9_stat_dotl *st = (struct p9_stat_dotl *)data;
 +
 +	return READ_ONCE(inode->i_fsnotify_mask) && inode->i_nlink &&
++	       hlist_empty(&inode->i_dentry) &&
 +	       !inode_wrong_type(inode, st->st_mode) &&
 +	       v9inode->qid.type == st->qid.type &&
 +	       v9inode->qid.path == st->qid.path;
@@ -99,7 +110,7 @@ as a new inode would. Without a watch nothing changes.
  static int v9fs_set_inode_dotl(struct inode *inode,  void *data)
  {
  	struct v9fs_inode *v9inode = V9FS_I(inode);
-@@ -104,7 +141,9 @@
+@@ -104,7 +148,9 @@
  	struct v9fs_session_info *v9ses = sb->s_fs_info;
  	int (*test)(struct inode *inode, void *data);
  
@@ -110,7 +121,7 @@ as a new inode would. Without a watch nothing changes.
  		test = v9fs_test_new_inode_dotl;
  	else
  		test = v9fs_test_inode_dotl;
-@@ -112,8 +151,11 @@
+@@ -112,8 +158,11 @@
  	inode = iget5_locked(sb, QID2INO(qid), test, v9fs_set_inode_dotl, st);
  	if (!inode)
  		return ERR_PTR(-ENOMEM);

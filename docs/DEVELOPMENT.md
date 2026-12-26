@@ -72,8 +72,9 @@ make acceptance-virt
 ```
 
 A workspace share owned by uid 1000 (`mapped`), used as that user after root
-(mkdir, create, chmod, rename, rm, symlinks, `git init` and commit), with the
-results checked on the host:
+(mkdir, create, chmod, rename, rm, symlinks, `git init` and commit), while the
+host moves and deletes folders and files in use, with the results checked on
+the host:
 
 ```sh
 make acceptance-aarch64-workspace
