@@ -19776,7 +19776,7 @@ const host_has_fma = switch (builtin.target.cpu.arch) {
 
 /// x*y + z rounded once to nearest even (FPCR.RMode is not modelled for
 /// arithmetic), on every host. NaN operands are the caller's business.
-inline fn mulAddExact(comptime F: type, x: F, y: F, z: F) F {
+pub inline fn mulAddExact(comptime F: type, x: F, y: F, z: F) F {
     if (host_has_fma) return @mulAdd(F, x, y, z);
     return softMulAdd(F, x, y, z);
 }

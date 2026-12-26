@@ -353,8 +353,8 @@ pub const SlotEntry = extern struct {
     tlb_misses: u16 = 0,
     hot_tlb_cnts: [4]u16 = @splat(0),
     hot_dst_hits: u16 = 0,
-    member_sets: [compiler.max_blocks]u16 = @splat(0),
-    member_ways: [compiler.max_blocks]u8 = @splat(0),
+    member_sets: [compiler.max_members]u16 = @splat(0),
+    member_ways: [compiler.max_members]u8 = @splat(0),
     mode_bits: u8 = 0,
     valid: bool = false,
     no_coalesce: bool = false,
@@ -367,7 +367,22 @@ pub const SlotEntry = extern struct {
     extra_seed_count: u8 = 0,
     paddr_count: u8 = 0,
     member_count: u8 = 0,
+    /// Built from samples: 1 + its place in `hot_regions`.
+    hot_region: u8 = 0,
 };
+
+/// Where a sampled loop is entered: the seeds of its region.
+pub const max_hot_seeds = 40;
+const HotRegion = extern struct {
+    slot_off: u16 = 0xffff,
+    tries: u8 = 0,
+    count: u8 = 0,
+    /// Has new `tlb_fill_pcs`: built again at the next look at the samples.
+    stale: bool = false,
+    seeds: [max_hot_seeds]u64 = @splat(0),
+};
+const HotSample = extern struct { pc: u64, space: u64, mode_bits: u8 };
+const hot_window = 512;
 
 /// Slots get their memory in chunks. Every core may fill the pool that they share, but few
 /// do, and the guest wants nearly all of wasm32's 4 GiB.
@@ -511,7 +526,13 @@ pub const Stats = extern struct {
     recomp_straddle: u64 = 0,
     recomp_notehot: u64 = 0,
     recipes: u64 = 0,
+    /// Regions compiled again with fewer instructions, as their code did not fit the buffer.
+    too_long: u64 = 0,
     left_out: u64 = 0,
+    /// Regions built from samples.
+    hot_builds: u64 = 0,
+    /// Regions emitted a second time, without scalar locals (`VState`).
+    no_scalars: u64 = 0,
     cold_sides: u64 = 0,
     compiles_shared: u64 = 0,
     trimmed: u64 = 0,
@@ -684,6 +705,8 @@ const Recipe = extern struct {
     bits: [6]u32 = @splat(0),
 };
 const recipe_bits = 14;
+/// In the mode bits of a recipe's tag: of a region built from samples.
+const recipe_hot: u8 = 1 << 7;
 var shared_recipes: [1 << recipe_bits]Recipe = @splat(.{});
 
 /// Lockless cross-core `noteHot` edge table (`entry_paddr >> 2` -> up to 4 signed
@@ -936,8 +959,20 @@ pub const WasmJit = extern struct {
     slot_module: [jit_slot_pool_max]u16 = @splat(0),
     free_slots: [jit_slot_pool_max]u16 = undefined,
 
-    emit_buf: [196608]u8 = undefined,
+    emit_buf: [393216]u8 = undefined,
     hint_buf: [4096]u32 = undefined,
+
+    /// `compileRegion`: the seeds are the places that samples named.
+    building_hot: bool = false,
+    hot_samples: [hot_window]HotSample = undefined,
+    hot_sample_count: u32 = 0,
+    hot_regions: [32]HotRegion = @splat(.{}),
+    hot_region_next: u8 = 0,
+    /// The number of hot regions built lately from a place (`hotTriesIndex`), successful or
+    /// not: without a limit two of them could replace each other for ever.
+    hot_tries: [256]u8 = @splat(0),
+    hot_windows: u8 = 0,
+    hot_test_random: u64 = 1,
     stats: Stats = .{},
 
     comptime {
@@ -1942,6 +1977,31 @@ pub const WasmJit = extern struct {
     /// Compile a multi-block region at `pc` and register ALL cluster-0 member PCs
     /// against one shared Wasm table slot.
     fn compileAt(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?CompiledTarget {
+        if (!cpu_profile_options.jit_hot_test) return self.compileWith(cpu, mem, pc, null);
+        // For tests: as if samples had named this place and any others near it.
+        var region = HotRegion{ .count = 1 };
+        region.seeds[0] = pc;
+        self.hot_test_random = self.hot_test_random *% 0x5851_f42d_4c95_7f2d +% 0x1405_7b7e_f767_814f;
+        var r = self.hot_test_random >> 24;
+        const most = r % 12;
+        while (region.count < 1 + most) : (region.count += 1) {
+            r = (r *% 0x9e37_79b9_7f4a_7c15) ^ (r >> 29);
+            region.seeds[region.count] = pc +% ((r >> 40) % 128 -% 48) *% 4;
+        }
+        const at = self.hot_region_next;
+        const seen = self.hot_regions[at].slot_off;
+        if (seen < self.slot_limit and self.slotAt(seen).hot_region == at + 1) self.slotAt(seen).hot_region = 0;
+        const target = self.compileWith(cpu, mem, pc, region.seeds[0..region.count]) orelse return null;
+        self.hot_region_next = @intCast((@as(usize, at) + 1) % self.hot_regions.len);
+        region.slot_off = target.slot_offset;
+        self.hot_regions[at] = region;
+        self.slotAt(target.slot_offset).hot_region = at + 1;
+        return target;
+    }
+
+    /// `hot`: the seeds of a region built from samples, which takes these entries over from
+    /// the regions that have them.
+    fn compileWith(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, hot: ?[]const u64) ?CompiledTarget {
         self.cpu_index = cpu.cpu_index;
         const el = cpu.current_el;
         const mode_bits = currentModeBits(cpu);
@@ -1964,18 +2024,21 @@ pub const WasmJit = extern struct {
         const init_inline_slow: bool = isSharedInlineMemPaddr(entry_paddr);
         var init_extra_seeds: [4]u64 = @splat(0);
         const init_max_seeds: usize = if (self.is_spidermonkey or self.is_android_v8) 2 else 4;
-        const init_extra_seed_count = loadSharedNoteHotSeeds(cpu, mem, entry_paddr, pc, init_max_seeds, &init_extra_seeds);
+        const init_extra_seed_count = if (hot != null) 0 else loadSharedNoteHotSeeds(cpu, mem, entry_paddr, pc, init_max_seeds, &init_extra_seeds);
+        const seeds = hot orelse init_extra_seeds[0..init_extra_seed_count];
         const alloc = self.allocSlot(cpu);
         const slot_off = alloc.slot_off;
         const table_idx = self.base_slot + slot_off;
 
         const t_zig0 = if (self.profile_enabled) nowNs() else 0;
-        self.takeRecipe(recipeTag(pc, pa_page orelse 0, mode_bits, init_extra_seeds[0..init_extra_seed_count]));
-        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, init_extra_seeds[0..init_extra_seed_count], slot_off, false) orelse {
+        self.takeRecipe(recipeTag(pc, pa_page orelse 0, mode_bits | @as(u8, if (hot != null) recipe_hot else 0), seeds));
+        self.building_hot = hot != null;
+        defer self.building_hot = false;
+        const compile_res = compiler.compileRegion(self, cpu, mem, pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, true, init_inline_slow, &.{}, &.{}, &.{}, seeds, slot_off, false) orelse {
             if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
             self.stats.compiles_fail += 1;
             self.unallocSlot(slot_off);
-            cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
+            if (hot == null) cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
             return null;
         };
         if (self.profile_enabled) self.stats.t_compile_zig_ns += nowNs() -| t_zig0;
@@ -2005,13 +2068,13 @@ pub const WasmJit = extern struct {
             // Transient GC backpressure: do NOT blacklist; retry once GC catches up.
             self.stats.compiles_refused += 1;
             self.unallocSlot(slot_off);
-            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
+            if (hot == null) cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
         if (rc < 0) {
             self.stats.compiles_fail += 1;
             self.unallocSlot(slot_off);
-            cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
+            if (hot == null) cpu.setDecodedBlockJitState(pc, pa_page, jit_st_never, self.block_gen);
             return null;
         }
         if (rc > 0) {
@@ -2030,7 +2093,7 @@ pub const WasmJit = extern struct {
                 _ = @atomicRmw(u32, &shared_dead, .Add, 1, .monotonic);
             }
             self.unallocSlot(slot_off);
-            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
+            if (hot == null) cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
 
@@ -2077,13 +2140,13 @@ pub const WasmJit = extern struct {
             self.releaseModule(slot_off);
             self.unallocSlot(slot_off);
             slot.valid = false;
-            cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
+            if (hot == null) cpu.setDecodedBlockJitState(pc, pa_page, self.cur_threshold, self.block_gen);
             return null;
         }
         self.markSlotPages(slot);
 
         // Register ALL enterable member PCs of this region against `slot_off`!
-        const primary_pos = self.registerSlotMembers(cpu, slot_off, mode_bits, table_idx, &compile_res);
+        const primary_pos = self.registerSlotMembers(cpu, slot_off, mode_bits, table_idx, &compile_res, hot != null);
 
         self.giveRecipe(slot_off);
         self.stats.compiles_ok += 1;
@@ -2091,6 +2154,152 @@ pub const WasmJit = extern struct {
         self.stats.compile_blocks += compile_res.block_count;
         self.stats.compile_insns += compile_res.insn_count;
         return .{ .table_idx = table_idx, .slot_offset = slot_off, .entry_pos = primary_pos };
+    }
+
+    /// Called where a chunk of the budget ends, which it does wherever the code is at that
+    /// time: notes the place, and looks at them all when there are enough.
+    fn sampleHot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) void {
+        if (!self.is_v8 or cpu.current_el != 0) return;
+        self.hot_samples[self.hot_sample_count] = .{ .pc = cpu.pc, .space = cpu.ttbr0_el1, .mode_bits = currentModeBits(cpu) };
+        self.hot_sample_count += 1;
+        if (self.hot_sample_count < hot_window) return;
+        self.hot_sample_count = 0;
+        self.hot_windows +%= 1;
+        if (self.hot_windows == 0) for (&self.hot_tries) |*tries| {
+            tries.* /= 2;
+        };
+        self.buildHot(cpu, mem);
+    }
+
+    /// Finds a loop that the samples show the code going round in, through several regions,
+    /// and builds one region of it.
+    noinline fn buildHot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory) void {
+        const mode_bits = currentModeBits(cpu);
+        for (&self.hot_regions, 1..) |*region, i| {
+            if (!region.stale or region.slot_off >= self.slot_limit) continue;
+            const slot = self.slotAt(region.slot_off);
+            if (slot.valid and slot.hot_region == i) {
+                // Another program may be running by now.
+                if (slot.mode_bits != mode_bits or revalidateSlot(self, cpu, mem, slot) != .current) continue;
+            } else {
+                region.stale = false;
+                continue;
+            }
+            region.stale = false;
+            self.recompileSlot(cpu, mem, region.slot_off, !slot.no_coalesce, false, false);
+        }
+        var places: [128]HotPlace = undefined;
+        var n: usize = 0;
+        for (&self.hot_samples, 0..) |*s, i| {
+            if (s.space != cpu.ttbr0_el1 or s.mode_bits != mode_bits) continue;
+            const place = for (places[0..n]) |*p| {
+                if (p.pc == s.pc) break p;
+            } else blk: {
+                if (n == places.len) continue;
+                places[n] = .{ .pc = s.pc };
+                n += 1;
+                break :blk &places[n - 1];
+            };
+            place.count += 1;
+            place.when |= @as(u16, 1) << @intCast(i / (hot_window / 16));
+        }
+        if (n < 2) return;
+        std.mem.sort(HotPlace, places[0..n], {}, HotPlace.hotter);
+        for (places[0..n]) |*p| {
+            const hint = self.compiledHintAt(cpu, mem, p.pc) orelse continue;
+            p.region = self.slotAt(hint.slot_offset).hot_region;
+        }
+        for (places[0..n]) |*p| {
+            if (p.count < hot_window / 64) return;
+            if (p.region == 0 and self.buildHotAt(cpu, mem, places[0..n], p)) return;
+        }
+    }
+
+    const HotPlace = struct {
+        pc: u64,
+        count: u32 = 0,
+        /// The sixteenths of the window that it was found in.
+        when: u16 = 0,
+        region: u8 = 0,
+
+        fn hotter(_: void, a: @This(), b: @This()) bool {
+            return a.count > b.count;
+        }
+
+        /// Whether `top` was found in at least half of the times that this place was.
+        fn runsWith(self: *const @This(), top: *const @This()) bool {
+            return 2 * @as(u32, @popCount(self.when & top.when)) >= @popCount(self.when);
+        }
+    };
+
+    fn buildHotAt(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, places: []const HotPlace, top: *const HotPlace) bool {
+        var next = HotRegion{};
+        var old: u8 = 0;
+        var total: u32 = 0;
+        next.seeds[0] = top.pc;
+        next.count = 1;
+        for (places) |*p| {
+            const far = if (p.pc > top.pc) p.pc - top.pc else top.pc - p.pc;
+            if (far > 12288 or p.count < 2 or !p.runsWith(top)) continue;
+            total += p.count;
+            if (p.region != 0) {
+                // Part of the loop is one region already: that one grows.
+                if (old == 0) old = p.region;
+                continue;
+            }
+            if (p == top or next.count == next.seeds.len) continue;
+            next.seeds[next.count] = p.pc;
+            next.count += 1;
+        }
+        if (total < hot_window / 16) return false;
+        if (old != 0) {
+            const region = &self.hot_regions[old - 1];
+            next.tries = region.tries;
+            if (next.tries >= 6) return false;
+            for (region.seeds[0..region.count]) |pc| {
+                if (next.count == next.seeds.len) break;
+                next.seeds[next.count] = pc;
+                next.count += 1;
+            }
+        }
+        if (next.count < 2) return false;
+        const tries = &self.hot_tries[hotTriesIndex(top.pc, cpu.ttbr0_el1)];
+        if (tries.* >= 6) return false;
+        tries.* += 1;
+        next.tries += 1;
+        const target = self.compileWith(cpu, mem, next.seeds[0], next.seeds[0..next.count]) orelse {
+            if (old != 0) self.hot_regions[old - 1].tries += 1;
+            return false;
+        };
+        const at = if (old != 0) old - 1 else self.freeHotRegion();
+        self.stats.hot_builds += 1;
+        const region = &self.hot_regions[at];
+        if (self.hotRegionLives(at)) {
+            if (old != 0) self.freeSlot(cpu, region.slot_off) else self.slotAt(region.slot_off).hot_region = 0;
+        }
+        next.slot_off = target.slot_offset;
+        region.* = next;
+        self.slotAt(target.slot_offset).hot_region = at + 1;
+        return true;
+    }
+
+    fn hotRegionLives(self: *WasmJit, at: u8) bool {
+        const slot_off = self.hot_regions[at].slot_off;
+        if (slot_off >= self.slot_limit) return false;
+        const slot = self.slotAt(slot_off);
+        return slot.valid and slot.hot_region == at + 1;
+    }
+
+    /// A place in `hot_regions` that no region needs any more, else each in turn.
+    fn freeHotRegion(self: *WasmJit) u8 {
+        for (0..self.hot_regions.len) |i| if (!self.hotRegionLives(@intCast(i))) return @intCast(i);
+        const at = self.hot_region_next;
+        self.hot_region_next = @intCast((@as(usize, at) + 1) % self.hot_regions.len);
+        return at;
+    }
+
+    fn hotTriesIndex(pc: u64, space: u64) u8 {
+        return @truncate(((pc >> 2) ^ (space >> 12)) *% 0x9e37_79b9_7f4a_7c15 >> 56);
     }
 
     /// Whether a slot just compiled still matches the page tables, which may
@@ -2110,6 +2319,7 @@ pub const WasmJit = extern struct {
         mode_bits: u8,
         table_idx: u32,
         compile_res: *const compiler.CompileResult,
+        takes_over: bool,
     ) u8 {
         const slot = self.slotAt(slot_off);
         var primary_pos: u8 = 0;
@@ -2125,10 +2335,14 @@ pub const WasmJit = extern struct {
             for (set) |*b| {
                 if (b.matches(mpc, pa_page, mode_bits) and self.slotAt(b.slot_offset).valid) {
                     already_exists = true;
+                    if (takes_over) {
+                        b.valid = false;
+                        self.evictXferPc(mpc);
+                    }
                     break;
                 }
             }
-            if (already_exists and mi > 0) continue;
+            if (already_exists and mi > 0 and !takes_over) continue;
 
             var way: usize = 0;
             var found_empty = false;
@@ -2256,7 +2470,13 @@ pub const WasmJit = extern struct {
         const fpcr_fz = (mode_bits & (1 << 6)) != 0;
 
         const translation_epoch = cpu.translationEpoch(el);
-        self.takeRecipe(recipeTag(pc, cpu.codePhysicalPage(mem, pc) orelse 0, mode_bits, slot.extra_seeds[0..slot.extra_seed_count]));
+        const seeds = if (slot.hot_region != 0) blk: {
+            const region = &self.hot_regions[slot.hot_region - 1];
+            break :blk region.seeds[0..region.count];
+        } else slot.extra_seeds[0..slot.extra_seed_count];
+        self.takeRecipe(recipeTag(pc, cpu.codePhysicalPage(mem, pc) orelse 0, mode_bits | @as(u8, if (slot.hot_region != 0) recipe_hot else 0), seeds));
+        self.building_hot = slot.hot_region != 0;
+        defer self.building_hot = false;
         const compile_res = compiler.compileRegion(
             self,
             cpu,
@@ -2273,7 +2493,7 @@ pub const WasmJit = extern struct {
             slot.no_coal_pcs[0..slot.no_coal_pc_count],
             slot.straddle_pcs[0..slot.straddle_pc_count],
             slot.tlb_fill_pcs[0..slot.tlb_fill_pc_count],
-            slot.extra_seeds[0..slot.extra_seed_count],
+            seeds,
             slot_off,
             slot.omg_promoted,
         ) orelse {
@@ -2372,7 +2592,7 @@ pub const WasmJit = extern struct {
         }
         self.markSlotPages(slot);
 
-        _ = self.registerSlotMembers(cpu, slot_off, mode_bits, slot.table_idx, &compile_res);
+        _ = self.registerSlotMembers(cpu, slot_off, mode_bits, slot.table_idx, &compile_res, slot.hot_region != 0);
         self.giveRecipe(slot_off);
         self.stats.compiles_ok += 1;
         self.stats.compile_bytes += compile_res.wasm_len;
@@ -2579,8 +2799,12 @@ pub const WasmJit = extern struct {
                                             if (mf_fetched) |fw| {
                                                 recordSharedTlbFillPaddr(fw.paddr_base | (fault_pc & 0xfff));
                                             }
-                                            self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false, false);
-                                            self.syncSmpPointers(cpu);
+                                            if (ms.hot_region != 0) {
+                                                self.hot_regions[ms.hot_region - 1].stale = true;
+                                            } else {
+                                                self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false, false);
+                                                self.syncSmpPointers(cpu);
+                                            }
                                         }
                                     }
                                 } else if (empty_k) |tk| {
@@ -2798,6 +3022,10 @@ pub const WasmJit = extern struct {
                 }
                 if (self.exit_reason == ExitReason.smp_event) {
                     self.stats.exits_smp += 1;
+                    if (executed >= limit) {
+                        self.sampleHot(cpu, mem);
+                        self.syncSmpPointers(cpu);
+                    }
                     break;
                 }
                 if (self.exit_reason == ExitReason.fallback_exit) {
@@ -2817,9 +3045,19 @@ pub const WasmJit = extern struct {
                 }
                 if (self.exit_reason == ExitReason.budget) {
                     self.stats.exits_budget += 1;
+                    if (executed >= limit) {
+                        self.sampleHot(cpu, mem);
+                        self.syncSmpPointers(cpu);
+                    }
                     Stats.recordPc(&self.stats.budget_hist, cpu.pc);
                 } else {
                     self.stats.exits_branch += 1;
+                    if (executed >= limit) {
+                        // On its way to another region when the budget ran out.
+                        self.sampleHot(cpu, mem);
+                        self.syncSmpPointers(cpu);
+                        break;
+                    }
                     if (self.profile_enabled) {
                         self.slotAt(target.slot_offset).prof_br_exits +|= 1;
                     }
@@ -2840,8 +3078,8 @@ pub const WasmJit = extern struct {
                                 const has_blr = (s.prof_meta & compiler.meta_has_blr) != 0;
                                 const max_seeds: usize = if (self.is_spidermonkey or self.is_android_v8) 2 else s.extra_seeds.len;
                                 if (s.valid and !s.omg_promoted and !s.is_self_loop and shape != 1 and (has_br or has_blr) and
-                                    s.extra_seed_count < max_seeds and blks + 4 <= compiler.max_blocks and
-                                    icnt + 48 <= compiler.max_region_insns and dst_pc != s.entry_pc)
+                                    s.extra_seed_count < max_seeds and blks + 4 <= compiler.usual_blocks and s.hot_region == 0 and
+                                    icnt + 48 <= compiler.usual_region_insns and dst_pc != s.entry_pc)
                                 {
                                     const need_hits: u16 = if (has_br) 12 else 64;
                                     if (s.hot_dst_pc == dst_pc) {
@@ -2987,8 +3225,8 @@ pub const WasmJit = extern struct {
                 self.stats.code_flushes,
             },
         );
-        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} trimmed={d} collections={d} slots={d} live={d}/{d}\n", .{
-            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes, self.stats.left_out,                        self.stats.cold_sides, self.stats.compiles_shared,
+        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} hot={d} twice={d} too_long={d} trimmed={d} collections={d} slots={d} live={d}/{d}\n", .{
+            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes, self.stats.left_out,                        self.stats.cold_sides, self.stats.compiles_shared, self.stats.hot_builds, self.stats.no_scalars, self.stats.too_long,
             self.stats.trimmed,       self.stats.collections,    self.valid_count,   @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
         });
         try writer.print(
@@ -3829,6 +4067,37 @@ test "loopless regions reach OMG when hot now, and leave three quarters of the b
     try std.testing.expectEqual(@as(u32, 256), webkitOmgBudgetForShape(1024, dag));
     try std.testing.expect(webkitOmgHotEnough(dag, webkit_omg_dag_window_ns));
     try std.testing.expect(!webkitOmgHotEnough(dag, webkit_omg_dag_window_ns + 1));
+}
+
+test "places belong to one hot loop when they were seen at the same times" {
+    const Place = WasmJit.HotPlace;
+    const steady = Place{ .pc = 0x1000, .when = 0xffff };
+    const early = Place{ .pc = 0x1000, .when = 0x00ff };
+    try std.testing.expect((Place{ .pc = 0x2000, .when = 0xffff }).runsWith(&steady));
+    try std.testing.expect((Place{ .pc = 0x2000, .when = 0x8001 }).runsWith(&steady));
+    try std.testing.expect(steady.runsWith(&early));
+    try std.testing.expect(!(Place{ .pc = 0x2000, .when = 0xfe01 }).runsWith(&early));
+}
+
+test "a hot region takes a place that no other needs, if there is one" {
+    const testing = std.testing;
+    const jit = try WasmJit.create(testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    jit.slot_limit = jit.hot_regions.len;
+    for (&jit.hot_regions, 0..) |*region, i| {
+        const slot = jit.slotAt(@intCast(i));
+        slot.valid = true;
+        slot.hot_region = @intCast(i + 1);
+        region.slot_off = @intCast(i);
+    }
+    try testing.expectEqual(0, jit.freeHotRegion());
+    try testing.expectEqual(1, jit.freeHotRegion());
+    jit.slotAt(7).valid = false;
+    try testing.expectEqual(7, jit.freeHotRegion());
+    try testing.expectEqual(7, jit.freeHotRegion());
+    jit.slotAt(7).valid = true;
+    jit.slotAt(9).hot_region = 0;
+    try testing.expectEqual(9, jit.freeHotRegion());
 }
 
 test "a user address space gets back what it had, but no stores to code and no transfers to old code" {

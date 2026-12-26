@@ -334,6 +334,8 @@ pub const Buf = struct {
 
     // ---- f32 / f64 ----------------------------------------------------------
 
+    pub const FloatCmp = enum(u8) { eq, ne, lt, gt, le, ge };
+    pub inline fn fcmp(self: *Buf, op: FloatCmp, is_f64: bool) void { self.byte(@as(u8, if (is_f64) 0x61 else 0x5b) + @intFromEnum(op)); }
     pub inline fn f32Eq(self: *Buf) void { self.byte(0x5b); }
     pub inline fn f32Ne(self: *Buf) void { self.byte(0x5c); }
     pub inline fn f32Lt(self: *Buf) void { self.byte(0x5d); }
@@ -680,6 +682,20 @@ pub const Buf = struct {
     pub fn finishMultiModule(self: *Buf, code_sec_pos: usize) void {
         self.endSection(code_sec_pos);
         if (self.hint_count != 0 and !self.overflow) self.addBranchHints(code_sec_pos);
+    }
+
+    /// The section `name`, for profilers: all functions of the module get the same one.
+    pub fn nameFunctions(self: *Buf, name: []const u8, n_funcs: u32) void {
+        const sec_pos = self.beginSection(0);
+        self.str("name");
+        const sub_pos = self.beginSection(1);
+        self.u32Leb(n_funcs);
+        for (0..n_funcs) |func| {
+            self.u32Leb(@intCast(func));
+            self.str(name);
+        }
+        self.endSection(sub_pos);
+        self.endSection(sec_pos);
     }
 
     /// Puts the section `metadata.code.branch_hint` in front of the Code section, where it must be.

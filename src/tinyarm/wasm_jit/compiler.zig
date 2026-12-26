@@ -24,9 +24,15 @@ const aarch64_cpu = @import("../aarch64_cpu.zig");
 const memory = @import("../memory.zig");
 const boot = @import("../boot.zig");
 
-pub const max_blocks: usize = 32;
+/// Of a region built from samples (`WasmJit.buildHot`); of any other, `usual_blocks`.
+pub const max_blocks: usize = 96;
+pub const usual_blocks: usize = 32;
 pub const max_block_insns: usize = 48;
-pub const max_region_insns: usize = 384;
+pub const max_region_insns: usize = 1536;
+pub const usual_region_insns: usize = 384;
+/// Blocks that a region can be entered at from outside.
+pub const max_members: usize = 48;
+const BlockMask = @Int(.unsigned, max_blocks);
 pub const max_code_pages: usize = 12;
 pub const max_hoists: usize = 4;
 pub const meta_has_br: u32 = 1 << 28;
@@ -110,6 +116,30 @@ pub const FlagState = enum(u8) {
     ccmp_sub32,
     ccmp_add64,
     ccmp_add32,
+    /// FCMP of the floats in `l_fc_a`, `l_fc_b` (`fc32_loc`, `fc64_loc`).
+    fcmp32,
+    fcmp64,
+};
+
+/// Where V registers are, on every way that leads to the code being emitted. One that is in
+/// none of its locals is at home: in `cpu` if `v_in_cpu`, else in its v128 local (`vec` then
+/// says whether that is up to date).
+pub const VState = struct {
+    /// In its v128 local.
+    vec: u32 = 0,
+    /// Its lane 0 is in its f32 or f64 local.
+    s: u32 = 0,
+    d: u32 = 0,
+    /// That local is all of it: the rest is zero.
+    s_all: u32 = 0,
+    d_all: u32 = 0,
+    /// Ahead of `cpu`: only with `v_in_cpu`.
+    dirty: u32 = 0,
+
+    /// Registers that only a scalar local holds.
+    pub inline fn loose(self: VState) u32 {
+        return (self.s_all | self.d_all) & ~self.vec;
+    }
 };
 
 pub const CompileResult = struct {
@@ -121,8 +151,8 @@ pub const CompileResult = struct {
     vpages: [max_code_pages]u64,
     start_decoded_epoch: u64,
     entry_count: u8,
-    entry_pcs: [max_blocks]u64,
-    entry_pos: [max_blocks]u8,
+    entry_pcs: [max_members]u64,
+    entry_pos: [max_members]u8,
     is_self_loop: bool = false,
     prof_meta: u32 = 0,
 };
@@ -287,9 +317,26 @@ pub const EmitCtx = struct {
     f64_loc1: u32 = 0xffff_ffff,
     v_tmp0: u32 = 0xffff_ffff,
     v_tmp1: u32 = 0xffff_ffff,
+    /// Locals of `emitFma` in code with fused operations, where the browser has none.
+    fma_loc: u32 = 0xffff_ffff,
+    fma64_loc: u32 = 0xffff_ffff,
     v_loc: [32]u32 = @splat(0xffff_ffff),
     v_mask: u32 = 0,
     v_write_mask: u32 = 0,
+    s_loc: [32]u32 = @splat(0xffff_ffff),
+    d_loc: [32]u32 = @splat(0xffff_ffff),
+    /// The operands of `FlagState.fcmp32` and `.fcmp64`: two locals each.
+    fc32_loc: u32 = 0xffff_ffff,
+    fc64_loc: u32 = 0xffff_ffff,
+    vs: VState = .{ .vec = 0xffff_ffff },
+    /// V registers are in `cpu` at every block boundary, like X registers with `mem_home`.
+    v_in_cpu: bool = false,
+    /// Scalars stay in f32 and f64 locals within a block.
+    v_scalars: bool = false,
+    want_scalars: bool = false,
+    /// Code that runs only sometimes wrote a register that a scalar local holds on the other
+    /// ways: what was emitted is wrong. `emitInsnSettled` then emits it differently.
+    v_conflict: bool = false,
     sha256_i32_base: u32 = 0xffff_ffff,
     sha1_sc_base: u32 = 0xffff_ffff,
     pmull_i64_base: u32 = 0xffff_ffff,
@@ -321,6 +368,8 @@ pub const EmitCtx = struct {
     /// The registers that the inner loop around the code being emitted keeps in locals.
     loop_valid: u32 = 0,
     loop_dirty: u32 = 0,
+    loop_v: u32 = 0,
+    loop_v_dirty: u32 = 0,
 
     // Nesting depth of the outermost `$exit` block (always 1 inside a function)
     exit_base: u32 = 1,
@@ -466,10 +515,10 @@ pub const EmitCtx = struct {
         self.x_dirty &= ~mask;
     }
 
-    pub const HomeState = struct { len: usize, hints: usize, valid: u32, dirty: u32, flags: FlagSnapshot };
+    pub const HomeState = struct { len: usize, hints: usize, valid: u32, dirty: u32, v: VState, flags: FlagSnapshot };
 
     pub fn homeState(self: *const EmitCtx) HomeState {
-        return .{ .len = self.buf.len, .hints = self.buf.hint_count, .valid = self.x_valid, .dirty = self.x_dirty, .flags = self.saveFlags() };
+        return .{ .len = self.buf.len, .hints = self.buf.hint_count, .valid = self.x_valid, .dirty = self.x_dirty, .v = self.vs, .flags = self.saveFlags() };
     }
 
     /// Takes back all that was emitted since `st`.
@@ -478,6 +527,7 @@ pub const EmitCtx = struct {
         self.buf.hint_count = @intCast(st.hints);
         self.x_valid = st.valid;
         self.x_dirty = st.dirty;
+        self.vs = st.v;
         self.restoreFlags(st.flags);
     }
 
@@ -488,6 +538,7 @@ pub const EmitCtx = struct {
             self.emitStoreX(self.x_dirty);
             if (self.flag_state == .materialized) self.emitStoreNzcv();
         }
+        self.emitHomeVCold();
         b.br(b.nest - self.exit_base);
     }
 
@@ -500,6 +551,7 @@ pub const EmitCtx = struct {
             return self.emitBrExit();
         }
         self.emitStoreX(self.x_dirty);
+        self.emitHomeVCold();
         if (self.flag_state == .materialized) self.emitStoreNzcv();
         if (target) |pc| {
             b.u32Const(rt.xferSetOffset(pc));
@@ -538,6 +590,10 @@ pub const EmitCtx = struct {
         switch (self.flag_state) {
             .parked => return,
             .materialized => return self.emitStoreNzcv(),
+            .fcmp32, .fcmp64 => {
+                self.emitMaterializeCore(self.flag_state, null);
+                return self.emitStoreNzcv();
+            },
             else => {},
         }
         const base = baseFlagState(self.flag_state);
@@ -756,7 +812,281 @@ pub const EmitCtx = struct {
         self.sha1_sc_lane0_only = 0;
     }
 
+    /// Pushes the flags that FCMP sets for the operands in its two locals.
+    pub fn pushFcmpNzcv(self: *EmitCtx, is_f64: bool) void {
+        const b = &self.buf;
+        const a = if (is_f64) self.fc64_loc else self.fc32_loc;
+        const cmp = struct {
+            fn cmp(buf: *W.Buf, first: u32, op: W.Buf.FloatCmp, f64s: bool) void {
+                buf.localGet(first);
+                buf.localGet(first + 1);
+                buf.fcmp(op, f64s);
+            }
+        }.cmp;
+        // N = a < b, Z = a == b, C = !(a < b), V = neither a < b nor a >= b. No scratch
+        // local: the caller may have something in any of them.
+        cmp(b, a, .lt, is_f64);
+        b.i32Const(31);
+        b.i32Shl();
+        cmp(b, a, .eq, is_f64);
+        b.i32Const(30);
+        b.i32Shl();
+        b.i32Or();
+        cmp(b, a, .lt, is_f64);
+        b.i32Eqz();
+        b.i32Const(29);
+        b.i32Shl();
+        b.i32Or();
+        cmp(b, a, .lt, is_f64);
+        cmp(b, a, .ge, is_f64);
+        b.i32Or();
+        b.i32Eqz();
+        b.i32Const(28);
+        b.i32Shl();
+        b.i32Or();
+    }
+
+    // ---- V registers ---------------------------------------------------------
+
+    inline fn vOffset(reg: u5) u32 {
+        return off_cpu_vregs + @as(u32, reg) * 16;
+    }
+
+    /// Whether `vs` counts at all. Regions with SHA code keep V registers in their v128
+    /// locals throughout.
+    inline fn tracksV(self: *const EmitCtx) bool {
+        return self.v_in_cpu or self.v_scalars;
+    }
+
+    inline fn onStraightCode(self: *const EmitCtx) bool {
+        return self.buf.nest == self.body_nest;
+    }
+
+    /// Every register is at home: so it is at each block's start, unless the block follows one
+    /// other block only.
+    pub fn resetV(self: *EmitCtx) void {
+        self.vs = .{ .vec = if (self.v_in_cpu) 0 else 0xffff_ffff };
+    }
+
+    /// Pushes all of a register. Leaves `vs` alone.
+    fn pushV(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        if ((self.vs.vec & bit) != 0 and self.v_loc[reg] != 0xffff_ffff) {
+            b.localGet(self.v_loc[reg]);
+        } else if ((self.vs.s_all & bit) != 0) {
+            b.v128Const(0, 0);
+            b.localGet(self.s_loc[reg]);
+            b.f32x4ReplaceLane(0);
+        } else if ((self.vs.d_all & bit) != 0) {
+            b.v128Const(0, 0);
+            b.localGet(self.d_loc[reg]);
+            b.f64x2ReplaceLane(0);
+        } else {
+            b.localGet(p_cpu);
+            b.v128Load(4, vOffset(reg));
+        }
+    }
+
+    /// Stores the registers of `mask` in `cpu`. Leaves `vs` alone.
+    pub fn emitStoreV(self: *EmitCtx, mask: u32) void {
+        var m = mask;
+        while (m != 0) : (m &= m - 1) {
+            const r: u5 = @intCast(@ctz(m));
+            self.buf.localGet(p_cpu);
+            self.pushV(r);
+            self.buf.v128Store(4, vOffset(r));
+        }
+    }
+
+    /// Brings the registers of `mask` into their v128 locals. Leaves `vs` alone.
+    pub fn emitLoadV(self: *EmitCtx, mask: u32) void {
+        var m = mask & ~self.vs.vec;
+        while (m != 0) : (m &= m - 1) {
+            const r: u5 = @intCast(@ctz(m));
+            self.pushV(r);
+            self.buf.localSet(self.v_loc[r]);
+        }
+    }
+
+    pub fn flushV(self: *EmitCtx, mask: u32) void {
+        self.emitStoreV(self.vs.dirty & mask);
+        self.vs.dirty &= ~mask;
+    }
+
+    /// Brings every register home on a way out. Leaves `vs` alone.
+    pub fn emitHomeVCold(self: *EmitCtx) void {
+        if (self.v_in_cpu) self.emitStoreV(self.vs.dirty) else self.emitLoadV(self.vs.loose());
+    }
+
+    /// On straight code: no register is in a scalar local only.
+    pub fn settleV(self: *EmitCtx) void {
+        const loose = self.vs.loose();
+        self.emitLoadV(loose);
+        self.vs.vec |= loose;
+    }
+
+    /// Ends a block whose registers are at home in locals.
+    fn endBlockV(self: *EmitCtx) void {
+        if (self.v_in_cpu or !self.v_scalars) return;
+        self.settleV();
+        self.resetV();
+    }
+
+    /// Forgets the scalar locals of `bit`'s register.
+    inline fn dropScalars(self: *EmitCtx, bit: u32) void {
+        self.vs.s &= ~bit;
+        self.vs.d &= ~bit;
+        self.vs.s_all &= ~bit;
+        self.vs.d_all &= ~bit;
+    }
+
+    /// Pushes lane 0 as a float.
+    pub fn getS(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.s_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff) {
+            if ((self.vs.s & bit) != 0) return b.localGet(loc);
+            if (((self.vs.vec | self.vs.d_all) & bit) == 0) {
+                b.localGet(p_cpu);
+                b.f32Load(2, vOffset(reg));
+                if (self.onStraightCode()) {
+                    b.localTee(loc);
+                    self.vs.s |= bit;
+                }
+                return;
+            }
+        }
+        self.getV(reg);
+        b.f32x4ExtractLane(0);
+    }
+
+    /// Pushes lane 0 as a double.
+    pub fn getD(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.d_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff) {
+            if ((self.vs.d & bit) != 0) return b.localGet(loc);
+            if (((self.vs.vec | self.vs.s_all) & bit) == 0) {
+                b.localGet(p_cpu);
+                b.f64Load(3, vOffset(reg));
+                if (self.onStraightCode()) {
+                    b.localTee(loc);
+                    self.vs.d |= bit;
+                }
+                return;
+            }
+        }
+        self.getV(reg);
+        b.f64x2ExtractLane(0);
+    }
+
+    /// Can `emit_fp_simd.emitFma` be used here?
+    pub fn canFuse(self: *const EmitCtx) bool {
+        return self.has_relaxed_fma or self.fma_loc != 0xffff_ffff;
+    }
+
+    /// Pushes a vector of which only lane 0 counts.
+    pub fn getLane0(self: *EmitCtx, reg: u5, is_f64: bool) void {
+        const bit = @as(u32, 1) << reg;
+        if (self.v_scalars and (self.vs.vec & bit) == 0) {
+            if (is_f64 and (self.vs.d & bit) != 0) {
+                self.buf.localGet(self.d_loc[reg]);
+                self.buf.simdOp(0x14); // f64x2.splat
+                return;
+            }
+            if (!is_f64 and (self.vs.s & bit) != 0) {
+                self.buf.localGet(self.s_loc[reg]);
+                self.buf.simdOp(0x13); // f32x4.splat
+                return;
+            }
+        }
+        self.getV(reg);
+    }
+
+    /// Pops a float into lane 0 and clears the rest.
+    pub fn setS(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.s_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff and (self.onStraightCode() or (self.vs.s_all & bit) != 0)) {
+            b.localSet(loc);
+            self.dropScalars(bit);
+            self.vs.vec &= ~bit;
+            self.vs.s |= bit;
+            self.vs.s_all |= bit;
+            self.vs.dirty |= bit;
+            return;
+        }
+        b.localSet(self.f32_loc1);
+        b.v128Const(0, 0);
+        b.localGet(self.f32_loc1);
+        b.f32x4ReplaceLane(0);
+        self.setV(reg);
+    }
+
+    /// Pops a double into lane 0 and clears the rest.
+    pub fn setD(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = self.d_loc[reg];
+        if (self.v_scalars and loc != 0xffff_ffff and (self.onStraightCode() or (self.vs.d_all & bit) != 0)) {
+            b.localSet(loc);
+            self.dropScalars(bit);
+            self.vs.vec &= ~bit;
+            self.vs.d |= bit;
+            self.vs.d_all |= bit;
+            self.vs.dirty |= bit;
+            return;
+        }
+        b.localSet(self.f64_loc1);
+        b.v128Const(0, 0);
+        b.localGet(self.f64_loc1);
+        b.f64x2ReplaceLane(0);
+        self.setV(reg);
+    }
+
+    /// Pops an address, loads an S (`size_log2` 2) or D register from there.
+    pub fn emitLoadLane0(self: *EmitCtx, size_log2: u2, off: u32, reg: u5) void {
+        const b = &self.buf;
+        if (size_log2 == 2 and self.v_scalars and self.s_loc[reg] != 0xffff_ffff) {
+            b.f32Load(0, off);
+            return self.setS(reg);
+        }
+        if (size_log2 == 2) b.v128Load32Zero(0, off) else b.v128Load64Zero(0, off);
+        self.setV(reg);
+    }
+
+    /// Pops an address, stores the low `1 << size_log2` bytes of a register there.
+    pub fn emitStoreLane0(self: *EmitCtx, size_log2: u2, off: u32, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        if (self.v_scalars and (self.vs.vec & bit) == 0) {
+            if (size_log2 == 2 and self.s_loc[reg] != 0xffff_ffff and (self.vs.d_all & bit) == 0) {
+                self.getS(reg);
+                return b.f32Store(0, off);
+            }
+            if (size_log2 == 3 and self.d_loc[reg] != 0xffff_ffff and (self.vs.s_all & bit) == 0) {
+                self.getD(reg);
+                return b.f64Store(0, off);
+            }
+        }
+        self.getV(reg);
+        b.v128StoreLane(size_log2, 0, off, 0);
+    }
+
     pub inline fn getV(self: *EmitCtx, reg: u5) void {
+        if (self.tracksV()) {
+            const bit = @as(u32, 1) << reg;
+            self.pushV(reg);
+            if ((self.vs.vec & bit) == 0 and self.onStraightCode() and self.v_loc[reg] != 0xffff_ffff) {
+                self.buf.localTee(self.v_loc[reg]);
+                self.vs.vec |= bit;
+            }
+            return;
+        }
         if (self.sha1_sc_dirty != 0) {
             if (self.findSha1Slot(reg)) |s| {
                 const bit = @as(u4, 1) << s;
@@ -776,6 +1106,7 @@ pub const EmitCtx = struct {
     }
 
     pub inline fn setV(self: *EmitCtx, reg: u5) void {
+        if (self.tracksV()) return self.setTrackedV(reg);
         if (self.sha1_sc_base != 0xffff_ffff) {
             if (self.findSha1Slot(reg)) |s| {
                 const bit = @as(u4, 1) << s;
@@ -791,6 +1122,25 @@ pub const EmitCtx = struct {
             // Spill directly to cpu.vregs[reg] via scratch? Better: always allocate v_loc when v_mask bit set.
             self.buf.drop();
         }
+    }
+
+    fn setTrackedV(self: *EmitCtx, reg: u5) void {
+        const b = &self.buf;
+        const bit = @as(u32, 1) << reg;
+        const loc = if (self.v_loc[reg] != 0xffff_ffff) self.v_loc[reg] else self.v_tmp1;
+        b.localSet(loc);
+        if (self.v_loc[reg] != 0xffff_ffff and (self.onStraightCode() or (self.vs.vec & bit) != 0)) {
+            self.dropScalars(bit);
+            self.vs.vec |= bit;
+            self.vs.dirty |= bit;
+            return;
+        }
+        if (((self.vs.s_all | self.vs.d_all) & bit) != 0) self.v_conflict = true;
+        // Written on this way only: `cpu` gets it at once, and the local serves as a scratch.
+        self.dropScalars(bit);
+        b.localGet(p_cpu);
+        b.localGet(loc);
+        b.v128Store(4, vOffset(reg));
     }
 
     pub fn findHoisted(self: *const EmitCtx, rn: u5, is_write: bool, off: u64, size: u32) ?struct { slot: u8, off: u32 } {
@@ -903,6 +1253,10 @@ pub const EmitCtx = struct {
         const b = &self.buf;
         switch (state) {
             .parked, .materialized, .ccmp_sub64, .ccmp_sub32, .ccmp_add64, .ccmp_add32 => return,
+            .fcmp32, .fcmp64 => {
+                self.pushFcmpNzcv(state == .fcmp64);
+                b.localSet(l_nzcv);
+            },
             .logic64 => {
                 // N = (res >> 63) << 31, Z = (res == 0) << 30, C = 0, V = 0
                 b.localGet(l_fl_r);
@@ -1124,7 +1478,7 @@ pub const EmitCtx = struct {
         if (kind != .branch_cond) return false;
         const is_eq = (cond == 0 and taken) or (cond == 1 and !taken);
         if (!is_eq) return false;
-        if (self.flag_state == .sub64 or self.flag_state == .sub32) {
+        if (self.flag_state == .sub64 or self.flag_state == .sub32 or self.flag_state == .fcmp64 or self.flag_state == .fcmp32) {
             self.buf.u32Const(0x6000_0000);
             self.buf.localSet(l_nzcv);
             self.flag_state = .materialized;
@@ -1149,6 +1503,37 @@ pub const EmitCtx = struct {
     fn emitLazyCondCore(self: *EmitCtx, base: FlagState, imm: ?u64, cond: u4) void {
         const b = &self.buf;
         switch (base) {
+            .fcmp32, .fcmp64 => {
+                const f64s = base == .fcmp64;
+                const a = if (f64s) self.fc64_loc else self.fc32_loc;
+                if (cond == 6 or cond == 7) { // unordered: one of them is not itself
+                    b.localGet(a);
+                    b.localGet(a);
+                    b.fcmp(.eq, f64s);
+                    b.localGet(a + 1);
+                    b.localGet(a + 1);
+                    b.fcmp(.eq, f64s);
+                    b.i32And();
+                    if (cond == 6) b.i32Eqz();
+                    return;
+                }
+                b.localGet(a);
+                b.localGet(a + 1);
+                // C is clear and N set only for "less", and N differs from V for "less" or unordered.
+                b.fcmp(switch (cond) {
+                    0 => .eq,
+                    1 => .ne,
+                    2, 3, 4, 5 => .lt,
+                    8, 9 => .le,
+                    10, 11 => .ge,
+                    12, 13 => .gt,
+                    else => unreachable,
+                }, f64s);
+                switch (cond) {
+                    2, 5, 8, 11, 13 => b.i32Eqz(),
+                    else => {},
+                }
+            },
             .sub64 => switch (cond) {
                 0 => {
                     b.localGet(l_fl_r);
@@ -1730,7 +2115,8 @@ pub const EmitCtx = struct {
             b.localGet(l_nzcv);
             b.i32Store(2, off_cpu_nzcv);
         }
-        if (self.has_simd and self.v_write_mask != 0) {
+        self.emitHomeVCold();
+        if (!self.v_in_cpu and self.has_simd and self.v_write_mask != 0) {
             for (0..32) |v| {
                 if (self.v_loc[v] != 0xffff_ffff and ((self.v_write_mask >> @intCast(v)) & 1) != 0) {
                     b.localGet(p_cpu);
@@ -1774,9 +2160,18 @@ pub const EmitCtx = struct {
             b.i64Load(3, off_cpu_tpidr_el0);
             b.localSet(self.tpidr_loc);
         }
+        if (self.v_in_cpu or self.v_scalars) {
+            if (self.onStraightCode()) {
+                self.resetV();
+            } else {
+                // The helper may have written any of them.
+                if (self.vs.loose() != 0) self.v_conflict = true;
+                self.vs = .{ .vec = self.vs.vec, .dirty = self.vs.dirty };
+            }
+        }
         if (self.has_simd and self.v_mask != 0) {
             for (0..32) |v| {
-                if (self.v_loc[v] != 0xffff_ffff) {
+                if (self.v_loc[v] != 0xffff_ffff and (!self.v_in_cpu or ((self.vs.vec >> @intCast(v)) & 1) != 0)) {
                     b.localGet(p_cpu);
                     b.v128Load(4, off_cpu_vregs + @as(u32, @intCast(v)) * 16);
                     b.localSet(self.v_loc[v]);
@@ -1858,6 +2253,7 @@ pub const EmitCtx = struct {
         const words = @as(i64, @bitCast(pc -% self.entry_pc)) >> 2;
         if (self.fast_chain and words >= -(1 << 23) and words < (1 << 23)) {
             self.emitStoreX(self.x_dirty);
+            self.emitHomeVCold();
             if (self.flag_state == .materialized) self.emitStoreNzcv();
             b.localGet(l_va);
             b.localSet(l_miss_va);
@@ -2129,11 +2525,15 @@ const Usage = struct {
     x_write: u32 = 0,
     v: u32 = 0,
     v_write: u32 = 0,
+    /// V registers that some instruction uses as a float or as a double.
+    s: u32 = 0,
+    d: u32 = 0,
     uses_nzcv: bool = false,
     writes_nzcv: bool = false,
     tpidr: bool = false,
     sha256: bool = false,
     pmull: bool = false,
+    fused: bool = false,
 };
 
 /// Reset dynamic locals & scan register usage ONLY for the blocks in `blk_indices`.
@@ -2145,6 +2545,10 @@ fn scanUsageCluster(
 ) LocalCounts {
     ctx.x_loc = @splat(0xffff_ffff);
     ctx.v_loc = @splat(0xffff_ffff);
+    ctx.s_loc = @splat(0xffff_ffff);
+    ctx.d_loc = @splat(0xffff_ffff);
+    ctx.fc32_loc = 0xffff_ffff;
+    ctx.fc64_loc = 0xffff_ffff;
     ctx.tpidr_loc = 0xffff_ffff;
     ctx.f32_loc0 = 0xffff_ffff;
     ctx.f32_loc1 = 0xffff_ffff;
@@ -2152,6 +2556,8 @@ fn scanUsageCluster(
     ctx.f64_loc1 = 0xffff_ffff;
     ctx.v_tmp0 = 0xffff_ffff;
     ctx.v_tmp1 = 0xffff_ffff;
+    ctx.fma_loc = 0xffff_ffff;
+    ctx.fma64_loc = 0xffff_ffff;
     ctx.sha256_i32_base = 0xffff_ffff;
     ctx.sha1_sc_base = 0xffff_ffff;
     ctx.pmull_i64_base = 0xffff_ffff;
@@ -2177,6 +2583,10 @@ fn scanUsageCluster(
     ctx.writes_nzcv = usage.writes_nzcv;
     ctx.v_mask = usage.v;
     ctx.v_write_mask = usage.v_write;
+    ctx.v_in_cpu = ctx.has_simd and ctx.mem_home and !usage.sha256;
+    ctx.v_scalars = ctx.has_simd and ctx.want_scalars and !usage.sha256;
+    ctx.v_conflict = false;
+    ctx.resetV();
 
     var next_loc: u32 = EmitCtx.first_dyn_i64;
     var counts: LocalCounts = .{};
@@ -2195,18 +2605,46 @@ fn scanUsageCluster(
     if (ctx.has_simd and usage.v != 0) {
         ctx.f32_loc0 = next_loc;
         ctx.f32_loc1 = next_loc + 1;
-        next_loc += 2;
-        counts.n_f32 = 2;
+        ctx.fc32_loc = next_loc + 2;
+        next_loc += 4;
+        counts.n_f32 = 4;
+        if (ctx.v_scalars) for (0..32) |v| {
+            if (((usage.s >> @intCast(v)) & 1) != 0) {
+                ctx.s_loc[v] = next_loc;
+                next_loc += 1;
+                counts.n_f32 += 1;
+            }
+        };
 
         ctx.f64_loc0 = next_loc;
         ctx.f64_loc1 = next_loc + 1;
-        next_loc += 2;
-        counts.n_f64 = 2;
+        ctx.fc64_loc = next_loc + 2;
+        next_loc += 4;
+        counts.n_f64 = 4;
+        if (ctx.v_scalars) for (0..32) |v| {
+            if (((usage.d >> @intCast(v)) & 1) != 0) {
+                ctx.d_loc[v] = next_loc;
+                next_loc += 1;
+                counts.n_f64 += 1;
+            }
+        };
+
+        const emulates_fma = usage.fused and !ctx.has_relaxed_fma;
+        if (emulates_fma) {
+            ctx.fma64_loc = next_loc;
+            next_loc += emit_fp.fma_f64_locals;
+            counts.n_f64 += emit_fp.fma_f64_locals;
+        }
 
         ctx.v_tmp0 = next_loc;
         ctx.v_tmp1 = next_loc + 1;
         next_loc += 2;
         counts.n_v128 = 2;
+        if (emulates_fma) {
+            ctx.fma_loc = next_loc;
+            next_loc += emit_fp.fma_locals;
+            counts.n_v128 += emit_fp.fma_locals;
+        }
 
         for (0..32) |v| {
             if (((usage.v >> @intCast(v)) & 1) != 0) {
@@ -2236,11 +2674,14 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
     var x_write: u32 = 0;
     var v_mask: u32 = 0;
     var v_write: u32 = 0;
+    var s_mask: u32 = 0;
+    var d_mask: u32 = 0;
     var uses_nzcv = false;
     var writes_nzcv = false;
     var uses_tpidr = false;
     var needs_sha256 = false;
     var needs_pmull = false;
+    var fused = false;
 
     for (blk_indices) |bi| {
         const blk = &blocks[bi];
@@ -2264,6 +2705,13 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
 
             if (is_fp_simd) {
                 if (has_simd) {
+                    if (emit_fp.isFused(insn)) fused = true;
+                    if ((insn & 0x5e00_0000) == 0x1e00_0000 or (insn & 0xdf00_0000) == 0x5e00_0000 or (insn & 0xdf00_0000) == 0x5f00_0000) {
+                        const named = (@as(u32, 1) << r0) | (@as(u32, 1) << r5) | (@as(u32, 1) << r10) | (@as(u32, 1) << r16);
+                        const is_cvt = (insn & 0xff3e_7c00) == 0x1e22_4000; // FCVT between the two
+                        if (is_cvt or ((insn >> 22) & 1) == 0) s_mask |= named;
+                        if (is_cvt or ((insn >> 22) & 1) != 0) d_mask |= named;
+                    }
                     const is_scalar_1src = (insn & 0x5f20_7c00) == 0x1e20_4000; // FMOV/FABS/FNEG/FSQRT/FCVT/FRINT*
                     const is_fp_imm = (insn & 0x5f20_1fe0) == 0x1e20_1000; // FMOV #imm
                     const is_fcmp_zero = (insn & 0x5f20_fc07) == 0x1e20_2000 and ((insn >> 3) & 1) != 0; // FCMP Vn, #0.0
@@ -2328,6 +2776,11 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
             if (is_vec_ls) {
                 if (has_simd) {
                     v_mask |= (@as(u32, 1) << r0);
+                    if ((insn & 0x3a00_0000) == 0x2800_0000) { // pair
+                        if ((insn >> 30) == 0) s_mask |= (@as(u32, 1) << r0) | (@as(u32, 1) << r10);
+                    } else if ((insn >> 30) == 2 or ((insn & 0x3b00_0000) == 0x1800_0000 and (insn >> 30) == 0)) {
+                        s_mask |= @as(u32, 1) << r0;
+                    }
                     if ((insn & 0x3b00_0000) == 0x1800_0000) {
                         // Literal V load: no GPRs touched at all!
                         v_write |= @as(u32, 1) << r0;
@@ -2606,11 +3059,14 @@ fn scanUsage(has_simd: bool, entries: []const InsnEntry, blocks: []const Block, 
         .x_write = x_write,
         .v = v_mask,
         .v_write = v_write,
+        .s = s_mask & v_mask,
+        .d = d_mask & v_mask,
         .uses_nzcv = uses_nzcv,
         .writes_nzcv = writes_nzcv,
         .tpidr = uses_tpidr,
         .sha256 = needs_sha256,
         .pmull = needs_pmull,
+        .fused = fused,
     };
 }
 
@@ -3696,6 +4152,8 @@ const ClusterInfo = struct {
 const IndirectInfo = struct {
     is_call_ret: [max_blocks]bool = @splat(false),
     is_seed_entry: [max_blocks]bool = @splat(false),
+    is_br_target: [max_blocks]bool = @splat(false),
+    br_to_seeds: bool = false,
     has_br: bool = false,
     has_ret_target: bool = false,
     has_blr_target: bool = false,
@@ -3832,6 +4290,7 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
         .fallthrough => blk.insn_len,
         else => blk.insn_len - 1,
     };
+    if (!ctx.mem_home) ctx.body_nest = b.nest;
     ctx.sp_aligned_known = false;
     ctx.sha1_sc_reg = @splat(0xff);
     ctx.sha1_sc_dirty = 0;
@@ -3881,7 +4340,7 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
                     prev_word = e.word;
                     same_run = 1;
                 }
-                emitInsn(ctx, e.pc, e.word);
+                emitInsnSettled(ctx, body_slice[i..][0..1]);
                 // Prevent host JIT constant-folding of synthetic CPU frequency/latency
                 // calibration loops (e.g. 100 consecutive identical `adds w0, w0, #1`)
                 // which would otherwise report >150 GHz and overflow 16-bit MHz fields.
@@ -3913,15 +4372,12 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
                 const skip_n: usize = e.extra;
                 const saved_fl = ctx.saveFlags();
                 const saved_sp_aligned = ctx.sp_aligned_known;
+                if (skipConflicts(ctx, body_slice[i + 1 ..][0..skip_n])) ctx.settleV();
                 emitCondFor(ctx, t.kind, t.cond, t.reg, t.bit_pos, t.is64);
                 b.i32Eqz(); // Execute skipped body when branch is NOT taken!
                 b.if_(.void);
                 ctx.cur_blk_idx = 0xff;
-                for (0..skip_n) |k| {
-                    const se = body_slice[i + 1 + k];
-                    emitInsn(ctx, se.pc, se.word);
-                    updateSpAlignedState(ctx, se.word);
-                }
+                emitSkippedInsns(ctx, body_slice[i + 1 ..][0..skip_n]);
                 // Account for the conditionally executed instructions!
                 ctx.resetAndFlushSha1Scalar();
                 b.localGet(EmitCtx.p_budget);
@@ -3940,15 +4396,57 @@ fn emitBlockBodyWithRg(ctx: *EmitCtx, blk: *const Block, entries: []const InsnEn
         }
     }
     ctx.resetAndFlushSha1Scalar();
+    ctx.endBlockV();
     ctx.mem_plan_active = false;
     ctx.dead_flags_mask = 0;
     ctx.cur_blk_idx = 0xff;
     return rg_uncond;
 }
 
+fn emitSkippedInsns(ctx: *EmitCtx, insns: []const InsnEntry) void {
+    for (insns) |se| {
+        emitInsn(ctx, se.pc, se.word);
+        updateSpAlignedState(ctx, se.word);
+    }
+}
+
+/// Whether these instructions, which run only sometimes, write a register that is in a scalar
+/// local only: tries it, and takes everything back.
+fn skipConflicts(ctx: *EmitCtx, insns: []const InsnEntry) bool {
+    if (ctx.vs.loose() == 0 or ctx.v_conflict) return false;
+    const before = ctx.*;
+    ctx.buf.nest += 1;
+    ctx.cur_blk_idx = 0xff;
+    emitSkippedInsns(ctx, insns);
+    const conflict = ctx.v_conflict;
+    ctx.* = before;
+    return conflict;
+}
+
+/// Emits an instruction of a block's straight code. Some write a V register or call a helper
+/// on one of several ways: if that meets a register in a scalar local only, once more with all
+/// of them in their v128 locals.
+fn emitInsnSettled(ctx: *EmitCtx, insn: *const [1]InsnEntry) void {
+    const e = insn[0];
+    if (ctx.vs.loose() == 0 or ctx.v_conflict or !mayBranchInside(e.word)) return emitInsn(ctx, e.pc, e.word);
+    const before = ctx.*;
+    emitInsn(ctx, e.pc, e.word);
+    if (!ctx.v_conflict) return;
+    ctx.* = before;
+    ctx.settleV();
+    emitInsn(ctx, e.pc, e.word);
+}
+
+/// False for instructions that surely emit no code for V registers that runs only sometimes:
+/// scalar floating point and data processing.
+fn mayBranchInside(insn: u32) bool {
+    const op0 = (insn >> 25) & 0xf;
+    if ((insn & 0x5e00_0000) == 0x1e00_0000) return false;
+    return !((op0 & 0xe) == 0x8 or (op0 & 0x7) == 0x5);
+}
+
 /// Compile a multi-block region starting at `entry_pc` into `jit.emit_buf`.
-/// Uses Shape B for standalone self-loops and multi-function SCC clusters with
-/// direct intra-module `return_call` (`0x12`) for multi-block regions!
+/// Code that gets too long for the buffer is compiled again with half the instructions.
 pub fn compileRegion(
     jit: *rt.WasmJit,
     cpu: *aarch64_cpu.Cpu,
@@ -3969,8 +4467,46 @@ pub fn compileRegion(
     slot_off: u16,
     allow_omg: bool,
 ) ?CompileResult {
+    var most_insns: usize = if (jit.building_hot) max_region_insns else usual_region_insns;
+    while (true) {
+        var too_long: usize = 0;
+        if (compileRegionOf(jit, cpu, mem, entry_pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, allow_coalesce, inline_slow_mem, no_coal_pcs, straddle_pcs, tlb_fill_pcs, extra_seeds, slot_off, allow_omg, most_insns, &too_long)) |res| return res;
+        most_insns = too_long / 2;
+        if (most_insns < 8) return null;
+        jit.stats.too_long += 1;
+        jit.recipe_at = 0;
+    }
+}
+
+/// Uses Shape B for standalone self-loops and multi-function SCC clusters with
+/// direct intra-module `return_call` (`0x12`) for multi-block regions!
+/// `too_long`: how many instructions there were, if their code did not fit the buffer.
+fn compileRegionOf(
+    jit: *rt.WasmJit,
+    cpu: *aarch64_cpu.Cpu,
+    mem: *memory.MachineMemory,
+    entry_pc: u64,
+    el: u2,
+    sa_enabled: bool,
+    uci_enabled: bool,
+    uct_enabled: bool,
+    fpcr_rn: bool,
+    fpcr_fz: bool,
+    allow_coalesce: bool,
+    inline_slow_mem: bool,
+    no_coal_pcs: []const u64,
+    straddle_pcs: []const u64,
+    tlb_fill_pcs: []const u64,
+    extra_seeds: []const u64,
+    slot_off: u16,
+    allow_omg: bool,
+    most_insns: usize,
+    too_long: *usize,
+) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
     const smp_active = jit.smp_active != 0;
+    // The seeds are places where samples found the code running (`WasmJit.buildHot`).
+    const hot = jit.building_hot;
 
     // 1. Discover CFG blocks via 3-stage BFS:
     //    - Stage 1: caller's intra-function CFG (including BL & BLR return sites).
@@ -3992,22 +4528,31 @@ pub fn compileRegion(
     var plt_seed_count: usize = 0;
     var is_standalone_self_loop = false;
 
-    var queue: [max_blocks]u64 = undefined;
-    var q_anchor: [max_blocks]u64 = undefined;
-    var q_stage: [max_blocks]u8 = undefined; // 0 = main, 1 = bl_seed, 2 = extra_seed
+    var queue: [2 * max_blocks]u64 = undefined;
+    var q_anchor: [2 * max_blocks]u64 = undefined;
+    var q_stage: [2 * max_blocks]u8 = undefined; // 0 = main, 1 = bl_seed, 2 = extra_seed
     // End of the code known to have run when the block was found, 0 = unknown.
-    var q_ran: [max_blocks]u64 = @splat(0);
+    var q_ran: [2 * max_blocks]u64 = @splat(0);
     var q_head: usize = 0;
     var q_tail: usize = 0;
     queue[0] = entry_pc;
     q_anchor[0] = entry_pc;
     q_stage[0] = 0;
     q_tail = 1;
+    // All of them at once: what is near a hot place comes before what is far from all.
+    if (hot) for (extra_seeds) |spc| {
+        if (spc == entry_pc) continue;
+        queue[q_tail] = spc;
+        q_anchor[q_tail] = spc;
+        q_stage[q_tail] = 0;
+        q_tail += 1;
+    };
+    const most_queued: usize = if (hot) queue.len else usual_blocks;
 
     var bl_seed_next: usize = 0;
     var extra_seed_next: usize = 0;
-    const eff_max_blocks: usize = max_blocks;
-    const eff_max_insns: usize = max_region_insns;
+    const eff_max_blocks: usize = if (hot) max_blocks else usual_blocks;
+    const eff_max_insns: usize = most_insns;
     var seed_blk_budget: usize = eff_max_blocks;
 
     while (num_blocks < eff_max_blocks and num_insns < eff_max_insns) {
@@ -4041,7 +4586,7 @@ pub fn compileRegion(
                     q_anchor[0] = spc;
                     q_stage[0] = 2;
                     q_ran[0] = 0;
-                    seed_blk_budget = @min(eff_max_blocks, num_blocks + 8);
+                    seed_blk_budget = if (hot) eff_max_blocks else @min(eff_max_blocks, num_blocks + 8);
                     pushed = true;
                     break;
                 }
@@ -4279,13 +4824,13 @@ pub fn compileRegion(
 
         // Enqueue nearby intra-function branch targets (and record Stage-1 BL callees).
         // Keep SpiderMonkey regions compact (4 KiB BFS) to prevent background Tier-2 Ion queue buildup.
-        const max_dist: u64 = if (stage == 0) (if (jit.is_spidermonkey) 4096 else 12288) else 2048;
+        const max_dist: u64 = if (stage == 0 or hot) (if (jit.is_spidermonkey) 4096 else 12288) else 2048;
         switch (term_kind) {
             .branch_uncond => {
                 // Always follow 1-instruction tail-jump thunks (e.g. `operator delete` -> `b free`)
                 // regardless of `max_dist`, re-anchoring BFS at `taken_pc`!
                 const is_thunk = (idx == 0 and b_len == 1);
-                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < most_queued and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = if (is_thunk) taken_pc else anchor;
                     q_stage[q_tail] = stage;
@@ -4317,7 +4862,7 @@ pub fn compileRegion(
                     }
                     jit.stats.cold_sides += @as(u64, @intFromBool(!fall_ran)) + @intFromBool(!taken_ran);
                 }
-                if (fall_ran and absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (fall_ran and absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4335,7 +4880,7 @@ pub fn compileRegion(
                     }
                     break :blk_sl false;
                 }));
-                if (taken_ran and !skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                if (taken_ran and !skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4344,7 +4889,7 @@ pub fn compileRegion(
                 }
             },
             .fallthrough => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4353,7 +4898,7 @@ pub fn compileRegion(
                 }
             },
             .branch_link => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4392,7 +4937,7 @@ pub fn compileRegion(
                 // Guarded AArch64 4-insn PLT stub devirtualization (`adrp x16; ldr x17, [x16, #off];
                 // add x16, x16, #off; br x17`): peek resolved GOT target at compile time and
                 // follow it into this region with an exact runtime `l_npc == got_target` guard!
-                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < eff_max_blocks and plt_seed_count < plt_seeds.len) {
+                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < most_queued and plt_seed_count < plt_seeds.len) {
                     if (resolvePltGotTarget(cpu, mem, bpc)) |got_target| {
                         if (findBlock(blocks[0..num_blocks], got_target) < 0) {
                             queue[q_tail] = got_target;
@@ -4406,7 +4951,7 @@ pub fn compileRegion(
                     }
                 }
                 // For BLR (cond == 1), also include the return site so merged callees RET back inline!
-                if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4419,7 +4964,7 @@ pub fn compileRegion(
                 // one compiled region when `helperStepOne` returns 0 on data-page TLBIs.
                 const term_w = entries[start_idx + b_len - 1].word;
                 if ((term_w & 0xfff8_f000) == 0xd508_8000 and absDiff(cur_pc, anchor) <= max_dist and
-                    q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
+                    q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
                 {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
@@ -4476,6 +5021,17 @@ pub fn compileRegion(
         const sbb = findBlock(blocks[0..num_blocks], spc);
         if (sbb >= 0) ind_info.is_seed_entry[@intCast(sbb)] = true;
     }
+    if (hot) {
+        // A computed branch goes to seeds only: the other blocks keep what is known about
+        // the one way into them. First to those that nothing else leads to.
+        ind_info.br_to_seeds = true;
+        ind_info.is_br_target = ind_info.is_seed_entry;
+        for (blocks[0..num_blocks]) |*blk| {
+            if (blk.taken_bb >= 0) ind_info.is_br_target[@intCast(blk.taken_bb)] = false;
+            if (blk.fall_bb >= 0) ind_info.is_br_target[@intCast(blk.fall_bb)] = false;
+        }
+    }
+    const br_to_any = ind_info.has_br and !hot;
     var any_call_ret = false;
     var any_seed_entry = false;
     for (0..num_blocks) |bi| {
@@ -4497,14 +5053,14 @@ pub fn compileRegion(
     var cl_info: ClusterInfo = .{};
     const has_tail_call = (jit.caps & rt.cap_tail_call) != 0;
     if (enable_multi_cluster and num_blocks >= 2 and has_tail_call) {
-        var reach: [max_blocks]u32 = @splat(0);
+        var reach: [max_blocks]BlockMask = @splat(0);
         for (0..num_blocks) |i| {
             const blk = &blocks[i];
-            if (blk.taken_bb >= 0) reach[i] |= @as(u32, 1) << @intCast(blk.taken_bb);
-            if (blk.fall_bb >= 0) reach[i] |= @as(u32, 1) << @intCast(blk.fall_bb);
+            if (blk.taken_bb >= 0) reach[i] |= @as(BlockMask, 1) << @intCast(blk.taken_bb);
+            if (blk.fall_bb >= 0) reach[i] |= @as(BlockMask, 1) << @intCast(blk.fall_bb);
         }
         for (0..num_blocks) |k| {
-            const kbit = @as(u32, 1) << @intCast(k);
+            const kbit = @as(BlockMask, 1) << @intCast(k);
             for (0..num_blocks) |i| {
                 if ((reach[i] & kbit) != 0) reach[i] |= reach[k];
             }
@@ -4513,10 +5069,10 @@ pub fn compileRegion(
         var raw_size: [max_blocks]u8 = @splat(0);
         var raw_nc: usize = 0;
         for (0..num_blocks) |m| {
-            const mbit = @as(u32, 1) << @intCast(m);
+            const mbit = @as(BlockMask, 1) << @intCast(m);
             var found: ?u8 = null;
             for (0..m) |j| {
-                const jbit = @as(u32, 1) << @intCast(j);
+                const jbit = @as(BlockMask, 1) << @intCast(j);
                 if ((reach[m] & jbit) != 0 and (reach[j] & mbit) != 0) {
                     found = raw_cl[j];
                     break;
@@ -4617,7 +5173,7 @@ pub fn compileRegion(
             for (0..cl_info.nc) |c| {
                 const ck: usize = cl_info.cl_size[c];
                 if (ck < 4) continue;
-                var best_mask: u32 = 0;
+                var best_mask: BlockMask = 0;
                 var best_cnt: usize = 0xff;
                 var best_has_b0 = false;
                 var best_hpc: u64 = std.math.maxInt(u64);
@@ -4635,19 +5191,19 @@ pub fn compileRegion(
                         if (h_pc > l_pc) continue; // not a backward PC edge
 
                         // Backward reachability from l_bi to h_bi within PC interval [h_pc, l_pc]
-                        var sub_mask: u32 = (@as(u32, 1) << @intCast(h_bi)) | (@as(u32, 1) << @intCast(l_bi));
+                        var sub_mask: BlockMask = (@as(BlockMask, 1) << @intCast(h_bi)) | (@as(BlockMask, 1) << @intCast(l_bi));
                         var changed = true;
                         while (changed) {
                             changed = false;
                             for (0..num_blocks) |u| {
                                 if (cl_info.cl_of[u] != c) continue;
-                                const ubit = @as(u32, 1) << @intCast(u);
+                                const ubit = @as(BlockMask, 1) << @intCast(u);
                                 if ((sub_mask & ubit) != 0) continue;
                                 if (blocks[u].pc < h_pc or blocks[u].pc > l_pc) continue;
                                 const ut = blocks[u].taken_bb;
                                 const uf = blocks[u].fall_bb;
-                                const hits_t = ut >= 0 and @as(usize, @intCast(ut)) != h_bi and (sub_mask & (@as(u32, 1) << @intCast(@as(usize, @intCast(ut))))) != 0;
-                                const hits_f = uf >= 0 and @as(usize, @intCast(uf)) != h_bi and (sub_mask & (@as(u32, 1) << @intCast(@as(usize, @intCast(uf))))) != 0;
+                                const hits_t = ut >= 0 and @as(usize, @intCast(ut)) != h_bi and (sub_mask & (@as(BlockMask, 1) << @intCast(@as(usize, @intCast(ut))))) != 0;
+                                const hits_f = uf >= 0 and @as(usize, @intCast(uf)) != h_bi and (sub_mask & (@as(BlockMask, 1) << @intCast(@as(usize, @intCast(uf))))) != 0;
                                 if (hits_t or hits_f) {
                                     sub_mask |= ubit;
                                     changed = true;
@@ -4656,16 +5212,16 @@ pub fn compileRegion(
                         }
 
                         // Verify forward reachability from h_bi covers ALL blocks in sub_mask!
-                        var fwd_mask: u32 = @as(u32, 1) << @intCast(h_bi);
+                        var fwd_mask: BlockMask = @as(BlockMask, 1) << @intCast(h_bi);
                         changed = true;
                         while (changed) {
                             changed = false;
                             for (0..num_blocks) |u| {
-                                const ubit = @as(u32, 1) << @intCast(u);
+                                const ubit = @as(BlockMask, 1) << @intCast(u);
                                 if ((fwd_mask & ubit) == 0) continue;
                                 const ut = blocks[u].taken_bb;
                                 if (ut >= 0) {
-                                    const tb = @as(u32, 1) << @intCast(@as(usize, @intCast(ut)));
+                                    const tb = @as(BlockMask, 1) << @intCast(@as(usize, @intCast(ut)));
                                     if ((sub_mask & tb) != 0 and (fwd_mask & tb) == 0) {
                                         fwd_mask |= tb;
                                         changed = true;
@@ -4673,7 +5229,7 @@ pub fn compileRegion(
                                 }
                                 const uf = blocks[u].fall_bb;
                                 if (uf >= 0) {
-                                    const fb = @as(u32, 1) << @intCast(@as(usize, @intCast(uf)));
+                                    const fb = @as(BlockMask, 1) << @intCast(@as(usize, @intCast(uf)));
                                     if ((sub_mask & fb) != 0 and (fwd_mask & fb) == 0) {
                                         fwd_mask |= fb;
                                         changed = true;
@@ -4710,7 +5266,7 @@ pub fn compileRegion(
                     const move_complement = (c == 0 and best_has_b0);
                     for (0..num_blocks) |bi| {
                         if (cl_info.cl_of[bi] != c) continue;
-                        const in_sub = (best_mask & (@as(u32, 1) << @intCast(bi))) != 0;
+                        const in_sub = (best_mask & (@as(BlockMask, 1) << @intCast(bi))) != 0;
                         if (if (move_complement) !in_sub else in_sub) {
                             cl_info.cl_of[bi] = new_c;
                         }
@@ -4733,7 +5289,7 @@ pub fn compileRegion(
     // 2b. Reorder each multi-block cluster in Reverse Post-Order (RPO) so all
     //     non-loop edges go strictly forward (`pos_t > pos_cur`, bypassing br_table
     //     and back-edge budget/SMP checks) and fall-throughs land at `pos + 1`!
-    var cl_order: [max_blocks][max_blocks]usize = undefined;
+    var cl_order: [if (enable_multi_cluster) max_blocks else 1][max_blocks]usize = undefined;
     for (0..cl_info.nc) |c| {
         var k: usize = 0;
         for (0..num_blocks) |bi| {
@@ -4759,43 +5315,43 @@ pub fn compileRegion(
         if (has_indirect_dispatch) continue;
         const k: usize = cl_info.cl_size[c];
         if (k < 2 or k > 16) continue;
-        var back_mask: u32 = 0;
+        var back_mask: BlockMask = 0;
         for (0..k) |pos| {
             const gbi = cl_order[c][pos];
             const blk = &blocks[gbi];
             if (blk.taken_bb >= 0) {
                 const tg: usize = @intCast(blk.taken_bb);
                 if (cl_info.cl_of[tg] == c and cl_info.pos_of[tg] <= pos) {
-                    back_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[tg]);
+                    back_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[tg]);
                 }
             }
             if (blk.fall_bb >= 0) {
                 const fg: usize = @intCast(blk.fall_bb);
                 if (cl_info.cl_of[fg] == c and cl_info.pos_of[fg] <= pos) {
-                    back_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[fg]);
+                    back_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[fg]);
                 }
             }
         }
         if (back_mask != 1) continue; // not a single-header loop at pos == 0
 
         // Find every pos > 0 that MUST be enterable (blocks[0] if c == 0, or cross-cluster edges).
-        var ext_pos_mask: u32 = 0;
+        var ext_pos_mask: BlockMask = 0;
         if (c == 0) {
-            ext_pos_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[0]);
+            ext_pos_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[0]);
         }
         for (0..num_blocks) |bi| {
             if (cl_info.cl_of[bi] == c) continue;
             const blk = &blocks[bi];
             if (blk.taken_bb >= 0) {
                 const tg: usize = @intCast(blk.taken_bb);
-                if (cl_info.cl_of[tg] == c) ext_pos_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[tg]);
+                if (cl_info.cl_of[tg] == c) ext_pos_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[tg]);
             }
             if (blk.fall_bb >= 0) {
                 const fg: usize = @intCast(blk.fall_bb);
-                if (cl_info.cl_of[fg] == c) ext_pos_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[fg]);
+                if (cl_info.cl_of[fg] == c) ext_pos_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[fg]);
             }
         }
-        const non0 = ext_pos_mask & ~@as(u32, 1);
+        const non0 = ext_pos_mask & ~@as(BlockMask, 1);
         if (non0 == 0) {
             cl_layouts[c] = .{ .natural = true, .peel_pos = 0 };
         } else if (@popCount(non0) == 1) {
@@ -4845,7 +5401,7 @@ pub fn compileRegion(
             if (cl_info.cl_of[src] == cl_info.cl_of[bi] and cl_info.pos_of[src] < cl_info.pos_of[bi]) {
                 // Never hide a BL/BLR return site, BL callee, extra seed, or potential BR target!
                 if (bi != 0 and blocks[src].term != .branch_link and
-                    !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !ind_info.has_br)
+                    !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !br_to_any)
                 {
                     single_pred_fwd[bi] = true;
                 }
@@ -4854,7 +5410,7 @@ pub fn compileRegion(
         if (cl_in_edges[bi] == 1 and cl_single_src[bi] != 0xff) {
             const src = cl_single_src[bi];
             if (cl_info.pos_of[src] < cl_info.pos_of[bi] and
-                !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !ind_info.has_br)
+                !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !br_to_any)
             {
                 loop_single_pred_fwd[bi] = true;
             }
@@ -4868,7 +5424,7 @@ pub fn compileRegion(
     //     for x86_64 register allocation!
     var cl_inner: [max_blocks]InnerLoopInfo = @splat(.{});
     for (0..cl_info.nc) |c| {
-        if (cl_layouts[c].natural or ind_info.has_br) continue;
+        if (cl_layouts[c].natural or br_to_any) continue;
         const k: usize = cl_info.cl_size[c];
         if (k < 2) continue;
         var h: usize = 0;
@@ -5033,8 +5589,9 @@ pub fn compileRegion(
         .slot_off = slot_off,
         .slot_ref_off = off_jit_slot_ref - jit.base_slot,
         .slot_hot_ptr = slot_hot_ptr,
-        .want_home = jit.is_v8 and cl_info.nc == 1,
-        .others_park = jit.is_v8,
+        .want_home = !jit.is_spidermonkey and cl_info.nc == 1,
+        .others_park = !jit.is_spidermonkey,
+        .want_scalars = true,
         .want_tier_up = jit.is_v8 and (jit.caps & rt.cap_simd128) != 0,
         .track_webkit_omg = jit.is_webkit and !allow_omg and slot_ptr_valid,
         .webkit_omg_thresh = rt.webkitOmgThreshold(shape_code),
@@ -5056,21 +5613,37 @@ pub fn compileRegion(
 
     const shared_mem = (jit.caps & rt.cap_shared_mem) != 0;
     if (jit.is_v8) ctx.buf.hints = &jit.hint_buf;
-    const code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 1, 65536, 1, @intCast(cl_info.nc));
-
-    for (0..cl_info.nc) |c| {
-        const k: usize = cl_info.cl_size[c];
-        emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &cl_inner[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
+    const at_start = ctx;
+    var code_sec_pos: usize = undefined;
+    while (true) {
+        code_sec_pos = ctx.buf.beginMultiModule(shared_mem, 1, 65536, 1, @intCast(cl_info.nc));
+        var conflict = false;
+        for (0..cl_info.nc) |c| {
+            const k: usize = cl_info.cl_size[c];
+            emitClusterFunc(&ctx, c, cl_order[c][0..k], blocks[0..num_blocks], entries[0..num_insns], &cl_info, cl_layouts[c], &cl_inner[c], &single_pred_fwd, &loop_single_pred_fwd, &ind_info);
+            conflict = conflict or ctx.v_conflict;
+        }
+        if (!conflict) break;
+        ctx = at_start;
+        ctx.want_scalars = false;
+        jit.stats.no_scalars += 1;
     }
 
     ctx.buf.finishMultiModule(code_sec_pos);
+    if (cpu_profile_options.jit_names) {
+        var name_buf: [40]u8 = undefined;
+        ctx.buf.nameFunctions(std.fmt.bufPrint(&name_buf, "el{d}_{x}_{d}", .{ el, entry_pc, num_insns }) catch unreachable, @intCast(cl_info.nc));
+    }
 
-    if (ctx.buf.overflow) return null;
+    if (ctx.buf.overflow) {
+        too_long.* = num_insns;
+        return null;
+    }
     // Register enterable blocks across EVERY cluster!
     // Natural loops register ONLY `pos == 0` (plus `peel_pos` if peeled);
     // other clusters register all non-`single_pred_fwd` blocks.
-    var entry_pcs: [max_blocks]u64 = @splat(0);
-    var entry_pos: [max_blocks]u8 = @splat(0);
+    var entry_pcs: [max_members]u64 = @splat(0);
+    var entry_pos: [max_members]u8 = @splat(0);
     var entry_count: u8 = 0;
     for (0..num_blocks) |bi| {
         const c = cl_info.cl_of[bi];
@@ -5079,8 +5652,8 @@ pub fn compileRegion(
         const allow_entry = if (lay.natural)
             (pos == 0 or (lay.peel_pos > 0 and pos == lay.peel_pos))
         else
-            !single_pred_fwd[bi] and !cl_inner[c].is_body[pos];
-        if (allow_entry) {
+            !single_pred_fwd[bi] and !cl_inner[c].is_body[pos] and (!hot or bi == 0 or ind_info.is_seed_entry[bi]);
+        if (allow_entry and entry_count < max_members) {
             entry_pcs[entry_count] = blocks[bi].pc;
             entry_pos[entry_count] = cl_base[c] + pos;
             entry_count += 1;
@@ -5151,14 +5724,14 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
         }
     }
 
-    var visited: u32 = 0;
+    var visited: BlockMask = 0;
     var post: [max_blocks]u8 = undefined;
     var n_post: usize = 0;
     var sm: [max_blocks]u8 = undefined;
     var si: [max_blocks]u8 = undefined;
     const dfs = struct {
-        fn run(start: usize, vis: *u32, ed: *const [max_blocks][2]u8, ned: *const [max_blocks]u8, po: *[max_blocks]u8, npo: *usize, s_m: *[max_blocks]u8, s_i: *[max_blocks]u8) void {
-            const sb = @as(u32, 1) << @intCast(start);
+        fn run(start: usize, vis: *BlockMask, ed: *const [max_blocks][2]u8, ned: *const [max_blocks]u8, po: *[max_blocks]u8, npo: *usize, s_m: *[max_blocks]u8, s_i: *[max_blocks]u8) void {
+            const sb = @as(BlockMask, 1) << @intCast(start);
             if ((vis.* & sb) != 0) return;
             vis.* |= sb;
             var sp: usize = 1;
@@ -5170,7 +5743,7 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
                 if (ei < ned[cur]) {
                     s_i[sp - 1] = ei + 1;
                     const nxt = ed[cur][ei];
-                    const nb = @as(u32, 1) << @intCast(nxt);
+                    const nb = @as(BlockMask, 1) << @intCast(nxt);
                     if ((vis.* & nb) == 0) {
                         vis.* |= nb;
                         s_m[sp] = nxt;
@@ -5213,7 +5786,7 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
             var cpos: [max_blocks]u8 = @splat(0);
             for (0..k) |i| cpos[post[k - 1 - i]] = @intCast(i);
 
-            var back_mask: u32 = 0;
+            var back_mask: BlockMask = 0;
             for (0..k) |u| {
                 const gbi = cl_blocks[u];
                 const blk = &all_blocks[gbi];
@@ -5221,14 +5794,14 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
                     const tg: usize = @intCast(blk.taken_bb);
                     if (cl_info.cl_of[tg] == cur_cluster) {
                         const v = loc_of[tg];
-                        if (cpos[v] <= cpos[u]) back_mask |= @as(u32, 1) << @intCast(cpos[v]);
+                        if (cpos[v] <= cpos[u]) back_mask |= @as(BlockMask, 1) << @intCast(cpos[v]);
                     }
                 }
                 if (blk.fall_bb >= 0) {
                     const fg: usize = @intCast(blk.fall_bb);
                     if (cl_info.cl_of[fg] == cur_cluster) {
                         const v = loc_of[fg];
-                        if (cpos[v] <= cpos[u]) back_mask |= @as(u32, 1) << @intCast(cpos[v]);
+                        if (cpos[v] <= cpos[u]) back_mask |= @as(BlockMask, 1) << @intCast(cpos[v]);
                     }
                 }
             }
@@ -5366,6 +5939,7 @@ const ClusterFlagInfo = struct {
     single_pred_fwd: [max_blocks]bool = @splat(false),
     fwd_valid: [max_blocks]u32 = @splat(0),
     fwd_dirty: [max_blocks]u32 = @splat(0),
+    fwd_v: [max_blocks]VState = @splat(.{}),
     fwd_flags: [max_blocks]EmitCtx.FlagSnapshot = @splat(.{ .state = .materialized, .imm = null, .def_state = .materialized, .def_imm = null }),
 };
 
@@ -5663,11 +6237,13 @@ fn emitClusterFunc(
                 b.end();
             }
             b.localGet(EmitCtx.l_t32_2);
+            const flags = ctx.saveFlags();
             b.if_(.void);
             ctx.hoists_active = true;
             emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
             ctx.hoists_active = false;
             b.else_();
+            ctx.restoreFlags(flags);
             emitSelfLoopBody(ctx, b0, entries, cl_info, cur_cluster);
             b.end();
         } else {
@@ -5759,6 +6335,12 @@ fn emitClusterFunc(
                     ctx.emitLoadX(lu.x);
                     ctx.loop_valid = lu.x;
                     ctx.loop_dirty = lu.x_write;
+                    if (ctx.v_in_cpu) {
+                        ctx.resetV();
+                        ctx.emitLoadV(lu.v);
+                        ctx.loop_v = lu.v;
+                        ctx.loop_v_dirty = lu.v_write;
+                    }
                 }
                 b.loop(.void);
                 cur_inner_nest = b.nest;
@@ -5780,6 +6362,7 @@ fn emitClusterFunc(
                 ctx.restoreFlags(cfl.fwd_flags[pos]);
                 ctx.x_valid = cfl.fwd_valid[pos];
                 ctx.x_dirty = cfl.fwd_dirty[pos];
+                if (ctx.v_in_cpu) ctx.vs = cfl.fwd_v[pos];
             } else {
                 ctx.flag_state = if (ctx.mem_home) .parked else .materialized;
                 ctx.flag_imm = null;
@@ -5788,6 +6371,8 @@ fn emitClusterFunc(
                 const heads_loop = cur_inner_nest != 0 and pos == cur_inner_h;
                 ctx.x_valid = if (heads_loop) ctx.loop_valid else 0;
                 ctx.x_dirty = if (heads_loop) ctx.loop_dirty else 0;
+                ctx.resetV();
+                if (ctx.v_in_cpu and heads_loop) ctx.vs = .{ .vec = ctx.loop_v, .dirty = ctx.loop_v_dirty };
             }
             // The fast paths for loops have loops of their own, with ways out before their
             // writes: each register that the block names is in its local and to be stored.
@@ -5797,6 +6382,11 @@ fn emitClusterFunc(
                 ctx.emitLoadX(bu.x & ~ctx.x_valid);
                 ctx.x_valid |= bu.x;
                 ctx.x_dirty = ctx.x_valid;
+                if (ctx.v_in_cpu) {
+                    ctx.settleV();
+                    ctx.emitLoadV(bu.v);
+                    ctx.vs = .{ .vec = ctx.vs.vec | bu.v, .dirty = ctx.vs.vec | bu.v };
+                }
                 ctx.materializeFlags();
             }
             const prepared_len = b.len;
@@ -5826,6 +6416,8 @@ fn emitClusterFunc(
                 cur_inner_nest = 0;
                 ctx.loop_valid = 0;
                 ctx.loop_dirty = 0;
+                ctx.loop_v = 0;
+                ctx.loop_v_dirty = 0;
             }
         }
 
@@ -5836,6 +6428,7 @@ fn emitClusterFunc(
     ctx.flag_state = if (ctx.mem_home) .parked else .materialized;
     ctx.x_valid = 0;
     ctx.x_dirty = 0;
+    ctx.resetV();
     ctx.flag_imm = null;
     ctx.deferred_loop_state = .materialized;
     ctx.deferred_loop_imm = null;
@@ -8961,6 +9554,7 @@ fn emitBlockTerminatorSingle(ctx: *EmitCtx, blk: *const Block, entries: []const 
     if (ctx.mem_home and blk.term != .exit_step) {
         emitLinkFirst(ctx, blk);
         ctx.flushX(0xffff_ffff);
+        if (ctx.v_in_cpu) ctx.flushV(0xffff_ffff);
     }
     switch (blk.term) {
         .fallthrough => emitSingleTargetEdge(ctx, blk.fall_bb, blk.fall_pc, cl_info, cur_cluster),
@@ -9019,6 +9613,7 @@ fn emitLinkFirst(ctx: *EmitCtx, blk: *const Block) void {
 const EdgeNeeds = struct {
     /// Registers that may stay ahead of `cpu`.
     keeps: u32 = 0,
+    keeps_v: u32 = 0,
     /// The block takes flags as they are, or sets them before anything needs them.
     flags: bool = true,
 };
@@ -9028,7 +9623,7 @@ fn edgeNeeds(ctx: *const EmitCtx, target_bb: i16, cl_info: *const ClusterInfo, c
     const pos: usize = cl_info.pos_of[@intCast(target_bb)];
     const single = cfl.single_pred_fwd[pos];
     const stays = in_inner and (pos == inner_h or (single and cfl.in_inner[pos] == inner_h));
-    return .{ .keeps = if (stays) ctx.loop_dirty else 0, .flags = !single and !cfl.head_dead[pos] };
+    return .{ .keeps = if (stays) ctx.loop_dirty else 0, .keeps_v = if (stays) ctx.loop_v_dirty else 0, .flags = !single and !cfl.head_dead[pos] };
 }
 
 /// An edge between two blocks of a region whose state is in `cpu` between blocks.
@@ -9050,7 +9645,10 @@ fn emitHomeEdge(
     const need = edgeNeeds(ctx, target_bb, cl_info, cfl, inner_loop_h, inner_loop_nest != 0);
     if (target_pos > cur_pos) {
         ctx.emitStoreX(ctx.x_dirty & ~need.keeps);
+        if (ctx.v_in_cpu) ctx.emitStoreV(ctx.vs.dirty & ~need.keeps_v);
         if (cfl.single_pred_fwd[target_pos]) {
+            cfl.fwd_v[target_pos] = ctx.vs;
+            cfl.fwd_v[target_pos].dirty &= need.keeps_v;
             cfl.fwd_flags[target_pos] = ctx.saveFlags();
             cfl.fwd_valid[target_pos] = ctx.x_valid;
             cfl.fwd_dirty[target_pos] = ctx.x_dirty & need.keeps;
@@ -9061,6 +9659,7 @@ fn emitHomeEdge(
     const direct = inner_loop_nest != 0 and target_pos == inner_loop_h;
     if (!direct) {
         ctx.emitStoreX(ctx.x_dirty);
+        if (ctx.v_in_cpu) ctx.emitStoreV(ctx.vs.dirty);
         if (need.flags) ctx.emitParkFlags();
     }
     b.localGet(EmitCtx.p_budget);
@@ -9070,6 +9669,10 @@ fn emitHomeEdge(
     if (direct) {
         ctx.emitStoreX(ctx.x_dirty & ~need.keeps);
         ctx.emitLoadX(ctx.loop_valid & ~ctx.x_valid);
+        if (ctx.v_in_cpu) {
+            ctx.emitStoreV(ctx.vs.dirty & ~need.keeps_v);
+            ctx.emitLoadV(ctx.loop_v);
+        }
         if (need.flags) ctx.emitParkFlags();
         b.br(b.nest - inner_loop_nest);
     } else {
@@ -9078,7 +9681,10 @@ fn emitHomeEdge(
         b.br(b.nest - dispatch_nest);
     }
     b.else_();
-    if (direct) ctx.emitStoreX(ctx.x_dirty);
+    if (direct) {
+        ctx.emitStoreX(ctx.x_dirty);
+        if (ctx.v_in_cpu) ctx.emitStoreV(ctx.vs.dirty);
+    }
     if (direct or !need.flags) ctx.emitParkFlags();
     b.u64Const(target_pc);
     b.localSet(EmitCtx.l_npc);
@@ -9113,6 +9719,7 @@ fn emitHomeBranch(
             const t = edgeNeeds(ctx, blk.taken_bb, cl_info, cfl, inner_loop_h, in_inner);
             const f = edgeNeeds(ctx, blk.fall_bb, cl_info, cfl, inner_loop_h, in_inner);
             ctx.flushX(~(t.keeps | f.keeps));
+            if (ctx.v_in_cpu) ctx.flushV(~(t.keeps_v | f.keeps_v));
             const pending = ctx.saveFlags();
             const park_first = t.flags and f.flags;
             if (park_first) ctx.emitParkFlags();
@@ -9289,6 +9896,7 @@ fn emitBlockTerminatorMulti(
         .branch_reg => {
             emitLinkFirst(ctx, blk);
             ctx.flushX(0xffff_ffff);
+            if (ctx.v_in_cpu) ctx.flushV(0xffff_ffff);
         },
         .exit_step => {},
         else => return emitHomeBranch(ctx, blk, cur_pos, cl_info, dispatch_nest, bb_nest, cfl, inner_loop_h, inner_loop_nest),
@@ -9339,19 +9947,20 @@ fn emitBlockTerminatorMulti(
                     // including `tpos == cur_pos` for back-to-back opcodes like `LOAD_FAST -> LOAD_FAST`!).
                     // Keep linear chain when <= 4 targets (preserves hot-seed order); use balanced
                     // binary search when > 4 targets.
-                    var cands: [16]IndirectTarget = undefined;
+                    var cands: [32]IndirectTarget = undefined;
+                    const most: usize = if (ind_info.br_to_seeds) cands.len else 16;
                     var n_cands: usize = 0;
                     var n_seeds: usize = 0;
                     for (cl_blocks, 0..) |tgbi, tpos| {
-                        if (n_cands >= cands.len) break;
-                        if (ind_info.is_seed_entry[tgbi]) {
+                        if (n_cands >= most) break;
+                        if (if (ind_info.br_to_seeds) ind_info.is_br_target[tgbi] else ind_info.is_seed_entry[tgbi]) {
                             cands[n_cands] = .{ .pc = all_blocks[tgbi].pc, .pos = tpos };
                             n_cands += 1;
                             n_seeds += 1;
                         }
                     }
                     for (cl_blocks, 0..) |tgbi, tpos| {
-                        if (n_cands >= cands.len) break;
+                        if (n_cands >= most or ind_info.br_to_seeds) break;
                         if (!ind_info.is_seed_entry[tgbi] and !cfl.single_pred_fwd[tpos]) {
                             cands[n_cands] = .{ .pc = all_blocks[tgbi].pc, .pos = tpos };
                             n_cands += 1;
@@ -9362,7 +9971,7 @@ fn emitBlockTerminatorMulti(
                     } else {
                         // Probe top 1..2 `noteHot`-merged seed targets in 1 branch first,
                         // then binary-search the remaining enterable blocks!
-                        const hot_prefix: usize = @min(n_seeds, 2);
+                        const hot_prefix: usize = if (ind_info.br_to_seeds) 0 else @min(n_seeds, 2);
                         for (cands[0..hot_prefix]) |c| emitIndirectTargetIf(ctx, c.pos, c.pc, cur_pos, dispatch_nest, bb_nest);
                         const rest = cands[hot_prefix..n_cands];
                         if (rest.len <= 3) {
@@ -9397,6 +10006,7 @@ fn emitBlockTerminatorMulti(
             }
             if (ctx.mem_home) {
                 ctx.flushX(~ctx.loop_dirty);
+                if (ctx.v_in_cpu) ctx.flushV(~ctx.loop_v_dirty);
                 return emitHomeEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, dispatch_nest, bb_nest, cfl, inner_loop_h, inner_loop_nest);
             }
             emitInternalEdge(ctx, blk.fall_bb, blk.fall_pc, cur_pos, cl_info, cur_cluster, dispatch_nest, bb_nest, cfl, natural_no_bb, inner_loop_h, inner_loop_nest);
@@ -9524,75 +10134,317 @@ test "MSR FPCR leaves flags pending: the way through that keeps the mode does no
     try std.testing.expect(!ctx.buf.overflow);
 }
 
-/// What the code of a vector FP instruction leaves in local 0, from what is in locals 1 and 2.
+/// What the code of a vector FP instruction leaves in V0, from what is in V1 and V2.
 /// Null when it leaves the instruction to the interpreter.
 fn testRunVecFp(insn: u32, rn: u128, rm: u128) !?u128 {
+    return testRunFused(insn, 0, rn, rm, true);
+}
+
+/// The same with `rd` in V0 before, in a browser with fused operations or without.
+fn testRunFused(insn: u32, rd: u128, rn: u128, rm: u128, relaxed: bool) !?u128 {
     var storage: [4096]u8 = undefined;
     var ctx = testContext(&storage);
-    for (0..3) |v| ctx.v_loc[v] = @intCast(v);
-    ctx.v_tmp0 = 3;
-    ctx.v_tmp1 = 4;
+    ctx.has_relaxed_fma = relaxed;
+    const regs = EmitCtx.first_dyn_i64;
+    for (0..3) |v| ctx.v_loc[v] = regs + @as(u32, @intCast(v));
+    ctx.v_tmp0 = regs + 3;
+    ctx.v_tmp1 = regs + 4;
+    ctx.f32_loc0 = regs + 5;
+    ctx.f32_loc1 = regs + 6;
+    ctx.f64_loc0 = regs + 7;
+    ctx.f64_loc1 = regs + 8;
+    if (!relaxed) {
+        ctx.fma64_loc = regs + 9;
+        ctx.fma_loc = regs + 9 + emit_fp.fma_f64_locals;
+    }
     emitInsn(&ctx, 0x1000, insn);
     try std.testing.expect(!ctx.buf.overflow);
 
     const S = @Vector(4, f32);
     const D = @Vector(2, f64);
-    var locals = [_]u128{ 0, rn, rm, 0, 0 };
+    const L = @Vector(2, u64);
+    const W4 = @Vector(4, u32);
+    const mask = struct {
+        fn s(v: @Vector(4, bool)) u128 {
+            return @bitCast(@select(u32, v, @as(W4, @splat(~@as(u32, 0))), @as(W4, @splat(0))));
+        }
+        fn d(v: @Vector(2, bool)) u128 {
+            return @bitCast(@select(u64, v, @as(L, @splat(~@as(u64, 0))), @as(L, @splat(0))));
+        }
+    };
+    var locals: [regs + 9 + emit_fp.fma_f64_locals + emit_fp.fma_locals]u128 = @splat(0);
+    locals[regs..][0..3].* = .{ rd, rn, rm };
     var stack: [8]u128 = undefined;
     var sp: usize = 0;
     var code: std.Io.Reader = .fixed(ctx.buf.slice());
-    while (true) switch (try code.takeByte()) {
-        0x20 => { // local.get
-            stack[sp] = locals[try code.takeByte()];
-            sp += 1;
-        },
-        0x21 => { // local.set
-            sp -= 1;
-            locals[try code.takeByte()] = stack[sp];
-        },
-        0x22 => locals[try code.takeByte()] = stack[sp - 1], // local.tee
-        0x04 => { // if
-            _ = try code.takeByte();
-            sp -= 1;
-            if (stack[sp] == 0) return null;
-        },
-        0x05 => return locals[0], // else
-        0xfd => {
-            const op = try code.takeLeb128(u32);
-            if (op == 0x0c) { // v128.const
-                stack[sp] = try code.takeInt(u128, .little);
+    var last: u8 = 0;
+    // Within an `if` that is not taken nothing is written. What it leaves on the stack is dropped.
+    var skipped_from: ?usize = null;
+    while (code.seek < code.end) {
+        const opcode = try code.takeByte();
+        defer last = opcode;
+        switch (opcode) {
+            0x20 => { // local.get
+                stack[sp] = locals[try code.takeByte()];
                 sp += 1;
-                continue;
-            }
-            if (op == 0xa3 or op == 0xc3) { // i32x4.all_true, i64x2.all_true
-                const lanes: u128 = stack[sp - 1];
-                stack[sp - 1] = @intFromBool(if (op == 0xa3)
-                    @reduce(.And, @as(@Vector(4, u32), @bitCast(lanes)) != @as(@Vector(4, u32), @splat(0)))
-                else
-                    @reduce(.And, @as(@Vector(2, u64), @bitCast(lanes)) != @as(@Vector(2, u64), @splat(0))));
-                continue;
-            }
-            const operands: usize = if (op == 0x106 or op == 0x108) 3 else 2;
-            sp -= operands;
-            const a = stack[sp];
-            const b = stack[sp + 1];
-            const s: [2]S = .{ @bitCast(a), @bitCast(b) };
-            const d: [2]D = .{ @bitCast(a), @bitCast(b) };
-            stack[sp] = switch (op) {
-                0x41 => @bitCast(@as(@Vector(4, i32), @intCast(-@as(@Vector(4, i2), @intFromBool(s[0] == s[1]))))),
-                0x47 => @bitCast(@as(@Vector(2, i64), @intCast(-@as(@Vector(2, i2), @intFromBool(d[0] == d[1]))))),
-                0xe5 => @bitCast(s[0] - s[1]),
-                0xe6 => @bitCast(s[0] * s[1]),
-                0xf1 => @bitCast(d[0] - d[1]),
-                0xf2 => @bitCast(d[0] * d[1]),
-                0x106 => @bitCast(@mulAdd(S, -s[0], s[1], @bitCast(stack[sp + 2]))),
-                0x108 => @bitCast(@mulAdd(D, -d[0], d[1], @bitCast(stack[sp + 2]))),
-                else => return error.UnknownSimdOp,
+            },
+            0x21 => { // local.set
+                sp -= 1;
+                const local = try code.takeByte();
+                if (skipped_from == null) locals[local] = stack[sp];
+            },
+            0x22 => { // local.tee
+                const local = try code.takeByte();
+                if (skipped_from == null) locals[local] = stack[sp - 1];
+            },
+            0x41, 0x42 => { // i32.const, i64.const
+                stack[sp] = @as(u64, @bitCast(try code.takeLeb128(i64)));
+                sp += 1;
+            },
+            0x45 => stack[sp - 1] = @intFromBool(stack[sp - 1] == 0), // i32.eqz
+            0x44 => { // f64.const
+                stack[sp] = try code.takeInt(u64, .little);
+                sp += 1;
+            },
+            0x8c => stack[sp - 1] ^= 0x8000_0000, // f32.neg
+            0x99 => stack[sp - 1] &= 0x7fff_ffff_ffff_ffff, // f64.abs
+            0xad, 0xbd, 0xbf => {}, // i64.extend_i32_u and the two reinterpretations
+            0xb6 => stack[sp - 1] = @as(u32, @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(@as(u64, @truncate(stack[sp - 1])))))))), // f32.demote_f64
+            0xbb => stack[sp - 1] = @as(u64, @bitCast(@as(f64, @as(f32, @bitCast(@as(u32, @truncate(stack[sp - 1]))))))), // f64.promote_f32
+            0xa0, 0xa1, 0xa2, 0x64 => {
+                sp -= 1;
+                const x: f64 = @bitCast(@as(u64, @truncate(stack[sp - 1])));
+                const y: f64 = @bitCast(@as(u64, @truncate(stack[sp])));
+                stack[sp - 1] = switch (opcode) {
+                    0xa0 => @as(u64, @bitCast(x + y)), // f64.add
+                    0xa1 => @as(u64, @bitCast(x - y)), // f64.sub
+                    0xa2 => @as(u64, @bitCast(x * y)), // f64.mul
+                    else => @intFromBool(x > y), // f64.gt
+                };
+            },
+            0x51, 0x54, 0x5b, 0x61, 0x72, 0x7c, 0x7d, 0x83, 0x84, 0x85, 0x86, 0x87 => {
+                sp -= 1;
+                const x: u64 = @truncate(stack[sp - 1]);
+                const y: u64 = @truncate(stack[sp]);
+                stack[sp - 1] = switch (opcode) {
+                    0x51 => @intFromBool(x == y), // i64.eq
+                    0x54 => @intFromBool(x < y), // i64.lt_u
+                    0x5b => @intFromBool(@as([2]f32, @bitCast(x))[0] == @as([2]f32, @bitCast(y))[0]), // f32.eq
+                    0x61 => @intFromBool(@as(f64, @bitCast(x)) == @as(f64, @bitCast(y))), // f64.eq
+                    0x72 => x | y, // i32.or
+                    0x7d => x -% y, // i64.sub
+                    0x7c => x +% y, // i64.add
+                    0x83 => x & y, // i64.and
+                    0x84 => x | y, // i64.or
+                    0x85 => x ^ y, // i64.xor
+                    0x87 => @as(u64, @bitCast(@as(i64, @bitCast(x)) >> @intCast(y))), // i64.shr_s
+                    else => x << @intCast(y), // i64.shl
+                };
+            },
+            0x04 => { // if
+                _ = try code.takeByte();
+                sp -= 1;
+                if (last == 0x45) {
+                    if (stack[sp] != 0) return null;
+                    // The way out ends with a branch out of the function.
+                    while (try code.takeByte() != 0x0b) {}
+                } else if (stack[sp] == 0) skipped_from = sp;
+            },
+            0x0b => { // end
+                if (skipped_from) |before| sp = before;
+                skipped_from = null;
+            },
+            0xfd => {
+                const op = try code.takeLeb128(u32);
+                if (op == 0x0c) { // v128.const
+                    stack[sp] = try code.takeInt(u128, .little);
+                    sp += 1;
+                    continue;
+                }
+                if (op == 0x0d) { // i8x16.shuffle
+                    const lanes: [16]u8 = (try code.takeArray(16)).*;
+                    sp -= 1;
+                    const from: [32]u8 = @bitCast([2]u128{ stack[sp - 1], stack[sp] });
+                    var to: [16]u8 = undefined;
+                    for (&to, lanes) |*byte, lane| byte.* = from[lane];
+                    stack[sp - 1] = @bitCast(to);
+                    continue;
+                }
+                if (op == 0x1d or op == 0x1f or op == 0x21) { // extract_lane of i64x2, f32x4, f64x2
+                    const lane = try code.takeByte();
+                    const v = stack[sp - 1];
+                    stack[sp - 1] = if (op == 0x1f) @as([4]u32, @bitCast(v))[lane] else @as([2]u64, @bitCast(v))[lane];
+                    continue;
+                }
+                if (op == 0x1e or op == 0x22) { // replace_lane of i64x2, f64x2
+                    const lane = try code.takeByte();
+                    sp -= 1;
+                    var v: [2]u64 = @bitCast(stack[sp - 1]);
+                    v[lane] = @truncate(stack[sp]);
+                    stack[sp - 1] = @bitCast(v);
+                    continue;
+                }
+                if (op == 0x20) { // f32x4.replace_lane
+                    const lane = try code.takeByte();
+                    sp -= 1;
+                    var v: [4]u32 = @bitCast(stack[sp - 1]);
+                    v[lane] = @truncate(stack[sp]);
+                    stack[sp - 1] = @bitCast(v);
+                    continue;
+                }
+                if (op == 0x52) { // v128.bitselect
+                    sp -= 2;
+                    stack[sp - 1] = (stack[sp - 1] & stack[sp + 1]) | (stack[sp] & ~stack[sp + 1]);
+                    continue;
+                }
+                const one: ?u128 = one: {
+                    const v = stack[sp - 1];
+                    const s: S = @bitCast(v);
+                    const d: D = @bitCast(v);
+                    break :one switch (op) {
+                        0x4d => ~v,
+                        0x53 => @intFromBool(v != 0),
+                        0x5e => @bitCast([4]f32{ @floatCast(d[0]), @floatCast(d[1]), 0, 0 }),
+                        0x5f => @bitCast([2]f64{ s[0], s[1] }),
+                        0xe1 => @bitCast(-s),
+                        0xec => @bitCast(@abs(d)),
+                        0xed => @bitCast(-d),
+                        else => null,
+                    };
+                };
+                if (one) |v| {
+                    stack[sp - 1] = v;
+                    continue;
+                }
+                if (op == 0xa3 or op == 0xc3) { // i32x4.all_true, i64x2.all_true
+                    const lanes: u128 = stack[sp - 1];
+                    stack[sp - 1] = @intFromBool(if (op == 0xa3)
+                        @reduce(.And, @as(@Vector(4, u32), @bitCast(lanes)) != @as(@Vector(4, u32), @splat(0)))
+                    else
+                        @reduce(.And, @as(@Vector(2, u64), @bitCast(lanes)) != @as(@Vector(2, u64), @splat(0))));
+                    continue;
+                }
+                const operands: usize = if (op >= 0x105 and op <= 0x108) 3 else 2;
+                sp -= operands;
+                const a = stack[sp];
+                const b = stack[sp + 1];
+                const s: [2]S = .{ @bitCast(a), @bitCast(b) };
+                const d: [2]D = .{ @bitCast(a), @bitCast(b) };
+                const w: [2]W4 = .{ @bitCast(a), @bitCast(b) };
+                const l: [2]L = .{ @bitCast(a), @bitCast(b) };
+                stack[sp] = switch (op) {
+                    0x37 => mask.s(w[0] == w[1]),
+                    0x3a => mask.s(w[0] < w[1]),
+                    0x41 => mask.s(s[0] == s[1]),
+                    0x47 => mask.d(d[0] == d[1]),
+                    0x49 => mask.d(d[0] < d[1]),
+                    0x4a => mask.d(d[0] > d[1]),
+                    0x4c => mask.d(d[0] >= d[1]),
+                    0x4e => a & b,
+                    0x50 => a | b,
+                    0x51 => a ^ b,
+                    0xab => @bitCast(w[0] << @splat(@as(u5, @intCast(b)))),
+                    0xb1 => @bitCast(w[0] -% w[1]),
+                    0xcc => @bitCast(@as(@Vector(2, i64), @bitCast(l[0])) >> @splat(@as(u6, @intCast(b)))),
+                    0xce => @bitCast(l[0] +% l[1]),
+                    0xd1 => @bitCast(l[0] -% l[1]),
+                    0xf0 => @bitCast(d[0] + d[1]),
+                    0xe5 => @bitCast(s[0] - s[1]),
+                    0xe6 => @bitCast(s[0] * s[1]),
+                    0xf1 => @bitCast(d[0] - d[1]),
+                    0xf2 => @bitCast(d[0] * d[1]),
+                    0x105 => @bitCast(@mulAdd(S, s[0], s[1], @bitCast(stack[sp + 2]))),
+                    0x106 => @bitCast(@mulAdd(S, -s[0], s[1], @bitCast(stack[sp + 2]))),
+                    0x107 => @bitCast(@mulAdd(D, d[0], d[1], @bitCast(stack[sp + 2]))),
+                    0x108 => @bitCast(@mulAdd(D, -d[0], d[1], @bitCast(stack[sp + 2]))),
+                    else => return error.UnknownSimdOp,
+                };
+                sp += 1;
+            },
+            else => return error.UnknownOp,
+        }
+    }
+    return locals[regs];
+}
+
+test "FMADD, FMLA and FMLS without fused operations of the browser round once" {
+    // Numbers whose sums and products come to lie in the middle between two others, and beside it.
+    const pick = struct {
+        fn number(comptime F: type, random: std.Random, near: i32) F {
+            const digits = std.math.floatMantissaBits(F) + 1;
+            const U = @Int(.unsigned, digits);
+            const bits: U = switch (random.uintLessThan(u8, 6)) {
+                0 => 1,
+                1 => random.uintLessThan(U, 16),
+                2 => (@as(U, 1) << (digits - 1)) | random.uintLessThan(U, 4),
+                3 => std.math.maxInt(U) - random.uintLessThan(U, 4),
+                4 => (@as(U, 1) << (digits - 1)) | (@as(U, 1) << random.uintLessThan(std.math.Log2Int(U), digits - 1)),
+                else => random.int(U),
             };
-            sp += 1;
+            const value = std.math.scalbn(@as(F, @floatFromInt(bits)), near + random.intRangeAtMost(i32, -4, 4));
+            return if (random.boolean()) -value else value;
+        }
+    }.number;
+    var prng: std.Random.DefaultPrng = .init(0x7e1f);
+    const random = prng.random();
+    var left: usize = 0;
+    const Form = struct { insn: u32, lanes: usize, can_subtract: bool = true };
+    inline for (.{ f32, f64 }, .{
+        [_]Form{
+            .{ .insn = 0x4e22_cc20, .lanes = 4 }, // fmla v0.4s, v1.4s, v2.4s
+            .{ .insn = 0x0e22_cc20, .lanes = 2 }, // fmla v0.2s, v1.2s, v2.2s
+            .{ .insn = 0x5f82_1020, .lanes = 1, .can_subtract = false }, // fmla s0, s1, v2.s[0]
+            .{ .insn = 0x1f02_0020, .lanes = 1, .can_subtract = false }, // fmadd s0, s1, s2, s0
         },
-        else => return error.UnknownOp,
-    };
+        [_]Form{
+            .{ .insn = 0x4e62_cc20, .lanes = 2 }, // fmla v0.2d, v1.2d, v2.2d
+            .{ .insn = 0x5fc2_1020, .lanes = 1, .can_subtract = false }, // fmla d0, d1, v2.d[0]
+            .{ .insn = 0x1f42_0020, .lanes = 1, .can_subtract = false }, // fmadd d0, d1, d2, d0
+        },
+    }) |F, forms| {
+        const digits = std.math.floatMantissaBits(F) + 1;
+        const lowest = std.math.floatExponentMin(F) - digits;
+        const V = @Vector(16 / @sizeOf(F), F);
+        for (0..60_000) |round| {
+            // How far apart c and the product are, and how small they are.
+            const at: i32 = if (round % 3 == 0) @divTrunc(lowest, 2) else random.intRangeAtMost(i32, -digits, 0);
+            const apart = random.intRangeAtMost(i32, -2 * digits - 2, digits + 2);
+            var lanes: [3][16 / @sizeOf(F)]F = undefined;
+            for (&lanes[0], &lanes[1], &lanes[2]) |*a, *b, *c| {
+                a.* = pick(F, random, at);
+                b.* = pick(F, random, at);
+                c.* = if (random.uintLessThan(u8, 8) == 0) -a.* * b.* else pick(F, random, 2 * at + digits + apart);
+                // The product is a hair less than half of the smallest float, too little for the double that is
+                // the sum: that lies in the middle between two floats.
+                if (F == f32 and random.uintLessThan(u8, 16) == 0) {
+                    a.* = 0x1.000002p-75;
+                    b.* = if (random.boolean()) 0x1.fffffcp-76 else -0x1.fffffcp-76;
+                    c.* = std.math.scalbn(@as(f32, @floatFromInt((1 << 22) + random.uintLessThan(u32, 16))), -149);
+                }
+            }
+            const a: V = lanes[0];
+            const b: V = lanes[1];
+            const c: V = lanes[2];
+            const form = forms[random.uintLessThan(usize, forms.len)];
+            const minus = form.can_subtract and random.boolean();
+            const insn = form.insn | if (minus) @as(u32, 1 << 23) else 0; // fmls
+            const got = try testRunFused(insn, @bitCast(c), @bitCast(a), @bitCast(b), false) orelse {
+                left += 1;
+                continue;
+            };
+            // Not @mulAdd: on a host without the instruction it rounds twice.
+            var expected: [16 / @sizeOf(F)]F = @splat(0);
+            for (expected[0..form.lanes], lanes[0][0..form.lanes], lanes[1][0..form.lanes], lanes[2][0..form.lanes]) |*e, x, y, z| {
+                e.* = aarch64_cpu.mulAddExact(F, if (minus) -x else x, y, z);
+            }
+            std.testing.expectEqual(@as(u128, @bitCast(expected)), got) catch |err| {
+                std.debug.print("{x}: {any} * {any} + {any}\n", .{ insn, a, b, c });
+                return err;
+            };
+        }
+    }
+    // Only products of doubles near the ends of their range are left to the interpreter.
+    try std.testing.expect(left < 25_000);
 }
 
 test "FRSQRTS rounds after halving: 3 - a*b may overflow where its half does not" {

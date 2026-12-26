@@ -40,6 +40,8 @@ pub fn build(b: *std.Build) void {
     const native_jit_default = (target.result.cpu.arch == .aarch64 or target.result.cpu.arch == .x86_64) and target.result.os.tag != .ios;
     const native_jit_enabled = b.option(bool, "jit", "Compile native host JIT engine (default: true on macOS/Linux aarch64 & x86_64, false on iOS)") orelse native_jit_default;
     const wasm_jit_opt = b.option(bool, "wasm-jit", "Compile browser WebAssembly JIT engine into web/tinyarm.wasm") orelse true;
+    const jit_names = b.option(bool, "jit-names", "Name each region of the browser JIT after its guest address, for the browser's profiler") orelse false;
+    const jit_hot_test = b.option(bool, "jit-hot-test", "Build every region of the browser JIT as one of a hot loop, with random places to enter it: for tests") orelse false;
     const use_arm64_fast = target.result.cpu.arch == .aarch64 and arm64_fast_enabled;
     const cpu_profile_options = b.addOptions();
     cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
@@ -57,6 +59,8 @@ pub fn build(b: *std.Build) void {
     cpu_profile_options.addOption(bool, "fast_stats_enabled", fast_stats_enabled);
     cpu_profile_options.addOption(bool, "native_jit_enabled", native_jit_enabled);
     cpu_profile_options.addOption(bool, "wasm_jit_enabled", false);
+    cpu_profile_options.addOption(bool, "jit_names", false);
+    cpu_profile_options.addOption(bool, "jit_hot_test", false);
 
     const web_cpu_profile_options = b.addOptions();
     web_cpu_profile_options.addOption(bool, "enabled", cpu_profile_enabled);
@@ -82,6 +86,8 @@ pub fn build(b: *std.Build) void {
     web_cpu_profile_options.addOption(bool, "fast_stats_enabled", false);
     web_cpu_profile_options.addOption(bool, "native_jit_enabled", false);
     web_cpu_profile_options.addOption(bool, "wasm_jit_enabled", wasm_jit_opt);
+    web_cpu_profile_options.addOption(bool, "jit_names", jit_names);
+    web_cpu_profile_options.addOption(bool, "jit_hot_test", jit_hot_test);
     const embedded_pack_module = createEmbeddedPackModule(b);
     const aot_blocks_path = b.option([]const u8, "aot-blocks", "Zig file listing hot guest code regions to compile ahead of time (format: src/tinyarm/aot_blocks_none.zig)");
     const aot_blocks_module = if (aot_blocks_path) |path|
