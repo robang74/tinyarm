@@ -17954,31 +17954,10 @@ pub const Cpu = struct {
             if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
             shared.signalPollOthers(self.cpu_index, smp.poll_code);
-            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
-            self.decoded_last_non_code_store_page = tlb_invalid_tag;
-            if (self.decodedPpageMarked(pa_page)) {
-                self.block_generation +%= 1;
-                self.user_block_generation = self.newUserEpoch();
-                self.refreshBlockValidity();
-            }
-            if (self.fast_engine) |fe| {
-                fe.bumpExecGen();
-                fe.seen_decoded_epoch = self.decoded_epoch;
-                fe.state.tlb_done = self.decoded_epoch;
-            }
-            if (comptime wasm_jit.enabled) {
-                if (self.wasm_jit) |wj| wj.invalidateCodePage(pa_page);
-            }
-            if (comptime arm64_jit.enabled) {
-                if (self.arm64_jit) |aj| aj.invalidateCode();
-            }
-            if (comptime x86_jit.enabled) {
-                if (self.x86_jit) |xj| xj.invalidateCode();
-            }
-            const per = &shared.per_cpu[self.cpu_index];
-            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
-                per.code_done.store(self.decoded_epoch, .seq_cst);
-            }
+            // This core takes its own change as the others do, with all before it.
+            // Some of those may be other cores' that it has not acted on yet: to
+            // take just its own number would say that it had.
+            self.smpSyncDecodedEpoch();
         } else {
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.decoded_epoch +%= 1;
@@ -18029,24 +18008,11 @@ pub const Cpu = struct {
         return paddr >> page_shift >= decoded_code_page_limit or self.isTrackedCodePage(paddr);
     }
 
+    /// With one core, and for a restored one before it joins the others.
     inline fn bumpDecodedEpoch(self: *Cpu) void {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        if (self.smpShared()) |shared| {
-            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
-            ring_entry.pa_page.store(std.math.maxInt(u64), .release);
-            ring_entry.epoch.store(new_epoch, .seq_cst);
-            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
-            shared.signalPollOthers(self.cpu_index, smp.poll_code);
-            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
-            const per = &shared.per_cpu[self.cpu_index];
-            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
-                per.code_done.store(self.decoded_epoch, .seq_cst);
-            }
-        } else {
-            self.decoded_epoch +%= 1;
-            if (self.decoded_epoch == 0) self.decoded_epoch = 1;
-        }
+        self.decoded_epoch +%= 1;
+        if (self.decoded_epoch == 0) self.decoded_epoch = 1;
         self.block_generation +%= 1;
         self.user_block_generation = self.newUserEpoch();
         self.refreshBlockValidity();
@@ -18526,18 +18492,12 @@ pub const Cpu = struct {
         if (self.smpShared()) |shared| {
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
             for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, new_epoch, .seq_cst);
+            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
+            ring_entry.pa_page.store(std.math.maxInt(u64), .release);
+            ring_entry.epoch.store(new_epoch, .seq_cst);
             _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
             shared.signalPollOthers(self.cpu_index, smp.poll_code);
-            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
-            self.decoded_last_non_code_store_page = tlb_invalid_tag;
-            self.block_generation +%= 1;
-            self.user_block_generation = self.newUserEpoch();
-            self.refreshBlockValidity();
-            self.invalidateAllCompiled();
-            const per = &shared.per_cpu[self.cpu_index];
-            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
-                per.code_done.store(self.decoded_epoch, .seq_cst);
-            }
+            self.smpSyncDecodedEpoch();
             self.smpBroadcastCodeFlush(shared, new_epoch);
         } else {
             self.bumpDecodedEpoch();

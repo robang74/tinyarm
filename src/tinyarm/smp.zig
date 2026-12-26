@@ -16,7 +16,10 @@
 //!   counter, so a store on any core to code any core decoded makes those blocks
 //!   stale. Each core picks up a newer epoch between chunks, at ISB and when it
 //!   takes an interrupt (the points where hardware may still run stale code
-//!   are the same: an ISB is required after cross-modifying code).
+//!   are the same: an ISB is required after cross-modifying code). A core that
+//!   changes code picks up its own epoch, and all before it, at once. An epoch is
+//!   only ever taken with everything up to it done (Cpu.smpSyncDecodedEpoch): a
+//!   DSB after an IC on another core goes by that number.
 //! - Exclusives and atomics run as host atomics (compare-and-swap for
 //!   store-exclusive), barriers as host barriers.
 //! - Devices: MMIO and the runtime hooks run under one lock; the GIC has its
@@ -35,6 +38,7 @@ const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
+const x86_jit = @import("x86_jit/runtime.zig");
 
 pub const max_cpus = gicv3.max_cpus;
 pub const code_inv_ring_size: usize = 64;
@@ -1785,4 +1789,112 @@ test "a paused core acts on TLBIs before it goes on" {
         try cores.goesOn();
     }
     try std.testing.expectEqual(0, @atomicLoad(u64, cores.word(0x1010), .acquire));
+}
+
+/// Core 0 of two calls the functions at `q` and `p`, which are changed meanwhile.
+const ChangingCode = struct {
+    const Engine = enum { interpreter, threaded, fast, jit };
+    const engines = std.enums.values(Engine);
+    const base = RestoredCores.base;
+    const q = base + 0x1000;
+    const p = base + 0x2000;
+    const calls = 50;
+
+    cores: RestoredCores,
+
+    fn init(self: *ChangingCode, engine: Engine) !void {
+        try self.cores.init();
+        errdefer self.cores.deinit();
+        const cpu = &self.cores.boot_cpu;
+        cpu.aot_enabled = false;
+        cpu.threaded_enabled = engine != .interpreter;
+        cpu.fast_enabled = engine == .fast or engine == .jit;
+        cpu.jit_enabled = engine == .jit;
+        cpu.jit_threshold = 2;
+        cpu.regs[20] = q;
+        cpu.regs[21] = p;
+        cpu.regs[22] = base + 0x4000;
+        for ([_]u32{
+            0xd280_0005, //    mov x5, #0
+            0xd280_0000 | calls << 5 | 3, // mov x3, #calls
+            0xd63f_02a0, // l: blr x21
+            0xd63f_0280, //    blr x20
+            0x8b00_00a5, //    add x5, x5, x0
+            0xf100_0463, //    subs x3, x3, #1
+            0x54ff_ff81, //    b.ne l
+            0xd503_207f, //    wfi
+        }, 0..) |insn, i| try self.cores.mem.writeInt(u32, base + i * 4, insn);
+        try self.write(p, 1);
+        try self.write(q, 1);
+        try self.expectFromQ(1);
+        if (engine != .jit) return;
+        if (comptime arm64_jit.enabled) {
+            const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+            if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+        }
+        if (comptime x86_jit.enabled) {
+            const jit = cpu.x86_jit orelse return error.JitNotUsed;
+            if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+        }
+    }
+
+    fn deinit(self: *ChangingCode) void {
+        self.cores.deinit();
+    }
+
+    /// A function that returns `value`, written as a device does it. Its first
+    /// instruction stays the same.
+    fn write(self: *ChangingCode, at: u64, value: u16) !void {
+        for ([_]u32{ 0xd503_201f, emitTestMovz64(0, value, 0), 0xd65f_03c0 }, 0..) |insn, i| {
+            try self.cores.mem.writeInt(u32, at + i * 4, insn);
+        }
+    }
+
+    /// Core 0 runs `insn`, and does not look at what the others ask of it before.
+    fn step(self: *ChangingCode, insn: u32) !void {
+        try self.cores.mem.writeInt(u32, base + 0x3000, insn);
+        self.cores.boot_cpu.pc = base + 0x3000;
+        try self.cores.boot_cpu.step(&self.cores.mem);
+    }
+
+    /// Core 0 goes on, which begins as an ISB does, and each call of `q` has to return `value`.
+    fn expectFromQ(self: *ChangingCode, value: u16) !void {
+        const cpu = &self.cores.boot_cpu;
+        cpu.pc = base;
+        cpu.power_down = false;
+        // Enough steps that the engines do not count them exactly.
+        try cpu.runForWithHooks(&self.cores.mem, 100_000_000, .{ .context = undefined, .after_step = atWfi, .interval = 1000 });
+        try std.testing.expect(cpu.power_down);
+        cpu.wfi_wait = false;
+        try std.testing.expectEqual(@as(u64, value) * calls, cpu.regs[5]);
+    }
+
+    fn atWfi(_: *anyopaque, cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory) anyerror!void {
+        if (cpu.wfi_wait) cpu.power_down = true;
+    }
+};
+
+test "a core that changes code itself acts on what another one changed before" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (ChangingCode.engines) |engine| {
+        for ([_]u32{
+            0xd50b_7536, // ic ivau, x22: a page without code
+            0xd50b_7535, // ic ivau, x21: and one that has some
+            0xf900_22bf, // str xzr, [x21, #64]
+            0xd508_711f, // ic ialluis
+        }) |own| {
+            errdefer std.debug.print("{t}, after {x}\n", .{ engine, own });
+            var code: ChangingCode = undefined;
+            try code.init(engine);
+            defer code.deinit();
+            const shared = code.cores.shared;
+            try code.write(ChangingCode.q, 2);
+            shared.cpus[1].smpInvalidateDecodedAt(ChangingCode.q);
+            const changed = shared.decoded_epoch.load(.seq_cst);
+            try code.step(own);
+            // The other core's DSB does not wait for this one now.
+            try std.testing.expect(shared.per_cpu[0].code_done.load(.seq_cst) >= changed);
+            try code.expectFromQ(2);
+        }
+    }
 }

@@ -3518,6 +3518,9 @@ fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit
     jit.fillTlbR(vpage, cpu.current_el, res.host_page);
     if (cpu.smpShared() != null) {
         cpu.smpInvalidateDecodedAt(res.paddr_base);
+        // Other cores' changes came along with this one, and the region may be made of
+        // what they changed. Its ISB would not end it: this core has seen them now.
+        if (cpu.decoded_epoch > jit.seen_epoch + 1) return 1;
         jit.seen_epoch = cpu.decoded_epoch;
     }
     jit.last_ic_vpage = vpage;
