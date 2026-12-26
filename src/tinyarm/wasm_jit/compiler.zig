@@ -10432,8 +10432,11 @@ test "FMADD, FMLA and FMLS without fused operations of the browser round once" {
                 left += 1;
                 continue;
             };
-            var expected: [16 / @sizeOf(F)]F = @mulAdd(V, if (minus) -a else a, b, c);
-            @memset(expected[form.lanes..], 0);
+            // Not @mulAdd: on a host without the instruction it rounds twice.
+            var expected: [16 / @sizeOf(F)]F = @splat(0);
+            for (expected[0..form.lanes], lanes[0][0..form.lanes], lanes[1][0..form.lanes], lanes[2][0..form.lanes]) |*e, x, y, z| {
+                e.* = aarch64_cpu.mulAddExact(F, if (minus) -x else x, y, z);
+            }
             std.testing.expectEqual(@as(u128, @bitCast(expected)), got) catch |err| {
                 std.debug.print("{x}: {any} * {any} + {any}\n", .{ insn, a, b, c });
                 return err;
