@@ -607,8 +607,13 @@ pub const Shared = struct {
         boot_cpu.timer_local_max_ticks = 0;
         for (self.cpus[0..self.cpu_count], 0..) |cpu, index| {
             cpu.attachSmp(self, @intCast(index));
-            // TLB and I-cache shootdown generations restart with this machine.
+            // TLB and I-cache shootdown generations restart with this machine,
+            // and what the core has seen of them too: with the saved machine's
+            // numbers it would take new requests for ones it has acted on.
             cpu.smp_tlb_done = 0;
+            cpu.smp_tlb_seq_done = 0;
+            cpu.smp_tlbi_skipped = 0;
+            cpu.smp_tlbi_generation = 0;
             cpu.smp_tlbi_targets = 0;
             cpu.smp_ic_generation = 0;
             cpu.smp_ic_last_page = std.math.maxInt(u64);
@@ -892,6 +897,10 @@ pub const Shared = struct {
 fn cpuThread(shared: *Shared, index: u32) void {
     applyHostQos(shared.host_qos);
     const cpu = shared.cpus[index];
+    // A core restored from a snapshot goes on without a CPU_ON (see park), and
+    // the others wait for it from here on. Before, it has no translations, and it
+    // acts on what it was asked for before its first instruction (smpService).
+    if (!cpu.smp_parked) shared.per_cpu[index].running.store(1, .seq_cst);
     cpu.runForWithHooks(shared.mem, std.math.maxInt(u64), null) catch |err| {
         std.log.err("tinyarm: cpu{d} stopped at pc=0x{x} with {t}", .{ index, cpu.pc, err });
         shared.fail(index, err);
@@ -1626,4 +1635,154 @@ test "a full TLB flush clears PerCpu.user_global so ASID-scoped TLBIs by VA skip
     // PSCI CPU_ON reset also clears user_global.
     cpu.powerOnReset(ram_base, 0);
     try std.testing.expectEqual(@as(u32, 0), shared.per_cpu[0].user_global.load(.seq_cst));
+}
+
+/// Two cores, of which core 1 goes on where a snapshot left it, with page tables: at
+/// `kernel_va` are the first pages of RAM, and user address 0 (not global) is page 2,
+/// until `map` gives a page another place.
+const RestoredCores = struct {
+    const kernel_va: u64 = 0xffff_ff80_0000_0000;
+    const pages = 5;
+    const pte_page: u64 = 0x403; // valid | page | AF, EL1 RWX
+    const pte_ng: u64 = 1 << 11;
+    const base = @import("boot.zig").ram_base_addr;
+
+    ram: []align(16) u8,
+    bus: devices.DeviceBus,
+    mem: memory.MachineMemory,
+    boot_cpu: aarch64_cpu.Cpu,
+    shared: *Shared,
+
+    fn init(self: *RestoredCores) !void {
+        const allocator = std.testing.allocator;
+        self.ram = try allocator.alignedAlloc(u8, .@"16", 0x10000);
+        errdefer allocator.free(self.ram);
+        @memset(self.ram, 0);
+        self.bus = .{ .virtio = &.{} };
+        self.mem = .{ .low_ram = &.{}, .ram = self.ram, .devices = &self.bus };
+        self.boot_cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, base, 0);
+        errdefer self.boot_cpu.deinit();
+        self.shared = try Shared.create(allocator, std.testing.io, 2, &self.boot_cpu, &self.mem, &self.bus);
+        for ([_]u64{ 0x8000, 0xb000 }) |l1| { // TTBR1's tables, and TTBR0's
+            self.word(l1).* = base + l1 + 0x1000 | 0x3;
+            self.word(l1 + 0x1000).* = base + l1 + 0x2000 | 0x3;
+        }
+        for (0..pages) |page| self.map(page, page);
+        const cpu = self.shared.cpus[1];
+        cpu.pc = kernel_va;
+        cpu.tcr_el1 = 0x12_b519_3519; // 39-bit 4 KiB TTBR0/TTBR1, 16-bit ASID in TTBR0
+        cpu.ttbr1_el1 = base + 0x8000;
+        cpu.ttbr0_el1 = 1 << 48 | base + 0xb000;
+        cpu.sctlr_el1 = 1; // MMU on
+    }
+
+    fn deinit(self: *RestoredCores) void {
+        self.shared.destroy();
+        self.boot_cpu.deinit();
+        std.testing.allocator.free(self.ram);
+    }
+
+    fn word(self: *RestoredCores, offset: u64) *u64 {
+        return @ptrCast(@alignCast(self.ram[@intCast(offset)..][0..8]));
+    }
+
+    fn map(self: *RestoredCores, page: u64, to: u64) void {
+        self.word(0xa000 + page * 8).* = base + to * 0x1000 | pte_page;
+        if (page == 2) self.word(0xd000).* = base + to * 0x1000 | pte_page | pte_ng;
+    }
+
+    fn restored(self: *RestoredCores) !void {
+        try self.shared.afterRestore(&.{ .{ .power = 2, .entry = 0, .context = 0 }, .{ .power = 2, .entry = 0, .context = 0 } });
+    }
+
+    /// Runs `code`, which counts at `kernel_va` + 0x1000, on core 1's thread.
+    fn start(self: *RestoredCores, code: []const u32) !void {
+        for (code, 0..) |insn, i| try self.mem.writeInt(u32, base + i * 4, insn);
+        self.shared.cpus[1].regs[20] = kernel_va + 0x1000;
+        try self.restored();
+        try self.shared.start();
+        try self.goesOn();
+    }
+
+    /// Waits until core 1 ran another two rounds.
+    fn goesOn(self: *RestoredCores) !void {
+        const from = @atomicLoad(u64, self.word(0x1000), .acquire);
+        for (0..30_000) |_| {
+            if (@atomicLoad(u64, self.word(0x1000), .acquire) >= from + 2) return;
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        return error.CoreStandsStill;
+    }
+};
+
+test "a core restored from a snapshot is waited for from its first instruction" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    // It never idles, which would also have shown the others that it runs.
+    try cores.start(&.{
+        0xf940_0280, // l: ldr x0, [x20]
+        0x9100_0400, //    add x0, x0, #1
+        0xf900_0280, //    str x0, [x20]
+        emitTestB(-3),
+    });
+    const shared = cores.shared;
+    const per = &shared.per_cpu[1];
+    try std.testing.expectEqual(@as(u32, 1), per.running.load(.seq_cst));
+    for (0..100) |_| {
+        const request = shared.requestTlbFlush(0, .all, null);
+        shared.waitTlbFlush(&cores.boot_cpu, request.generation, request.targets);
+        try std.testing.expect(per.tlb_done.load(.seq_cst) >= request.generation);
+    }
+}
+
+test "a core restored from a snapshot takes no TLBI for one it acted on before" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const cpu = cores.shared.cpus[1];
+    // The saved machine's core had seen as many as this one is about to see.
+    cpu.smp_tlb_seq_done = 1;
+    try cores.restored();
+    try std.testing.expectEqual(RestoredCores.base + 0x2000, try cpu.translateAddress(&cores.mem, 0, .read));
+    cores.map(2, 3);
+    try std.testing.expectEqual(2, cores.shared.requestTlbFlush(0, .{ .asid = 1 }, 0).targets);
+    cpu.smpServiceTlb();
+    try std.testing.expectEqual(RestoredCores.base + 0x3000, try cpu.translateAddress(&cores.mem, 0, .read));
+}
+
+test "a paused core acts on TLBIs before it goes on" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    // Page 2's word is never behind the one at [x20, #8], which a round of the
+    // host below raises last.
+    cores.shared.cpus[1].regs[21] = RestoredCores.kernel_va + 0x2000;
+    try cores.start(&.{
+        0xf940_0680, // l:  ldr x0, [x20, #8]
+        0xf940_02a1, //     ldr x1, [x21]
+        0xeb00_003f, //     cmp x1, x0
+        emitTestBcond(2, 2), // b.hs ok
+        0xf900_0a80, //     str x0, [x20, #16]
+        0x9100_0442, // ok: add x2, x2, #1
+        0xf900_0282, //     str x2, [x20]
+        emitTestB(-7),
+    });
+    const shared = cores.shared;
+    for (1..5) |round| {
+        shared.pauseOthers();
+        // Another core went on before this one, and changed the mapping.
+        const to = 2 + round % 2;
+        cores.word(to * 0x1000).* = round;
+        cores.map(2, to);
+        const request = shared.requestTlbFlush(0, .all, null);
+        shared.waitTlbFlush(&cores.boot_cpu, request.generation, request.targets);
+        cores.word(0x1008).* = round;
+        shared.resumeOthers();
+        try cores.goesOn();
+    }
+    try std.testing.expectEqual(0, @atomicLoad(u64, cores.word(0x1010), .acquire));
 }

@@ -18210,6 +18210,10 @@ pub const Cpu = struct {
         if ((per.poll_flags.load(.monotonic) & smp.poll_stop) != 0) {
             _ = per.poll_flags.fetchAnd(~smp.poll_stop, .seq_cst);
         }
+        // The boot core saves a snapshot meanwhile (Shared.pauseOthers). First, as
+        // no core waits for a paused one: others may have gone on before this one,
+        // and what they asked of it comes before its next instruction.
+        if (self.cpu_index != 0 and shared.pause_requested.load(.monotonic)) shared.pausePoint(self);
         self.smpServiceTlb();
         self.smpSyncDecodedEpoch();
         // The page another core may since have decoded code from.
@@ -18218,8 +18222,6 @@ pub const Cpu = struct {
             self.power_down = true;
             return;
         }
-        // The boot core saves a snapshot meanwhile (Shared.pauseOthers).
-        if (self.cpu_index != 0 and shared.pause_requested.load(.monotonic)) shared.pausePoint(self);
         if (self.smp_parked) {
             try shared.park(self, hooks);
             return;
@@ -18235,7 +18237,9 @@ pub const Cpu = struct {
         if ((per.poll_flags.load(.acquire) & smp.poll_tlb) != 0) {
             _ = per.poll_flags.fetchAnd(~smp.poll_tlb, .seq_cst);
         }
-        const request = per.tlb_request.load(.acquire);
+        // Seq-cst: not before this core's `running` is set, where it was not. Whoever
+        // asks and finds it not running does not wait (Shared.waitTlbFlush).
+        const request = per.tlb_request.load(.seq_cst);
         if (request == self.smp_tlb_done) return;
         const skipped = per.tlbi_skipped.load(.seq_cst);
         // The pages queued for this core since the last service; a full
@@ -18277,7 +18281,7 @@ pub const Cpu = struct {
         if ((per.poll_flags.load(.acquire) & smp.poll_code) != 0) {
             _ = per.poll_flags.fetchAnd(~smp.poll_code, .seq_cst);
         }
-        const epoch = shared.decoded_epoch.load(.acquire);
+        const epoch = shared.decoded_epoch.load(.seq_cst); // As in smpServiceTlb.
         if (epoch != self.decoded_epoch) {
             const prev_epoch = self.decoded_epoch;
             self.decoded_epoch = epoch;
