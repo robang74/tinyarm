@@ -62,7 +62,10 @@ It is also part of the aggregate `make acceptance` target:
 make acceptance-aarch64-bun-host-binary
 ```
 
-The `virt` machine, with a guest without an OS (no image pack needed):
+The `virt` machine, with guests without an OS (no image pack needed). It runs them
+on the native build and, where node is installed, on the web build, whose JIT the
+unit tests do not run. CI does this too, on arm64 and x86-64. A change to a JIT,
+to code invalidation or to anything between cores needs it:
 
 ```sh
 make acceptance-virt

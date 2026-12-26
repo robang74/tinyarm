@@ -4,7 +4,7 @@
 //
 //   node virt-web.mjs DIR WEB [FLAG...]
 //
-// DIR holds the guests (*.bin), hello.bin, disk.img and the configs.
+// DIR holds the guests (*.bin), hello.bin, the disks (*.img) and the configs.
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {Worker} from 'node:worker_threads';
@@ -91,7 +91,7 @@ function run(config, files, prompted) {
     const pack = [config, ...files].map(name => ({
       path: name,
       buffer: new Uint8Array(readFileSync(join(dir, name))).buffer,
-      writable: name === 'disk.img',
+      writable: name.endsWith('.img') && name !== 'readonly.img',
     }));
     thread.postMessage({type: 'boot', args: [...flags, '-config', `pack/${config}`], packFiles: pack, stdinBuffer: input, maxMemoryPages: 16384});
   });
@@ -130,7 +130,7 @@ function check(name, ok, seen) {
 
 const files = ['guest.bin', 'hello.bin', 'disk.img', 'readonly.img'];
 let picture;
-const [guest, stopped, remap, syscalls, loops, crossing, ...spaces] = await Promise.all([
+const [guest, stopped, remap, syscalls, loops, crossing, code1, code2, codeLinux, ...spaces] = await Promise.all([
   run('config', files, machine => {
     const {word, long} = infoAt(machine);
     const bytes = new Uint8Array(machine.memory.buffer);
@@ -145,6 +145,9 @@ const [guest, stopped, remap, syscalls, loops, crossing, ...spaces] = await Prom
   run('syscalls-config', ['syscalls.bin']),
   run('loops-config', ['loops.bin']),
   run('crossing-config', ['crossing.bin']),
+  run('code1-config', ['code.bin', 'code.img']),
+  run('code2-config', ['code.bin', 'code.img']),
+  run('code-linux-config', ['code.bin', 'code.img']),
   run('spaces1-config', ['spaces.bin']),
   run('spaces2-config', ['spaces.bin']),
 ]);
@@ -156,7 +159,6 @@ check('entropy without Math.random', /^64 [0-9a-f]{32}$/.test(field('random')) &
 check('virtio devices in their transports', field('virtio') === `${'0'.repeat(28)}2042`, field('virtio'));
 check('disk reads, writes, flushes and refuses', field('disk') === 'DISK' && field('status') === '0001', field('status'));
 check('a read-only disk refuses writes and goes on', field('readonly') === '10', field('readonly'));
-check('code that a disk puts in the place of older code', field('stale') === '0', field('stale'));
 check('output is not lost when the guest does not look for room', /^\.+$/m.exec(guest.text[0])?.[0].length === 60_000);
 check('input wakes the guest', field('answer') === 'yes', field('answer'));
 check('the second UART', guest.text[1] === '!', guest.text[1]);
@@ -168,6 +170,9 @@ check('hot pages of code and data are followed when they are remapped', remap.te
 check(`system calls find and leave the flags (${syscalls.text[0].trim()})`, syscalls.text[0] === 'syscalls=493e0 wrong=00000\n', syscalls.text[0]);
 check(`copy and fill loops (${loops.text[0].trim()} went wrong)`, loops.text[0] === 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n', loops.text[0]);
 check(`loads and stores across pages (${crossing.text[0].trim()})`, crossing.text[0] === 'loops=28c crossings=many faults=some wrong=0\n', crossing.text[0]);
+for (const [machine, {text}, others] of [['one core', code1, ''], ['two cores', code2, ' other=0'], ['one core, device tree', codeLinux, '']]) {
+  check(`code that changes runs after its IC IVAU, ${machine} (${text[0].trim()} went wrong)`, text[0] === `disk=0 loop=0 mapping=0${others}\n`, text[0]);
+}
 for (const [i, {text}] of spaces.entries()) {
   check(`address spaces that come back (${text[0].trim()})`, text[0] === `cores=${i + 1} faults=some wrong=0\n`, text[0]);
 }

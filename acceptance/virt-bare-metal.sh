@@ -6,8 +6,9 @@
 # for what the JITs take shortcuts in: remap.S changes pages of code and data that
 # are in use, loops.zig has the copy and fill loops that the web build shortens,
 # crossing.zig loads and stores of up to 64 bytes across pages, spaces.zig goes
-# round more address spaces than are kept, on one core and on two, and syscalls.S
-# makes system calls while flags are in use.
+# round more address spaces than are kept, on one core and on two, syscalls.S
+# makes system calls while flags are in use, and code.zig runs code that a disk, a
+# second mapping and another core change, also on the machine with a device tree.
 # With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
@@ -32,6 +33,7 @@ guest() {
 guest guest
 guest loops
 guest crossing
+guest code
 guest spaces spaces.ld
 printf 'hello' > "$dir/hello.bin"
 for name in remap syscalls; do
@@ -49,6 +51,8 @@ with open(path('disk.img'), 'wb') as disk:
     disk.write(b'DISK' + bytes(1020))
 with open(path('readonly.img'), 'wb') as disk:
     disk.write(bytes(512))
+with open(path('code.img'), 'wb') as disk:
+    disk.write(bytes(1024))
 with open(path('config'), 'w') as config:
     config.write('''{
     version: 1, machine: "virt", memory_size: 256, cpus: 4, entry: 0x40080000, uarts: 2,
@@ -66,6 +70,16 @@ for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('syscalls', 'sysca
     version: 1, machine: "virt", memory_size: {memory}, cpus: {cpus}, entry: 0x40080000,
     images: [{{ file: "{guest}.bin", addr: 0x40080000 }}],
 }}''')
+drive = 'file: "code.img", readonly: false'
+for cpus in 1, 2:
+    with open(path(f'code{cpus}-config'), 'w') as config:
+        config.write(f'''{{
+    version: 1, machine: "virt", memory_size: 128, cpus: {cpus}, entry: 0x40080000,
+    images: [{{ file: "code.bin", addr: 0x40080000 }}],
+    drive0: {{ {drive}, slot: 31 }},
+}}''')
+with open(path('code-linux-config'), 'w') as config:
+    config.write(f'{{ version: 1, machine: "aarch64", memory_size: 128, kernel: "code.bin", consoles: 1, drive0: {{ {drive} }} }}')
 started = time.time()
 vm = subprocess.Popen([binary, *flags, '-config', path('config'), '-ram-file', path('ram')],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -103,7 +117,6 @@ check('virtio devices in their transports', field('virtio') == '0' * 28 + '2042'
 check('entropy', re.fullmatch(r'64 [0-9a-f]{32}', field('random')) and field('random')[3:] != '0' * 32)
 check('disk reads, writes, flushes and refuses', 'disk=DISK' in text[0] and field('status') == '0001')
 check('a read-only disk refuses writes and goes on', field('readonly') == '10')
-check('code that a disk puts in the place of older code', field('stale') == '0')
 with open(path('disk.img'), 'rb') as disk:
     check('the write is in the file', disk.read()[512:] == (b'guest data ' * 47)[:512])
 check('output is not lost when the guest does not look for room', re.search(r'^\.+$', text[0], re.M)[0] == '.' * 60_000)
@@ -127,6 +140,9 @@ loops = output('loops-config')
 check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n')
 crossing = output('crossing-config')
 check(f'loads and stores across pages ({crossing.strip()})', crossing == 'loops=28c crossings=many faults=some wrong=0\n')
+for machine, config, others in (('one core', 'code1', ''), ('two cores', 'code2', ' other=0'), ('one core, device tree', 'code-linux', '')):
+    code = output(f'{config}-config')
+    check(f'code that changes runs after its IC IVAU, {machine} ({code.strip()} went wrong)', code == f'disk=0 loop=0 mapping=0{others}\n')
 for cores in 1, 2:
     spaces = output(f'spaces{cores}-config')
     check(f'address spaces that come back ({spaces.strip()})', spaces == f'cores={cores} faults=some wrong=0\n')
