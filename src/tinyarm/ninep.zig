@@ -30,6 +30,10 @@ const p9_setattr_mode: u32 = 0x0000_0001;
 const p9_setattr_uid: u32 = 0x0000_0002;
 const p9_setattr_gid: u32 = 0x0000_0004;
 const p9_setattr_size: u32 = 0x0000_0008;
+const p9_setattr_atime: u32 = 0x0000_0010;
+const p9_setattr_mtime: u32 = 0x0000_0020;
+const p9_setattr_atime_set: u32 = 0x0000_0080;
+const p9_setattr_mtime_set: u32 = 0x0000_0100;
 const p9_at_removedir: u32 = 0x200;
 
 const p9_eperm: u32 = 1;
@@ -191,8 +195,8 @@ pub const Backend = struct {
             const bits = hostBitsFor(entry.mode, stat.kind == .directory);
             setHostPermissions(io, path, bits) catch continue;
             if (self.recordsAttrs()) {
-                const rec = self.attrRecordFor(readAttrRecord(path) orelse .{}, entry.mode, bits, null, null);
-                writeAttrRecord(path, rec);
+                const rec = self.attrRecordFor(readAttrRecord(path, false) orelse .{}, entry.mode, bits, null, null);
+                writeAttrRecord(path, rec, false);
             }
         }
         for (self.workspace_modes.items) |entry| allocator.free(entry.rel_path);
@@ -213,7 +217,7 @@ pub const Backend = struct {
         setHostPermissions(io, path, bits) catch {};
         if (!self.recordsAttrs()) return;
         const rec = self.attrRecordFor(.{}, mode, bits, uid, gid);
-        if (!rec.isEmpty()) writeAttrRecord(path, rec);
+        if (!rec.isEmpty()) writeAttrRecord(path, rec, false);
     }
 
     pub fn deinit(self: *Backend, allocator: std.mem.Allocator, io: std.Io) void {
@@ -253,7 +257,10 @@ pub const Backend = struct {
     }
 
     /// Replaces the fid table with one from writeSnapshot. Files that were
-    /// open are reopened by path with the same access.
+    /// open are reopened by path with the same access. One that is not there
+    /// any more (the host deleted or moved it while the machine was saved) must
+    /// not keep the machine from resuming: its fid stays without a host file,
+    /// and reads and writes through it look for the path again, or fail.
     pub fn readSnapshot(self: *Backend, allocator: std.mem.Allocator, io: std.Io, r: *std.Io.Reader) !void {
         for (self.fids.items) |*fid| {
             fid.closeHostFile(io);
@@ -284,7 +291,7 @@ pub const Backend = struct {
             };
             if (fid.opened and !fid.is_dir and !self.isInfoPath(path)) {
                 const mode: std.Io.Dir.OpenFileOptions.Mode = if (fid.readable and fid.writable) .read_write else if (fid.writable) .write_only else .read_only;
-                fid.host_file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = mode });
+                fid.host_file = std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = mode, .allow_directory = false }) catch null;
             }
             try self.fids.append(allocator, fid);
         }
@@ -340,8 +347,19 @@ pub const Backend = struct {
 
     fn rootQid(self: Backend, io: std.Io) Qid {
         if (self.isInfoRoot(self.root_path)) return .{ .type = p9_qtdir, .path = 2 };
-        const stat = statHost(io, self.root_path) catch return .{ .type = p9_qtdir, .path = 0 };
+        const stat = self.statFollowed(io, self.root_path) catch return .{ .type = p9_qtdir, .path = 0 };
         return qidFromStat(stat);
+    }
+
+    /// The share's root may be a symlink the host put there (the directory it
+    /// shares is somewhere else); it is followed. A symlink inside the share is
+    /// the guest's to resolve, and is never followed here.
+    fn follows(self: Backend, path: []const u8) bool {
+        return std.mem.eql(u8, path, self.root_path);
+    }
+
+    fn statFollowed(self: Backend, io: std.Io, path: []const u8) !std.Io.File.Stat {
+        return std.Io.Dir.cwd().statFile(io, hostPath(path), .{ .follow_symlinks = self.follows(path) });
     }
 
     fn workspaceRelPath(self: Backend, path: []const u8) []const u8 {
@@ -769,7 +787,7 @@ fn handleRequest(
             // attributes on symlinks, and then the default owner shows.
             if (backend.recordsAttrs()) {
                 const rec = backend.attrRecordFor(.{}, null, 0, file.uid, gid);
-                if (!rec.isEmpty()) writeAttrRecord(path, rec);
+                if (!rec.isEmpty()) writeAttrRecord(path, rec, false);
             }
             const st = try statPath(io, backend.*, path, file.uid);
             try appendQid(allocator, out, st.qid);
@@ -797,10 +815,10 @@ fn handleRequest(
             const new_uid = try reader.readU32();
             const new_gid = try reader.readU32();
             const size = try reader.readU64();
-            _ = try reader.readU64();
-            _ = try reader.readU64();
-            _ = try reader.readU64();
-            _ = try reader.readU64();
+            const atime_sec = try reader.readU64();
+            const atime_nsec = try reader.readU64();
+            const mtime_sec = try reader.readU64();
+            const mtime_nsec = try reader.readU64();
             const file = backend.find(fid) orelse return P9Error.Proto;
             if (backend.isInfoPath(file.path)) return P9Error.Perm;
             if ((mask & p9_setattr_size) != 0) {
@@ -812,13 +830,13 @@ fn handleRequest(
                 host_file.setLength(io, size) catch |err| return mapFileError(err);
             }
             if (backend.mapsOwnership() and (mask & (p9_setattr_mode | p9_setattr_uid | p9_setattr_gid)) != 0) {
-                const stat = statHost(io, file.path) catch |err| return mapFileError(err);
+                const stat = backend.statFollowed(io, file.path) catch |err| return mapFileError(err);
                 const is_link = stat.kind == .sym_link;
                 const want_mode: ?u32 = if ((mask & p9_setattr_mode) != 0 and !is_link) mode else null;
                 const bits = if (want_mode) |m| hostBitsFor(m, stat.kind == .directory) else hostPermissionBits(stat.permissions);
                 if (want_mode != null) setHostPermissions(io, file.path, bits) catch |err| return mapFileError(err);
                 if (backend.recordsAttrs()) {
-                    const prev = readAttrRecord(file.path) orelse AttrRecord{};
+                    const prev = readAttrRecord(file.path, backend.follows(file.path)) orelse AttrRecord{};
                     const rec = backend.attrRecordFor(
                         prev,
                         want_mode,
@@ -826,7 +844,7 @@ fn handleRequest(
                         if ((mask & p9_setattr_uid) != 0) new_uid else null,
                         if ((mask & p9_setattr_gid) != 0) new_gid else null,
                     );
-                    if (!std.meta.eql(rec, prev)) writeAttrRecord(file.path, rec);
+                    if (!std.meta.eql(rec, prev)) writeAttrRecord(file.path, rec, backend.follows(file.path));
                 }
                 // The none model takes chown and keeps the configured owner.
             } else if ((mask & p9_setattr_mode) != 0) {
@@ -842,6 +860,14 @@ fn handleRequest(
                     defer host_file.close(io);
                     host_file.setPermissions(io, permissionsFromMode(mode)) catch |err| return mapFileError(err);
                 }
+            }
+            // Last: what is above changes the times too.
+            if ((mask & (p9_setattr_atime | p9_setattr_mtime)) != 0 and builtin.target.os.tag != .wasi) {
+                std.Io.Dir.cwd().setTimestamps(io, hostPath(file.path), .{
+                    .follow_symlinks = backend.follows(file.path),
+                    .access_timestamp = timestampToSet(mask, p9_setattr_atime, p9_setattr_atime_set, atime_sec, atime_nsec),
+                    .modify_timestamp = timestampToSet(mask, p9_setattr_mtime, p9_setattr_mtime_set, mtime_sec, mtime_nsec),
+                }) catch |err| return mapFileError(err);
             }
         },
         30 => return P9Error.Unsupported,
@@ -1093,7 +1119,7 @@ const StatFs = struct {
 fn workspaceStatFs(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !StatFs {
     var usage = backend.workspace_statfs_usage_bytes;
     if (backend.root_path.len != 0) {
-        usage = try estimateTreeUsageBytes(allocator, io, backend.root_path);
+        usage = try estimateTreeUsageBytes(allocator, io, backend.root_path, true);
     }
 
     var quota: u64 = if (backend.workspace_has_statfs_quota) backend.workspace_statfs_quota_bytes else 0;
@@ -1120,7 +1146,7 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, attach_uid: u32) !P9
     const owner = backend.defaultOwner(attach_uid);
     var st = try statPathAs(io, backend, path, owner);
     if (backend.recordsAttrs() and !backend.isInfoRoot(path) and !backend.isInfoPath(path)) {
-        if (readAttrRecord(path)) |rec| {
+        if (readAttrRecord(path, backend.follows(path))) |rec| {
             if (rec.mode) |mode| st.mode = (st.mode & ~@as(u32, 0o7777)) | (mode & 0o7777);
             if (rec.uid) |uid| st.uid = uid;
             if (rec.gid) |gid| st.gid = gid;
@@ -1156,7 +1182,7 @@ fn statPathAs(io: std.Io, backend: Backend, path: []const u8, owner: Owner) !P9S
         };
     }
 
-    const stat = statHost(io, path) catch {
+    const stat = backend.statFollowed(io, path) catch {
         if (std.mem.eql(u8, path, backend.root_path)) {
             return .{
                 .qid = .{ .type = p9_qtdir, .path = 2 },
@@ -1253,6 +1279,16 @@ fn timestampSec(ts: std.Io.Timestamp) u64 {
 fn timestampNsec(ts: std.Io.Timestamp) u64 {
     if (ts.nanoseconds <= 0) return 0;
     return @intCast(@mod(ts.nanoseconds, std.time.ns_per_s));
+}
+
+/// A time of Tsetattr: `bit` asks for it, and `set_bit` for the time given
+/// instead of the host's now.
+fn timestampToSet(mask: u32, bit: u32, set_bit: u32, sec: u64, nsec: u64) std.Io.File.SetTimestamp {
+    if ((mask & bit) == 0) return .unchanged;
+    if ((mask & set_bit) == 0) return .now;
+    // Seconds before 1970 come as a negative number's bits.
+    const seconds: i64 = @bitCast(sec);
+    return .{ .new = .{ .nanoseconds = @as(i96, seconds) * std.time.ns_per_s + @min(nsec, std.time.ns_per_s - 1) } };
 }
 
 /// Names in one walk at most (9P's MAXWELEM).
@@ -1357,11 +1393,11 @@ fn isHiddenMetaPath(path: []const u8) bool {
     return false;
 }
 
-fn estimateTreeUsageBytes(allocator: std.mem.Allocator, io: std.Io, path: []const u8) !u64 {
+fn estimateTreeUsageBytes(allocator: std.mem.Allocator, io: std.Io, path: []const u8, follow: bool) !u64 {
     var dir = std.Io.Dir.cwd().openDir(io, hostPath(path), .{
         .access_sub_paths = false,
         .iterate = true,
-        .follow_symlinks = false,
+        .follow_symlinks = follow,
     }) catch return 0;
     defer dir.close(io);
 
@@ -1377,7 +1413,7 @@ fn estimateTreeUsageBytes(allocator: std.mem.Allocator, io: std.Io, path: []cons
 
         const stat = statHost(io, child_path) catch continue;
         if (stat.kind == .directory) {
-            total +|= try estimateTreeUsageBytes(allocator, io, child_path);
+            total +|= try estimateTreeUsageBytes(allocator, io, child_path, false);
         } else if (stat.size > 0) {
             total +|= stat.size;
         }
@@ -1489,7 +1525,7 @@ fn readDirectory(
     var dir = std.Io.Dir.cwd().openDir(io, hostPath(path), .{
         .access_sub_paths = false,
         .iterate = true,
-        .follow_symlinks = false,
+        .follow_symlinks = backend.follows(path),
     }) catch {
         if (std.mem.eql(u8, path, backend.root_path)) return;
         return P9Error.NotDir;
@@ -1704,54 +1740,61 @@ const xattr = struct {
     const supported = darwin or linux;
     const xattr_nofollow: c_int = 1;
 
+    fn options(follow: bool) c_int {
+        return if (follow) 0 else xattr_nofollow;
+    }
+
     extern "c" fn getxattr(path: [*:0]const u8, name: [*:0]const u8, value: ?*anyopaque, size: usize, position: u32, options: c_int) isize;
     extern "c" fn setxattr(path: [*:0]const u8, name: [*:0]const u8, value: ?*const anyopaque, size: usize, position: u32, options: c_int) c_int;
     extern "c" fn removexattr(path: [*:0]const u8, name: [*:0]const u8, options: c_int) c_int;
 
     /// Bytes read, or null (no attribute, or none can be read here).
-    fn get(path: [*:0]const u8, name: [*:0]const u8, buf: []u8) ?usize {
+    fn get(path: [*:0]const u8, name: [*:0]const u8, buf: []u8, follow: bool) ?usize {
         if (darwin) {
-            const rc = getxattr(path, name, buf.ptr, buf.len, 0, xattr_nofollow);
+            const rc = getxattr(path, name, buf.ptr, buf.len, 0, options(follow));
             return if (rc < 0) null else @intCast(rc);
         }
         if (linux) {
-            const rc = std.os.linux.lgetxattr(path, name, buf.ptr, buf.len);
+            const rc = if (follow) std.os.linux.getxattr(path, name, buf.ptr, buf.len) else std.os.linux.lgetxattr(path, name, buf.ptr, buf.len);
             return if (std.os.linux.errno(rc) != .SUCCESS) null else rc;
         }
         return null;
     }
 
-    fn set(path: [*:0]const u8, name: [*:0]const u8, value: []const u8) bool {
-        if (darwin) return setxattr(path, name, value.ptr, value.len, 0, xattr_nofollow) == 0;
-        if (linux) return std.os.linux.errno(std.os.linux.lsetxattr(path, name, value.ptr, value.len, 0)) == .SUCCESS;
+    fn set(path: [*:0]const u8, name: [*:0]const u8, value: []const u8, follow: bool) bool {
+        if (darwin) return setxattr(path, name, value.ptr, value.len, 0, options(follow)) == 0;
+        if (linux) {
+            const rc = if (follow) std.os.linux.setxattr(path, name, value.ptr, value.len, 0) else std.os.linux.lsetxattr(path, name, value.ptr, value.len, 0);
+            return std.os.linux.errno(rc) == .SUCCESS;
+        }
         return false;
     }
 
-    fn remove(path: [*:0]const u8, name: [*:0]const u8) void {
-        if (darwin) _ = removexattr(path, name, xattr_nofollow);
-        if (linux) _ = std.os.linux.lremovexattr(path, name);
+    fn remove(path: [*:0]const u8, name: [*:0]const u8, follow: bool) void {
+        if (darwin) _ = removexattr(path, name, options(follow));
+        if (linux) _ = if (follow) std.os.linux.removexattr(path, name) else std.os.linux.lremovexattr(path, name);
     }
 };
 
-fn readAttrRecord(path: []const u8) ?AttrRecord {
+fn readAttrRecord(path: []const u8, follow: bool) ?AttrRecord {
     if (!xattr.supported) return null;
     const c_path = std.posix.toPosixPath(hostPath(path)) catch return null;
     var buf: [AttrRecord.size]u8 = undefined;
-    const len = xattr.get(&c_path, AttrRecord.xattr_name, &buf) orelse return null;
+    const len = xattr.get(&c_path, AttrRecord.xattr_name, &buf, follow) orelse return null;
     return AttrRecord.decode(buf[0..len]);
 }
 
 /// Best effort: a host that keeps no extended attributes (or none on this
 /// kind of file) shows the host permissions and the default owner instead.
-fn writeAttrRecord(path: []const u8, rec: AttrRecord) void {
+fn writeAttrRecord(path: []const u8, rec: AttrRecord, follow: bool) void {
     if (!xattr.supported) return;
     const c_path = std.posix.toPosixPath(hostPath(path)) catch return;
     if (rec.isEmpty()) {
-        xattr.remove(&c_path, AttrRecord.xattr_name);
+        xattr.remove(&c_path, AttrRecord.xattr_name, follow);
         return;
     }
     const bytes = rec.encode();
-    _ = xattr.set(&c_path, AttrRecord.xattr_name, &bytes);
+    _ = xattr.set(&c_path, AttrRecord.xattr_name, &bytes, follow);
 }
 
 /// Whether the host keeps extended attributes on files under `dir`.
@@ -1762,8 +1805,8 @@ fn hostKeepsAttrs(io: std.Io, dir: []const u8) bool {
     var file = std.Io.Dir.cwd().createFile(io, probe, .{}) catch return false;
     file.close(io);
     defer std.Io.Dir.cwd().deleteFile(io, probe) catch {};
-    writeAttrRecord(probe, .{ .uid = 1 });
-    const rec = readAttrRecord(probe) orelse return false;
+    writeAttrRecord(probe, .{ .uid = 1 }, false);
+    const rec = readAttrRecord(probe, false) orelse return false;
     return rec.uid == 1;
 }
 
@@ -2169,6 +2212,16 @@ const ShareTest = struct {
         try self.request(72, req.items);
     }
 
+    fn setTimes(self: *ShareTest, fid: u32, mask: u32, atime: i64, mtime: i64, mtime_nsec: u64) !void {
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(self.allocator);
+        try appendTestU32(self.allocator, &req, fid);
+        try appendTestU32(self.allocator, &req, mask);
+        for (0..3) |_| try appendTestU32(self.allocator, &req, 0);
+        for ([_]u64{ 0, @bitCast(atime), 0, @bitCast(mtime), mtime_nsec }) |v| try appendTestU64(self.allocator, &req, v);
+        try self.request(26, req.items);
+    }
+
     fn setattr(self: *ShareTest, fid: u32, mask: u32, mode: u32, uid: u32, gid: u32) !void {
         var req: std.ArrayList(u8) = .empty;
         defer req.deinit(self.allocator);
@@ -2216,7 +2269,7 @@ const ShareTest = struct {
     fn record(self: *ShareTest, name: []const u8) !?AttrRecord {
         const path = try self.hostPath_(name);
         defer self.allocator.free(path);
-        return readAttrRecord(path);
+        return readAttrRecord(path, false);
     }
 };
 
@@ -2324,6 +2377,115 @@ test "mapped model: chmod and chown persist" {
     try appendTestString(t.allocator, &req, "renamed");
     try t.request(74, req.items);
     try std.testing.expectEqual(@as(u32, 0), (try t.getattr(ShareTest.user_fid, "renamed")).uid);
+}
+
+test "Tsetattr sets the times it is given" {
+    const io = std.testing.io;
+    var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    try t.attach(ShareTest.user_fid, 1000);
+    try t.create(ShareTest.user_fid, "f", 0o644, 1000);
+    try t.walk(ShareTest.user_fid, 10, "f");
+    const path = try t.hostPath_("f");
+    defer t.allocator.free(path);
+
+    const both = p9_setattr_atime | p9_setattr_mtime;
+    const given = p9_setattr_atime_set | p9_setattr_mtime_set;
+    try t.setTimes(10, both | given, 1_000_000, 1_500_000_000, 250_000_000);
+    var stat = try statHost(io, path);
+    try std.testing.expectEqual(@as(i96, 1_500_000_000_250_000_000), stat.mtime.nanoseconds);
+    try std.testing.expectEqual(@as(i96, 1_000_000_000_000_000), stat.atime.?.nanoseconds);
+
+    // Only the modification time (touch -m), and one before 1970.
+    try t.setTimes(10, p9_setattr_mtime | p9_setattr_mtime_set, 5, -10, 0);
+    stat = try statHost(io, path);
+    try std.testing.expectEqual(@as(i96, -10_000_000_000), stat.mtime.nanoseconds);
+    try std.testing.expectEqual(@as(i96, 1_000_000_000_000_000), stat.atime.?.nanoseconds);
+
+    // Without a time: the host's now (touch).
+    const before = std.Io.Clock.real.now(io).nanoseconds - 2 * std.time.ns_per_s;
+    try t.setTimes(10, both, 0, 0, 0);
+    stat = try statHost(io, path);
+    try std.testing.expect(stat.mtime.nanoseconds > before);
+}
+
+test "a share whose root is a symlink to the directory" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var t = try ShareTest.init(allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    const link = try std.fmt.allocPrint(allocator, "{s}-link", .{t.root_path});
+    defer allocator.free(link);
+    std.Io.Dir.cwd().deleteFile(io, link) catch {};
+    try std.Io.Dir.cwd().symLink(io, std.fs.path.basename(t.root_path), link, .{});
+    defer std.Io.Dir.cwd().deleteFile(io, link) catch {};
+    t.backend.root_path = link;
+
+    try t.attach(ShareTest.user_fid, 1000);
+    try std.testing.expectEqual(p9_qtdir, t.out.items[0]);
+    // The directory's attributes, not the link's.
+    const root = try t.getattr(ShareTest.user_fid, "");
+    try std.testing.expectEqual(p9_s_ifdir, root.mode & 0o170000);
+    try t.setattr(ShareTest.user_fid, p9_setattr_mode | p9_setattr_uid, 0o750, 0, 0);
+    if (t.attrs) try std.testing.expectEqual(@as(?u32, 0), readAttrRecord(t.root_path, false).?.uid);
+    try std.testing.expectEqual(p9_s_ifdir | 0o750, (try t.getattr(ShareTest.user_fid, "")).mode);
+
+    try t.create(ShareTest.user_fid, "f", 0o644, 1000);
+    try std.testing.expectEqual(@as(u32, 0o644), try t.hostBits("f"));
+    var listed: std.ArrayList(u8) = .empty;
+    defer listed.deinit(allocator);
+    try readDirectory(allocator, io, t.backend, link, 0, 8192, &listed);
+    try std.testing.expect(std.mem.indexOf(u8, listed.items, "f") != null);
+
+    // A symlink inside is still the guest's to resolve.
+    const inner = try std.fs.path.join(allocator, &.{ link, "inner" });
+    defer allocator.free(inner);
+    try std.Io.Dir.cwd().symLink(io, "f", inner, .{});
+    try std.testing.expectEqual(p9_s_iflnk, (try t.getattr(ShareTest.user_fid, "inner")).mode & 0o170000);
+}
+
+test "a snapshot resumes when an open file is gone, renamed or a directory now" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var t = try ShareTest.init(allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    try t.attach(ShareTest.user_fid, 1000);
+    const names = [_][]const u8{ "gone", "dir", "kept" };
+    for (names, 0..) |name, i| {
+        try t.create(ShareTest.user_fid, name, 0o644, 1000);
+        const fid: u32 = 20 + @as(u32, @intCast(i));
+        try t.walk(ShareTest.user_fid, fid, name);
+        var req: std.ArrayList(u8) = .empty;
+        defer req.deinit(allocator);
+        try appendTestU32(allocator, &req, fid);
+        try appendTestU32(allocator, &req, p9_o_rdwr);
+        try t.request(12, req.items);
+        const file = t.backend.find(fid).?;
+        _ = try writeFile(io, t.backend, file, 0, name);
+    }
+    var saved: std.Io.Writer.Allocating = .init(allocator);
+    defer saved.deinit();
+    try t.backend.writeSnapshot(&saved.writer);
+
+    const gone = try t.hostPath_("gone");
+    defer allocator.free(gone);
+    const dir = try t.hostPath_("dir");
+    defer allocator.free(dir);
+    try std.Io.Dir.cwd().deleteFile(io, gone);
+    try std.Io.Dir.cwd().deleteFile(io, dir);
+    try std.Io.Dir.cwd().createDir(io, dir, .default_dir);
+
+    var reader: std.Io.Reader = .fixed(saved.written());
+    try t.backend.readSnapshot(allocator, io, &reader);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try std.testing.expectError(P9Error.NoEnt, readFile(allocator, io, t.backend, t.backend.find(20).?, 0, 100, &out));
+    try std.testing.expectError(P9Error.NoEnt, writeFile(io, t.backend, t.backend.find(20).?, 0, "x"));
+    out.clearRetainingCapacity();
+    try std.testing.expect(std.meta.isError(readFile(allocator, io, t.backend, t.backend.find(21).?, 0, 100, &out)));
+    out.clearRetainingCapacity();
+    try readFile(allocator, io, t.backend, t.backend.find(22).?, 0, 100, &out);
+    try std.testing.expectEqualStrings("kept", out.items);
 }
 
 test "none model: the configured owner, always" {

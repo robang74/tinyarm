@@ -1773,14 +1773,15 @@ fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
         // The host root only for -mount (shareHostRoot).
         ninep.Backend.initEmpty(),
         ninep.Backend.init("pack", "pack/info", info_text),
-        // The `workspace` directory next to the config, if there is one;
-        // otherwise no share (an empty root path would serve the cwd).
+        // The `workspace` directory next to the config, or the one a symlink
+        // of that name leads to, if there is one; otherwise no share (an empty
+        // root path would serve the cwd).
         if (hasWorkspaceDir(io)) ninep.Backend.initWorkspace("workspace") else ninep.Backend.initAbsent(),
     };
 }
 
 fn hasWorkspaceDir(io: std.Io) bool {
-    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = false }) catch return false;
+    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = true }) catch return false;
     return stat.kind == .directory;
 }
 

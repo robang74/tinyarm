@@ -66,6 +66,17 @@ The guest mounts three 9p shares from the VM's working directory: `wasi0`
 fs2: { uid: 1000, gid: 1000, security_model: "mapped" }
 ```
 
+`./workspace` may be a symlink to a directory elsewhere on the host. Symlinks
+inside the share are the guest's: the host does not follow them.
+
+The host may change the workspace while the guest runs. The guest caches
+nothing of it, so `stat`, `open`, `read` and `readdir` show each change at once
+and a file replaced under an open descriptor is the old one, as on a local
+disk. Two things differ: inotify in the guest only reports what the guest did,
+and a memory mapping keeps the pages it has read. A saved machine resumes when
+files it had open were changed, moved or deleted meanwhile; reading a deleted
+one then fails with `ENOENT`.
+
 - `attach` (the default): every file shows as owned by whichever guest user
   asks. The guest kernel caches one owner per file, so after root has looked
   at a file an unprivileged user sees it as root's (and gets `EACCES`).
