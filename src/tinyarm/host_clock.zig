@@ -30,6 +30,10 @@
 //!   that hibernates again as soon as it has woken, or a guest that is stopped until the counter
 //!   is where it was.
 //!
+//! All cores of the host must have the same counter, as Arm requires. A difference of a
+//! microsecond only shows in the time. With more, a window that one core has opened looks to
+//! another as if the counter had started again, and the clock runs much too fast.
+//!
 //! Hosts of other architectures read the awake clock each time.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -282,7 +286,10 @@ fn Clock(comptime Host: type) type {
             return null;
         }
 
+        /// Not for the current window's slot: another core would write the next window there, and
+        /// others would read it with the old number.
         fn give(self: *Self, index: Index) void {
+            std.debug.assert(@as(Index, @truncate(self.number.load(.monotonic))) != index);
             _ = self.taken.fetchAnd(~(@as(u32, 1) << index), .release);
         }
 
@@ -582,6 +589,30 @@ test "host clock: a sleep is found however long nobody read the clock" {
     host.run(10 * 3600 * TestHost.hz, 100);
     host.sleep(30 * TestHost.hz);
     try std.testing.expect(@abs(host.now() - start - (host.awake - awake)) <= 1);
+}
+
+test "host clock: cores whose counters differ by a microsecond take no new base" {
+    const Runs = struct {
+        fn during(host: *TestHost) void {
+            host.run(3, 0); // 125 ns
+        }
+    };
+    const microsecond = TestHost.hz / 1_000_000;
+    var host: TestHost = .{ .during = Runs.during };
+    const start = host.now();
+    const awake = host.awake;
+    const base = host.base();
+    for (0..20_000) |_| { // 1 s
+        // The first opens the windows, and the other finds itself before them.
+        for ([_]u64{ microsecond, 0 }) |ahead| {
+            host.cnt += ahead;
+            const elapsed = host.now() - start;
+            host.cnt -= ahead;
+            try std.testing.expect(@abs(elapsed - (host.awake - awake)) <= 2 * std.time.ns_per_us);
+        }
+        host.run(1200, 0);
+    }
+    try std.testing.expectEqual(base, host.base());
 }
 
 test "host clock: a host without a counter's frequency reads the awake clock" {
