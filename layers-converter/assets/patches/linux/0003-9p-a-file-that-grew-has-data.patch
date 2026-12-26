@@ -1,0 +1,45 @@
+9p: a file that grew on the server has data beyond its old end
+
+netfs reads zeros from its "zero point" on without asking the server. 9p sets
+that point when it makes an inode and never again: when a file grew on the
+server and the inode stayed (it is open, mapped or watched), mmap() showed
+zeros in place of what was added.
+
+--- a/fs/9p/vfs_inode_dotl.c	2026-12-26 16:52:29
++++ b/fs/9p/vfs_inode_dotl.c	2026-12-26 17:08:16
+@@ -667,6 +667,17 @@
+ 	return 0;
+ }
+ 
++/*
++ * What the server says of a file's size. There is data up to there: netfs must
++ * not take what lies beyond the file's old end for zeros.
++ */
++static void v9fs_write_server_size(struct inode *inode, u64 size)
++{
++	netfs_write_remote_i_size(inode, size);
++	if (size > netfs_read_zero_point(inode))
++		netfs_write_zero_point(inode, size);
++}
++
+ /**
+  * v9fs_stat2inode_dotl - populate an inode structure with stat info
+  * @stat: stat structure
+@@ -698,7 +709,7 @@
+ 		inode->i_mode = mode;
+ 
+ 		spin_lock(&inode->i_lock);
+-		netfs_write_remote_i_size(inode, stat->st_size);
++		v9fs_write_server_size(inode, stat->st_size);
+ 		if (!(flags & V9FS_STAT2INODE_KEEP_ISIZE))
+ 			i_size_write(inode, stat->st_size);
+ 		inode->i_blocks = stat->st_blocks;
+@@ -730,7 +741,7 @@
+ 		spin_lock(&inode->i_lock);
+ 		if (!(flags & V9FS_STAT2INODE_KEEP_ISIZE) &&
+ 		    stat->st_result_mask & P9_STATS_SIZE) {
+-			netfs_write_remote_i_size(inode, stat->st_size);
++			v9fs_write_server_size(inode, stat->st_size);
+ 			i_size_write(inode, stat->st_size);
+ 		}
+ 		if (stat->st_result_mask & P9_STATS_BLOCKS)

@@ -20,9 +20,9 @@ make microterm-pack-aarch64
 ```
 
 The default source image is `docker.direct/aarch64/alpine/microterm`.
-The default kernel is stock Linux 7.4, built from the kernel.org release
-tarball with `layers-converter/assets/config/tinyarm/linux_arm64_config`
-(patches, if any, in `layers-converter/assets/patches/linux/`).
+The default kernel is Linux 7.4, built from the kernel.org release tarball with
+`layers-converter/assets/config/tinyarm/linux_arm64_config` and the patches in
+`layers-converter/assets/patches/linux/`, which are for the shared folders.
 
 The pack includes a TinyARM config at `pack/config`:
 
@@ -72,8 +72,9 @@ inside the share are the guest's: the host does not follow them.
 The host may change the workspace while the guest runs. The guest caches
 nothing of it, so `stat`, `open`, `read` and `readdir` show each change at once
 and a file replaced under an open descriptor is the old one, as on a local
-disk. Two things differ: inotify in the guest only reports what the guest did,
-and a memory mapping keeps the pages it has read. A saved machine resumes when
+disk. Two things differ: inotify in the guest only reports what the guest did
+(with a stock kernel not even that, below the share's root), and a memory
+mapping keeps the pages it has read. A saved machine resumes when
 files it had open were changed, moved or deleted meanwhile; reading a deleted
 one then fails with `ENOENT`.
 

@@ -1,0 +1,125 @@
+9p: without a cache, a lookup keeps the inode that somebody watches
+
+With cache=none each lookup makes a new inode, and dentries are dropped as
+soon as nobody uses them. inotify marks hold an inode, not a dentry: a watch
+heard only what was done through a dentry that something else kept, such as
+the mount's root or a process's working directory. A file watcher in a guest
+(Vite, webpack, chokidar, tsc --watch) watches every directory of a project
+and heard nothing of the files in them, not even of the guest's own writes.
+
+A lookup now returns the inode of an earlier lookup of the same file (its
+qid) while that inode has a watch. It gets the attributes that the lookup
+read, and its pages are dropped, so it shows the file as it is on the server,
+as a new inode would. Without a watch nothing changes.
+
+--- a/fs/9p/v9fs.h	2026-12-26 16:52:29
++++ b/fs/9p/v9fs.h	2026-12-26 16:52:29
+@@ -277,4 +277,27 @@
+ 		return v9fs_inode_from_fid(v9ses, fid, sb, 1);
+ }
+ 
++/* for @new of v9fs_inode_from_fid_dotl() */
++#define V9FS_NEW_UNLESS_WATCHED 2
++
++/**
++ * v9fs_get_lookup_inode_from_fid - Helper routine to populate an inode by
++ * issuing a attribute request, for a lookup without a cache
++ * @v9ses: session information
++ * @fid: fid to issue attribute request for
++ * @sb: superblock on which to create inode
++ *
++ * It is a new inode, or that of an earlier lookup if somebody watches it.
++ */
++static inline struct inode *
++v9fs_get_lookup_inode_from_fid(struct v9fs_session_info *v9ses,
++			       struct p9_fid *fid, struct super_block *sb)
++{
++	if (v9fs_proto_dotl(v9ses))
++		return v9fs_inode_from_fid_dotl(v9ses, fid, sb,
++						V9FS_NEW_UNLESS_WATCHED);
++	else
++		return v9fs_inode_from_fid(v9ses, fid, sb, 1);
++}
++
+ #endif
+--- a/fs/9p/vfs_inode.c	2026-12-26 16:52:29
++++ b/fs/9p/vfs_inode.c	2026-12-26 16:52:29
+@@ -751,7 +751,7 @@
+ 	} else if (v9ses->cache & (CACHE_META|CACHE_LOOSE)) {
+ 		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	} else {
+-		inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
++		inode = v9fs_get_lookup_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	}
+ 	/*
+ 	 * If we had a rename on the server and a parallel lookup
+--- a/fs/9p/vfs_inode_dotl.c	2026-12-26 16:52:29
++++ b/fs/9p/vfs_inode_dotl.c	2026-12-26 16:52:29
+@@ -83,6 +83,43 @@
+ 	return 0;
+ }
+ 
++/*
++ * Get a new inode, unless somebody watches (inotify) the one that an earlier
++ * lookup of the same file made: events go to an inode's marks, so a watch
++ * would hear nothing of what is done through another inode.
++ */
++static int v9fs_test_watched_inode_dotl(struct inode *inode, void *data)
++{
++#ifdef CONFIG_FSNOTIFY
++	struct v9fs_inode *v9inode = V9FS_I(inode);
++	struct p9_stat_dotl *st = (struct p9_stat_dotl *)data;
++
++	return READ_ONCE(inode->i_fsnotify_mask) && inode->i_nlink &&
++	       !inode_wrong_type(inode, st->st_mode) &&
++	       v9inode->qid.type == st->qid.type &&
++	       v9inode->qid.path == st->qid.path;
++#else
++	return 0;
++#endif
++}
++
++/*
++ * Without a cache, a lookup shows the file as it is on the server now. Make a
++ * watched inode do so too: its attributes, and what mmap() reads next.
++ */
++static void v9fs_renew_watched_inode_dotl(struct v9fs_session_info *v9ses,
++					  struct inode *inode,
++					  struct p9_stat_dotl *st)
++{
++	if (v9ses->cache & CACHE_WRITEBACK) {
++		v9fs_stat2inode_dotl(st, inode, V9FS_STAT2INODE_KEEP_ISIZE);
++		return;
++	}
++	v9fs_stat2inode_dotl(st, inode, 0);
++	if (S_ISREG(inode->i_mode) && inode->i_mapping->nrpages)
++		invalidate_inode_pages2(inode->i_mapping);
++}
++
+ static int v9fs_set_inode_dotl(struct inode *inode,  void *data)
+ {
+ 	struct v9fs_inode *v9inode = V9FS_I(inode);
+@@ -104,7 +141,9 @@
+ 	struct v9fs_session_info *v9ses = sb->s_fs_info;
+ 	int (*test)(struct inode *inode, void *data);
+ 
+-	if (new)
++	if (new == V9FS_NEW_UNLESS_WATCHED)
++		test = v9fs_test_watched_inode_dotl;
++	else if (new)
+ 		test = v9fs_test_new_inode_dotl;
+ 	else
+ 		test = v9fs_test_inode_dotl;
+@@ -112,8 +151,11 @@
+ 	inode = iget5_locked(sb, QID2INO(qid), test, v9fs_set_inode_dotl, st);
+ 	if (!inode)
+ 		return ERR_PTR(-ENOMEM);
+-	if (!(inode_state_read_once(inode) & I_NEW))
++	if (!(inode_state_read_once(inode) & I_NEW)) {
++		if (new)
++			v9fs_renew_watched_inode_dotl(v9ses, inode, st);
+ 		return inode;
++	}
+ 	/*
+ 	 * initialize the inode with the stat info
+ 	 * FIXME!! we may need support for stale inodes
