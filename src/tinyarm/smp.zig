@@ -1951,7 +1951,8 @@ const ChangingCode = struct {
         }, 0..) |insn, i| try self.cores.mem.writeInt(u32, base + i * 4, insn);
         try self.write(p, 1);
         try self.write(q, 1);
-        try self.expectFromQ(1);
+        // Often enough for the x86 JIT, whose threshold is its own.
+        for (0..20) |_| try self.expectFromQ(1);
         if (engine != .jit) return;
         if (comptime arm64_jit.enabled) {
             const jit = cpu.arm64_jit orelse return error.JitNotUsed;
