@@ -68,8 +68,11 @@ beyond 1 MiB. Input and output are the channels of
 `include/tinyarm.h` (MTMUX frames on stdin and stdout without an embedding host).
 
 The generic timer (`CNTVCT_EL0`, 62.5 MHz) counts the time the host is awake. While the host
-sleeps or hibernates it stands still, but for an eighth of a second at most each time, and it
-never goes back. The PL031 has the time of day.
+sleeps or hibernates it stands still, but for an eighth of a second at most each time. It does
+not go back, with one exception: on an AArch64 host whose own counter starts again within the
+eighth of a second where it was, as after two hibernations in quick succession, it may lose less
+than that (`src/tinyarm/host_clock.zig`). In the browser it is `performance.now()`, which on
+Windows also counts the time asleep. The PL031 has the time of day.
 
 EL0 may use the timers that the kernel opens in `CNTKCTL_EL1`.
 

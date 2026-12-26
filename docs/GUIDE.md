@@ -118,7 +118,7 @@ one core writes is seen by the others after an ISB, as on hardware.
 
 The guest's timers count the time the host is awake. While the host sleeps or hibernates the
 guest's clock stops, and then goes on where it was, so a guest that keeps the time of day by it
-is behind by that long until the time is set again.
+is behind by that long until the time is set again. In a browser on Windows it does not stop.
 
 ## Snapshots
 
