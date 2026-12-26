@@ -3136,6 +3136,8 @@ pub const FastState = extern struct {
     far_el1: u64 = 0,
     excl_va: u64 = 0,
     exec_gen: u64 = 1,
+    /// Cpu.smp_ic_last_page.
+    ic_page_ptr: ?*const u64 = null,
 };
 
 comptime {
@@ -3188,7 +3190,8 @@ comptime {
         std.debug.assert(@offsetOf(FastState, "far_el1") == 1560);
         std.debug.assert(@offsetOf(FastState, "excl_va") == 1568);
         std.debug.assert(@offsetOf(FastState, "exec_gen") == 1576);
-        std.debug.assert(@sizeOf(FastState) == 1584);
+        std.debug.assert(@offsetOf(FastState, "ic_page_ptr") == 1584);
+        std.debug.assert(@sizeOf(FastState) == 1600);
         std.debug.assert(@sizeOf(FastTlbEntry) == 16);
         std.debug.assert(@sizeOf(FastExecEntry) == 16);
         std.debug.assert(@sizeOf(FastRasEntry) == 32);
@@ -3819,6 +3822,7 @@ pub const FastEngine = struct {
         s.el = cpu.current_el;
         s.dit = @intFromBool(cpu.dit);
         s.cpu_ptr = cpu;
+        s.ic_page_ptr = &cpu.smp_ic_last_page;
         s.mem_ptr = mem;
 
         const el_idx: usize = if (cpu.current_el != 0) 1 else 0;
@@ -4252,10 +4256,12 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
 
     // ZERO-COPY FAST PATHS (stay pinned in assembly: zero atomic stores unless reclaim_requested!):
     if (!exact and ir.offset != opOffset(.cold)) {
-        // 1. SMP IC IVAU: unconditionally invalidate the first IC IVAU to each
+        // 1. IC IVAU. On SMP: unconditionally invalidate the first IC IVAU to each
         //    4 KiB page since the last DSB; deduplicate subsequent cache lines
         //    in the same 4 KiB page (`pa_page == cpu.smp_ic_last_page`).
-        //    Must unpin (`leaveAssembly`) before calling `smpInvalidateDecodedAt`, which
+        //    On one core: invalidate a page with decoded code. The assembly
+        //    does the next cache lines of the page.
+        //    Must unpin (`leaveAssembly`) before calling `invalidateDecodedAt`, which
         //    acquires `pool.lock` (avoids AB-BA deadlock with `reclaimLocked`).
         if ((insn & 0xffff_ffe0) == 0xd50b_7520) {
             if (state.el != 0 or (state.sctlr_el1 & (1 << 26)) != 0) {
@@ -4264,9 +4270,10 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
                 if (cpu.translateAddress(mem, va, .read)) |paddr| {
                     const prev_dec = cpu.decoded_epoch;
                     const pa_page = paddr & ~@as(u64, 0xfff);
-                    if (pa_page != cpu.smp_ic_last_page) {
+                    const is_smp = cpu.smpShared() != null;
+                    if (if (is_smp) pa_page != cpu.smp_ic_last_page else cpu.mayHaveDecodedCode(pa_page)) {
                         engine.leaveAssembly(cpu);
-                        cpu.smpInvalidateDecodedAt(paddr);
+                        cpu.invalidateDecodedAt(mem, paddr);
                         state.retired += 1;
                         state.pc = state.pc +% 4;
                         if (cpu.decoded_epoch != engine.seen_decoded_epoch) {
@@ -4276,6 +4283,7 @@ fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
                         }
                         return fastResolve(state);
                     }
+                    if (!is_smp) cpu.invalidateDecodedAt(mem, paddr);
                     state.retired += 1;
                     const next_pc = state.pc +% 4;
                     state.pc = next_pc;
@@ -4644,10 +4652,10 @@ fn classifyMemMissFast(word: u32, state: *const FastState) ?MemHint {
             const rt: u5 = @intCast(word & 31);
             return .{ .addr = state.x[rt] & ~@as(u64, 63), .bytes = 64, .is_write = true };
         }
-        // DC CVAC/CVAP/CVADP/CIVAC (crm = 10, 12, 13, 14) / IC IVAU (crm = 5, UP only)
+        // DC CVAC/CVAP/CVADP/CIVAC (crm = 10, 12, 13, 14)
         if ((word & 0xffff_f0e0) == 0xd50b_7020) {
             const crm = (word >> 8) & 15;
-            if (crm == 10 or crm == 12 or crm == 13 or crm == 14 or (crm == 5 and (state.flags & flag_smp) == 0)) {
+            if (crm == 10 or crm == 12 or crm == 13 or crm == 14) {
                 if (state.el == 0 and (state.sctlr_el1 & (1 << 26)) == 0) return null;
                 const rt: u5 = @intCast(word & 31);
                 return .{ .addr = state.x[rt], .bytes = 1, .is_write = false };

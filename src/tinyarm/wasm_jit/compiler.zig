@@ -2471,7 +2471,7 @@ fn decodeTerm(pc: u64, insn: u32, el: u2, uci_enabled: bool, smp_active: bool) s
                 (insn & 0xffff_ffe0) == 0xd50b_7c20 or // DC CVAP
                 (insn & 0xffff_ffe0) == 0xd50b_7d20 or // DC CVADP
                 (insn & 0xffff_ffe0) == 0xd50b_7e20 or // DC CIVAC
-                (insn & 0xffff_ffe0) == 0xd50b_7520) // IC IVAU (both single-core & fast inline SMP!)
+                (insn & 0xffff_ffe0) == 0xd50b_7520) // IC IVAU
             {
                 return .{ .is_term = false, .kind = .fallthrough, .cond = 0, .reg = 0, .bit_pos = 0, .is64 = true, .taken_pc = 0 };
             }

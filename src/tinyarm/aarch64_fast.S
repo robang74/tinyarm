@@ -4703,7 +4703,8 @@ Ldc_cvau:
 1:
     NEXT
 
-/* IC IVAU: verify read translation on single-core, zero-copy fast path on SMP */
+/* IC IVAU: on single-core a NOP for the page of the last one (Cpu.smp_ic_last_page), after
+   verifying the read translation; else, and always on SMP, a zero-copy fast path */
 Lic_ivau:
     tbnz x27, #FLAG_SMP, Lvcold3
     tbnz x27, #FLAG_EL1, 1f
@@ -4712,6 +4713,11 @@ Lic_ivau:
 1:
     READ_X x12, IR_RD
     TLB x21, 1, Lvcold3
+    and x10, x12, #0xfffffffffffff000   /* x12 is a host address now */
+    ldr x9, [x19, #FS_IC_PAGE_PTR]
+    ldr x9, [x9]
+    eor x9, x9, x10
+    cbnz x9, Lvcold3
     NEXT
 
 /* ISB: pure NOP on single-core; on SMP check shared decoded_epoch */

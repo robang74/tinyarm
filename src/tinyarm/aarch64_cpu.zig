@@ -1964,6 +1964,8 @@ pub const Cpu = struct {
     /// Broadcast IC IVAU / IC IALLUIS since the last DSB: generation, last
     /// invalidated 4 KiB physical page in this batch, and target CPUs.
     smp_ic_generation: u64 = 0,
+    /// On a one-core machine: the host address of the page that the last IC IVAU
+    /// was for, until a page gets decoded code (invalidateDecodedAt).
     smp_ic_last_page: u64 = tlb_invalid_tag,
     smp_ic_targets: u64 = 0,
     /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
@@ -2125,6 +2127,7 @@ pub const Cpu = struct {
         self.code_cache_page_ptr = undefined;
         self.code_cache_vtag = tlb_invalid_tag;
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        self.smp_ic_last_page = tlb_invalid_tag;
         self.timer_local_max_ticks = 0;
         self.decoded_cache.reset();
         self.el1_user_code_decoded = false;
@@ -10622,10 +10625,9 @@ pub const Cpu = struct {
             return;
         }
 
-        // IC IALLUIS / IC IALLU: on multi-core machines every decoded block
-        // goes (single-core machines track code stores exactly).
+        // IC IALLUIS / IC IALLU: every decoded block goes.
         if (op0 == 1 and op1 == 0 and crn == 7 and (crm == 1 or crm == 5) and op2 == 0) {
-            if (self.smpShared() != null) self.smpInvalidateAllDecoded();
+            self.invalidateAllDecoded();
             return;
         }
 
@@ -10640,8 +10642,9 @@ pub const Cpu = struct {
             return;
         }
 
-        // DC CVAC/CVAP/CVADP/CIVAC, IC IVAU: no cache to maintain, but
-        // the address must translate (a data abort, reported as a read).
+        // DC CVAC/CVAP/CVADP/CIVAC: no cache to maintain, but the address must
+        // translate (a data abort, reported as a read). IC IVAU: that too, and
+        // what was decoded from the page goes.
         if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 12 or crm == 13 or crm == 14)) {
             const vaddr = self.readReg(rt, 64);
             const paddr = self.translateAddress(mem, vaddr, .read) catch |err| {
@@ -10649,9 +10652,7 @@ pub const Cpu = struct {
                 self.debug_fault_access = .read;
                 return err;
             };
-            // IC IVAU on a multi-core machine: code another core decoded may
-            // have changed under a store that missed the tracking bit.
-            if (self.smpShared() != null and crm == 5) self.smpInvalidateDecodedAt(paddr);
+            if (crm == 5) self.invalidateDecodedAt(mem, paddr);
             return;
         }
     }
@@ -17861,6 +17862,7 @@ pub const Cpu = struct {
             _ = atomic64.rmwU64(word, .Or, bit, .seq_cst);
         } else {
             word.* |= bit;
+            self.forgetIcPage();
         }
         return true;
     }
@@ -17882,8 +17884,17 @@ pub const Cpu = struct {
             const prev = word.*;
             if ((prev & bit) != 0) return false;
             word.* = prev | bit;
+            self.forgetIcPage();
             if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
             return true;
+        }
+    }
+
+    /// A page has decoded code now, so the next IC IVAU has to look (one core).
+    inline fn forgetIcPage(self: *Cpu) void {
+        self.smp_ic_last_page = tlb_invalid_tag;
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.last_ic_vpage = tlb_invalid_tag;
         }
     }
 
@@ -17993,6 +18004,29 @@ pub const Cpu = struct {
                 if (self.x86_jit) |xj| xj.invalidateCode();
             }
         }
+    }
+
+    /// IC IVAU: the guest changed code in the page of `paddr`, or let a device do it.
+    /// The stores that a core sees are not all there is: a disk or a share writes a
+    /// file's code into memory that had another program's before, and no engine
+    /// hears of it. The guest does, and tells with this instruction.
+    pub fn invalidateDecodedAt(self: *Cpu, mem: *memory.MachineMemory, paddr: u64) void {
+        if (self.smpShared() != null) return self.smpInvalidateDecodedAt(paddr);
+        const page = paddr >> page_shift;
+        if (self.mayHaveDecodedCode(paddr)) {
+            if (page < decoded_code_page_limit) self.code_page_bits[@intCast(page / 64)] &= ~(@as(u64, 1) << @intCast(page % 64));
+            self.decoded_code_writes +%= 1;
+            self.invalidateDecodedPage(paddr);
+        }
+        // The page's other lines have nothing left to do, which compiled code and
+        // the fast engine see by themselves.
+        const host = if (page < decoded_code_page_limit) mem.physicalPagePtr(paddr & ~min_page_mask) else null;
+        self.smp_ic_last_page = if (host) |ptr| @intFromPtr(ptr) else tlb_invalid_tag;
+    }
+
+    /// `isTrackedCodePage`, and true for the pages that are never tracked.
+    pub inline fn mayHaveDecodedCode(self: *const Cpu, paddr: u64) bool {
+        return paddr >> page_shift >= decoded_code_page_limit or self.isTrackedCodePage(paddr);
     }
 
     inline fn bumpDecodedEpoch(self: *Cpu) void {
@@ -18485,7 +18519,7 @@ pub const Cpu = struct {
         self.smp_ic_targets |= targets;
     }
 
-    fn smpInvalidateAllDecoded(self: *Cpu) void {
+    fn invalidateAllDecoded(self: *Cpu) void {
         if (self.smpShared()) |shared| {
             const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
             for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, new_epoch, .seq_cst);
@@ -18496,20 +18530,7 @@ pub const Cpu = struct {
             self.block_generation +%= 1;
             self.user_block_generation = self.newUserEpoch();
             self.refreshBlockValidity();
-            if (self.fast_engine) |fe| {
-                fe.bumpExecGen();
-                fe.seen_decoded_epoch = self.decoded_epoch;
-                fe.state.tlb_done = self.decoded_epoch;
-            }
-            if (comptime wasm_jit.enabled) {
-                if (self.wasm_jit) |wj| wj.invalidateCode();
-            }
-            if (comptime arm64_jit.enabled) {
-                if (self.arm64_jit) |aj| aj.invalidateCode();
-            }
-            if (comptime x86_jit.enabled) {
-                if (self.x86_jit) |xj| xj.invalidateCode();
-            }
+            self.invalidateAllCompiled();
             const per = &shared.per_cpu[self.cpu_index];
             if (per.code_done.load(.monotonic) < self.decoded_epoch) {
                 per.code_done.store(self.decoded_epoch, .seq_cst);
@@ -18518,6 +18539,25 @@ pub const Cpu = struct {
         } else {
             self.bumpDecodedEpoch();
             for (self.code_write_epoch) |*slot| slot.* = self.decoded_epoch;
+            self.invalidateAllCompiled();
+        }
+    }
+
+    /// What the engines made of the code before `decoded_epoch`.
+    fn invalidateAllCompiled(self: *Cpu) void {
+        if (self.fast_engine) |fe| {
+            fe.bumpExecGen();
+            fe.seen_decoded_epoch = self.decoded_epoch;
+            fe.state.tlb_done = self.decoded_epoch;
+        }
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.invalidateCode();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.invalidateCode();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.invalidateCode();
         }
     }
 
@@ -24601,6 +24641,102 @@ test "aarch64 code write re-decodes only blocks on the written page" {
     try std.testing.expectEqual(@as(u64, 3), cpu.regs[2]);
     // The block on the other page was revalidated, not decoded again.
     try std.testing.expectEqual(fills + 1, cpu.decoded_fills);
+}
+
+test "aarch64 code that a device wrote runs after the guest's IC, on one core too" {
+    // A page of the file cache gets another file's code from a disk, by no store
+    // that a core sees. Then the kernel maintains it, line by line.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const disk = code + 0x3000;
+    const rounds = 8;
+    const calls = 40;
+    const program = [_]u32{
+        0xd280_0000 | calls << 5 | 3, // round: mov x3, #calls
+        0xd63f_0280, // call: blr x20
+        0x8b00_00a5, // add x5, x5, x0
+        0xd63f_02a0, // blr x21
+        0x8b00_00c6, // add x6, x6, x0
+        0xf100_0463, // subs x3, x3, #1
+        0x54ff_ff61, // b.ne call
+        0xf900_02d7, // str x23, [x22]
+        0xf940_02c1, // wait: ldr x1, [x22]
+        0xb5ff_ffe1, // cbnz x1, wait
+        0xaa14_03e2, // mov x2, x20
+        0xf940_0044, // line: ldr x4, [x2] (its translation is known then)
+        0xd50b_7522, // ic ivau, x2
+        0x9101_0042, // add x2, x2, #64
+        0xeb16_005f, // cmp x2, x22
+        0x54ff_ff83, // b.lo line
+        0xd503_3b9f, // dsb ish
+        0xd503_3fdf, // isb
+        0xf100_06f7, // subs x23, x23, #1
+        0x54ff_fda1, // b.ne round
+        0xd503_207f, // wfi
+    };
+    const Disk = struct {
+        /// The two functions return `value` and `value` + 100.
+        fn read(ram: []u8, functions: [2]u64, value: u32) void {
+            for (functions, [_]u32{ value, value + 100 }) |function, result| {
+                writeInsn(ram, function, 0xd280_0000 | result << 5); // mov x0, #result
+                writeInsn(ram, function + 4, 0xd65f_03c0); // ret
+            }
+        }
+
+        fn afterStep(_: *anyopaque, cpu: *Cpu, mem: *memory.MachineMemory) anyerror!void {
+            const command = try mem.readInt(u64, disk, .read);
+            if (command != 0) {
+                read(mem.ram, cpu.regs[20..22].*, @intCast(command));
+                try mem.writeInt(u64, disk, 0);
+            }
+            if (cpu.wfi_wait) cpu.power_down = true;
+        }
+    };
+    const Engine = enum { interpreter, threaded, fast, jit };
+    for ([_]Engine{ .interpreter, .threaded, .fast, .jit }) |engine| {
+        for ([_]struct { maintenance: u32, functions: [2]u64 = .{ code + 0x1000, code + 0x2000 } }{
+            .{ .maintenance = 0xd50b_7522 }, // ic ivau, x2: two pages
+            .{ .maintenance = 0xd50b_7522, .functions = .{ code + 0x2000, code + 0x2800 } }, // and always the same one
+            .{ .maintenance = 0xd508_751f }, // ic iallu
+            .{ .maintenance = 0xd508_711f }, // ic ialluis
+        }) |case| {
+            for (program, 0..) |word, index| writeInsn(fixture.ram, code + index * 4, word);
+            writeInsn(fixture.ram, code + 12 * 4, case.maintenance);
+            Disk.read(fixture.ram, case.functions, rounds + 1);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine != .interpreter;
+            cpu.fast_enabled = engine == .fast or engine == .jit;
+            cpu.jit_enabled = engine == .jit;
+            cpu.jit_threshold = 2;
+            cpu.regs[20..22].* = case.functions;
+            cpu.regs[22] = disk;
+            cpu.regs[23] = rounds;
+            // Enough steps that the engines do not count them exactly.
+            try cpu.runForWithHooks(&fixture.mem, 100_000_000, .{ .context = undefined, .after_step = Disk.afterStep, .interval = 1000 });
+            try std.testing.expect(cpu.power_down);
+            const sum = calls * (rounds * (rounds + 3) / 2);
+            if (cpu.regs[5] != sum or cpu.regs[6] != sum + calls * rounds * 100) {
+                std.debug.print("{t}, {any}: {d} and {d}, expected {d} and {d}\n", .{ engine, case, cpu.regs[5], cpu.regs[6], sum, sum + calls * rounds * 100 });
+                return error.TestUnexpectedResult;
+            }
+            if (comptime arm64_jit.enabled) {
+                if (engine == .jit) {
+                    const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+                    if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+                }
+            }
+            if (comptime x86_jit.enabled) {
+                if (engine == .jit) {
+                    const jit = cpu.x86_jit orelse return error.JitNotUsed;
+                    if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+                }
+            }
+        }
+    }
 }
 
 test "aarch64 page caches do not leak EL1 permissions to EL0" {

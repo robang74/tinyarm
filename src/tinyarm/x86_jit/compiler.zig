@@ -856,7 +856,8 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
     if (ctx.el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7b20) return true;
     // EL1 DC IVAC = NOP
     if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd508_7620) return true;
-    // Single-core IC IVAU: translation check only
+    // Single-core IC IVAU: a translation check, and nothing more for the page of the last
+    // one (Cpu.smp_ic_last_page), as for 63 of a page's 64 cache lines.
     if (!ctx.smp_active and ctx.el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7520) {
         ctx.clobberFlags();
         const rt_reg: u5 = @truncate(insn & 0x1f);
@@ -864,10 +865,18 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
         ctx.cb.movReg64(R.rax, ht);
         const miss_br = ctx.emitSoftTlbCheck(false, 1);
         const fast_op = ctx.cb.pos;
+        ctx.cb.movReg64(R.rcx, ctx.loadX(rt_reg, R.rcx));
+        ctx.cb.andImm(true, R.rcx, 0xfff);
+        ctx.cb.subReg(true, R.rax, R.rcx); // host address of the page
+        ctx.cb.ldr64(R.rcx, r_cpu, @intCast(off_cpu_smp_ic_last_page));
+        ctx.cb.cmpReg(true, R.rax, R.rcx);
+        const same_br = ctx.cb.jccRel32(Cond.e);
+        ctx.emitFallbackStep(pc, insn);
         const done_br = ctx.cb.jmpRel32();
         ctx.cb.patchRel32(miss_br, ctx.cb.pos);
         ctx.emitTlbFillOrFallback(pc, insn, false, 1, fast_op);
         ctx.cb.patchRel32(done_br, ctx.cb.pos);
+        ctx.cb.patchRel32(same_br, ctx.cb.pos);
         return true;
     }
     // DC ZVA = fast 64-byte zero via 4x `vmovdqu [rax + off], xmm12(0)`!
