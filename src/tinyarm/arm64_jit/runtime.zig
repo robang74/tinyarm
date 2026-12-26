@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const cpu_profile_options = @import("cpu_profile_options");
 const aarch64_cpu = @import("../aarch64_cpu.zig");
+const host_clock = @import("../host_clock.zig");
 const fast_engine = @import("../aarch64_fast.zig");
 const memory = @import("../memory.zig");
 const enc = @import("enc.zig");
@@ -121,6 +122,18 @@ pub const Stats = struct {
 ///   enter(cpu: *Cpu, mem: *MachineMemory, jit: *Arm64Jit, budget: i64, entry_ptr: usize) -> i64
 pub const EnterFn = *const fn (*aarch64_cpu.Cpu, *memory.MachineMemory, *Arm64Jit, i64, usize) callconv(.c) i64;
 
+/// The clock's window and this guest's place in its time, for compiled reads of the counter,
+/// which load these as pairs (Arm64Jit.syncTimer).
+pub const Timer = extern struct {
+    /// Where the clock has the number of its window, and that of this one.
+    current_number: *const u64 = host_clock.current_number,
+    number: u64 = host_clock.no_window,
+    opened_cnt: u64 = 0,
+    base_cnt: u64 = 0,
+    bias_ns: i64 = 0,
+    start_insn: u64 = 0,
+};
+
 pub const Arm64Jit = struct {
     // Hot fields accessed directly via small positive offsets from `x25` (`*Arm64Jit`)!
     exit_pc: u64 = 0,
@@ -138,8 +151,8 @@ pub const Arm64Jit = struct {
     seen_tlb_req: u64 = 0,
     cur_el: u64 = 0,
     mem_ptr: usize = 0,
-    timer_bias_ns: u64 = 0,
-    timer_start_insn: u64 = 0,
+    /// Aligned so that it comes first, within reach of an LDP.
+    timer: Timer align(16) = .{},
     helpers: HelperPtrs = .{},
     temp_v128: [16]u8 align(16) = @splat(0),
     /// Saved trampoline return slot (holds callee-saved frame + return address to Zig).
@@ -533,10 +546,6 @@ pub const Arm64Jit = struct {
     fn syncSmpPointers(self: *Arm64Jit, cpu: *aarch64_cpu.Cpu) void {
         self.seen_epoch = cpu.decoded_epoch;
         self.cur_el = cpu.current_el;
-        if (cpu.hostTimerFastParams()) |tf| {
-            self.timer_bias_ns = @bitCast(tf.bias_ns);
-            self.timer_start_insn = tf.start_insn;
-        }
         if (cpu.smpShared()) |shared| {
             const per = &shared.per_cpu[cpu.cpu_index];
             self.smp_active = 1;
@@ -551,6 +560,17 @@ pub const Arm64Jit = struct {
             self.smp_irq_sig_ptr = 0;
             self.up_irq_pending = @intFromBool(cpu.irqPendingNow());
         }
+    }
+
+    /// Gives compiled code the window the clock has now. It does not use an older one.
+    inline fn syncTimer(self: *Arm64Jit, cpu: *const aarch64_cpu.Cpu) void {
+        self.timer = if (cpu.hostTimerFastParams()) |params| .{
+            .number = params.window.number,
+            .opened_cnt = params.window.opened_cnt,
+            .base_cnt = params.window.base_cnt,
+            .bias_ns = params.bias_ns,
+            .start_insn = params.start_insn,
+        } else .{};
     }
 
     fn lookupOrCompile(self: *Arm64Jit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64) ?usize {
@@ -677,7 +697,7 @@ pub const Arm64Jit = struct {
         var executed: u64 = 0;
         defer if (executed > 0 and cpu.timer_started) {
             if (cpu.timer_io) |io| {
-                cpu.timer_last_ns = @max(cpu.timer_last_ns, aarch64_cpu.hostAwakeNs(io));
+                cpu.timer_last_ns = @max(cpu.timer_last_ns, host_clock.awakeNs(io));
             }
         };
         const max_chunk: u64 = if (cpu.smpShared() != null) 4096 else 65536;
@@ -695,6 +715,7 @@ pub const Arm64Jit = struct {
             if (can_enter_jit) {
                 if (self.lookupOrCompile(cpu, mem, cpu.pc)) |code_ptr| {
                     self.syncSmpPointers(cpu);
+                    self.syncTimer(cpu);
                     const rem: i64 = @intCast(if (exact) left_in_limit - exact_margin else left_in_limit);
                     self.faulted = 0;
                     self.exit_reason = ExitReason.budget;
@@ -865,6 +886,8 @@ fn helperStepOne(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *Arm64J
         return 1;
     };
     cpu.insn_counter = cnt_before;
+    // MRS of the counter: compiled code could not use its window, and the clock has a new one.
+    if (insn & 0xffff_ff80 == 0xd53b_e000) jit.syncTimer(cpu);
     if (cpu.pc == pc +% 4 and
         !cpu.power_down and
         !cpu.wfi_wait and

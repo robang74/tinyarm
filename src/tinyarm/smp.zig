@@ -31,7 +31,9 @@ const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
 const virt = @import("virt.zig");
 const hostwake = @import("hostwake.zig");
+const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
+const arm64_jit = @import("arm64_jit/runtime.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
 
 pub const max_cpus = gicv3.max_cpus;
@@ -1366,6 +1368,122 @@ test "smp cross-core JIT publication into hot page without reader ISB (IC IALLUI
 test "smp mutual concurrent IC IVAU + DSB ISH never deadlocks" {
     try runSmpMutualIcDsbTest(true);
     try runSmpMutualIcDsbTest(false);
+}
+
+/// Two cores pass the counter's value to and fro while the host's own counter jumps. Neither may
+/// read less than the other had.
+fn runSmpCounterTest(engine: enum { interpreter, fast, jit }) !void {
+    if (comptime !enabled or !host_clock.uses_counter) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    host_clock.testing.restart(null);
+    defer host_clock.testing.restart(null);
+
+    const ram_base: u64 = @import("boot.zig").ram_base_addr;
+    const core_pc = [2]u64{ ram_base, ram_base + 0x1000 };
+    const mailbox = [2]u64{ ram_base + 0x4000, ram_base + 0x4100 };
+    const went_back: u64 = ram_base + 0x4200;
+    const rounds: u64 = ram_base + 0x4300;
+    const stop: u64 = ram_base + 0x4400;
+
+    const ram = try allocator.alignedAlloc(u8, .@"16", 256 * 1024);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+    var bus: devices.DeviceBus = .{ .virtio = &.{} };
+    var mem: memory.MachineMemory = .{ .low_ram = &.{}, .ram = ram, .devices = &bus };
+
+    for (0..2) |core| {
+        var code: [64]u32 = undefined;
+        var n: usize = 0;
+        if (core == 0) { // PSCI CPU_ON
+            emitTestLoadImm64(&code, &n, 0, 0xc400_0003);
+            emitTestLoadImm64(&code, &n, 1, 1);
+            emitTestLoadImm64(&code, &n, 2, core_pc[1]);
+            emitTestLoadImm64(&code, &n, 3, 0);
+            code[n] = 0xd400_0002; // hvc #0
+            n += 1;
+        }
+        emitTestLoadImm64(&code, &n, 20, 0);
+        emitTestLoadImm64(&code, &n, 21, mailbox[1 - core]);
+        emitTestLoadImm64(&code, &n, 22, stop);
+        emitTestLoadImm64(&code, &n, 23, went_back);
+        emitTestLoadImm64(&code, &n, 24, mailbox[core]);
+        emitTestLoadImm64(&code, &n, 25, rounds);
+        for ([_]u32{
+            0xc8df_fea5, // l: ldar x5, [x21]
+            0xd503_3fdf, //    isb
+            0xd53b_e040, //    mrs  x0, cntvct_el0
+            0xeb05_001f, //    cmp  x0, x5
+            emitTestBcond(2, 2), // b.hs ok
+            0xf900_02e5, //    str  x5, [x23]  (it is not 0)
+            0xc89f_ff00, // ok: stlr x0, [x24]
+            0x9100_0694, //    add  x20, x20, #1
+            0xf940_02c6, //    ldr  x6, [x22]
+            0xb4ff_fee6, //    cbz  x6, l
+        }) |insn| {
+            code[n] = insn;
+            n += 1;
+        }
+        if (core == 0) { // PSCI SYSTEM_OFF
+            code[n] = 0xf900_0334; // str x20, [x25]
+            n += 1;
+            emitTestLoadImm64(&code, &n, 0, 0x8400_0008);
+            code[n] = 0xd400_0002; // hvc #0
+        } else {
+            code[n] = emitTestB(0);
+        }
+        n += 1;
+        for (code[0..n], 0..) |word, i| try mem.writeInt(u32, core_pc[core] + i * 4, word);
+    }
+
+    var boot_cpu = try aarch64_cpu.Cpu.initWithAllocator(allocator, core_pc[0], ram_base + 0x8000);
+    defer boot_cpu.deinit();
+    boot_cpu.aot_enabled = false;
+    boot_cpu.fast_enabled = engine == .fast;
+    boot_cpu.jit_enabled = engine == .jit;
+    boot_cpu.jit_threshold = 2;
+    boot_cpu.updateTimer(io);
+    const began = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    const start = boot_cpu.genericTimerCounter();
+
+    const shared = try Shared.create(allocator, io, 2, &boot_cpu, &mem, &bus);
+    defer shared.destroy();
+    try shared.start();
+
+    const Host = struct {
+        const changes = 60;
+
+        fn run(host_io: std.Io, stop_word: *u64) void {
+            for (0..changes) |i| {
+                host_io.sleep(.fromMilliseconds(3), .awake) catch {};
+                host_clock.testing.change(i, changes);
+            }
+            @atomicStore(u64, stop_word, 1, .release);
+        }
+    };
+    const host = try std.Thread.spawn(.{}, Host.run, .{ io, @as(*u64, @ptrCast(@alignCast(ram[@intCast(stop - ram_base)..].ptr))) });
+    try boot_cpu.runForWithHooks(&mem, std.math.maxInt(u64), null);
+    host.join();
+    shared.stopAll();
+
+    try std.testing.expect(shared.takeFailure() == null);
+    try std.testing.expectEqual(@as(u64, 0), try mem.readInt(u64, went_back, .read));
+    const reads = try mem.readInt(u64, rounds, .read);
+    try std.testing.expect(reads > 1000);
+    if (comptime arm64_jit.enabled) {
+        if (engine == .jit) try std.testing.expect(boot_cpu.arm64_jit.?.stats.jit_insns > reads);
+    }
+    // The counter never stood still: it has all the time the host was awake.
+    const counted = @as(i96, boot_cpu.genericTimerCounter() - start) * 16;
+    const awake = std.Io.Timestamp.now(io, .awake).toNanoseconds() - began;
+    try std.testing.expect(counted >= Host.changes * 3 * std.time.ns_per_ms - 16);
+    try std.testing.expect(counted <= awake + (Host.changes + 1) * host_clock.testing.windowNs());
+}
+
+test "smp cores never read the counter behind each other while the host's counter jumps" {
+    try runSmpCounterTest(.interpreter);
+    try runSmpCounterTest(.fast);
+    try runSmpCounterTest(.jit);
 }
 
 test "a core keeps no address space that a TLBI of another core may still be for" {

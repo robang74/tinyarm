@@ -15,10 +15,12 @@
 //! - Native `b`/`b.cond`/`cbz`/`cbnz`/`tbz`/`tbnz` for internal CFG edges and
 //!   direct native `br x16` inter-region chaining via the 2-way 2048-set `Xfer` cache.
 const std = @import("std");
+const builtin = @import("builtin");
 const cpu_profile_options = @import("cpu_profile_options");
 const enc = @import("enc.zig");
 const rt = @import("runtime.zig");
 const aarch64_cpu = @import("../aarch64_cpu.zig");
+const host_clock = @import("../host_clock.zig");
 const fast_engine = @import("../aarch64_fast.zig");
 const unallocated = @import("../aarch64_unallocated.zig");
 const memory = @import("../memory.zig");
@@ -72,8 +74,11 @@ const off_jit_faulted: u32 = @offsetOf(rt.Arm64Jit, "faulted");
 const off_jit_xfer_gen_el0: u32 = @offsetOf(rt.Arm64Jit, "xfer_gen_el0");
 const off_jit_cur_el: u32 = @offsetOf(rt.Arm64Jit, "cur_el");
 const off_jit_mem_ptr: u32 = @offsetOf(rt.Arm64Jit, "mem_ptr");
-const off_jit_timer_bias_ns: u32 = @offsetOf(rt.Arm64Jit, "timer_bias_ns");
-const off_jit_timer_start_insn: u32 = @offsetOf(rt.Arm64Jit, "timer_start_insn");
+/// Pairs: where the number of the clock's window is and that of the core's, where that starts and
+/// the counter at its base, the time and the ticks to add.
+const off_jit_timer_number: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "current_number");
+const off_jit_timer_window: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "opened_cnt");
+const off_jit_timer_bias: u32 = @offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "bias_ns");
 const off_jit_helpers: u32 = @offsetOf(rt.Arm64Jit, "helpers");
 const off_jit_temp_v128: u32 = @offsetOf(rt.Arm64Jit, "temp_v128");
 const off_jit_smp_epoch_ptr: u32 = @offsetOf(rt.Arm64Jit, "smp_epoch_ptr");
@@ -89,6 +94,10 @@ comptime {
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "current_el")) == 1);
     std.debug.assert(@sizeOf(@FieldType(aarch64_cpu.Cpu, "exclusive_valid")) == 1);
     std.debug.assert(@offsetOf(rt.Arm64Jit, "xfer_gen_el1") == off_jit_xfer_gen_el0 + 8);
+    std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "number") == off_jit_timer_number + 8);
+    std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "base_cnt") == off_jit_timer_window + 8);
+    std.debug.assert(@offsetOf(rt.Arm64Jit, "timer") + @offsetOf(rt.Timer, "start_insn") == off_jit_timer_bias + 8);
+    std.debug.assert(off_jit_timer_bias < 512); // An LDP's reach.
 }
 
 // Fixed host registers during JIT execution
@@ -2245,32 +2254,51 @@ fn emitInsn(ctx: *Ctx, pc: u64, insn: u32) void {
             if (rd != 31) {
                 ctx.cb.isb();
                 ctx.cb.mrsCntvct(r_tmp0);
-                ctx.cb.movImm64(r_tmp1, tf.base_cnt);
-                ctx.cb.subReg64(r_tmp0, r_tmp0, r_tmp1);
-                ctx.cb.bicAsr63(r_tmp0, r_tmp0);
-                if (tf.mult_lo == 0) {
-                    if (tf.mult_hi == 1) {
+                if (comptime builtin.is_test) {
+                    ctx.cb.movImm64(r_tmp1, @intFromPtr(&host_clock.testing.counter_offset));
+                    ctx.cb.ldr64(r_tmp1, r_tmp1, 0);
+                    ctx.cb.addReg64(r_tmp0, r_tmp0, r_tmp1, 0);
+                }
+                // As Clock.now does it (host_clock.zig): the core's copy of the window must still
+                // be the clock's, and the counter in it. If not, the interpreter reads the
+                // counter: that opens a window if there is none, and brings a new copy.
+                ctx.cb.ldp64(r_scr0, r_scr1, r_jit, off_jit_timer_number);
+                ctx.cb.ldp64(r_tmp1, r_tmp2, r_jit, off_jit_timer_window);
+                ctx.cb.ldr64(r_scr0, r_scr0, 0);
+                ctx.cb.subReg64(r_tmp1, r_tmp0, r_tmp1);
+                ctx.cb.eorReg64(r_scr0, r_scr0, r_scr1);
+                ctx.cb.orrRegLsr64(r_tmp1, r_scr0, r_tmp1, @intCast(tf.scale.window_shift));
+                const outside = ctx.cb.pos;
+                ctx.cb.cbnz64(r_tmp1, 0);
+                ctx.cb.subReg64(r_tmp0, r_tmp0, r_tmp2);
+                const mult_hi = tf.scale.mult_hi;
+                const mult_lo = tf.scale.mult_lo;
+                if (mult_lo == 0) {
+                    if (mult_hi == 1) {
                         // 1 GHz host counter (Graviton3/4, ARMv8.6+): 1 tick == 1 ns.
-                    } else if (tf.mult_hi != 0 and std.math.isPowerOfTwo(tf.mult_hi)) {
-                        ctx.cb.lslImm64(r_tmp0, r_tmp0, @intCast(@ctz(tf.mult_hi)));
+                    } else if (mult_hi != 0 and std.math.isPowerOfTwo(mult_hi)) {
+                        ctx.cb.lslImm64(r_tmp0, r_tmp0, @intCast(@ctz(mult_hi)));
                     } else {
-                        ctx.cb.movImm64(r_tmp1, tf.mult_hi);
+                        ctx.cb.movImm64(r_tmp1, mult_hi);
                         ctx.cb.madd64(r_tmp0, r_tmp0, r_tmp1, 31);
                     }
                 } else {
-                    ctx.cb.movImm64(r_tmp2, tf.mult_lo);
+                    ctx.cb.movImm64(r_tmp2, mult_lo);
                     ctx.cb.umulh64(r_tmp2, r_tmp0, r_tmp2);
-                    ctx.cb.movImm64(r_tmp1, tf.mult_hi);
+                    ctx.cb.movImm64(r_tmp1, mult_hi);
                     ctx.cb.madd64(r_tmp0, r_tmp0, r_tmp1, r_tmp2);
                 }
-                ctx.cb.ldr64(r_tmp1, r_jit, off_jit_timer_bias_ns);
+                ctx.cb.ldp64(r_tmp1, r_tmp2, r_jit, off_jit_timer_bias);
                 ctx.cb.addReg64(r_tmp0, r_tmp0, r_tmp1, 0);
                 ctx.cb.bicAsr63(r_tmp0, r_tmp0);
-                ctx.cb.lsrImm64(r_tmp0, r_tmp0, 4);
-                ctx.cb.ldr64(r_tmp1, r_jit, off_jit_timer_start_insn);
                 const hd = ctx.dstX(rd, r_tmp0);
-                ctx.cb.addReg64(hd, r_tmp0, r_tmp1, 0);
+                ctx.cb.addRegLsr64(hd, r_tmp2, r_tmp0, 4);
                 ctx.commitX(rd, r_tmp0);
+                const done = ctx.cb.pos;
+                ctx.cb.bRel(0);
+                ctx.cb.patchImm19(outside, ctx.cb.pos);
+                ctx.emitFallbackStep(pc, insn);
+                ctx.cb.patchB(done, ctx.cb.pos);
             }
             return;
         }

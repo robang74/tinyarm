@@ -24,6 +24,7 @@ test {
     _ = @import("gicv3.zig");
     _ = @import("smp.zig");
     _ = @import("hostwake.zig");
+    _ = @import("host_clock.zig");
     _ = @import("virt.zig");
     _ = @import("machine_info.zig");
     _ = @import("wasm_jit/compiler.zig");

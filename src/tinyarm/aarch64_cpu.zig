@@ -15,86 +15,19 @@ const wasm_jit = @import("wasm_jit/runtime.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
 const hostwake = @import("hostwake.zig");
+const host_clock = @import("host_clock.zig");
 const gicv3 = @import("gicv3.zig");
 const fast_engine = @import("aarch64_fast.zig");
 
+/// What compiled code needs to read the guest's counter itself (Cpu.hostTimerFastParams).
 pub const HostTimerFastParams = struct {
-    base_cnt: u64,
-    mult_hi: u64,
-    mult_lo: u64,
+    /// The same for the whole life of the process.
+    scale: host_clock.Scale,
+    /// These change with the clock's window: compiled code takes them from its core's record.
+    window: host_clock.Window,
     bias_ns: i64,
     start_insn: u64,
 };
-
-const HostClockAnchor = struct {
-    state: std.atomic.Value(u8) = .init(0), // 0 = uninitialized, 1 = initializing, 2 = ready
-    base_ns: i96 = 0,
-    base_cnt: u64 = 0,
-    freq: u64 = 0,
-    mult_hi: u64 = 0,
-    mult_lo: u64 = 0,
-};
-
-var host_clock_anchor: HostClockAnchor = .{};
-
-inline fn readHostCntvctOrdered() u64 {
-    return asm volatile ("isb\n\tmrs %[ret], cntvct_el0"
-        : [ret] "=r" (-> u64),
-    );
-}
-
-inline fn readHostCntfrq() u64 {
-    return asm volatile ("mrs %[ret], cntfrq_el0"
-        : [ret] "=r" (-> u64),
-    );
-}
-
-/// Fast monotonic awake-clock timestamp in nanoseconds. On AArch64 hosts,
-/// anchors once to `std.Io.Timestamp.now(io, .awake)` and subsequently reads
-/// the hardware Generic Timer (`ISB; MRS CNTVCT_EL0`) directly in EL0 with
-/// zero host kernel syscalls and exact fixed-point scaling.
-pub fn hostAwakeNs(io: std.Io) i96 {
-    if (comptime builtin.target.cpu.arch != .aarch64) {
-        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    }
-    if (host_clock_anchor.state.load(.acquire) != 2) {
-        @branchHint(.cold);
-        if (host_clock_anchor.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-            const freq = readHostCntfrq();
-            const base_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-            const base_cnt = readHostCntvctOrdered();
-            host_clock_anchor.base_ns = base_ns;
-            host_clock_anchor.base_cnt = base_cnt;
-            host_clock_anchor.freq = freq;
-            if (freq != 0) {
-                host_clock_anchor.mult_hi = std.time.ns_per_s / freq;
-                const rem = std.time.ns_per_s % freq;
-                host_clock_anchor.mult_lo = if (rem == 0)
-                    0
-                else
-                    @intCast(((@as(u128, rem) << 64) + freq - 1) / freq);
-            }
-            host_clock_anchor.state.store(2, .release);
-        } else {
-            while (host_clock_anchor.state.load(.acquire) != 2) {
-                std.atomic.spinLoopHint();
-            }
-        }
-    }
-    if (host_clock_anchor.freq == 0) {
-        @branchHint(.cold);
-        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    }
-    const cur_cnt = readHostCntvctOrdered();
-    const delta_cnt = cur_cnt -% host_clock_anchor.base_cnt;
-    if ((delta_cnt >> 63) != 0) return host_clock_anchor.base_ns;
-    const hi_part = delta_cnt *% host_clock_anchor.mult_hi;
-    const lo_part: u64 = if (host_clock_anchor.mult_lo == 0)
-        0
-    else
-        @intCast((@as(u128, delta_cnt) * host_clock_anchor.mult_lo) >> 64);
-    return host_clock_anchor.base_ns + @as(i96, hi_part +% lo_part);
-}
 
 const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
@@ -1457,7 +1390,7 @@ fn aotShardSymbol(comptime k: usize) [:0]const u8 {
 pub const aot_abi_hash: u64 = blk: {
     @setEvalBranchQuota(1_000_000);
     var hasher = std.hash.Wyhash.init(aot_block_count);
-    for (.{ Cpu, DecodedBlock, DecodedCacheStorage, BlockLinks, memory.MachineMemory, ThreadedExit }) |T| {
+    for (.{ Cpu, DecodedBlock, DecodedCacheStorage, BlockLinks, memory.MachineMemory, ThreadedExit, host_clock.Process }) |T| {
         hasher.update(@typeName(T));
         hasher.update(std.mem.asBytes(&@as(u64, @sizeOf(T))));
         if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".layout != .@"packed") {
@@ -2282,7 +2215,7 @@ pub const Cpu = struct {
 
     pub fn updateTimer(self: *Cpu, io: std.Io) void {
         self.timer_io = io;
-        const now_ns = hostAwakeNs(io);
+        const now_ns = host_clock.awakeNs(io);
         if (!self.timer_started) {
             self.timer_started = true;
             self.timer_start_ns = now_ns;
@@ -2327,13 +2260,12 @@ pub const Cpu = struct {
     pub fn hostTimerFastParams(self: *const Cpu) ?HostTimerFastParams {
         if (comptime builtin.target.cpu.arch != .aarch64) return null;
         if (!self.timer_started or self.timer_io == null) return null;
-        if (host_clock_anchor.state.load(.acquire) != 2 or host_clock_anchor.freq == 0) return null;
-        const bias_i96: i96 = host_clock_anchor.base_ns - self.timer_start_ns;
+        const clock = host_clock.current() orelse return null;
+        const bias_i96: i96 = clock.window.base_ns - self.timer_start_ns;
         if (bias_i96 < std.math.minInt(i64) / 2 or bias_i96 > std.math.maxInt(i64) / 2) return null;
         return .{
-            .base_cnt = host_clock_anchor.base_cnt,
-            .mult_hi = host_clock_anchor.mult_hi,
-            .mult_lo = host_clock_anchor.mult_lo,
+            .scale = clock.scale,
+            .window = clock.window,
             .bias_ns = @intCast(bias_i96),
             .start_insn = self.timer_start_insn,
         };
@@ -16589,7 +16521,7 @@ pub const Cpu = struct {
         if (!self.timer_started) return self.insn_counter;
         const has_io = if (self.timer_io) |io| blk: {
             // The awake clock is monotonic, so the counter never goes back.
-            self.timer_last_ns = @max(self.timer_last_ns, hostAwakeNs(io));
+            self.timer_last_ns = @max(self.timer_last_ns, host_clock.awakeNs(io));
             break :blk true;
         } else false;
         const elapsed_ns_signed = self.timer_last_ns - self.timer_start_ns;
@@ -16601,10 +16533,10 @@ pub const Cpu = struct {
         const elapsed_ticks: u96 = @intCast(elapsed_ns_signed >> 4);
         const capped_elapsed: u64 = @intCast(@min(elapsed_ticks, std.math.maxInt(u64)));
         const raw_ticks = self.timer_start_insn +| capped_elapsed;
-        // On AArch64 hosts with a live hardware Generic Timer, every vCPU thread
-        // reads the single SoC-wide CNTVCT_EL0 counter through one process-wide
-        // anchor and shared boot-core timer_start_ns/insn, so cross-core reads
-        // are inherently monotonic without contending on timer_max_ticks.
+        // On AArch64 hosts every core has the time from one clock that does not
+        // go back from core to core (host_clock.zig), and counts it from the
+        // boot core's timer_start_ns and timer_start_insn: no need to contend
+        // for timer_max_ticks.
         if (comptime builtin.target.cpu.arch == .aarch64) {
             if (has_io) return raw_ticks;
         }
@@ -25579,8 +25511,207 @@ test "aarch64 inline jit and fast engine cntvct_el0 preserve nzcv and match refe
     try std.testing.expect(cpu.regs[1] >= cpu.regs[9] and cpu.regs[1] <= t_after);
     const aj = cpu.arm64_jit.?;
     try std.testing.expect(aj.stats.jit_insns > 100);
-    // Only the terminal HVC calls fallback; loop body has 0 fallbacks!
-    try std.testing.expect(aj.stats.fallback_calls <= 1);
+    // Of the 400 reads only the few that find the clock's window at its end call fallback
+    // (host_clock.zig), and the HVC.
+    try std.testing.expect(aj.stats.fallback_calls < 40);
+}
+
+/// l: mrs x0, cntvct_el0; cmp x0, x9; cinc x10, x10, lo; mov x9, x0; sub x2, x2, #1; cbnz x2, l;
+/// then PSCI SYSTEM_OFF: a guest that reads its counter X2 times, and counts in X10 how often it
+/// went back.
+const counter_reader = [_]u32{
+    0xd53b_e040, 0xeb09_001f, 0x9a8a_254a, 0xaa00_03e9, 0xd100_0442, 0xb5ff_ff62,
+    0xd280_0100, 0xf2b0_8000, 0xd400_0002,
+};
+
+const CounterEngine = enum { interpreter, fast, jit };
+
+fn initCounterReader(ram: []u8, io: std.Io, engine: CounterEngine) Cpu {
+    for (counter_reader, 0..) |insn, i| std.mem.writeInt(u32, ram[i * 4 ..][0..4], insn, .little);
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    cpu.fast_enabled = engine == .fast;
+    cpu.aot_enabled = false;
+    cpu.jit_enabled = engine == .jit;
+    cpu.jit_threshold = 2;
+    cpu.updateTimer(io);
+    return cpu;
+}
+
+/// The last value of `reads`.
+fn readCounterInGuest(cpu: *Cpu, mem: *memory.MachineMemory, reads: u64) !u64 {
+    cpu.power_down = false;
+    cpu.pc = boot.ram_base_addr;
+    cpu.regs[2] = reads;
+    // With less than a million left, the fast engine would go in single steps.
+    try cpu.runFor(mem, 2_000_000);
+    try std.testing.expect(cpu.power_down);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[2]);
+    try std.testing.expectEqual(@as(u64, 0), cpu.regs[10]);
+    return cpu.regs[9];
+}
+
+test "aarch64 the guest's counter and timers follow the awake clock when the host's counter jumps" {
+    if (comptime !host_clock.uses_counter) return error.SkipZigTest;
+    const io = std.testing.io;
+    defer host_clock.testing.restart(null);
+    for (std.enums.values(CounterEngine)) |engine| {
+        if (engine == .jit and !arm64_jit.enabled) continue;
+        host_clock.testing.restart(null);
+        var fixture = try testMemory();
+        defer std.testing.allocator.free(fixture.low);
+        defer std.testing.allocator.free(fixture.ram);
+        var cpu = initCounterReader(fixture.ram, io, engine);
+        defer cpu.deinit();
+
+        const reads = 300;
+        var last = try readCounterInGuest(&cpu, &fixture.mem, reads);
+        const Host = enum { hibernates, sleeps, is_awake };
+        const changes = [_]Host{ .hibernates, .sleeps, .hibernates, .is_awake, .sleeps, .sleeps, .hibernates };
+        for (changes, 0..) |change, i| {
+            const awake_before = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+            last = try readCounterInGuest(&cpu, &fixture.mem, reads);
+            cpu.cntv_cval_el0 = last + boot.arch_timer_freq / 1000;
+            cpu.cntv_ctl_el0 = 1;
+            switch (change) {
+                .hibernates => host_clock.testing.place((changes.len - i) * 8 * host_clock.testing.window()),
+                .sleeps => host_clock.testing.jump(1 << 40),
+                .is_awake => {},
+            }
+            try io.sleep(.fromMilliseconds(2), .awake);
+            // The guest is the first to read the clock after the change: compiled code has to
+            // notice it on its own.
+            const now = try readCounterInGuest(&cpu, &fixture.mem, reads);
+            // The timer was set for 1 ms.
+            try std.testing.expect(cpu.timerDue(cpu.cntv_ctl_el0, cpu.cntv_cval_el0));
+            try std.testing.expectEqual(@as(u64, 0), cpu.wfiSleepNanos(std.time.ns_per_s));
+            const awake = std.Io.Timestamp.now(io, .awake).toNanoseconds() - awake_before;
+            const counted = @as(i96, now - last) * 16;
+            try std.testing.expect(counted >= 2 * std.time.ns_per_ms - 16);
+            try std.testing.expect(counted <= awake + host_clock.testing.windowNs() + 16);
+            last = now;
+        }
+        if (comptime arm64_jit.enabled) if (engine == .jit) {
+            // The reads were compiled, and few of them had to leave the code.
+            const stats = cpu.arm64_jit.?.stats;
+            try std.testing.expect(stats.jit_insns > (2 * changes.len + 1) * reads * 5);
+            try std.testing.expect(stats.fallback_calls < reads);
+        };
+    }
+}
+
+test "aarch64 compiled reads of the counter have the interpreter's scale" {
+    if (comptime !arm64_jit.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    defer host_clock.testing.restart(null);
+    // One for each way to multiply (arm64_jit/compiler.zig).
+    for ([_]u64{ 1_000_000_000, 62_500_000, 25_000_000, 24_576_001, 19_200_000 }) |hz| {
+        host_clock.testing.restart(hz);
+        var fixture = try testMemory();
+        defer std.testing.allocator.free(fixture.low);
+        defer std.testing.allocator.free(fixture.ram);
+        var cpu = initCounterReader(fixture.ram, io, .jit);
+        defer cpu.deinit();
+        _ = try readCounterInGuest(&cpu, &fixture.mem, 200);
+        const step: i64 = @intCast(host_clock.testing.window() / 5);
+        for (0..20) |_| {
+            host_clock.testing.jump(step);
+            const before = cpu.genericTimerCounter();
+            const value = try readCounterInGuest(&cpu, &fixture.mem, 20);
+            const after = cpu.genericTimerCounter();
+            try std.testing.expect(before <= value and value <= after);
+        }
+        try std.testing.expect(cpu.arm64_jit.?.stats.fallback_calls < 100);
+    }
+}
+
+test "aarch64 compiled code does not use a window of the clock that another has followed" {
+    if (comptime !arm64_jit.enabled) return error.SkipZigTest;
+    const io = std.testing.io;
+    host_clock.testing.restart(null);
+    defer host_clock.testing.restart(null);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    for ([_]u32{
+        0xd53b_e040, // l: mrs x0, cntvct_el0
+        0xd53b_e301, //    mrs x1, cntv_tval_el0  (the interpreter does it)
+        0xd53b_e042, //    mrs x2, cntvct_el0
+        0xd100_0463, //    sub x3, x3, #1
+        0xb5ff_ff83, //    cbnz x3, l
+        0xd280_0100, // PSCI SYSTEM_OFF
+        0xf2b0_8000,
+        0xd400_0002,
+    }, 0..) |insn, i| writeInsn(fixture.ram, boot.ram_base_addr + i * 4, insn);
+
+    // In the middle of the compiled code, which has a copy of the window: the counter starts
+    // again, another core notices, and the counter comes to where it was before.
+    const Host = struct {
+        var cpu: ?*Cpu = null;
+        var other_core: u64 = 0;
+
+        fn onRead() void {
+            const core = cpu orelse return;
+            if (core.pc != boot.ram_base_addr + 8) return; // The second one's read.
+            cpu = null;
+            const old = host_clock.current().?.window;
+            host_clock.testing.place(old.opened_cnt - 8 * host_clock.testing.window());
+            other_core = core.genericTimerCounter();
+            host_clock.testing.place(old.opened_cnt);
+        }
+    };
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.fast_enabled = false;
+    cpu.aot_enabled = false;
+    cpu.jit_enabled = true;
+    cpu.jit_threshold = 2;
+    cpu.updateTimer(io);
+    host_clock.testing.on_read = Host.onRead;
+    for ([_]u64{ 100, 100, 100, 1 }) |rounds| {
+        cpu.power_down = false;
+        cpu.pc = boot.ram_base_addr;
+        cpu.regs[3] = rounds;
+        const entries = if (cpu.arm64_jit) |jit| jit.stats.jit_entries else 0;
+        if (rounds == 1) Host.cpu = &cpu;
+        try cpu.runFor(&fixture.mem, 2_000_000);
+        try std.testing.expect(cpu.power_down);
+        // Both reads without leaving the code.
+        if (rounds == 1) try std.testing.expectEqual(entries + 1, cpu.arm64_jit.?.stats.jit_entries);
+    }
+    try std.testing.expectEqual(null, Host.cpu);
+    try std.testing.expect(cpu.regs[0] <= Host.other_core);
+    try std.testing.expect(cpu.regs[2] >= Host.other_core);
+}
+
+test "aarch64 AOT code reads the clock that the other engines have" {
+    if (comptime !host_clock.uses_counter) return error.SkipZigTest;
+    const io = std.testing.io;
+    host_clock.testing.restart(null);
+    defer host_clock.testing.restart(null);
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x0, 0xd53b_e040); // mrs x0, cntvct_el0
+    writeInsn(fixture.ram, boot.ram_base_addr + 0x4, 0x1400_0000); // b .
+
+    var cpu = Cpu.init(boot.ram_base_addr, 0);
+    defer cpu.deinit();
+    cpu.current_el = 0;
+    cpu.updateTimer(io);
+    // Two jumps that cancel out, since a shard does not see them. They leave the clock ahead of
+    // one that starts now.
+    const base_cnt = host_clock.current().?.window.base_cnt;
+    host_clock.testing.jump(1 << 40);
+    _ = cpu.genericTimerCounter();
+    host_clock.testing.jump(-(1 << 40));
+    const before = cpu.genericTimerCounter();
+    try std.testing.expect(host_clock.current().?.window.base_cnt != base_cnt);
+    try io.sleep(.fromMilliseconds(2), .awake);
+    try cpu.runFor(&fixture.mem, 2);
+    const after = cpu.genericTimerCounter();
+    try std.testing.expect(cpu.regs[0] >= before + 2 * boot.arch_timer_freq / 1000 - 1);
+    try std.testing.expect(cpu.regs[0] <= after);
+    try expectAotUsed(&cpu);
 }
 
 test "aarch64 arm64_jit chains svc and eret with inline el1 sysregs and daif" {
