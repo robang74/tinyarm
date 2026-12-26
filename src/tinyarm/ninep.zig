@@ -82,6 +82,8 @@ pub const Backend = struct {
     /// See initAbsent.
     absent: bool = false,
     fids: std.ArrayList(Fid) = .empty,
+    /// The last number given to Fid.gone.
+    gone_count: u32 = 0,
     msize: u32 = 8192,
     is_workspace: bool = false,
     workspace_mode_db_enabled: bool = true,
@@ -250,7 +252,8 @@ pub const Backend = struct {
                 @as(u8, @intFromBool(fid.is_dir)) << 1 |
                 @as(u8, @intFromBool(fid.readable)) << 2 |
                 @as(u8, @intFromBool(fid.writable)) << 3 |
-                @as(u8, @intFromBool(fid.append)) << 4;
+                @as(u8, @intFromBool(fid.append)) << 4 |
+                @as(u8, @intFromBool(fid.gone != 0)) << 5;
             try w.writeByte(flags);
             try w.writeInt(u32, @intCast(fid.path.len), .little);
             try w.writeAll(fid.path);
@@ -289,8 +292,9 @@ pub const Backend = struct {
                 .readable = flags & 4 != 0,
                 .writable = flags & 8 != 0,
                 .append = flags & 16 != 0,
+                .gone = if (flags & 32 != 0) gone_before else 0,
             };
-            if (fid.opened and !fid.is_dir and !self.isInfoPath(path)) fid.host_file = self.reopen(io, fid) catch null;
+            if (fid.opened and !fid.is_dir and fid.gone == 0 and !self.isInfoPath(path)) fid.host_file = self.reopen(io, fid) catch null;
             errdefer fid.closeHostFile(io);
             try self.fids.append(allocator, fid);
         }
@@ -347,11 +351,45 @@ pub const Backend = struct {
         _ = self.fids.swapRemove(index);
     }
 
+    /// The fid of a directory, or of a file that is to be opened: not of one
+    /// that the guest deleted, as there may be another of its name by now.
+    fn findNamed(self: *Backend, fid: u32) !*Fid {
+        const found = self.find(fid) orelse return P9Error.Proto;
+        return if (found.gone == 0) found else P9Error.NoEnt;
+    }
+
+    /// The guest deleted what is at `path`, or renamed something else to it. An
+    /// open file goes on; a path would lead to whatever gets that name next.
+    fn fidsGone(self: *Backend, path: []const u8) void {
+        self.gone_count = if (self.gone_count >= gone_before - 1) 1 else self.gone_count + 1;
+        for (self.fids.items) |*fid| {
+            if (fid.gone == 0 and pathEqualsOrBelow(fid.path, path)) fid.gone = self.gone_count;
+        }
+    }
+
+    /// The guest renamed `from` to `to`: a fid is a file, so those of it and of
+    /// what is below it have new paths.
+    fn fidsMoved(self: *Backend, allocator: std.mem.Allocator, from: []const u8, to: []const u8) !void {
+        for (self.fids.items) |*fid| {
+            if (fid.gone != 0 or !pathEqualsOrBelow(fid.path, from)) continue;
+            const path = try std.mem.concat(allocator, u8, &.{ to, fid.path[from.len..] });
+            allocator.free(fid.path);
+            fid.path = path;
+        }
+    }
+
     /// What a request about `fid` is about: its open file, or what is at its
-    /// path.
+    /// path. If the guest deleted that, a fid that has it open knows it still.
     fn targetOf(self: Backend, io: std.Io, fid: *const Fid) P9Error!Target {
         if (fid.host_file) |file| return .{ .file = file };
         if (fid.opened and !fid.is_dir) return P9Error.Stale;
+        if (fid.gone != 0) {
+            for (self.fids.items) |other| {
+                if (other.gone != fid.gone or !std.mem.eql(u8, other.path, fid.path)) continue;
+                if (other.host_file) |file| return .{ .file = file };
+            }
+            return P9Error.NoEnt;
+        }
         return .{ .place = try self.place(io, fid.path) };
     }
 
@@ -630,12 +668,18 @@ const Fid = struct {
     readable: bool = false,
     writable: bool = false,
     append: bool = false,
+    /// Not 0: the guest deleted this file, or renamed another over it. The fids
+    /// of the same file have the same number (and path).
+    gone: u32 = 0,
 
     fn closeHostFile(self: *Fid, io: std.Io) void {
         if (self.host_file) |file| file.close(io);
         self.host_file = null;
     }
 };
+
+/// Fid.gone of a file that was deleted before the machine was saved.
+const gone_before = std.math.maxInt(u32);
 
 /// A path on the host that Backend.place allowed. What is there is not followed
 /// either if it is a symlink, except for the share's root.
@@ -812,7 +856,7 @@ fn handleRequest(
         12 => {
             const fid = try reader.readU32();
             const flags = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             const st = try statPath(io, backend.*, file.path, file.uid);
             if ((flags & p9_o_directory) != 0 and (st.qid.type & p9_qtdir) == 0) return P9Error.NotDir;
             if (backend.isInfoPath(file.path) and accessMode(flags) != p9_o_rdonly) return P9Error.Perm;
@@ -842,7 +886,7 @@ fn handleRequest(
             const flags = try reader.readU32();
             const mode = try reader.readU32();
             const gid = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             const uid = file.uid;
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
@@ -887,7 +931,7 @@ fn handleRequest(
             const name = try reader.readString();
             const target = try reader.readString();
             const gid = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
@@ -904,7 +948,7 @@ fn handleRequest(
         },
         22 => {
             const fid = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             if (isHiddenMetaPath(file.path)) return P9Error.NoEnt;
             if (backend.isInfoPath(file.path)) return P9Error.Invalid;
             const at = try backend.place(io, file.path);
@@ -939,6 +983,7 @@ fn handleRequest(
                 if (file.host_file != null and file.writable) {
                     file.host_file.?.setLength(io, size) catch |err| return mapFileError(err);
                 } else {
+                    if (file.gone != 0) return P9Error.NoEnt;
                     const at = try backend.place(io, file.path);
                     var host_file = std.Io.Dir.cwd().openFile(io, at.path, .{
                         .mode = .read_write,
@@ -967,7 +1012,7 @@ fn handleRequest(
                 // The none model takes chown and keeps the configured owner.
             } else if ((mask & p9_setattr_mode) != 0) {
                 if (backend.is_workspace and backend.workspace_mode_db_enabled) {
-                    try backend.workspaceModeSet(allocator, io, file.path, mode);
+                    if (file.gone == 0) try backend.workspaceModeSet(allocator, io, file.path, mode);
                 } else if (!is_link) {
                     target.setPermissions(io, mode) catch |err| return mapFileError(err);
                 }
@@ -991,7 +1036,7 @@ fn handleRequest(
             const fid = try reader.readU32();
             const offset = try reader.readU64();
             const count = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             if (!file.opened or !file.is_dir) return P9Error.Proto;
             const count_pos = out.items.len;
             try appendU32(allocator, out, 0);
@@ -1009,7 +1054,7 @@ fn handleRequest(
             const name = try reader.readString();
             const mode = try reader.readU32();
             const gid = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
@@ -1026,23 +1071,26 @@ fn handleRequest(
             const name = try reader.readString();
             const new_fid = try reader.readU32();
             const new_name = try reader.readString();
-            const file = backend.find(fid) orelse return P9Error.Proto;
-            const new_file = backend.find(new_fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
+            const new_file = try backend.findNamed(new_fid);
             const old_path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(old_path);
             const new_path = try childPath(allocator, backend.*, new_file.path, new_name);
             defer allocator.free(new_path);
             if (isHiddenMetaPath(old_path) or isHiddenMetaPath(new_path)) return P9Error.Perm;
+            if (std.mem.eql(u8, old_path, new_path)) return;
             const from = try backend.place(io, old_path);
             const to = try backend.place(io, new_path);
             std.Io.Dir.cwd().rename(from.path, std.Io.Dir.cwd(), to.path, io) catch |err| return mapFileError(err);
+            backend.fidsGone(new_path);
+            try backend.fidsMoved(allocator, old_path, new_path);
             try backend.workspaceModeRenamePrefix(allocator, io, old_path, new_path);
         },
         76 => {
             const fid = try reader.readU32();
             const name = try reader.readString();
             const flags = try reader.readU32();
-            const file = backend.find(fid) orelse return P9Error.Proto;
+            const file = try backend.findNamed(fid);
             const path = try childPath(allocator, backend.*, file.path, name);
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
@@ -1052,6 +1100,7 @@ fn handleRequest(
             } else {
                 std.Io.Dir.cwd().deleteFile(io, at.path) catch |err| return mapFileError(err);
             }
+            backend.fidsGone(path);
             backend.workspaceModeRemovePrefix(allocator, io, path);
         },
         100 => {
@@ -1080,6 +1129,7 @@ fn handleRequest(
             const nwname = try reader.readU16();
             const file = backend.find(fid) orelse return P9Error.Proto;
             const uid = file.uid;
+            const gone = file.gone;
 
             // Paths in two stack buffers by turns, the qids in an array: only
             // the new fid's path is allocated.
@@ -1091,12 +1141,14 @@ fn handleRequest(
             while (walked < nwname) : (walked += 1) {
                 const name = try reader.readString();
                 const next_path = try walkPathInto(&path_bufs[walked % 2], backend.*, current_path, name);
+                if (gone != 0) break;
                 const st = statPath(io, backend.*, next_path, uid) catch break;
                 qids[walked] = st.qid;
                 current_path = next_path;
             }
 
             try backend.setFid(allocator, io, newfid, current_path, uid);
+            backend.find(newfid).?.gone = gone;
             try appendU16(allocator, out, @intCast(walked));
             for (qids[0..walked]) |qid| try appendQid(allocator, out, qid);
         },
@@ -1265,9 +1317,9 @@ fn workspaceStatFs(allocator: std.mem.Allocator, io: std.Io, backend: Backend) !
 /// What a fid shows: its open file, or what is at its path.
 fn statFid(io: std.Io, backend: Backend, fid: *const Fid) !P9Stat {
     const by_path = !fid.opened or fid.is_dir or backend.isInfoPath(fid.path);
-    if (by_path) return statPath(io, backend, fid.path, fid.uid);
+    if (by_path and fid.gone == 0) return statPath(io, backend, fid.path, fid.uid);
     const target = try backend.targetOf(io, fid);
-    return statTarget(io, backend, target, fid.path, fid.uid);
+    return statTarget(io, backend, target, if (fid.gone == 0) fid.path else null, fid.uid);
 }
 
 fn statPath(io: std.Io, backend: Backend, path: []const u8, attach_uid: u32) !P9Stat {
@@ -1314,13 +1366,14 @@ fn statPath(io: std.Io, backend: Backend, path: []const u8, attach_uid: u32) !P9
     };
 }
 
-fn statTarget(io: std.Io, backend: Backend, target: Target, path: []const u8, attach_uid: u32) !P9Stat {
+/// `path` is null for a file that has none any more.
+fn statTarget(io: std.Io, backend: Backend, target: Target, path: ?[]const u8, attach_uid: u32) !P9Stat {
     const owner = backend.defaultOwner(attach_uid);
     var st = p9StatFromHost(target.stat(io) catch return P9Error.NoEnt, owner.uid);
     st.gid = owner.gid;
-    if (backend.workspaceModeGet(backend.workspaceRelPath(path))) |saved_mode| {
+    if (path) |p| if (backend.workspaceModeGet(backend.workspaceRelPath(p))) |saved_mode| {
         st.mode = (st.mode & ~@as(u32, 0o777)) | (saved_mode & 0o777);
-    }
+    };
     if (backend.recordsAttrs()) if (target.readAttrs()) |rec| {
         if (rec.mode) |mode| st.mode = (st.mode & ~@as(u32, 0o7777)) | (mode & 0o7777);
         if (rec.uid) |uid| st.uid = uid;
@@ -2609,6 +2662,45 @@ test "a share whose root is a symlink to the directory" {
     try std.testing.expectEqual(p9_s_iflnk, (try t.getattr(ShareTest.user_fid, "inner")).mode & 0o170000);
 }
 
+test "a rename in the guest takes the fids along, a delete ends them" {
+    var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    const root = ShareTest.user_fid;
+    try t.attach(root, 1000);
+    try t.mkdir(root, "a", 0o755, 1000);
+    try t.walk(root, 10, "a");
+    try t.create(10, "f", 0o640, 1000);
+    try t.walk(10, 11, "f");
+
+    // Another folder gets the name, with a file of the same name in it.
+    try t.rename(root, "a", "b");
+    try t.mkdir(root, "a", 0o755, 1000);
+    try t.walk(root, 12, "a");
+    try t.create(12, "f", 0o600, 1000);
+
+    // The first folder's fids are still the first folder's.
+    try std.testing.expectEqual(p9_s_ifreg | 0o640, (try t.getattr(11, "")).mode);
+    try t.mkdir(10, "sub", 0o755, 1000);
+    _ = try t.hostBits("b/sub");
+    try t.unlink(10, "f", 0);
+    try std.testing.expectError(error.FileNotFound, t.hostBits("b/f"));
+    try std.testing.expectEqual(@as(u32, 0o600), try t.hostBits("a/f"));
+
+    // The deleted file's fid does not lead to the next one of that name.
+    try t.create(10, "f", 0o644, 1000);
+    try std.testing.expectError(P9Error.NoEnt, t.getattr(11, ""));
+    try std.testing.expectError(P9Error.NoEnt, t.setattr(11, p9_setattr_mode, 0o777, 0, 0));
+    try std.testing.expectError(P9Error.NoEnt, t.open(11, p9_o_rdonly));
+    try std.testing.expectEqual(@as(u32, 0o644), try t.hostBits("b/f"));
+
+    // Nor does a deleted folder's.
+    try t.walk(10, 13, "sub");
+    try t.unlink(10, "sub", p9_at_removedir);
+    try t.mkdir(10, "sub", 0o755, 1000);
+    try std.testing.expectError(P9Error.NoEnt, t.mkdir(13, "x", 0o755, 1000));
+    try std.testing.expectError(error.WalkFailed, t.walk(13, 14, ".."));
+}
+
 test "an open file is itself, whatever has its name" {
     const io = std.testing.io;
     var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
@@ -2617,6 +2709,7 @@ test "an open file is itself, whatever has its name" {
     try t.attach(root, 1000);
     try t.create(root, "f", 0o640, 1000);
     try t.walk(root, 10, "f");
+    try t.walk(root, 11, "f");
     try t.open(10, p9_o_rdwr);
     try t.write(10, "first");
 
@@ -2627,11 +2720,16 @@ test "an open file is itself, whatever has its name" {
     defer t.allocator.free(g);
     try std.testing.expectEqual(@as(i96, 1_000_000_000_000_000_000), (try statHost(io, g)).mtime.nanoseconds);
 
-    // Another file over it (how editors save), then none: the open one goes on.
+    // Another file over it (how editors save), then none: the open one goes
+    // on, also when it is asked for with a fid that is not open itself.
     try t.create(root, "new", 0o600, 1000);
     try t.rename(root, "new", "g");
-    try t.setTimes(10, mtime, 0, 1_100_000_000, 0);
-    try t.setattr(10, p9_setattr_mode, 0o644, 0, 0);
+    for ([_]u32{ 10, 11 }) |fid| {
+        try std.testing.expectEqual(p9_s_ifreg | 0o640, (try t.getattr(fid, "")).mode);
+        try t.setTimes(fid, mtime, 0, 1_100_000_000, 0);
+        try t.setattr(fid, p9_setattr_mode, 0o644, 0, 0);
+        try t.setattr(fid, p9_setattr_mode, 0o640, 0, 0);
+    }
     try std.testing.expect((try statHost(io, g)).mtime.nanoseconds > 1_200_000_000 * std.time.ns_per_s);
     try std.testing.expectEqual(@as(u32, 0o600), try t.hostBits("g"));
     try t.unlink(root, "g", 0);
