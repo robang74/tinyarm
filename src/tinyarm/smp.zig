@@ -43,9 +43,14 @@ const x86_jit = @import("x86_jit/runtime.zig");
 pub const max_cpus = gicv3.max_cpus;
 pub const code_inv_ring_size: usize = 64;
 
-pub const CodeInvEntry = struct {
-    epoch: atomic64.Value = .init(0),
-    pa_page: atomic64.Value = .init(0),
+/// The physical page that the change of code with an epoch was in. The epoch's low bits
+/// tell it from the one that had the place in the ring before. Both are in one word: a
+/// core never reads the one with the other of the next change.
+const CodeInvEntry = packed struct(u64) {
+    epoch: u24,
+    pfn: u40,
+
+    const any_code = std.math.maxInt(u40);
 };
 
 /// Multi-core machines run on host threads (native OS threads, or Web Workers
@@ -267,16 +272,15 @@ pub const Shared = struct {
     pause_requested: std.atomic.Value(bool) = .init(false),
     pause_seq: std.atomic.Value(u32) = .init(0),
     /// Decoded epochs for all cores (see the file comment).
-    /// `decoded_epoch_alloc` allocates the next epoch before `code_write_epoch`
-    /// and `fast_pages` are invalidated; `decoded_epoch` is published only after
-    /// both are updated so no reader can sync an epoch and still hit stale code.
+    /// `decoded_epoch_alloc` gives the next one to a core that changes code, and
+    /// `decoded_epoch` is the highest that cores may take. In between is
+    /// Cpu.smpPublishCodeChange.
     decoded_epoch_alloc: atomic64.Value align(std.atomic.cache_line) = .init(1),
     decoded_epoch: atomic64.Value align(std.atomic.cache_line) = .init(1),
-    /// Lock-free ring of recently invalidated physical code pages indexed by
-    /// `new_epoch & (code_inv_ring_size - 1)` (`maxInt(u64)` = full flush).
+    /// The latest epochs' pages (`noteChangedPage`), by epoch.
     /// Lets `smpSyncDecodedEpoch` filter unrelated page zeroes via per-core
     /// Bloom filters instead of wiping `xfer` and invalidating all decoded blocks.
-    code_inv_ring: [code_inv_ring_size]CodeInvEntry = @splat(.{}),
+    code_inv_ring: [code_inv_ring_size]atomic64.Value = @splat(.init(std.math.maxInt(u64))),
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
@@ -809,6 +813,28 @@ pub const Shared = struct {
             spins += 1;
             if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
         }
+    }
+
+    /// An epoch for a change of code, which Cpu.smpPublishCodeChange gives to the others.
+    pub fn nextCodeEpoch(self: *Shared) u64 {
+        return self.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
+    }
+
+    /// `pa_page` is what changed with `epoch`; null: any code.
+    pub fn noteChangedPage(self: *Shared, epoch: u64, pa_page: ?u64) void {
+        const entry: CodeInvEntry = .{
+            .epoch = @truncate(epoch),
+            .pfn = if (pa_page) |page| @truncate(page >> 12) else CodeInvEntry.any_code,
+        };
+        self.code_inv_ring[@intCast(epoch % code_inv_ring_size)].store(@bitCast(entry), .seq_cst);
+    }
+
+    /// The page that changed with `epoch`, or null if it may be any: nobody noted it
+    /// yet, or a later epoch has its place.
+    pub fn changedPage(self: *const Shared, epoch: u64) ?u64 {
+        const entry: CodeInvEntry = @bitCast(self.code_inv_ring[@intCast(epoch % code_inv_ring_size)].load(.seq_cst));
+        if (entry.epoch != @as(u24, @truncate(epoch)) or entry.pfn == CodeInvEntry.any_code) return null;
+        return @as(u64, entry.pfn) << 12;
     }
 
     // -- Devices ---------------------------------------------------------------
@@ -1857,8 +1883,9 @@ const ChangingCode = struct {
         try self.cores.boot_cpu.step(&self.cores.mem);
     }
 
-    /// Core 0 goes on, which begins as an ISB does, and each call of `q` has to return `value`.
-    fn expectFromQ(self: *ChangingCode, value: u16) !void {
+    /// Core 0 goes on, which begins as an ISB does. Returns the sum of what the calls
+    /// of `q` returned.
+    fn run(self: *ChangingCode) !u64 {
         const cpu = &self.cores.boot_cpu;
         cpu.pc = base;
         cpu.power_down = false;
@@ -1866,7 +1893,12 @@ const ChangingCode = struct {
         try cpu.runForWithHooks(&self.cores.mem, 100_000_000, .{ .context = undefined, .after_step = atWfi, .interval = 1000 });
         try std.testing.expect(cpu.power_down);
         cpu.wfi_wait = false;
-        try std.testing.expectEqual(@as(u64, value) * calls, cpu.regs[5]);
+        return cpu.regs[5];
+    }
+
+    /// Each call of `q` has to return `value` from now on.
+    fn expectFromQ(self: *ChangingCode, value: u16) !void {
+        try std.testing.expectEqual(@as(u64, value) * calls, try self.run());
     }
 
     fn atWfi(_: *anyopaque, cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory) anyerror!void {
@@ -1897,4 +1929,43 @@ test "a core that changes code itself acts on what another one changed before" {
             try code.expectFromQ(2);
         }
     }
+}
+
+test "a change of code that a later one overtakes is not lost" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (ChangingCode.engines) |engine| {
+        errdefer std.debug.print("{t}\n", .{engine});
+        var code: ChangingCode = undefined;
+        try code.init(engine);
+        defer code.deinit();
+        const shared = code.cores.shared;
+        // Core 1 has changed q. It has the epoch when the host stops its thread.
+        try code.write(ChangingCode.q, 2);
+        const epoch = shared.nextCodeEpoch();
+        // Core 0 tells of another page meanwhile, and goes on with what it has of q.
+        try code.step(0xd50b_7536); // ic ivau, x22
+        _ = try code.run();
+        try std.testing.expect(shared.decoded_epoch.load(.seq_cst) > epoch);
+        // Then core 1 goes on too.
+        shared.cpus[1].smpPublishCodeChange(shared, ChangingCode.q, epoch);
+        try code.expectFromQ(2);
+    }
+}
+
+test "the page of a change of code is known until a later one takes its place" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const shared = cores.shared;
+    const page = 0x000f_ffff_ffff_e000; // the last but one that an address can have
+    shared.noteChangedPage(1000, page);
+    shared.noteChangedPage(1001, null);
+    try std.testing.expectEqual(page, shared.changedPage(1000));
+    for ([_]u64{ 1000 - code_inv_ring_size, 1000 + code_inv_ring_size, 1001, 1002, 1 << 24 }) |epoch| {
+        try std.testing.expectEqual(null, shared.changedPage(epoch));
+    }
+    shared.noteChangedPage(1000 + code_inv_ring_size, 0x4000_0000);
+    try std.testing.expectEqual(null, shared.changedPage(1000));
+    try std.testing.expectEqual(0x4000_0000, shared.changedPage(1000 + code_inv_ring_size));
 }

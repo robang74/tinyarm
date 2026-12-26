@@ -17943,17 +17943,7 @@ pub const Cpu = struct {
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
         const pa_page = paddr & ~min_page_mask;
         if (self.smpShared()) |shared| {
-            // Allocate epoch FIRST, update code_write_epoch, code_inv_ring, and unlink
-            // from SharedFastPagePool BEFORE publishing shared.decoded_epoch, so no
-            // reader can sync the new epoch and still hit stale code.
-            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(paddr)], .Max, new_epoch, .seq_cst);
-            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
-            ring_entry.pa_page.store(pa_page, .release);
-            ring_entry.epoch.store(new_epoch, .seq_cst);
-            if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
-            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
-            shared.signalPollOthers(self.cpu_index, smp.poll_code);
+            self.smpPublishCodeChange(shared, pa_page, shared.nextCodeEpoch());
             // This core takes its own change as the others do, with all before it.
             // Some of those may be other cores' that it has not acted on yet: to
             // take just its own number would say that it had.
@@ -18286,6 +18276,29 @@ pub const Cpu = struct {
         per.stats.tlb_flushes += 1;
     }
 
+    /// Tells every core that the code in physical page `pa_page` changed, or any
+    /// code (null): `epoch` is what the change has from Shared.nextCodeEpoch.
+    ///
+    /// What was made of the code is marked as old before the epoch is published, so
+    /// that no core takes the epoch and still finds the old code good. But a later
+    /// one may have been published by then, as the host can stop this thread at any
+    /// place. Cores that took that one looked at the marks too early, and will not
+    /// look again for an epoch they are past. The change then gets a new one.
+    pub fn smpPublishCodeChange(self: *Cpu, shared: *smp.Shared, pa_page: ?u64, epoch: u64) void {
+        var number = epoch;
+        while (true) : (number = shared.nextCodeEpoch()) {
+            if (pa_page) |page| {
+                _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(page)], .Max, number, .seq_cst);
+                if (shared.fast_pages) |pool| pool.invalidateCodePage(page);
+            } else {
+                for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, number, .seq_cst);
+            }
+            shared.noteChangedPage(number, pa_page);
+            if (shared.decoded_epoch.fetchMax(number, .seq_cst) < number) break;
+        }
+        shared.signalPollOthers(self.cpu_index, smp.poll_code);
+    }
+
     /// Takes the newest decoded epoch: blocks decoded from code changed since
     /// are refetched or revalidated on their next use, and FastEngine drops
     /// its stale exec_cache + RAS.
@@ -18301,8 +18314,8 @@ pub const Cpu = struct {
             self.decoded_epoch = epoch;
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
 
-            // Try targeted per-page filtering via `shared.code_inv_ring` when the
-            // delta fits in the ring and every ring slot matches its exact epoch.
+            // Only what is made of the changed pages, when Shared.changedPage still
+            // has the page of each epoch.
             var full_flush = true;
             var hit_decoded = false;
             var pages: [smp.code_inv_ring_size]u64 = undefined;
@@ -18311,16 +18324,10 @@ pub const Cpu = struct {
                 full_flush = false;
                 var e: u64 = prev_epoch + 1;
                 while (e <= epoch) : (e += 1) {
-                    const entry = &shared.code_inv_ring[@intCast(e & (smp.code_inv_ring_size - 1))];
-                    if (entry.epoch.load(.acquire) != e) {
+                    const pa = shared.changedPage(e) orelse {
                         full_flush = true;
                         break;
-                    }
-                    const pa = entry.pa_page.load(.acquire);
-                    if (entry.epoch.load(.acquire) != e or pa == std.math.maxInt(u64)) {
-                        full_flush = true;
-                        break;
-                    }
+                    };
                     if (self.decodedPpageMarked(pa)) hit_decoded = true;
                     pages[page_count] = pa;
                     page_count += 1;
@@ -18490,15 +18497,9 @@ pub const Cpu = struct {
 
     fn invalidateAllDecoded(self: *Cpu) void {
         if (self.smpShared()) |shared| {
-            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, new_epoch, .seq_cst);
-            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
-            ring_entry.pa_page.store(std.math.maxInt(u64), .release);
-            ring_entry.epoch.store(new_epoch, .seq_cst);
-            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
-            shared.signalPollOthers(self.cpu_index, smp.poll_code);
+            self.smpPublishCodeChange(shared, null, shared.nextCodeEpoch());
             self.smpSyncDecodedEpoch();
-            self.smpBroadcastCodeFlush(shared, new_epoch);
+            self.smpBroadcastCodeFlush(shared, self.decoded_epoch);
         } else {
             self.bumpDecodedEpoch();
             for (self.code_write_epoch) |*slot| slot.* = self.decoded_epoch;
