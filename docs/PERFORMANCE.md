@@ -189,7 +189,8 @@ The engines differ so much that most of what follows holds for one of them only.
 
 - **Guest work:** Clang 21 compiling one large C file at `-O2` (22,000 regions, a flat
   profile: the hardest case), a build of 16 programs with GCC and LTO on 8 cores,
-  PractRand, and Geekbench 6.
+  PractRand, and Geekbench 6. For floats and V registers a game that draws every pixel on the
+  CPU (Arrakis for VioletOS), with fixed scenes and a checksum of the pictures.
 - **Hosts:** Chromium on an x86-64 desktop (Core i9), Brave on an Android phone, Safari on an
   iPad (M4).
 - A phone needs minutes to cool between runs, or the second run looks slower than it is.
@@ -205,6 +206,8 @@ The engines differ so much that most of what follows holds for one of them only.
 | Same bytes on every core | V8 gives equal modules of one process the same machine code. A region therefore holds nothing that depends on its core (the caller marks its slot as used), and a core that compiles a region another one has follows that core's choices. |
 | Leaving out code that never ran, and blocks another region has | Less code for the same work: about a tenth of the blocks were in another region already. |
 | Guest state in `Cpu` between blocks | Locals that live across a region's blocks cost V8 spills, moves and phi nodes at every join. Now a register is in a local only within its block or its inner loop, and flags are left as operands (`parked`). |
+| V registers in `Cpu` between blocks too, scalars in `f32` and `f64` locals, `FCMP` as pending flags | The game's frame 114 ms -> 101 ms (one core). A scalar no longer goes through a vector, and a compare followed by its branch makes no flags. |
+| Hot loops as one region | 101 ms -> 81 ms, no change for Clang. Where a chunk of the budget ends is a sample. When samples show code going round through several regions, those are built again as one of up to 96 blocks and 1,536 instructions. |
 | Exits that go straight to the next region | A constant place in the transfer cache instead of a common epilogue. |
 | Branch hints | `metadata.code.branch_hint` moves slow paths out of the hot code. |
 | Optimizing a region at once | V8 tiers a function up after thousands of visits in slow code. A loop that only the warm-up call runs uses up that budget in microseconds. |
@@ -275,6 +278,15 @@ The engines differ so much that most of what follows holds for one of them only.
   stay as they are: with 15,360 slots and 7,680 promotions Safari on an iPad fell off that
   cliff in the ninth test of Geekbench 6, and without padding in the fifteenth.
 
+- Guest state in `Cpu` between blocks, as on V8: the game's frame took 56 ms instead of 67 ms
+  (drawn by four cores), Clang 138 s instead of 140 s. It was long left out because the first
+  compiler keeps locals in memory anyway, but nine tenths of a game run in optimized code.
+- Safari has relaxed SIMD, the only fused multiply-add of WebAssembly, since 27.3 (December
+  2026). Before that every `FMADD` and `FMLA` went to the interpreter, and the game made 0.2
+  pictures a second instead of 7. Now it is put together from ordinary operations: for floats a
+  sum in doubles, with a way out of line for the sums that a double cannot decide, for doubles
+  the algorithm of Boldo and Melquiond. `tools/isa-diff/web.mjs --without-fma` tests it.
+
 ### What the rules cost when they are wrong
 
 - The pool's limit on V8 counts different modules. Counting slots instead refuses room that
@@ -299,7 +311,7 @@ The engines differ so much that most of what follows holds for one of them only.
 | Ending V8's collection at once, with small arrays | Eight Clangs 83 s instead of 79 s, 0.5 GiB more memory | V8 marks 64 KiB per array of 64 KiB, and its heap grows by the arrays. |
 | Buffers of 512 MiB that V8 frees itself | Pages with 8 GB of memory at most ended | Each core held 1 to 5 GiB, some of it until its next collection. |
 | Half the slots on Android | Eight Clangs 136 s instead of 79 s | The cores compile nearly three times as often. |
-| Guest state in `Cpu` between blocks on WebKit | Not used | Its first compiler keeps locals in memory anyway. |
+| Hot loops as one region on WebKit | The game's frame 62 ms instead of 57 ms | One of the passes gained a quarter, the largest one lost more. |
 | Raising WebKit's threshold by one step at most | One Clang 81 s instead of 83 s, eight Clangs 336 s instead of 259 s | With many busy cores, compiling costs more than interpreting. |
 
 ### Where to continue
@@ -307,7 +319,6 @@ The engines differ so much that most of what follows holds for one of them only.
 - The interpreter and the runtime still take a fifth of Clang's time, compiling a seventh.
 - A load pair or a group of accesses that crosses a page ends in a second compile without
   grouping: 6,000 in one Clang run.
-- V registers still travel in locals through a whole region.
 - Firefox keeps its even share of 2,048 slots per core, and one busy core interprets about
   half of Clang. With a common pool of 4,096 slots, the back-off of WebKit and a warm-up
   call that has Ion optimize a region at once, Clang took 143 s instead of 165 s. That

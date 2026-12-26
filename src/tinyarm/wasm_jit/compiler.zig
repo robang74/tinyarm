@@ -983,12 +983,12 @@ pub const EmitCtx = struct {
         b.f64x2ExtractLane(0);
     }
 
-    /// Pushes a vector of which only lane 0 counts.
     /// Can `emit_fp_simd.emitFma` be used here?
     pub fn canFuse(self: *const EmitCtx) bool {
         return self.has_relaxed_fma or self.fma_loc != 0xffff_ffff;
     }
 
+    /// Pushes a vector of which only lane 0 counts.
     pub fn getLane0(self: *EmitCtx, reg: u5, is_f64: bool) void {
         const bit = @as(u32, 1) << reg;
         if (self.v_scalars and (self.vs.vec & bit) == 0) {
@@ -5554,8 +5554,8 @@ pub fn compileRegion(
         .slot_off = slot_off,
         .slot_ref_off = off_jit_slot_ref - jit.base_slot,
         .slot_hot_ptr = slot_hot_ptr,
-        .want_home = jit.is_v8 and cl_info.nc == 1,
-        .others_park = jit.is_v8,
+        .want_home = !jit.is_spidermonkey and cl_info.nc == 1,
+        .others_park = !jit.is_spidermonkey,
         .want_scalars = true,
         .want_tier_up = jit.is_v8 and (jit.caps & rt.cap_simd128) != 0,
         .track_webkit_omg = jit.is_webkit and !allow_omg and slot_ptr_valid,
