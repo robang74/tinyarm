@@ -80,6 +80,8 @@ disk. What differs:
 - a memory mapping keeps the pages it has read;
 - a process that stands in a folder which the host replaced goes on in the new
   one: only open files are held, a folder is found by its path;
+- a name whose file became a folder on the host, or the other way round, keeps
+  the old kind until no process has the file open or stands in the folder;
 - with a stock kernel, a name that the host deleted cannot be made again while a
   process has the file open or stands in the folder.
 
