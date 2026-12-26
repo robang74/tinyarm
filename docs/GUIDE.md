@@ -67,7 +67,8 @@ fs2: { uid: 1000, gid: 1000, security_model: "mapped" }
 ```
 
 `./workspace` may be a symlink to a directory elsewhere on the host. Symlinks
-inside the share are the guest's: the host does not follow them.
+inside the share are the guest's: the host follows none of them, neither at the
+end of a path nor on the way to it.
 
 The host may change the workspace while the guest runs. The guest caches
 nothing of it, so `stat`, `open`, `read` and `readdir` show each change at once
@@ -76,7 +77,7 @@ disk. Two things differ: inotify in the guest only reports what the guest did
 (with a stock kernel not even that, below the share's root), and a memory
 mapping keeps the pages it has read. A saved machine resumes when
 files it had open were changed, moved or deleted meanwhile; reading a deleted
-one then fails with `ENOENT`.
+one then fails with `ESTALE`.
 
 - `attach` (the default): every file shows as owned by whichever guest user
   asks. The guest kernel caches one owner per file, so after root has looked
