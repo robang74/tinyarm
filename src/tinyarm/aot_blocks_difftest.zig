@@ -26,6 +26,8 @@ const unit_test_regions = [_]Region{
     .{ .el = 0, .words = &.{ 0xd280_0020, 0x1400_0002, 0xd280_0040, 0xd280_0061, 0x1400_0000 } },
     // "AOT shift of XZR compiles and reads zero"
     .{ .el = 0, .words = &.{ 0x9343_ffe2, 0x1400_0000 } },
+    // "AOT code reads the clock that the other engines have"
+    .{ .el = 0, .words = &.{ 0xd53b_e040, 0x1400_0000 } },
 };
 
 pub const regions: [program_count + el1_program_count + unit_test_regions.len]Region = blk: {
