@@ -15,86 +15,20 @@ const wasm_jit = @import("wasm_jit/runtime.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
 const hostwake = @import("hostwake.zig");
+const host_clock = @import("host_clock.zig");
 const gicv3 = @import("gicv3.zig");
 const fast_engine = @import("aarch64_fast.zig");
 
+/// What compiled code needs to read the guest's counter itself (Cpu.hostTimerFastParams).
 pub const HostTimerFastParams = struct {
+    /// The same for the whole life of the process.
+    scale: host_clock.Scale,
+    /// These change with the clock's anchor: compiled code takes them from its core's record.
+    checked_cnt: u64,
     base_cnt: u64,
-    mult_hi: u64,
-    mult_lo: u64,
     bias_ns: i64,
     start_insn: u64,
 };
-
-const HostClockAnchor = struct {
-    state: std.atomic.Value(u8) = .init(0), // 0 = uninitialized, 1 = initializing, 2 = ready
-    base_ns: i96 = 0,
-    base_cnt: u64 = 0,
-    freq: u64 = 0,
-    mult_hi: u64 = 0,
-    mult_lo: u64 = 0,
-};
-
-var host_clock_anchor: HostClockAnchor = .{};
-
-inline fn readHostCntvctOrdered() u64 {
-    return asm volatile ("isb\n\tmrs %[ret], cntvct_el0"
-        : [ret] "=r" (-> u64),
-    );
-}
-
-inline fn readHostCntfrq() u64 {
-    return asm volatile ("mrs %[ret], cntfrq_el0"
-        : [ret] "=r" (-> u64),
-    );
-}
-
-/// Fast monotonic awake-clock timestamp in nanoseconds. On AArch64 hosts,
-/// anchors once to `std.Io.Timestamp.now(io, .awake)` and subsequently reads
-/// the hardware Generic Timer (`ISB; MRS CNTVCT_EL0`) directly in EL0 with
-/// zero host kernel syscalls and exact fixed-point scaling.
-pub fn hostAwakeNs(io: std.Io) i96 {
-    if (comptime builtin.target.cpu.arch != .aarch64) {
-        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    }
-    if (host_clock_anchor.state.load(.acquire) != 2) {
-        @branchHint(.cold);
-        if (host_clock_anchor.state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-            const freq = readHostCntfrq();
-            const base_ns = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-            const base_cnt = readHostCntvctOrdered();
-            host_clock_anchor.base_ns = base_ns;
-            host_clock_anchor.base_cnt = base_cnt;
-            host_clock_anchor.freq = freq;
-            if (freq != 0) {
-                host_clock_anchor.mult_hi = std.time.ns_per_s / freq;
-                const rem = std.time.ns_per_s % freq;
-                host_clock_anchor.mult_lo = if (rem == 0)
-                    0
-                else
-                    @intCast(((@as(u128, rem) << 64) + freq - 1) / freq);
-            }
-            host_clock_anchor.state.store(2, .release);
-        } else {
-            while (host_clock_anchor.state.load(.acquire) != 2) {
-                std.atomic.spinLoopHint();
-            }
-        }
-    }
-    if (host_clock_anchor.freq == 0) {
-        @branchHint(.cold);
-        return std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    }
-    const cur_cnt = readHostCntvctOrdered();
-    const delta_cnt = cur_cnt -% host_clock_anchor.base_cnt;
-    if ((delta_cnt >> 63) != 0) return host_clock_anchor.base_ns;
-    const hi_part = delta_cnt *% host_clock_anchor.mult_hi;
-    const lo_part: u64 = if (host_clock_anchor.mult_lo == 0)
-        0
-    else
-        @intCast((@as(u128, delta_cnt) * host_clock_anchor.mult_lo) >> 64);
-    return host_clock_anchor.base_ns + @as(i96, hi_part +% lo_part);
-}
 
 const flag_n: u32 = 1 << 31;
 const flag_z: u32 = 1 << 30;
@@ -1457,7 +1391,7 @@ fn aotShardSymbol(comptime k: usize) [:0]const u8 {
 pub const aot_abi_hash: u64 = blk: {
     @setEvalBranchQuota(1_000_000);
     var hasher = std.hash.Wyhash.init(aot_block_count);
-    for (.{ Cpu, DecodedBlock, DecodedCacheStorage, BlockLinks, memory.MachineMemory, ThreadedExit }) |T| {
+    for (.{ Cpu, DecodedBlock, DecodedCacheStorage, BlockLinks, memory.MachineMemory, ThreadedExit, host_clock.Process }) |T| {
         hasher.update(@typeName(T));
         hasher.update(std.mem.asBytes(&@as(u64, @sizeOf(T))));
         if (@typeInfo(T) == .@"struct" and @typeInfo(T).@"struct".layout != .@"packed") {
@@ -2282,7 +2216,7 @@ pub const Cpu = struct {
 
     pub fn updateTimer(self: *Cpu, io: std.Io) void {
         self.timer_io = io;
-        const now_ns = hostAwakeNs(io);
+        const now_ns = host_clock.awakeNs(io);
         if (!self.timer_started) {
             self.timer_started = true;
             self.timer_start_ns = now_ns;
@@ -2327,13 +2261,13 @@ pub const Cpu = struct {
     pub fn hostTimerFastParams(self: *const Cpu) ?HostTimerFastParams {
         if (comptime builtin.target.cpu.arch != .aarch64) return null;
         if (!self.timer_started or self.timer_io == null) return null;
-        if (host_clock_anchor.state.load(.acquire) != 2 or host_clock_anchor.freq == 0) return null;
-        const bias_i96: i96 = host_clock_anchor.base_ns - self.timer_start_ns;
+        const clock = host_clock.current() orelse return null;
+        const bias_i96: i96 = clock.anchor.base_ns - self.timer_start_ns;
         if (bias_i96 < std.math.minInt(i64) / 2 or bias_i96 > std.math.maxInt(i64) / 2) return null;
         return .{
-            .base_cnt = host_clock_anchor.base_cnt,
-            .mult_hi = host_clock_anchor.mult_hi,
-            .mult_lo = host_clock_anchor.mult_lo,
+            .scale = clock.scale,
+            .checked_cnt = clock.anchor.checked_cnt,
+            .base_cnt = clock.anchor.base_cnt,
             .bias_ns = @intCast(bias_i96),
             .start_insn = self.timer_start_insn,
         };
@@ -16589,7 +16523,7 @@ pub const Cpu = struct {
         if (!self.timer_started) return self.insn_counter;
         const has_io = if (self.timer_io) |io| blk: {
             // The awake clock is monotonic, so the counter never goes back.
-            self.timer_last_ns = @max(self.timer_last_ns, hostAwakeNs(io));
+            self.timer_last_ns = @max(self.timer_last_ns, host_clock.awakeNs(io));
             break :blk true;
         } else false;
         const elapsed_ns_signed = self.timer_last_ns - self.timer_start_ns;
@@ -16601,10 +16535,10 @@ pub const Cpu = struct {
         const elapsed_ticks: u96 = @intCast(elapsed_ns_signed >> 4);
         const capped_elapsed: u64 = @intCast(@min(elapsed_ticks, std.math.maxInt(u64)));
         const raw_ticks = self.timer_start_insn +| capped_elapsed;
-        // On AArch64 hosts with a live hardware Generic Timer, every vCPU thread
-        // reads the single SoC-wide CNTVCT_EL0 counter through one process-wide
-        // anchor and shared boot-core timer_start_ns/insn, so cross-core reads
-        // are inherently monotonic without contending on timer_max_ticks.
+        // On AArch64 hosts every core has the time from one clock that does not
+        // go back from core to core (host_clock.zig), and counts it from the
+        // boot core's timer_start_ns and timer_start_insn: no need to contend
+        // for timer_max_ticks.
         if (comptime builtin.target.cpu.arch == .aarch64) {
             if (has_io) return raw_ticks;
         }
@@ -25579,8 +25513,9 @@ test "aarch64 inline jit and fast engine cntvct_el0 preserve nzcv and match refe
     try std.testing.expect(cpu.regs[1] >= cpu.regs[9] and cpu.regs[1] <= t_after);
     const aj = cpu.arm64_jit.?;
     try std.testing.expect(aj.stats.jit_insns > 100);
-    // Only the terminal HVC calls fallback; loop body has 0 fallbacks!
-    try std.testing.expect(aj.stats.fallback_calls <= 1);
+    // Only the terminal HVC calls fallback, and a read in the loop if the clock is due to be
+    // checked just then (host_clock.zig).
+    try std.testing.expect(aj.stats.fallback_calls <= 3);
 }
 
 test "aarch64 arm64_jit chains svc and eret with inline el1 sysregs and daif" {

@@ -262,6 +262,11 @@ pub const CodeBuf = struct {
         self.emit(0x8b00_0000 | (@as(u32, rm) << 16) | (@as(u32, lsl_amt) << 10) | (@as(u32, rn) << 5) | rd);
     }
 
+    /// `ADD Xd, Xn, Xm, LSR #amount`
+    pub inline fn addRegLsr64(self: *CodeBuf, rd: u5, rn: u5, rm: u5, amount: u6) void {
+        self.emit(0x8b40_0000 | (@as(u32, rm) << 16) | (@as(u32, amount) << 10) | (@as(u32, rn) << 5) | rd);
+    }
+
     pub inline fn subReg64(self: *CodeBuf, rd: u5, rn: u5, rm: u5) void {
         self.emit(0xcb00_0000 | (@as(u32, rm) << 16) | (@as(u32, rn) << 5) | rd);
     }
