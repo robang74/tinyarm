@@ -88,7 +88,10 @@ disk. What differs:
 A saved machine resumes when files it had open were changed, moved or deleted
 meanwhile. A descriptor goes on with its own file (the same inode number at the
 path it had); if that was deleted, moved or replaced by another, reading and
-writing fail with `ESTALE`.
+writing fail with `ESTALE`. Snapshots of v1.7.14 and before do not have these
+numbers: a file that was open for reading only is opened by its path, and a
+descriptor that was open for writing fails with `ESTALE`, as it could damage
+another file that has the name by now. The program has to open its file again.
 
 - `attach` (the default): every file shows as owned by whichever guest user
   asks. The guest kernel caches one owner per file, so after root has looked
@@ -155,10 +158,12 @@ tinyarm -config pack/config -snapshot vm.snap -entrypoint /bin/uname -- -a
 ```
 
 Guest RAM is stored sparsely and mapped copy-on-write, so one file can be
-resumed any number of times. It loads only into the same TinyARM build and the
-same pack, and a multi-core snapshot resumes with the core count it was saved
-with. The `virt` machine has no snapshots. `include/tinyarm.h` documents live
-snapshots of a running VM.
+resumed any number of times. It loads only with the same pack, and into a
+TinyARM that keeps the machine's state alike: the version that saved it, or a
+later one that did not change this (here v1.7.10 is the oldest that loads). Any
+other is refused, also that of a later version. A multi-core snapshot resumes
+with the core count it was saved with. The `virt` machine has no snapshots.
+`include/tinyarm.h` documents live snapshots of a running VM.
 
 ## Embedding
 

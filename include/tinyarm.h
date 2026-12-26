@@ -53,12 +53,12 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  *
  * Guest RAM is stored sparsely (only pages the guest used) and mapped
  * copy-on-write on resume, so one snapshot can be resumed any number of
- * times, also by concurrent processes. A snapshot only loads into the same
- * tinyarm build and the same pack (config text and file sizes and mtimes);
- * otherwise resuming fails with an error. Paths the guest has open over 9p
- * are reopened relative to the working directory, so take and resume a
- * snapshot from the same directory layout, with or without ./workspace
- * alike.
+ * times, also by concurrent processes. A snapshot only loads with the same
+ * pack (config text and file sizes and mtimes), and into the tinyarm version
+ * that saved it or a later one whose saved state is alike; otherwise resuming
+ * fails with an error. Paths the guest has open over 9p are reopened relative
+ * to the working directory, so take and resume a snapshot from the same
+ * directory layout, with or without ./workspace alike.
  *
  * Networking: the NIC is part of the machine, so a snapshot saved with
  * `-net <mode>` resumes only with `-net` (and one saved without, only

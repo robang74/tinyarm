@@ -20,7 +20,8 @@
 //! private mapping is copied out of the file. The rest is already there.
 //!
 //! The Cpu and device state are stored as raw bytes, so a snapshot only loads
-//! into the same tinyarm build layout (`layout_hash`) and the same guest pack
+//! into a build of tinyarm that lays them out alike and knows the format of the
+//! rest (`layoutHash`, `machine_formats`), and with the same guest pack
 //! (`pack_identity`, computed by the embedder). Host resources (block device
 //! files, open 9p files) are reopened by path on restore. A NIC's backend
 //! (the proxy connection) is not captured: it connects afresh on resume.
@@ -71,18 +72,20 @@ const Header = extern struct {
 /// 5: which file a 9p fid had open (its inode number), and whether the guest
 /// deleted it.
 const machine_format = 5;
+/// The formats that `Snapshot.open` takes; `save` writes the first. One that is
+/// left out is rejected (SnapshotFromOtherBuild), like any that is not known.
+const machine_formats = [_]u32{ machine_format, 4 };
 
 /// Changes whenever the raw-saved types change shape, so a snapshot from
 /// another build is rejected instead of misread.
-pub const layout_hash: u64 = blk: {
+fn layoutHash(comptime format: u32) u64 {
     @setEvalBranchQuota(1_000_000);
     var hasher = std.hash.Wyhash.init(0);
     // Machine topology that is not visible in the saved types: the limits on
     // consoles and ports (how many there are is in the config, part of the
-    // pack identity) and GIC lines. Bumping
-    // `machine_format` rejects every older snapshot (SnapshotFromOtherBuild).
+    // pack identity) and GIC lines.
     hasher.update(std.fmt.comptimePrint("machine_format={d};max_consoles={d};max_ports={d};gic_irqs={d}", .{
-        machine_format,
+        format,
         @import("config.zig").max_console_devices,
         @import("config.zig").max_ports,
         devmod.gic_max_irqs,
@@ -97,7 +100,13 @@ pub const layout_hash: u64 = blk: {
     hashLayout(&hasher, gicv3.CpuState);
     hashLayout(&hasher, smp.Shared.SavedCore);
     hashLayout(&hasher, virtio_runtime.PortsState);
-    break :blk hasher.final();
+    return hasher.final();
+}
+
+const layout_hashes = blk: {
+    var hashes: [machine_formats.len]u64 = undefined;
+    for (machine_formats, &hashes) |format, *hash| hash.* = layoutHash(format);
+    break :blk hashes;
 };
 
 fn hashLayout(hasher: *std.hash.Wyhash, comptime T: type) void {
@@ -242,7 +251,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
 fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
     const header: Header = .{
         .magic = file_magic,
-        .layout_hash = layout_hash,
+        .layout_hash = layout_hashes[0],
         .pack_identity = pack_identity,
         .ram_size = ram_size,
         .ram_offset = ram_offset,
@@ -422,6 +431,8 @@ fn isZero(bytes: []align(8) const u8) bool {
 pub const Snapshot = struct {
     file: std.Io.File,
     header: Header,
+    /// One of machine_formats.
+    format: u32,
     is_sparse: bool,
     blob: []u8,
     parts: Parts,
@@ -453,13 +464,15 @@ pub const Snapshot = struct {
         if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
         const is_sparse = std.mem.eql(u8, &header.magic, &sparse_magic);
         if (!is_sparse and !std.mem.eql(u8, &header.magic, &magic)) return error.NotASnapshot;
-        if (header.layout_hash != layout_hash) return error.SnapshotFromOtherBuild;
+        const format = for (machine_formats, layout_hashes) |format, hash| {
+            if (header.layout_hash == hash) break format;
+        } else return error.SnapshotFromOtherBuild;
         if (header.pack_identity != pack_identity) return error.SnapshotFromOtherPack;
         if (header.ram_offset % ram_alignment != 0) return error.SnapshotCorrupt;
         const blob = try allocator.alloc(u8, std.math.cast(usize, header.blob_len) orelse return error.SnapshotCorrupt);
         errdefer allocator.free(blob);
         if (try file.readPositionalAll(io, blob, header.blob_offset) != blob.len) return error.SnapshotTruncated;
-        return .{ .file = file, .header = header, .is_sparse = is_sparse, .blob = blob, .parts = try parse(blob) };
+        return .{ .file = file, .header = header, .format = format, .is_sparse = is_sparse, .blob = blob, .parts = try parse(blob) };
     }
 
     pub fn close(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io) void {
@@ -570,7 +583,7 @@ pub const Snapshot = struct {
         devices.pending_notify_head = @intCast(parts.pending_notify_head);
         devices.pending_notify_len = @intCast(parts.pending_notify_len);
         var r: std.Io.Reader = .fixed(parts.runtime);
-        try machine.runtime.readSnapshot(&r);
+        try machine.runtime.readSnapshot(&r, self.format >= 5);
     }
 };
 
@@ -638,11 +651,72 @@ const TestMachine = struct {
         self.bus.deinit(std.testing.allocator);
     }
 
+    fn imageOf(ram: []align(std.heap.page_size_min) u8) boot.LoadedImage {
+        return .{ .ram = ram, .low_ram = &.{}, .layout = .{
+            .ram_size = ram.len,
+            .kernel_offset = 0,
+            .kernel_addr = 0,
+            .kernel_size = 0,
+            .initrd_offset = 0,
+            .initrd_addr = 0,
+            .initrd_size = 0,
+            .fdt_addr = 0,
+            .virtio_count = 0,
+        } };
+    }
+
     /// The counter when the boot core last looked at the clock.
     fn counterThen(cpu: *const aarch64_cpu.Cpu) u64 {
         return cpu.timer_start_insn + @as(u64, @intCast((cpu.timer_last_ns - cpu.timer_start_ns) >> 4));
     }
 };
+
+test "a snapshot of another machine format is loaded if it is a known one, and refused otherwise" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "session.snap" });
+    defer allocator.free(path);
+    const ram = try allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 1 << 20);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+    const image = TestMachine.imageOf(ram);
+
+    var saved: TestMachine = undefined;
+    try saved.init(1, image);
+    defer saved.deinit();
+    saved.runtime.console.init_str_pos = 7;
+    _ = try save(allocator, io, path, saved.machine, 7);
+
+    // Without 9p fids the state of formats 4 and 5 is the same.
+    const Case = struct { hash: u64, format: ?u32 };
+    for ([_]Case{
+        .{ .hash = comptime layoutHash(5), .format = 5 },
+        .{ .hash = comptime layoutHash(4), .format = 4 },
+        .{ .hash = comptime layoutHash(3), .format = null },
+        .{ .hash = comptime layoutHash(6), .format = null },
+        .{ .hash = comptime layoutHash(5) +% 1, .format = null },
+        .{ .hash = 0, .format = null },
+    }) |case| {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, std.mem.asBytes(&case.hash), @offsetOf(Header, "layout_hash"));
+        try std.testing.expectError(if (case.format == null) error.SnapshotFromOtherBuild else error.SnapshotFromOtherPack, Snapshot.open(allocator, io, path, 8));
+        const format = case.format orelse {
+            try std.testing.expectError(error.SnapshotFromOtherBuild, Snapshot.open(allocator, io, path, 7));
+            continue;
+        };
+        var snapshot = try Snapshot.open(allocator, io, path, 7);
+        defer snapshot.close(allocator, io);
+        try std.testing.expectEqual(format, snapshot.format);
+        var restored: TestMachine = undefined;
+        try restored.init(1, image);
+        defer restored.deinit();
+        try snapshot.restore(io, restored.machine);
+        try std.testing.expectEqual(@as(u8, 7), restored.runtime.console.init_str_pos);
+    }
+}
 
 test "the counter of a restored machine is not behind any that the saved one gave its guest" {
     if (comptime !smp.enabled) return error.SkipZigTest;
@@ -655,17 +729,7 @@ test "the counter of a restored machine is not behind any that the saved one gav
     const ram = try allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 1 << 20);
     defer allocator.free(ram);
     @memset(ram, 0);
-    const image: boot.LoadedImage = .{ .ram = ram, .low_ram = &.{}, .layout = .{
-        .ram_size = ram.len,
-        .kernel_offset = 0,
-        .kernel_addr = 0,
-        .kernel_size = 0,
-        .initrd_offset = 0,
-        .initrd_addr = 0,
-        .initrd_size = 0,
-        .fdt_addr = 0,
-        .virtio_count = 0,
-    } };
+    const image = TestMachine.imageOf(ram);
 
     for ([_]u64{ 0, 500_000 }) |ahead| {
         var saved: TestMachine = undefined;

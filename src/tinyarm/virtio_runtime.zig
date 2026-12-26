@@ -331,7 +331,8 @@ pub const Runtime = struct {
         try w.writeAll(std.mem.asBytes(&self.ports));
     }
 
-    pub fn readSnapshot(self: *Runtime, r: *std.Io.Reader) !void {
+    /// `has_inodes`: see ninep.Backend.readSnapshot.
+    pub fn readSnapshot(self: *Runtime, r: *std.Io.Reader, has_inodes: bool) !void {
         self.console.init_start = try r.takeByte() != 0;
         self.console.init_done = try r.takeByte() != 0;
         self.console.init_str_pos = try r.takeByte();
@@ -341,7 +342,7 @@ pub const Runtime = struct {
         self.acceptance_seen_boot = seen & 1 != 0;
         self.acceptance_seen_arch = seen & 2 != 0;
         self.acceptance_seen_alpine = seen & 4 != 0;
-        for (&self.ninep_backends) |*backend| try backend.readSnapshot(self.allocator, self.io, r);
+        for (&self.ninep_backends) |*backend| try backend.readSnapshot(self.allocator, self.io, r, has_inodes);
         @memcpy(std.mem.asBytes(&self.ports), try r.take(@sizeOf(PortsState)));
     }
 
@@ -2620,7 +2621,7 @@ test "multiport console: a port is added, named, opened, carries bytes both ways
     };
     defer restored.deinit();
     var reader: std.Io.Reader = .fixed(saved.written());
-    try restored.readSnapshot(&reader);
+    try restored.readSnapshot(&reader, true);
     try std.testing.expect(restored.ports.driver_ready);
     try std.testing.expect(restored.ports.ports[1].guest_open);
     try std.testing.expectEqualStrings("term-1", restored.ports.ports[1].name[0..restored.ports.ports[1].name_len]);
