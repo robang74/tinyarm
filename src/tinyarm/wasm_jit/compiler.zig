@@ -4446,8 +4446,7 @@ fn mayBranchInside(insn: u32) bool {
 }
 
 /// Compile a multi-block region starting at `entry_pc` into `jit.emit_buf`.
-/// Uses Shape B for standalone self-loops and multi-function SCC clusters with
-/// direct intra-module `return_call` (`0x12`) for multi-block regions!
+/// Code that gets too long for the buffer is compiled again with half the instructions.
 pub fn compileRegion(
     jit: *rt.WasmJit,
     cpu: *aarch64_cpu.Cpu,
@@ -4467,6 +4466,42 @@ pub fn compileRegion(
     extra_seeds: []const u64,
     slot_off: u16,
     allow_omg: bool,
+) ?CompileResult {
+    var most_insns: usize = if (jit.building_hot) max_region_insns else usual_region_insns;
+    while (true) {
+        var too_long: usize = 0;
+        if (compileRegionOf(jit, cpu, mem, entry_pc, el, sa_enabled, uci_enabled, uct_enabled, fpcr_rn, fpcr_fz, allow_coalesce, inline_slow_mem, no_coal_pcs, straddle_pcs, tlb_fill_pcs, extra_seeds, slot_off, allow_omg, most_insns, &too_long)) |res| return res;
+        most_insns = too_long / 2;
+        if (most_insns < 8) return null;
+        jit.stats.too_long += 1;
+        jit.recipe_at = 0;
+    }
+}
+
+/// Uses Shape B for standalone self-loops and multi-function SCC clusters with
+/// direct intra-module `return_call` (`0x12`) for multi-block regions!
+/// `too_long`: how many instructions there were, if their code did not fit the buffer.
+fn compileRegionOf(
+    jit: *rt.WasmJit,
+    cpu: *aarch64_cpu.Cpu,
+    mem: *memory.MachineMemory,
+    entry_pc: u64,
+    el: u2,
+    sa_enabled: bool,
+    uci_enabled: bool,
+    uct_enabled: bool,
+    fpcr_rn: bool,
+    fpcr_fz: bool,
+    allow_coalesce: bool,
+    inline_slow_mem: bool,
+    no_coal_pcs: []const u64,
+    straddle_pcs: []const u64,
+    tlb_fill_pcs: []const u64,
+    extra_seeds: []const u64,
+    slot_off: u16,
+    allow_omg: bool,
+    most_insns: usize,
+    too_long: *usize,
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
     const smp_active = jit.smp_active != 0;
@@ -4517,7 +4552,7 @@ pub fn compileRegion(
     var bl_seed_next: usize = 0;
     var extra_seed_next: usize = 0;
     const eff_max_blocks: usize = if (hot) max_blocks else usual_blocks;
-    const eff_max_insns: usize = if (hot) max_region_insns else usual_region_insns;
+    const eff_max_insns: usize = most_insns;
     var seed_blk_budget: usize = eff_max_blocks;
 
     while (num_blocks < eff_max_blocks and num_insns < eff_max_insns) {
@@ -5600,7 +5635,10 @@ pub fn compileRegion(
         ctx.buf.nameFunctions(std.fmt.bufPrint(&name_buf, "el{d}_{x}_{d}", .{ el, entry_pc, num_insns }) catch unreachable, @intCast(cl_info.nc));
     }
 
-    if (ctx.buf.overflow) return null;
+    if (ctx.buf.overflow) {
+        too_long.* = num_insns;
+        return null;
+    }
     // Register enterable blocks across EVERY cluster!
     // Natural loops register ONLY `pos == 0` (plus `peel_pos` if peeled);
     // other clusters register all non-`single_pred_fwd` blocks.

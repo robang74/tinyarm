@@ -526,6 +526,8 @@ pub const Stats = extern struct {
     recomp_straddle: u64 = 0,
     recomp_notehot: u64 = 0,
     recipes: u64 = 0,
+    /// Regions compiled again with fewer instructions, as their code did not fit the buffer.
+    too_long: u64 = 0,
     left_out: u64 = 0,
     /// Regions built from samples.
     hot_builds: u64 = 0,
@@ -966,6 +968,10 @@ pub const WasmJit = extern struct {
     hot_sample_count: u32 = 0,
     hot_regions: [32]HotRegion = @splat(.{}),
     hot_region_next: u8 = 0,
+    /// The number of hot regions built lately from a place (`hotTriesIndex`), successful or
+    /// not: without a limit two of them could replace each other for ever.
+    hot_tries: [256]u8 = @splat(0),
+    hot_windows: u8 = 0,
     hot_test_random: u64 = 1,
     stats: Stats = .{},
 
@@ -2158,6 +2164,10 @@ pub const WasmJit = extern struct {
         self.hot_sample_count += 1;
         if (self.hot_sample_count < hot_window) return;
         self.hot_sample_count = 0;
+        self.hot_windows +%= 1;
+        if (self.hot_windows == 0) for (&self.hot_tries) |*tries| {
+            tries.* /= 2;
+        };
         self.buildHot(cpu, mem);
     }
 
@@ -2215,6 +2225,11 @@ pub const WasmJit = extern struct {
         fn hotter(_: void, a: @This(), b: @This()) bool {
             return a.count > b.count;
         }
+
+        /// Whether `top` was found in at least half of the times that this place was.
+        fn runsWith(self: *const @This(), top: *const @This()) bool {
+            return 2 * @as(u32, @popCount(self.when & top.when)) >= @popCount(self.when);
+        }
     };
 
     fn buildHotAt(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, places: []const HotPlace, top: *const HotPlace) bool {
@@ -2225,7 +2240,7 @@ pub const WasmJit = extern struct {
         next.count = 1;
         for (places) |*p| {
             const far = if (p.pc > top.pc) p.pc - top.pc else top.pc - p.pc;
-            if (far > 12288 or p.count < 2 or 2 * @popCount(p.when & top.when) < @popCount(p.when)) continue;
+            if (far > 12288 or p.count < 2 or !p.runsWith(top)) continue;
             total += p.count;
             if (p.region != 0) {
                 // Part of the loop is one region already: that one grows.
@@ -2248,25 +2263,43 @@ pub const WasmJit = extern struct {
             }
         }
         if (next.count < 2) return false;
+        const tries = &self.hot_tries[hotTriesIndex(top.pc, cpu.ttbr0_el1)];
+        if (tries.* >= 6) return false;
+        tries.* += 1;
         next.tries += 1;
-        const at = if (old != 0) old - 1 else self.hot_region_next;
         const target = self.compileWith(cpu, mem, next.seeds[0], next.seeds[0..next.count]) orelse {
-            if (old != 0) self.hot_regions[at].tries += 1;
+            if (old != 0) self.hot_regions[old - 1].tries += 1;
             return false;
         };
+        const at = if (old != 0) old - 1 else self.freeHotRegion();
         self.stats.hot_builds += 1;
         const region = &self.hot_regions[at];
-        if (region.slot_off < self.slot_limit) {
-            const slot = self.slotAt(region.slot_off);
-            if (slot.valid and slot.hot_region == at + 1) {
-                if (old != 0) self.freeSlot(cpu, region.slot_off) else slot.hot_region = 0;
-            }
+        if (self.hotRegionLives(at)) {
+            if (old != 0) self.freeSlot(cpu, region.slot_off) else self.slotAt(region.slot_off).hot_region = 0;
         }
-        if (old == 0) self.hot_region_next = @intCast((@as(usize, at) + 1) % self.hot_regions.len);
         next.slot_off = target.slot_offset;
         region.* = next;
         self.slotAt(target.slot_offset).hot_region = at + 1;
         return true;
+    }
+
+    fn hotRegionLives(self: *WasmJit, at: u8) bool {
+        const slot_off = self.hot_regions[at].slot_off;
+        if (slot_off >= self.slot_limit) return false;
+        const slot = self.slotAt(slot_off);
+        return slot.valid and slot.hot_region == at + 1;
+    }
+
+    /// A place in `hot_regions` that no region needs any more, else each in turn.
+    fn freeHotRegion(self: *WasmJit) u8 {
+        for (0..self.hot_regions.len) |i| if (!self.hotRegionLives(@intCast(i))) return @intCast(i);
+        const at = self.hot_region_next;
+        self.hot_region_next = @intCast((@as(usize, at) + 1) % self.hot_regions.len);
+        return at;
+    }
+
+    fn hotTriesIndex(pc: u64, space: u64) u8 {
+        return @truncate(((pc >> 2) ^ (space >> 12)) *% 0x9e37_79b9_7f4a_7c15 >> 56);
     }
 
     /// Whether a slot just compiled still matches the page tables, which may
@@ -3192,8 +3225,8 @@ pub const WasmJit = extern struct {
                 self.stats.code_flushes,
             },
         );
-        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} hot={d} twice={d} trimmed={d} collections={d} slots={d} live={d}/{d}\n", .{
-            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes, self.stats.left_out,                        self.stats.cold_sides, self.stats.compiles_shared, self.stats.hot_builds, self.stats.no_scalars,
+        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} hot={d} twice={d} too_long={d} trimmed={d} collections={d} slots={d} live={d}/{d}\n", .{
+            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes, self.stats.left_out,                        self.stats.cold_sides, self.stats.compiles_shared, self.stats.hot_builds, self.stats.no_scalars, self.stats.too_long,
             self.stats.trimmed,       self.stats.collections,    self.valid_count,   @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
         });
         try writer.print(
@@ -4034,6 +4067,37 @@ test "loopless regions reach OMG when hot now, and leave three quarters of the b
     try std.testing.expectEqual(@as(u32, 256), webkitOmgBudgetForShape(1024, dag));
     try std.testing.expect(webkitOmgHotEnough(dag, webkit_omg_dag_window_ns));
     try std.testing.expect(!webkitOmgHotEnough(dag, webkit_omg_dag_window_ns + 1));
+}
+
+test "places belong to one hot loop when they were seen at the same times" {
+    const Place = WasmJit.HotPlace;
+    const steady = Place{ .pc = 0x1000, .when = 0xffff };
+    const early = Place{ .pc = 0x1000, .when = 0x00ff };
+    try std.testing.expect((Place{ .pc = 0x2000, .when = 0xffff }).runsWith(&steady));
+    try std.testing.expect((Place{ .pc = 0x2000, .when = 0x8001 }).runsWith(&steady));
+    try std.testing.expect(steady.runsWith(&early));
+    try std.testing.expect(!(Place{ .pc = 0x2000, .when = 0xfe01 }).runsWith(&early));
+}
+
+test "a hot region takes a place that no other needs, if there is one" {
+    const testing = std.testing;
+    const jit = try WasmJit.create(testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    jit.slot_limit = jit.hot_regions.len;
+    for (&jit.hot_regions, 0..) |*region, i| {
+        const slot = jit.slotAt(@intCast(i));
+        slot.valid = true;
+        slot.hot_region = @intCast(i + 1);
+        region.slot_off = @intCast(i);
+    }
+    try testing.expectEqual(0, jit.freeHotRegion());
+    try testing.expectEqual(1, jit.freeHotRegion());
+    jit.slotAt(7).valid = false;
+    try testing.expectEqual(7, jit.freeHotRegion());
+    try testing.expectEqual(7, jit.freeHotRegion());
+    jit.slotAt(7).valid = true;
+    jit.slotAt(9).hot_region = 0;
+    try testing.expectEqual(9, jit.freeHotRegion());
 }
 
 test "a user address space gets back what it had, but no stores to code and no transfers to old code" {
