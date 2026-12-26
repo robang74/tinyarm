@@ -207,7 +207,7 @@ The engines differ so much that most of what follows holds for one of them only.
 | Leaving out code that never ran, and blocks another region has | Less code for the same work: about a tenth of the blocks were in another region already. |
 | Guest state in `Cpu` between blocks | Locals that live across a region's blocks cost V8 spills, moves and phi nodes at every join. Now a register is in a local only within its block or its inner loop, and flags are left as operands (`parked`). |
 | V registers in `Cpu` between blocks too, scalars in `f32` and `f64` locals, `FCMP` as pending flags | The game's frame 114 ms -> 101 ms (one core). A scalar no longer goes through a vector, and a compare followed by its branch makes no flags. |
-| Hot loops as one region | 101 ms -> 81 ms, no change for Clang. Where a chunk of the budget ends is a sample. When samples show code going round through several regions, those are built again as one of up to 96 blocks and 1,536 instructions. |
+| Hot loops as one region | 101 ms -> 78 ms, no change for Clang. Where a chunk of the budget ends is a sample. When samples show code going round through several regions, those are built again as one of up to 96 blocks and 1,536 instructions. |
 | Exits that go straight to the next region | A constant place in the transfer cache instead of a common epilogue. |
 | Branch hints | `metadata.code.branch_hint` moves slow paths out of the hot code. |
 | Optimizing a region at once | V8 tiers a function up after thousands of visits in slow code. A loop that only the warm-up call runs uses up that budget in microseconds. |
@@ -286,6 +286,9 @@ The engines differ so much that most of what follows holds for one of them only.
   pictures a second instead of 7. Now it is put together from ordinary operations: for floats a
   sum in doubles, with a way out of line for the sums that a double cannot decide, for doubles
   the algorithm of Boldo and Melquiond. `tools/isa-diff/web.mjs --without-fma` tests it.
+- That code is long: 380 `FMADD` in a row do not fit into the buffer for one module. A region
+  that does not fit is compiled again with half the instructions (`too_long` in the
+  statistics). Before, it was refused again and again, and the loop stayed in the interpreter.
 
 ### What the rules cost when they are wrong
 
@@ -298,6 +301,9 @@ The engines differ so much that most of what follows holds for one of them only.
   next. `SVC` did not, and wrote the marker into `SPSR_EL1`. Streams of single instructions
   cannot find such errors; `tools/isa-diff/loops.py` and
   `acceptance/virt-guest/syscalls.S` can.
+- Both ways out of a memory lookup must start from the same flags. In a loop of one block the
+  way for a failed lookup took them as the other way had left them, and a branch after it
+  could go wrong. `loops.py` makes such loops now.
 
 ### What did not work
 
