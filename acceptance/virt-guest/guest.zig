@@ -42,8 +42,25 @@ comptime {
         \\1: bl coreMain
         \\2: wfi
         \\  b 2b
+        \\
+        \\// x0: a page that has new code. The barriers for it are a function of their
+        \\// own: the JIT compiles the loop long before them.
+        \\.global maintain, synchronize
+        \\maintain:
+        \\  add x1, x0, #4096
+        \\1: ic ivau, x0
+        \\  add x0, x0, #64
+        \\  cmp x0, x1
+        \\  b.lo 1b
+        \\  ret
+        \\synchronize:
+        \\  dsb ish
+        \\  isb
+        \\  ret
     );
 }
+extern fn maintain(page: usize) void;
+extern fn synchronize() void;
 extern fn _core() callconv(.naked) void;
 
 fn reg(comptime T: type, addr: usize) *volatile T {
@@ -147,8 +164,9 @@ const Queue = struct {
     }
 };
 
+/// Not a DSB, which would do the work of `synchronize` too.
 fn barrier() void {
-    asm volatile ("dsb sy" ::: .{ .memory = true });
+    asm volatile ("dmb sy" ::: .{ .memory = true });
 }
 
 const device_writes = 2;
@@ -168,6 +186,27 @@ fn disk(queue: *Queue, kind: u32, sector: u64, data: ?[]u8) u8 {
         _ = queue.request(&.{ head, .{ .addr = @intFromPtr(bytes.ptr), .len = @intCast(bytes.len), .flags = flags, .next = 0 }, tail });
     } else _ = queue.request(&.{ head, tail });
     return reg(u8, status).*;
+}
+
+/// Runs programs that the disk reads into the same page one after the other, as a
+/// kernel does with a page of its file cache: no core writes that page. Returns how
+/// many calls ran the code of an older one.
+fn programs(drive: *Queue, count: u32) u32 {
+    const file: *align(4096) [128]u32 = @ptrFromInt(0x4710_0000);
+    const page: *align(4096) [128]u32 = @ptrFromInt(0x4720_0000);
+    var wrong: u32 = 0;
+    for (0..count) |number| {
+        file[0] = 0xd280_0000 | @as(u32, @intCast(number)) << 5; // mov x0, #number
+        file[1] = 0xd65f_03c0; // ret
+        _ = disk(drive, 1, 1, @ptrCast(file));
+        _ = disk(drive, 0, 1, @ptrCast(page));
+        maintain(@intFromPtr(page));
+        synchronize();
+        for (0..500) |_| {
+            wrong += @intFromBool(@as(*const fn () callconv(.c) u64, @ptrCast(page))() != number);
+        }
+    }
+    return wrong;
 }
 
 export fn guestMain() void {
@@ -197,6 +236,7 @@ export fn guestMain() void {
     var drive = Queue.open(31);
     const read = disk(&drive, 0, 0, sector[0..512]);
     print("disk={s}", .{sector[0..4]});
+    print("stale={d}", .{programs(&drive, 200)});
     for (sector[0..512], 0..) |*byte, index| byte.* = "guest data "[index % 11];
     const wrote = disk(&drive, 1, 1, sector[0..512]);
     print("status={d}{d}{d}{d}", .{ read, wrote, disk(&drive, 4, 0, null), disk(&drive, 0, 1 << 40, sector[0..512]) });

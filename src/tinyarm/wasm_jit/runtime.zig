@@ -3513,7 +3513,7 @@ fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory, val: u64, s
 fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64) callconv(.c) i32 {
     const res = cpu.translateDataPageFastWithPaddr(mem, addr, .read) orelse return 1;
     // This region may be made of the page's old code too, which must not go on.
-    if (cpu.smpShared() == null and cpu.mayHaveDecodedCode(res.paddr_base)) return 1;
+    if (cpu.mayHaveDecodedCode(res.paddr_base)) return 1;
     const vpage = addr & ~@as(u64, 0xfff);
     jit.fillTlbR(vpage, cpu.current_el, res.host_page);
     if (cpu.smpShared() != null) {

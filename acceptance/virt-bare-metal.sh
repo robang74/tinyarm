@@ -103,6 +103,7 @@ check('virtio devices in their transports', field('virtio') == '0' * 28 + '2042'
 check('entropy', re.fullmatch(r'64 [0-9a-f]{32}', field('random')) and field('random')[3:] != '0' * 32)
 check('disk reads, writes, flushes and refuses', 'disk=DISK' in text[0] and field('status') == '0001')
 check('a read-only disk refuses writes and goes on', field('readonly') == '10')
+check('code that a disk puts in the place of older code', field('stale') == '0')
 with open(path('disk.img'), 'rb') as disk:
     check('the write is in the file', disk.read()[512:] == (b'guest data ' * 47)[:512])
 check('output is not lost when the guest does not look for room', re.search(r'^\.+$', text[0], re.M)[0] == '.' * 60_000)

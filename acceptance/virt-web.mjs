@@ -156,6 +156,7 @@ check('entropy without Math.random', /^64 [0-9a-f]{32}$/.test(field('random')) &
 check('virtio devices in their transports', field('virtio') === `${'0'.repeat(28)}2042`, field('virtio'));
 check('disk reads, writes, flushes and refuses', field('disk') === 'DISK' && field('status') === '0001', field('status'));
 check('a read-only disk refuses writes and goes on', field('readonly') === '10', field('readonly'));
+check('code that a disk puts in the place of older code', field('stale') === '0', field('stale'));
 check('output is not lost when the guest does not look for room', /^\.+$/m.exec(guest.text[0])?.[0].length === 60_000);
 check('input wakes the guest', field('answer') === 'yes', field('answer'));
 check('the second UART', guest.text[1] === '!', guest.text[1]);

@@ -18475,6 +18475,9 @@ pub const Cpu = struct {
                     self.smp_ic_targets = 0;
                 }
                 self.smp_ic_last_page = tlb_invalid_tag;
+                if (comptime wasm_jit.enabled) {
+                    if (self.wasm_jit) |wj| wj.last_ic_vpage = tlb_invalid_tag;
+                }
             },
             5 => switch (option) {
                 1 => smp.fenceAcquire(),
