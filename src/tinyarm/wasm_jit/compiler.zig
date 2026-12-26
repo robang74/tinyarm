@@ -24,9 +24,15 @@ const aarch64_cpu = @import("../aarch64_cpu.zig");
 const memory = @import("../memory.zig");
 const boot = @import("../boot.zig");
 
-pub const max_blocks: usize = 32;
+/// Of a region built from samples (`WasmJit.buildHot`); of any other, `usual_blocks`.
+pub const max_blocks: usize = 96;
+pub const usual_blocks: usize = 32;
 pub const max_block_insns: usize = 48;
-pub const max_region_insns: usize = 384;
+pub const max_region_insns: usize = 1536;
+pub const usual_region_insns: usize = 384;
+/// Blocks that a region can be entered at from outside.
+pub const max_members: usize = 48;
+const BlockMask = @Int(.unsigned, max_blocks);
 pub const max_code_pages: usize = 12;
 pub const max_hoists: usize = 4;
 pub const meta_has_br: u32 = 1 << 28;
@@ -145,8 +151,8 @@ pub const CompileResult = struct {
     vpages: [max_code_pages]u64,
     start_decoded_epoch: u64,
     entry_count: u8,
-    entry_pcs: [max_blocks]u64,
-    entry_pos: [max_blocks]u8,
+    entry_pcs: [max_members]u64,
+    entry_pos: [max_members]u8,
     is_self_loop: bool = false,
     prof_meta: u32 = 0,
 };
@@ -4120,6 +4126,8 @@ const ClusterInfo = struct {
 const IndirectInfo = struct {
     is_call_ret: [max_blocks]bool = @splat(false),
     is_seed_entry: [max_blocks]bool = @splat(false),
+    is_br_target: [max_blocks]bool = @splat(false),
+    br_to_seeds: bool = false,
     has_br: bool = false,
     has_ret_target: bool = false,
     has_blr_target: bool = false,
@@ -4436,6 +4444,8 @@ pub fn compileRegion(
 ) ?CompileResult {
     const start_epoch = cpu.decoded_epoch;
     const smp_active = jit.smp_active != 0;
+    // The seeds are places where samples found the code running (`WasmJit.buildHot`).
+    const hot = jit.building_hot;
 
     // 1. Discover CFG blocks via 3-stage BFS:
     //    - Stage 1: caller's intra-function CFG (including BL & BLR return sites).
@@ -4457,22 +4467,31 @@ pub fn compileRegion(
     var plt_seed_count: usize = 0;
     var is_standalone_self_loop = false;
 
-    var queue: [max_blocks]u64 = undefined;
-    var q_anchor: [max_blocks]u64 = undefined;
-    var q_stage: [max_blocks]u8 = undefined; // 0 = main, 1 = bl_seed, 2 = extra_seed
+    var queue: [2 * max_blocks]u64 = undefined;
+    var q_anchor: [2 * max_blocks]u64 = undefined;
+    var q_stage: [2 * max_blocks]u8 = undefined; // 0 = main, 1 = bl_seed, 2 = extra_seed
     // End of the code known to have run when the block was found, 0 = unknown.
-    var q_ran: [max_blocks]u64 = @splat(0);
+    var q_ran: [2 * max_blocks]u64 = @splat(0);
     var q_head: usize = 0;
     var q_tail: usize = 0;
     queue[0] = entry_pc;
     q_anchor[0] = entry_pc;
     q_stage[0] = 0;
     q_tail = 1;
+    // All of them at once: what is near a hot place comes before what is far from all.
+    if (hot) for (extra_seeds) |spc| {
+        if (spc == entry_pc) continue;
+        queue[q_tail] = spc;
+        q_anchor[q_tail] = spc;
+        q_stage[q_tail] = 0;
+        q_tail += 1;
+    };
+    const most_queued: usize = if (hot) queue.len else usual_blocks;
 
     var bl_seed_next: usize = 0;
     var extra_seed_next: usize = 0;
-    const eff_max_blocks: usize = max_blocks;
-    const eff_max_insns: usize = max_region_insns;
+    const eff_max_blocks: usize = if (hot) max_blocks else usual_blocks;
+    const eff_max_insns: usize = if (hot) max_region_insns else usual_region_insns;
     var seed_blk_budget: usize = eff_max_blocks;
 
     while (num_blocks < eff_max_blocks and num_insns < eff_max_insns) {
@@ -4506,7 +4525,7 @@ pub fn compileRegion(
                     q_anchor[0] = spc;
                     q_stage[0] = 2;
                     q_ran[0] = 0;
-                    seed_blk_budget = @min(eff_max_blocks, num_blocks + 8);
+                    seed_blk_budget = if (hot) eff_max_blocks else @min(eff_max_blocks, num_blocks + 8);
                     pushed = true;
                     break;
                 }
@@ -4744,13 +4763,13 @@ pub fn compileRegion(
 
         // Enqueue nearby intra-function branch targets (and record Stage-1 BL callees).
         // Keep SpiderMonkey regions compact (4 KiB BFS) to prevent background Tier-2 Ion queue buildup.
-        const max_dist: u64 = if (stage == 0) (if (jit.is_spidermonkey) 4096 else 12288) else 2048;
+        const max_dist: u64 = if (stage == 0 or hot) (if (jit.is_spidermonkey) 4096 else 12288) else 2048;
         switch (term_kind) {
             .branch_uncond => {
                 // Always follow 1-instruction tail-jump thunks (e.g. `operator delete` -> `b free`)
                 // regardless of `max_dist`, re-anchoring BFS at `taken_pc`!
                 const is_thunk = (idx == 0 and b_len == 1);
-                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                if ((is_thunk or absDiff(taken_pc, anchor) <= max_dist) and q_tail < most_queued and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = if (is_thunk) taken_pc else anchor;
                     q_stage[q_tail] = stage;
@@ -4782,7 +4801,7 @@ pub fn compileRegion(
                     }
                     jit.stats.cold_sides += @as(u64, @intFromBool(!fall_ran)) + @intFromBool(!taken_ran);
                 }
-                if (fall_ran and absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (fall_ran and absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4800,7 +4819,7 @@ pub fn compileRegion(
                     }
                     break :blk_sl false;
                 }));
-                if (taken_ran and !skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
+                if (taken_ran and !skip_compiled_self_loop and absDiff(taken_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], taken_pc) < 0 and !inPcQueue(queue[q_head..q_tail], taken_pc)) {
                     queue[q_tail] = taken_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4809,7 +4828,7 @@ pub fn compileRegion(
                 }
             },
             .fallthrough => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4818,7 +4837,7 @@ pub fn compileRegion(
                 }
             },
             .branch_link => {
-                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4857,7 +4876,7 @@ pub fn compileRegion(
                 // Guarded AArch64 4-insn PLT stub devirtualization (`adrp x16; ldr x17, [x16, #off];
                 // add x16, x16, #off; br x17`): peek resolved GOT target at compile time and
                 // follow it into this region with an exact runtime `l_npc == got_target` guard!
-                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < eff_max_blocks and plt_seed_count < plt_seeds.len) {
+                if (idx == 0 and cond == 0 and reg == 17 and b_len == 4 and extra_seeds.len == 0 and q_tail < most_queued and plt_seed_count < plt_seeds.len) {
                     if (resolvePltGotTarget(cpu, mem, bpc)) |got_target| {
                         if (findBlock(blocks[0..num_blocks], got_target) < 0) {
                             queue[q_tail] = got_target;
@@ -4871,7 +4890,7 @@ pub fn compileRegion(
                     }
                 }
                 // For BLR (cond == 1), also include the return site so merged callees RET back inline!
-                if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
+                if (cond == 1 and absDiff(cur_pc, anchor) <= max_dist and q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc)) {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
                     q_stage[q_tail] = stage;
@@ -4884,7 +4903,7 @@ pub fn compileRegion(
                 // one compiled region when `helperStepOne` returns 0 on data-page TLBIs.
                 const term_w = entries[start_idx + b_len - 1].word;
                 if ((term_w & 0xfff8_f000) == 0xd508_8000 and absDiff(cur_pc, anchor) <= max_dist and
-                    q_tail < eff_max_blocks and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
+                    q_tail < most_queued and findBlock(blocks[0..num_blocks], cur_pc) < 0 and !inPcQueue(queue[q_head..q_tail], cur_pc))
                 {
                     queue[q_tail] = cur_pc;
                     q_anchor[q_tail] = anchor;
@@ -4941,6 +4960,17 @@ pub fn compileRegion(
         const sbb = findBlock(blocks[0..num_blocks], spc);
         if (sbb >= 0) ind_info.is_seed_entry[@intCast(sbb)] = true;
     }
+    if (hot) {
+        // A computed branch goes to seeds only: the other blocks keep what is known about
+        // the one way into them. First to those that nothing else leads to.
+        ind_info.br_to_seeds = true;
+        ind_info.is_br_target = ind_info.is_seed_entry;
+        for (blocks[0..num_blocks]) |*blk| {
+            if (blk.taken_bb >= 0) ind_info.is_br_target[@intCast(blk.taken_bb)] = false;
+            if (blk.fall_bb >= 0) ind_info.is_br_target[@intCast(blk.fall_bb)] = false;
+        }
+    }
+    const br_to_any = ind_info.has_br and !hot;
     var any_call_ret = false;
     var any_seed_entry = false;
     for (0..num_blocks) |bi| {
@@ -4962,14 +4992,14 @@ pub fn compileRegion(
     var cl_info: ClusterInfo = .{};
     const has_tail_call = (jit.caps & rt.cap_tail_call) != 0;
     if (enable_multi_cluster and num_blocks >= 2 and has_tail_call) {
-        var reach: [max_blocks]u32 = @splat(0);
+        var reach: [max_blocks]BlockMask = @splat(0);
         for (0..num_blocks) |i| {
             const blk = &blocks[i];
-            if (blk.taken_bb >= 0) reach[i] |= @as(u32, 1) << @intCast(blk.taken_bb);
-            if (blk.fall_bb >= 0) reach[i] |= @as(u32, 1) << @intCast(blk.fall_bb);
+            if (blk.taken_bb >= 0) reach[i] |= @as(BlockMask, 1) << @intCast(blk.taken_bb);
+            if (blk.fall_bb >= 0) reach[i] |= @as(BlockMask, 1) << @intCast(blk.fall_bb);
         }
         for (0..num_blocks) |k| {
-            const kbit = @as(u32, 1) << @intCast(k);
+            const kbit = @as(BlockMask, 1) << @intCast(k);
             for (0..num_blocks) |i| {
                 if ((reach[i] & kbit) != 0) reach[i] |= reach[k];
             }
@@ -4978,10 +5008,10 @@ pub fn compileRegion(
         var raw_size: [max_blocks]u8 = @splat(0);
         var raw_nc: usize = 0;
         for (0..num_blocks) |m| {
-            const mbit = @as(u32, 1) << @intCast(m);
+            const mbit = @as(BlockMask, 1) << @intCast(m);
             var found: ?u8 = null;
             for (0..m) |j| {
-                const jbit = @as(u32, 1) << @intCast(j);
+                const jbit = @as(BlockMask, 1) << @intCast(j);
                 if ((reach[m] & jbit) != 0 and (reach[j] & mbit) != 0) {
                     found = raw_cl[j];
                     break;
@@ -5082,7 +5112,7 @@ pub fn compileRegion(
             for (0..cl_info.nc) |c| {
                 const ck: usize = cl_info.cl_size[c];
                 if (ck < 4) continue;
-                var best_mask: u32 = 0;
+                var best_mask: BlockMask = 0;
                 var best_cnt: usize = 0xff;
                 var best_has_b0 = false;
                 var best_hpc: u64 = std.math.maxInt(u64);
@@ -5100,19 +5130,19 @@ pub fn compileRegion(
                         if (h_pc > l_pc) continue; // not a backward PC edge
 
                         // Backward reachability from l_bi to h_bi within PC interval [h_pc, l_pc]
-                        var sub_mask: u32 = (@as(u32, 1) << @intCast(h_bi)) | (@as(u32, 1) << @intCast(l_bi));
+                        var sub_mask: BlockMask = (@as(BlockMask, 1) << @intCast(h_bi)) | (@as(BlockMask, 1) << @intCast(l_bi));
                         var changed = true;
                         while (changed) {
                             changed = false;
                             for (0..num_blocks) |u| {
                                 if (cl_info.cl_of[u] != c) continue;
-                                const ubit = @as(u32, 1) << @intCast(u);
+                                const ubit = @as(BlockMask, 1) << @intCast(u);
                                 if ((sub_mask & ubit) != 0) continue;
                                 if (blocks[u].pc < h_pc or blocks[u].pc > l_pc) continue;
                                 const ut = blocks[u].taken_bb;
                                 const uf = blocks[u].fall_bb;
-                                const hits_t = ut >= 0 and @as(usize, @intCast(ut)) != h_bi and (sub_mask & (@as(u32, 1) << @intCast(@as(usize, @intCast(ut))))) != 0;
-                                const hits_f = uf >= 0 and @as(usize, @intCast(uf)) != h_bi and (sub_mask & (@as(u32, 1) << @intCast(@as(usize, @intCast(uf))))) != 0;
+                                const hits_t = ut >= 0 and @as(usize, @intCast(ut)) != h_bi and (sub_mask & (@as(BlockMask, 1) << @intCast(@as(usize, @intCast(ut))))) != 0;
+                                const hits_f = uf >= 0 and @as(usize, @intCast(uf)) != h_bi and (sub_mask & (@as(BlockMask, 1) << @intCast(@as(usize, @intCast(uf))))) != 0;
                                 if (hits_t or hits_f) {
                                     sub_mask |= ubit;
                                     changed = true;
@@ -5121,16 +5151,16 @@ pub fn compileRegion(
                         }
 
                         // Verify forward reachability from h_bi covers ALL blocks in sub_mask!
-                        var fwd_mask: u32 = @as(u32, 1) << @intCast(h_bi);
+                        var fwd_mask: BlockMask = @as(BlockMask, 1) << @intCast(h_bi);
                         changed = true;
                         while (changed) {
                             changed = false;
                             for (0..num_blocks) |u| {
-                                const ubit = @as(u32, 1) << @intCast(u);
+                                const ubit = @as(BlockMask, 1) << @intCast(u);
                                 if ((fwd_mask & ubit) == 0) continue;
                                 const ut = blocks[u].taken_bb;
                                 if (ut >= 0) {
-                                    const tb = @as(u32, 1) << @intCast(@as(usize, @intCast(ut)));
+                                    const tb = @as(BlockMask, 1) << @intCast(@as(usize, @intCast(ut)));
                                     if ((sub_mask & tb) != 0 and (fwd_mask & tb) == 0) {
                                         fwd_mask |= tb;
                                         changed = true;
@@ -5138,7 +5168,7 @@ pub fn compileRegion(
                                 }
                                 const uf = blocks[u].fall_bb;
                                 if (uf >= 0) {
-                                    const fb = @as(u32, 1) << @intCast(@as(usize, @intCast(uf)));
+                                    const fb = @as(BlockMask, 1) << @intCast(@as(usize, @intCast(uf)));
                                     if ((sub_mask & fb) != 0 and (fwd_mask & fb) == 0) {
                                         fwd_mask |= fb;
                                         changed = true;
@@ -5175,7 +5205,7 @@ pub fn compileRegion(
                     const move_complement = (c == 0 and best_has_b0);
                     for (0..num_blocks) |bi| {
                         if (cl_info.cl_of[bi] != c) continue;
-                        const in_sub = (best_mask & (@as(u32, 1) << @intCast(bi))) != 0;
+                        const in_sub = (best_mask & (@as(BlockMask, 1) << @intCast(bi))) != 0;
                         if (if (move_complement) !in_sub else in_sub) {
                             cl_info.cl_of[bi] = new_c;
                         }
@@ -5198,7 +5228,7 @@ pub fn compileRegion(
     // 2b. Reorder each multi-block cluster in Reverse Post-Order (RPO) so all
     //     non-loop edges go strictly forward (`pos_t > pos_cur`, bypassing br_table
     //     and back-edge budget/SMP checks) and fall-throughs land at `pos + 1`!
-    var cl_order: [max_blocks][max_blocks]usize = undefined;
+    var cl_order: [if (enable_multi_cluster) max_blocks else 1][max_blocks]usize = undefined;
     for (0..cl_info.nc) |c| {
         var k: usize = 0;
         for (0..num_blocks) |bi| {
@@ -5224,43 +5254,43 @@ pub fn compileRegion(
         if (has_indirect_dispatch) continue;
         const k: usize = cl_info.cl_size[c];
         if (k < 2 or k > 16) continue;
-        var back_mask: u32 = 0;
+        var back_mask: BlockMask = 0;
         for (0..k) |pos| {
             const gbi = cl_order[c][pos];
             const blk = &blocks[gbi];
             if (blk.taken_bb >= 0) {
                 const tg: usize = @intCast(blk.taken_bb);
                 if (cl_info.cl_of[tg] == c and cl_info.pos_of[tg] <= pos) {
-                    back_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[tg]);
+                    back_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[tg]);
                 }
             }
             if (blk.fall_bb >= 0) {
                 const fg: usize = @intCast(blk.fall_bb);
                 if (cl_info.cl_of[fg] == c and cl_info.pos_of[fg] <= pos) {
-                    back_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[fg]);
+                    back_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[fg]);
                 }
             }
         }
         if (back_mask != 1) continue; // not a single-header loop at pos == 0
 
         // Find every pos > 0 that MUST be enterable (blocks[0] if c == 0, or cross-cluster edges).
-        var ext_pos_mask: u32 = 0;
+        var ext_pos_mask: BlockMask = 0;
         if (c == 0) {
-            ext_pos_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[0]);
+            ext_pos_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[0]);
         }
         for (0..num_blocks) |bi| {
             if (cl_info.cl_of[bi] == c) continue;
             const blk = &blocks[bi];
             if (blk.taken_bb >= 0) {
                 const tg: usize = @intCast(blk.taken_bb);
-                if (cl_info.cl_of[tg] == c) ext_pos_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[tg]);
+                if (cl_info.cl_of[tg] == c) ext_pos_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[tg]);
             }
             if (blk.fall_bb >= 0) {
                 const fg: usize = @intCast(blk.fall_bb);
-                if (cl_info.cl_of[fg] == c) ext_pos_mask |= @as(u32, 1) << @intCast(cl_info.pos_of[fg]);
+                if (cl_info.cl_of[fg] == c) ext_pos_mask |= @as(BlockMask, 1) << @intCast(cl_info.pos_of[fg]);
             }
         }
-        const non0 = ext_pos_mask & ~@as(u32, 1);
+        const non0 = ext_pos_mask & ~@as(BlockMask, 1);
         if (non0 == 0) {
             cl_layouts[c] = .{ .natural = true, .peel_pos = 0 };
         } else if (@popCount(non0) == 1) {
@@ -5310,7 +5340,7 @@ pub fn compileRegion(
             if (cl_info.cl_of[src] == cl_info.cl_of[bi] and cl_info.pos_of[src] < cl_info.pos_of[bi]) {
                 // Never hide a BL/BLR return site, BL callee, extra seed, or potential BR target!
                 if (bi != 0 and blocks[src].term != .branch_link and
-                    !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !ind_info.has_br)
+                    !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !br_to_any)
                 {
                     single_pred_fwd[bi] = true;
                 }
@@ -5319,7 +5349,7 @@ pub fn compileRegion(
         if (cl_in_edges[bi] == 1 and cl_single_src[bi] != 0xff) {
             const src = cl_single_src[bi];
             if (cl_info.pos_of[src] < cl_info.pos_of[bi] and
-                !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !ind_info.has_br)
+                !ind_info.is_call_ret[bi] and !ind_info.is_seed_entry[bi] and !br_to_any)
             {
                 loop_single_pred_fwd[bi] = true;
             }
@@ -5333,7 +5363,7 @@ pub fn compileRegion(
     //     for x86_64 register allocation!
     var cl_inner: [max_blocks]InnerLoopInfo = @splat(.{});
     for (0..cl_info.nc) |c| {
-        if (cl_layouts[c].natural or ind_info.has_br) continue;
+        if (cl_layouts[c].natural or br_to_any) continue;
         const k: usize = cl_info.cl_size[c];
         if (k < 2) continue;
         var h: usize = 0;
@@ -5548,8 +5578,8 @@ pub fn compileRegion(
     // Register enterable blocks across EVERY cluster!
     // Natural loops register ONLY `pos == 0` (plus `peel_pos` if peeled);
     // other clusters register all non-`single_pred_fwd` blocks.
-    var entry_pcs: [max_blocks]u64 = @splat(0);
-    var entry_pos: [max_blocks]u8 = @splat(0);
+    var entry_pcs: [max_members]u64 = @splat(0);
+    var entry_pos: [max_members]u8 = @splat(0);
     var entry_count: u8 = 0;
     for (0..num_blocks) |bi| {
         const c = cl_info.cl_of[bi];
@@ -5558,8 +5588,8 @@ pub fn compileRegion(
         const allow_entry = if (lay.natural)
             (pos == 0 or (lay.peel_pos > 0 and pos == lay.peel_pos))
         else
-            !single_pred_fwd[bi] and !cl_inner[c].is_body[pos];
-        if (allow_entry) {
+            !single_pred_fwd[bi] and !cl_inner[c].is_body[pos] and (!hot or bi == 0 or ind_info.is_seed_entry[bi]);
+        if (allow_entry and entry_count < max_members) {
             entry_pcs[entry_count] = blocks[bi].pc;
             entry_pos[entry_count] = cl_base[c] + pos;
             entry_count += 1;
@@ -5630,14 +5660,14 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
         }
     }
 
-    var visited: u32 = 0;
+    var visited: BlockMask = 0;
     var post: [max_blocks]u8 = undefined;
     var n_post: usize = 0;
     var sm: [max_blocks]u8 = undefined;
     var si: [max_blocks]u8 = undefined;
     const dfs = struct {
-        fn run(start: usize, vis: *u32, ed: *const [max_blocks][2]u8, ned: *const [max_blocks]u8, po: *[max_blocks]u8, npo: *usize, s_m: *[max_blocks]u8, s_i: *[max_blocks]u8) void {
-            const sb = @as(u32, 1) << @intCast(start);
+        fn run(start: usize, vis: *BlockMask, ed: *const [max_blocks][2]u8, ned: *const [max_blocks]u8, po: *[max_blocks]u8, npo: *usize, s_m: *[max_blocks]u8, s_i: *[max_blocks]u8) void {
+            const sb = @as(BlockMask, 1) << @intCast(start);
             if ((vis.* & sb) != 0) return;
             vis.* |= sb;
             var sp: usize = 1;
@@ -5649,7 +5679,7 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
                 if (ei < ned[cur]) {
                     s_i[sp - 1] = ei + 1;
                     const nxt = ed[cur][ei];
-                    const nb = @as(u32, 1) << @intCast(nxt);
+                    const nb = @as(BlockMask, 1) << @intCast(nxt);
                     if ((vis.* & nb) == 0) {
                         vis.* |= nb;
                         s_m[sp] = nxt;
@@ -5692,7 +5722,7 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
             var cpos: [max_blocks]u8 = @splat(0);
             for (0..k) |i| cpos[post[k - 1 - i]] = @intCast(i);
 
-            var back_mask: u32 = 0;
+            var back_mask: BlockMask = 0;
             for (0..k) |u| {
                 const gbi = cl_blocks[u];
                 const blk = &all_blocks[gbi];
@@ -5700,14 +5730,14 @@ fn orderClusterRpo(cl_blocks: []usize, all_blocks: []const Block, cl_info: *cons
                     const tg: usize = @intCast(blk.taken_bb);
                     if (cl_info.cl_of[tg] == cur_cluster) {
                         const v = loc_of[tg];
-                        if (cpos[v] <= cpos[u]) back_mask |= @as(u32, 1) << @intCast(cpos[v]);
+                        if (cpos[v] <= cpos[u]) back_mask |= @as(BlockMask, 1) << @intCast(cpos[v]);
                     }
                 }
                 if (blk.fall_bb >= 0) {
                     const fg: usize = @intCast(blk.fall_bb);
                     if (cl_info.cl_of[fg] == cur_cluster) {
                         const v = loc_of[fg];
-                        if (cpos[v] <= cpos[u]) back_mask |= @as(u32, 1) << @intCast(cpos[v]);
+                        if (cpos[v] <= cpos[u]) back_mask |= @as(BlockMask, 1) << @intCast(cpos[v]);
                     }
                 }
             }
@@ -9851,19 +9881,20 @@ fn emitBlockTerminatorMulti(
                     // including `tpos == cur_pos` for back-to-back opcodes like `LOAD_FAST -> LOAD_FAST`!).
                     // Keep linear chain when <= 4 targets (preserves hot-seed order); use balanced
                     // binary search when > 4 targets.
-                    var cands: [16]IndirectTarget = undefined;
+                    var cands: [32]IndirectTarget = undefined;
+                    const most: usize = if (ind_info.br_to_seeds) cands.len else 16;
                     var n_cands: usize = 0;
                     var n_seeds: usize = 0;
                     for (cl_blocks, 0..) |tgbi, tpos| {
-                        if (n_cands >= cands.len) break;
-                        if (ind_info.is_seed_entry[tgbi]) {
+                        if (n_cands >= most) break;
+                        if (if (ind_info.br_to_seeds) ind_info.is_br_target[tgbi] else ind_info.is_seed_entry[tgbi]) {
                             cands[n_cands] = .{ .pc = all_blocks[tgbi].pc, .pos = tpos };
                             n_cands += 1;
                             n_seeds += 1;
                         }
                     }
                     for (cl_blocks, 0..) |tgbi, tpos| {
-                        if (n_cands >= cands.len) break;
+                        if (n_cands >= most or ind_info.br_to_seeds) break;
                         if (!ind_info.is_seed_entry[tgbi] and !cfl.single_pred_fwd[tpos]) {
                             cands[n_cands] = .{ .pc = all_blocks[tgbi].pc, .pos = tpos };
                             n_cands += 1;
@@ -9874,7 +9905,7 @@ fn emitBlockTerminatorMulti(
                     } else {
                         // Probe top 1..2 `noteHot`-merged seed targets in 1 branch first,
                         // then binary-search the remaining enterable blocks!
-                        const hot_prefix: usize = @min(n_seeds, 2);
+                        const hot_prefix: usize = if (ind_info.br_to_seeds) 0 else @min(n_seeds, 2);
                         for (cands[0..hot_prefix]) |c| emitIndirectTargetIf(ctx, c.pos, c.pc, cur_pos, dispatch_nest, bb_nest);
                         const rest = cands[hot_prefix..n_cands];
                         if (rest.len <= 3) {
