@@ -67,6 +67,10 @@ waiting; a guest that does not look, as many written for QEMU, loses bytes only
 beyond 1 MiB. Input and output are the channels of
 `include/tinyarm.h` (MTMUX frames on stdin and stdout without an embedding host).
 
+The generic timer (`CNTVCT_EL0`, 62.5 MHz) counts the time the host is awake. While the host
+sleeps or hibernates it stands still, but for an eighth of a second at most each time, and it
+never goes back. The PL031 has the time of day.
+
 EL0 may use the timers that the kernel opens in `CNTKCTL_EL1`.
 
 ## Displays

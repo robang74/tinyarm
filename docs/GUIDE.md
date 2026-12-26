@@ -5,6 +5,7 @@ overview, [DEVELOPMENT.md](DEVELOPMENT.md) the tests and benchmarks.
 
 - [Image packs](#image-packs)
 - [Multi-core](#multi-core)
+- [Time](#time)
 - [Snapshots](#snapshots)
 - [Embedding](#embedding)
 - [Browser demo](#browser-demo)
@@ -112,6 +113,12 @@ one core writes is seen by the others after an ISB, as on hardware.
   busy time, interrupts, TLB shootdowns and waits, and which host CPUs ran
   each core's thread; a `-Druntime-profile=true` build adds the decoded-block
   cache refills and how many of them evicted another block.
+
+## Time
+
+The guest's timers count the time the host is awake. While the host sleeps or hibernates the
+guest's clock stops, and then goes on where it was, so a guest that keeps the time of day by it
+is behind by that long until the time is set again.
 
 ## Snapshots
 
