@@ -71,13 +71,16 @@ jobs:
       - name: Unit, golden instruction and differential tests
         run: zig build test ${{ matrix.test_flags }}
       # Real guests on the CLI and, in node, on the web build: nothing else here runs
-      # that one, whose JIT, scheduler and memory are its own. Without node the script
-      # leaves it out, so ask for node first.
+      # that one, whose JIT, scheduler and memory are its own. The runners have no node.
+      - uses: actions/setup-node@v4
+        if: matrix.build
+        with:
+          node-version: 26
       - name: Guests on the native and the web build
         if: matrix.build
-        run: |
-          node --version
-          zig build acceptance-virt
+        env:
+          TINYARM_VIRT_WEB: 1
+        run: zig build acceptance-virt
 
   init:
     name: init (ubuntu-latest)

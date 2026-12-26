@@ -10,7 +10,7 @@ import {join} from 'node:path';
 import {Worker} from 'node:worker_threads';
 
 const [dir, web, ...flags] = process.argv.slice(2);
-const timeout = 60_000;
+const timeout = 240_000; // The slowest takes 50 s on two busy cores.
 
 // What a web worker has and node's lacks. It also hands out the machine's
 // memory, which TinyARM's own worker keeps to itself, and takes the place of

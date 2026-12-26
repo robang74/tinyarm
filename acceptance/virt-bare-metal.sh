@@ -12,13 +12,16 @@
 # With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
+#   virt-bare-metal.sh [ZIG]
+#
 #   TINYARM_FLAGS="-no-jit"  more flags for tinyarm
+#   TINYARM_VIRT_WEB=1       fail when the web build cannot be checked
 set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TINYARM_DIR=${TINYARM_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}
 TINYARM_BIN=${TINYARM_BIN:-$TINYARM_DIR/zig-out/bin/tinyarm}
-ZIG=${ZIG:-zig}
+ZIG=${1:-${ZIG:-zig}}
 
 dir=$(mktemp -d "${TMPDIR:-/tmp}/tinyarm-virt.XXXXXX")
 trap 'rm -rf "$dir"' EXIT HUP INT TERM
@@ -83,7 +86,7 @@ with open(path('code-linux-config'), 'w') as config:
 started = time.time()
 vm = subprocess.Popen([binary, *flags, '-config', path('config'), '-ram-file', path('ram')],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-guard = threading.Timer(60, vm.kill)
+guard = threading.Timer(240, vm.kill)
 guard.daemon = True
 guard.start()
 text = {0: '', 1: ''}
@@ -131,7 +134,7 @@ expected = b''.join(b''.join(struct.pack('<I', x * 4 << 16 | y * 8 << 8 | 0x55) 
 check('the framebuffer, seen by another process', pixels == expected and frame == 1)
 check('power-off ends the VM', status == 0)
 def output(config):
-    ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+    ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=240)
     return b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', ran.stdout)).decode()
 check('hot pages of code and data are followed when they are remapped', output('remap-config') == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
 syscalls = output('syscalls-config')
@@ -154,4 +157,5 @@ if [ -f "$TINYARM_DIR/zig-out/web/tinyarm.wasm" ] && command -v node >/dev/null;
   node "$SCRIPT_DIR/virt-web.mjs" "$dir" "$TINYARM_DIR/zig-out/web" ${TINYARM_FLAGS:-}
 else
   echo "no web build in zig-out/web (zig build web) or no node: not checked in the web build"
+  [ -z "${TINYARM_VIRT_WEB:-}" ]
 fi
