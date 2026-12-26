@@ -647,7 +647,9 @@ pub const Shared = struct {
             per.power.store(power, .release);
             per.entry = saved[index].entry;
             per.context = saved[index].context;
-            cpu.smp_parked = power != .on;
+            // As it was saved, where it is on: after its CPU_OFF it is on until its
+            // thread comes to `park`, and it may have been paused before that.
+            cpu.smp_parked = cpu.smp_parked or power != .on;
         }
     }
 
@@ -1704,6 +1706,7 @@ const RestoredCores = struct {
         cpu.ttbr1_el1 = base + 0x8000;
         cpu.ttbr0_el1 = 1 << 48 | base + 0xb000;
         cpu.sctlr_el1 = 1; // MMU on
+        cpu.smp_parked = false; // It ran.
     }
 
     fn deinit(self: *RestoredCores) void {
@@ -1815,6 +1818,41 @@ test "a paused core acts on TLBIs before it goes on" {
         try cores.goesOn();
     }
     try std.testing.expectEqual(0, @atomicLoad(u64, cores.word(0x1010), .acquire));
+}
+
+/// Counts at its context, x0, after CPU_ON at RAM's start.
+const counter = [_]u32{
+    0xaa00_03f4, //    mov x20, x0
+    0xf940_0280, // l: ldr x0, [x20]
+    0x9100_0400, //    add x0, x0, #1
+    0xf900_0280, //    str x0, [x20]
+    emitTestB(-3),
+};
+
+test "a core that was saved while it turned itself off is off" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const shared = cores.shared;
+    const per = &shared.per_cpu[1];
+    for (counter, 0..) |insn, i| try cores.mem.writeInt(u32, RestoredCores.base + i * 4, insn);
+    // It has made the call (smpPsciCall), and was paused before it came to `park`,
+    // which says so to the others.
+    shared.cpus[1].smp_parked = true;
+    shared.cpus[1].regs[0] = RestoredCores.kernel_va + 0x1000;
+    try cores.restored();
+    try shared.start();
+    const count: *u64 = cores.word(0x1000);
+    for (0..30_000) |_| {
+        if (per.power.load(.seq_cst) == .off or @atomicLoad(u64, count, .seq_cst) != 0) break;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    }
+    try std.testing.expectEqual(.off, per.power.load(.seq_cst));
+    try std.testing.expectEqual(0, @atomicLoad(u64, count, .seq_cst));
+    // And another core can turn it on again.
+    try std.testing.expectEqual(Shared.psci_success, shared.cpuOn(1, RestoredCores.base, RestoredCores.base + 0x1000));
+    try cores.goesOn();
 }
 
 /// Core 0 of two calls the functions at `q` and `p`, which are changed meanwhile.
