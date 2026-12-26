@@ -68,7 +68,8 @@ const Header = extern struct {
 /// 2: 16 console channels and a 128-line GIC (was 8 consoles, 64 lines).
 /// 3: multi-core machines (core count, every core, GICv3).
 /// 4: consoles and the multiport console from the config, its port state.
-/// 5: whether the guest deleted the file of a 9p fid.
+/// 5: which file a 9p fid had open (its inode number), and whether the guest
+/// deleted it.
 const machine_format = 5;
 
 /// Changes whenever the raw-saved types change shape, so a snapshot from

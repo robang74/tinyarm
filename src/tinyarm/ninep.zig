@@ -255,6 +255,7 @@ pub const Backend = struct {
                 @as(u8, @intFromBool(fid.append)) << 4 |
                 @as(u8, @intFromBool(fid.gone != 0)) << 5;
             try w.writeByte(flags);
+            try w.writeInt(u64, fid.inode, .little);
             try w.writeInt(u32, @intCast(fid.path.len), .little);
             try w.writeAll(fid.path);
         }
@@ -262,9 +263,9 @@ pub const Backend = struct {
 
     /// Replaces the fid table with one from writeSnapshot. Files that were
     /// open are reopened by path with the same access. One that is not there
-    /// any more (the host deleted or moved it while the machine was saved)
-    /// must not keep the machine from resuming: its fid stays without a host
-    /// file, and what is asked of it fails.
+    /// any more, or is another file now (the host deleted, moved or replaced it
+    /// while the machine was saved), must not keep the machine from resuming:
+    /// its fid stays without a host file, and what is asked of it fails.
     pub fn readSnapshot(self: *Backend, allocator: std.mem.Allocator, io: std.Io, r: *std.Io.Reader) !void {
         for (self.fids.items) |*fid| {
             fid.closeHostFile(io);
@@ -281,6 +282,7 @@ pub const Backend = struct {
             const fid_number = try r.takeInt(u32, .little);
             const uid = try r.takeInt(u32, .little);
             const flags = try r.takeByte();
+            const inode = try r.takeInt(u64, .little);
             const path = try allocator.dupe(u8, try r.take(try r.takeInt(u32, .little)));
             errdefer allocator.free(path);
             var fid: Fid = .{
@@ -292,6 +294,7 @@ pub const Backend = struct {
                 .readable = flags & 4 != 0,
                 .writable = flags & 8 != 0,
                 .append = flags & 16 != 0,
+                .inode = inode,
                 .gone = if (flags & 32 != 0) gone_before else 0,
             };
             if (fid.opened and !fid.is_dir and fid.gone == 0 and !self.isInfoPath(path)) fid.host_file = self.reopen(io, fid) catch null;
@@ -300,7 +303,7 @@ pub const Backend = struct {
         }
     }
 
-    /// The file that `fid` had open.
+    /// The file that `fid` had open, if its path still leads to it.
     fn reopen(self: Backend, io: std.Io, fid: Fid) !std.Io.File {
         const at = try self.place(io, fid.path);
         const file = try std.Io.Dir.cwd().openFile(io, at.path, .{
@@ -308,6 +311,9 @@ pub const Backend = struct {
             .allow_directory = false,
             .follow_symlinks = false,
         });
+        errdefer file.close(io);
+        // A browser's page numbers its files anew.
+        if (builtin.target.os.tag != .wasi and (try file.stat(io)).inode != fid.inode) return error.FileNotFound;
         return file;
     }
 
@@ -668,6 +674,8 @@ const Fid = struct {
     readable: bool = false,
     writable: bool = false,
     append: bool = false,
+    /// The number of the file that was opened, to know it again after a resume.
+    inode: u64 = 0,
     /// Not 0: the guest deleted this file, or renamed another over it. The fids
     /// of the same file have the same number (and path).
     gone: u32 = 0,
@@ -877,6 +885,7 @@ fn handleRequest(
             file.readable = accessMode(flags) != p9_o_wronly;
             file.writable = accessMode(flags) == p9_o_wronly or accessMode(flags) == p9_o_rdwr;
             file.append = (flags & p9_o_append) != 0;
+            file.inode = st.qid.path;
             try appendQid(allocator, out, st.qid);
             try appendU32(allocator, out, backend.msize - 24);
         },
@@ -923,6 +932,7 @@ fn handleRequest(
             updated.readable = accessMode(flags) != p9_o_wronly;
             updated.writable = true;
             updated.append = (flags & p9_o_append) != 0;
+            updated.inode = st.qid.path;
             try appendQid(allocator, out, st.qid);
             try appendU32(allocator, out, backend.msize - 24);
         },
@@ -2774,6 +2784,51 @@ test "no symlink below the share's root is followed" {
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("secret", try t.tmp.dir.readFile(io, "outside/f", &buf));
     try std.testing.expectError(error.FileNotFound, t.tmp.dir.statFile(io, "outside/new", .{}));
+}
+
+test "after a resume an open file is the one it was, or none" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var t = try ShareTest.init(allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    const root = ShareTest.user_fid;
+    try t.attach(root, 1000);
+    const names = [_][]const u8{ "replaced", "linked", "deleted", "moved" };
+    for (names, 20..) |name, fid| {
+        try t.create(root, name, 0o644, 1000);
+        try t.walk(root, @intCast(fid), name);
+        try t.open(@intCast(fid), p9_o_rdwr);
+        try t.write(@intCast(fid), name);
+    }
+    try t.rename(root, "moved", "there");
+    try t.unlink(root, "deleted", 0);
+    var saved: std.Io.Writer.Allocating = .init(allocator);
+    defer saved.deinit();
+    try t.backend.writeSnapshot(&saved.writer);
+
+    // Other files get the names meanwhile.
+    const dir = t.tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "outside", .data = "other" });
+    try dir.writeFile(io, .{ .sub_path = "new", .data = "other" });
+    try dir.rename("new", dir, "workspace/replaced", io);
+    try dir.deleteFile(io, "workspace/linked");
+    try dir.symLink(io, "../outside", "workspace/linked", .{});
+    try dir.writeFile(io, .{ .sub_path = "workspace/deleted", .data = "other" });
+    try dir.writeFile(io, .{ .sub_path = "workspace/moved", .data = "other" });
+
+    var reader: std.Io.Reader = .fixed(saved.written());
+    try t.backend.readSnapshot(allocator, io, &reader);
+    for (20..23) |fid| {
+        try std.testing.expectError(P9Error.Stale, t.read(@intCast(fid)));
+        try std.testing.expectError(P9Error.Stale, t.write(@intCast(fid), "x"));
+    }
+    try std.testing.expectEqualStrings("moved", try t.read(23));
+    try t.write(23, "still");
+    var buf: [16]u8 = undefined;
+    for ([_][]const u8{ "outside", "workspace/replaced", "workspace/deleted", "workspace/moved" }) |path| {
+        try std.testing.expectEqualStrings("other", try dir.readFile(io, path, &buf));
+    }
+    try std.testing.expectEqualStrings("still", try dir.readFile(io, "workspace/there", &buf));
 }
 
 test "a snapshot resumes when an open file is gone, renamed or a directory now" {
