@@ -3980,6 +3980,8 @@ pub const FastEngine = struct {
         const page_ptr = mem.physicalPagePtr(pa_page) orelse return error.UnmappedAddress;
 
         // Drop any cached write TLB entry for this VA in case it was previously written.
+        // Entries of other addresses for this page stay: what the guest writes there it
+        // must tell with an IC, as on hardware (Cpu.invalidateDecodedAt).
         const slot_idx: usize = @intCast((va_page >> 12) & tlb_mask);
         self.tlb[1][slot_idx].tag = 0;
         self.tlb[3][slot_idx].tag = 0;

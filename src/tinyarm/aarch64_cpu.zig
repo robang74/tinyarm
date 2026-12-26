@@ -17976,9 +17976,10 @@ pub const Cpu = struct {
     }
 
     /// IC IVAU: the guest changed code in the page of `paddr`, or let a device do it.
-    /// The stores that a core sees are not all there is: a disk or a share writes a
-    /// file's code into memory that had another program's before, and no engine
-    /// hears of it. The guest does, and tells with this instruction.
+    /// The stores that an engine sees are not all there is. A disk or a share writes a
+    /// file's code into memory that had another program's before. And the fast engine
+    /// goes on storing to a page that it wrote at one address before it decoded code
+    /// from it at another. The guest knows, and tells with this instruction.
     pub fn invalidateDecodedAt(self: *Cpu, mem: *memory.MachineMemory, paddr: u64) void {
         if (self.smpShared() != null) return self.smpInvalidateDecodedAt(paddr);
         const page = paddr >> page_shift;
@@ -20447,6 +20448,18 @@ fn testMemory() !struct { low: []align(16) u8, ram: []align(16) u8, mem: memory.
         .ram = ram,
         .mem = .{ .low_ram = low, .ram = ram },
     };
+}
+
+/// The JIT of this host, where the system lets it work, compiled something.
+fn expectJitUsed(cpu: *const Cpu) !void {
+    if (comptime arm64_jit.enabled) {
+        const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+        if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+    }
+    if (comptime x86_jit.enabled) {
+        const jit = cpu.x86_jit orelse return error.JitNotUsed;
+        if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+    }
 }
 
 test "aarch64 hot kernel preempt helper fast path" {
@@ -24687,18 +24700,82 @@ test "aarch64 code that a device wrote runs after the guest's IC, on one core to
                 std.debug.print("{t}, {any}: {d} and {d}, expected {d} and {d}\n", .{ engine, case, cpu.regs[5], cpu.regs[6], sum, sum + calls * rounds * 100 });
                 return error.TestUnexpectedResult;
             }
-            if (comptime arm64_jit.enabled) {
-                if (engine == .jit) {
-                    const jit = cpu.arm64_jit orelse return error.JitNotUsed;
-                    if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
-                }
+            if (engine == .jit) try expectJitUsed(&cpu);
+        }
+    }
+}
+
+test "aarch64 code that one core wrote through another mapping runs after its IC" {
+    // A kernel writes a page of the file cache at one address, and a program runs
+    // it at another. The fast engine does not see the kernel's stores to a page
+    // that it already stored to when the code was decoded: only the IC tells.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const function = code + 0x1000;
+    const tables = [_]u64{ code + 0x3000, code + 0x2000 };
+    // Its place in a page table and in the fast engine's TLB is not the function's.
+    const alias = 0x8000_5000;
+    const rounds = 8;
+    const calls = 40;
+    const program = [_]u32{
+        0xd280_0000 | calls << 5 | 3, // round: mov x3, #calls
+        0xd63f_0280, // call: blr x20
+        0x8b00_00a5, // add x5, x5, x0
+        0xf100_0463, // subs x3, x3, #1
+        0x54ff_ffa1, // b.ne call
+        0x1100_8318, // add w24, w24, #1 << 5 (the next mov x0, #value)
+        0xb900_02d8, // str w24, [x22]
+        0xb900_06d9, // str w25, [x22, #4]
+        0xd503_3b9f, // dsb ish
+        0xd50b_7534, // ic ivau, x20
+        0xd503_3b9f, // dsb ish
+        0xd503_3fdf, // isb
+        0xf100_06f7, // subs x23, x23, #1
+        0x54ff_fe61, // b.ne round
+        0xd503_207f, // wfi
+    };
+    const stop = struct {
+        fn afterStep(_: *anyopaque, cpu: *Cpu, _: *memory.MachineMemory) anyerror!void {
+            if (cpu.wfi_wait) cpu.power_down = true;
+        }
+    };
+    try fixture.mem.writeInt(u64, tables[0] + 8, code | 0x701); // The memory at its own address.
+    try fixture.mem.writeInt(u64, tables[0] + 16, tables[1] | 3);
+    try fixture.mem.writeInt(u64, tables[1], tables[1] | 3); // The next level is the same table.
+    try fixture.mem.writeInt(u64, tables[1] + 5 * 8, function | 0x703);
+    for (program, 0..) |word, index| writeInsn(fixture.ram, code + index * 4, word);
+    const Engine = enum { interpreter, threaded, fast, jit };
+    for ([_]Engine{ .interpreter, .threaded, .fast, .jit }) |engine| {
+        for ([_]u32{ 0xd50b_7534, 0xd508_751f }) |maintenance| { // ic ivau, x20 and ic iallu
+            writeInsn(fixture.ram, code + 9 * 4, maintenance);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine != .interpreter;
+            cpu.fast_enabled = engine == .fast or engine == .jit;
+            cpu.jit_enabled = engine == .jit;
+            cpu.jit_threshold = 2;
+            cpu.ttbr0_el1 = tables[0];
+            cpu.tcr_el1 = 25;
+            cpu.sctlr_el1 = sctlr_m;
+            cpu.regs[20] = function;
+            cpu.regs[22] = alias;
+            cpu.regs[23] = rounds;
+            cpu.regs[24] = 0xd280_0020; // mov x0, #1
+            cpu.regs[25] = 0xd65f_03c0; // ret
+            writeInsn(fixture.ram, function, 0xd280_0020);
+            writeInsn(fixture.ram, function + 4, 0xd65f_03c0);
+            // Enough steps that the engines do not count them exactly.
+            try cpu.runForWithHooks(&fixture.mem, 100_000_000, .{ .context = undefined, .after_step = stop.afterStep, .interval = 1000 });
+            try std.testing.expect(cpu.power_down);
+            const sum = calls * rounds * (rounds + 1) / 2;
+            if (cpu.regs[5] != sum) {
+                std.debug.print("{t}, {x}: {d}, expected {d}\n", .{ engine, maintenance, cpu.regs[5], sum });
+                return error.TestUnexpectedResult;
             }
-            if (comptime x86_jit.enabled) {
-                if (engine == .jit) {
-                    const jit = cpu.x86_jit orelse return error.JitNotUsed;
-                    if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
-                }
-            }
+            if (engine == .jit) try expectJitUsed(&cpu);
         }
     }
 }
