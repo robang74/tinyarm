@@ -515,7 +515,7 @@ pub const Shared = struct {
         }
         per.entry = entry;
         per.context = context;
-        per.power.store(.on_pending, .release);
+        per.power.store(.on_pending, .seq_cst);
         self.kick(index);
         return psci_success;
     }
@@ -545,7 +545,13 @@ pub const Shared = struct {
         while (!self.stop.load(.seq_cst)) {
             per.running.store(0, .seq_cst);
             const seq = per.wake.load(.seq_cst);
-            if (per.power.load(.acquire) == .on_pending) break;
+            // Seq-cst, as in cpuOn and pauseOthers: that did not wait for this core
+            // if it was off then, and in that case the pause is seen here.
+            if (per.power.load(.seq_cst) == .on_pending) {
+                if (cpu.cpu_index == 0 or !self.pause_requested.load(.seq_cst)) break;
+                self.pausePoint(cpu);
+                continue;
+            }
             if (comptime is_wasm_smp and wasm_jit.enabled) {
                 if (cpu.wasm_jit) |wj| wj.whileIdle(cpu, true);
             }
@@ -566,6 +572,8 @@ pub const Shared = struct {
 
     /// Stops every other core between two chunks, or where it waits powered
     /// off, so the boot core can save the machine. resumeOthers undoes it.
+    /// A core that is off here may be turned on by one that has not stopped yet.
+    /// It stays where it is all the same (park), and is saved as about to start.
     pub fn pauseOthers(self: *Shared) void {
         self.pause_requested.store(true, .seq_cst);
         self.signalPollAll(poll_stop);
@@ -585,17 +593,21 @@ pub const Shared = struct {
         self.io.futexWake(u32, &self.pause_seq.raw, std.math.maxInt(u32));
     }
 
-    /// A secondary core at a chunk boundary, asked to pause.
+    /// A secondary core at a chunk boundary, or about to start, asked to pause.
     pub fn pausePoint(self: *Shared, cpu: *aarch64_cpu.Cpu) void {
         const per = &self.per_cpu[cpu.cpu_index];
         per.running.store(0, .seq_cst);
-        per.paused.store(1, .seq_cst);
+        // Again where the next pause began before `paused` was 0: that one takes
+        // this core for paused.
         while (self.pause_requested.load(.seq_cst) and !self.stop.load(.seq_cst)) {
-            const seq = self.pause_seq.load(.seq_cst);
-            if (!self.pause_requested.load(.seq_cst)) break;
-            self.io.futexWaitTimeout(u32, &self.pause_seq.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(100 * std.time.ns_per_ms), .clock = .awake } }) catch {};
+            per.paused.store(1, .seq_cst);
+            while (self.pause_requested.load(.seq_cst) and !self.stop.load(.seq_cst)) {
+                const seq = self.pause_seq.load(.seq_cst);
+                if (!self.pause_requested.load(.seq_cst)) break;
+                self.io.futexWaitTimeout(u32, &self.pause_seq.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(100 * std.time.ns_per_ms), .clock = .awake } }) catch {};
+            }
+            per.paused.store(0, .seq_cst);
         }
-        per.paused.store(0, .seq_cst);
         per.running.store(1, .seq_cst);
     }
 
@@ -1853,6 +1865,55 @@ test "a core that was saved while it turned itself off is off" {
     // And another core can turn it on again.
     try std.testing.expectEqual(Shared.psci_success, shared.cpuOn(1, RestoredCores.base, RestoredCores.base + 0x1000));
     try cores.goesOn();
+}
+
+test "a core that is turned on while the machine is saved starts after that" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const shared = cores.shared;
+    const per = &shared.per_cpu[1];
+    for (counter, 0..) |insn, i| try cores.mem.writeInt(u32, RestoredCores.base + i * 4, insn);
+    try shared.afterRestore(&.{ .{ .power = 2, .entry = 0, .context = 0 }, .{ .power = 0, .entry = 0, .context = 0 } });
+    per.running.store(1, .seq_cst); // until it is in `park`
+    try shared.start();
+    for (0..30_000) |_| {
+        if (per.running.load(.seq_cst) == 0) break;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    } else return error.NotParked;
+    // Nobody waits for core 1, which is off. But another one that has not stopped
+    // yet turns it on.
+    shared.pauseOthers();
+    try std.testing.expectEqual(Shared.psci_success, shared.cpuOn(1, RestoredCores.base, RestoredCores.base + 0x1000));
+    for (0..30_000) |_| {
+        if (per.paused.load(.seq_cst) != 0) break;
+        std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+    } else return error.NotPaused;
+    try std.testing.expectEqual(0, @atomicLoad(u64, cores.word(0x1000), .seq_cst));
+    try std.testing.expectEqual(Shared.SavedCore{
+        .power = @backingInt(PowerState.on_pending),
+        .entry = RestoredCores.base,
+        .context = RestoredCores.base + 0x1000,
+    }, shared.savedCore(1));
+    shared.resumeOthers();
+    try cores.goesOn();
+}
+
+test "no core runs while the machine is saved, however soon after the last time" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    try cores.start(counter[1..]);
+    const count: *u64 = cores.word(0x1000);
+    for (0..50_000) |_| {
+        cores.shared.pauseOthers();
+        const from = @atomicLoad(u64, count, .seq_cst);
+        for (0..200) |_| std.atomic.spinLoopHint();
+        try std.testing.expectEqual(from, @atomicLoad(u64, count, .seq_cst));
+        cores.shared.resumeOthers();
+    }
 }
 
 /// Core 0 of two calls the functions at `q` and `p`, which are changed meanwhile.
