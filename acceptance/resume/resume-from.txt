@@ -6,6 +6,7 @@
 #
 # open-for-writing=ESTALE: in a Linux guest, a file of a shared folder that a program had
 # open for writing answers ESTALE until it is opened again; without it such a file goes on.
+# This is about the library: the web build has only the path to go by, and goes on with that.
 # not-run: true, but not tried each time.
 #
 # Every release gets a line, the newest first. When machine_format goes up and an older

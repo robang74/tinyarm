@@ -2,10 +2,12 @@
 # Machines that were saved go on after an update of the engine. Earlier releases, which are
 # built from their tags once and kept, save a machine in the middle of its work, and the
 # engine of this tree resumes it. Two guests: one without an OS that is hard on what a
-# resume can break (resume/guest.zig), and a small Linux (resume/linux). What has to load
-# and what has to be refused is in resume/resume-from.txt. Needs zig, python3 and the
-# repository's tags. Each case is a line that says what was wrong; the last line starts
-# with TINYARM_RESUME_OK or TINYARM_RESUME_FAIL.
+# resume can break (resume/guest.zig), and a small Linux (resume/linux). The builds: the
+# library with and without the JIT, and in node the web build, each release with the scripts
+# of its own tag, as a page has them. What has to load and what has to be refused is in
+# resume/resume-from.txt. Needs zig, python3, node and the repository's tags. Each case is a
+# line that says what was wrong; the last line starts with TINYARM_RESUME_OK or
+# TINYARM_RESUME_FAIL.
 #
 #   resume.sh [--release | --chain] [--only TEXT] [--seed N] [--jobs N] [--list]
 #
@@ -23,7 +25,7 @@
 #   TINYARM_DIR                  the engine to try, another tree than this one
 #   TINYARM_RESUME_CACHE         where the engines of the releases are kept, for CI's cache
 #                                (~/.cache/tinyarm-resume)
-#   TINYARM_RESUME_BUILDS        "jit nojit"; --chain: "nojit"
+#   TINYARM_RESUME_BUILDS        "jit nojit web", the last only where node is; --chain: "nojit"
 #   TINYARM_RESUME_PACK          the Linux guest that resume/linux/build-pack.sh makes, a
 #   TINYARM_RESUME_PACK_SHA256   file or an address, and its checksum. Without it the Linux
 #                                guest is left out
@@ -48,13 +50,24 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ $mode = chain ]; then builds=${TINYARM_RESUME_BUILDS:-nojit}; else builds=${TINYARM_RESUME_BUILDS:-jit nojit}; fi
 releases=$here/resume-from.txt
 
 fail() {
   echo "TINYARM_RESUME_FAIL $*"
   exit 1
 }
+
+builds=${TINYARM_RESUME_BUILDS:-}
+if [ -n "$builds" ]; then
+  case " $builds " in *" web "*) command -v node >/dev/null || fail "the web build runs in node, and there is none" ;; esac
+elif [ $mode = chain ]; then
+  builds=nojit
+elif command -v node >/dev/null; then
+  builds="jit nojit web"
+else
+  builds="jit nojit"
+  echo "NOT TRIED: the web build. There is no node"
+fi
 
 # A release that nobody has decided about must not go unnoticed.
 newest=$(git -C "$root" tag --list 'v[0-9]*' --sort=-v:refname --no-contains HEAD | grep -v -- - | head -1 || true)
@@ -91,16 +104,23 @@ fi
   -mcpu generic+strict_align-neon-fp_armv8 -O ReleaseSmall -T "$here/guest.ld" -femit-bin="$work/guest.elf" --cache-dir "$work/zig-cache"
 "$ZIG" objcopy -O binary "$work/guest.elf" "$work/guest.bin"
 
-# host NAME-BUILD FOLDER: the host program with the engine in the folder
+# host NAME-BUILD FOLDER: the host program with the engine in the folder; for the web build
+# that is resume/web.mjs, and only the page's files are needed
 mkdir -p "$work/hosts" "$work/cases"
 host() {
+  case $1 in *-web) ln -sfn "$2/web" "$work/hosts/$1"; return ;; esac
   "$ZIG" cc -target "$target" -O2 -I"$2/include" -o "$work/hosts/$1" "$here/host.c" "$2/lib/libtinyarm.a" -lpthread
 }
-# The engine of this tree, with and without the JIT at the same time.
+# The engine of this tree, all of its builds at the same time.
 builders=()
 for build in $builds; do
-  if [ $build = jit ]; then jit=true; else jit=false; fi
-  (cd "$tree" && started=$SECONDS && "$ZIG" build lib ${ZIG_BUILD_FLAGS:-} "-Dtarget=$target" -Djit=$jit --prefix "$work/this-$build" &&
+  case $build in
+    jit) steps=(lib "-Dtarget=$target" -Djit=true) ;;
+    nojit) steps=(lib "-Dtarget=$target" -Djit=false) ;;
+    web) steps=(web) ;;
+    *) fail "$build is not jit, nojit or web" ;;
+  esac
+  (cd "$tree" && started=$SECONDS && "$ZIG" build ${ZIG_BUILD_FLAGS:-} "${steps[@]}" --prefix "$work/this-$build" &&
     echo "this $build: built in $((SECONDS - started)) s") > "$work/this-$build.log" 2>&1 &
   builders+=($!)
 done

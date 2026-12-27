@@ -7,6 +7,7 @@ import os
 import random
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -34,6 +35,7 @@ class Case:
     plan: str  # a letter for each core but the first
     answer: str = 'loads'  # or refused, or either
     stale: bool = False
+    other_id: bool = False  # the session gets the id of a build that nobody knows
     number: int = 0
 
     @property
@@ -44,8 +46,8 @@ class Case:
     def name(self):
         others = ', '.join(POWER[letter] for letter in self.plan)
         cores = '1 core' if self.cores == 1 else f'{self.cores} cores ({others})'
-        number = f' #{self.number}' if self.number else ''
-        return f"{' -> '.join(self.engines)}, {self.build}, {self.guest}, {cores}{number}"
+        rest = ', with another id' * self.other_id + f' #{self.number}' * (self.number > 0)
+        return f"{' -> '.join(self.engines)}, {self.build}, {self.guest}, {cores}{rest}"
 
 
 def read_releases(path):
@@ -67,11 +69,12 @@ def choose(mode, releases, builds, linux):
     this = Release('this', 'loads', False, True)
     cases = []
     for build in builds:
+        by_path = build == 'web'  # resume-from.txt
         if mode == 'chain':
             for release in loads:
                 for guest in [BARE] + [LINUX] * linux:
                     for plan in '', '+':
-                        cases.append(Case([release.tag, 'this', 'this', 'this'], build, guest, plan, stale=release.stale))
+                        cases.append(Case([release.tag, 'this', 'this', 'this'], build, guest, plan, stale=release.stale and not by_path))
             continue
         everything = mode == 'release'
         # The newest and the oldest that load; the ones between them wait for a release.
@@ -88,11 +91,12 @@ def choose(mode, releases, builds, linux):
             for release in (savers if everything else savers[:1]) + [this]:
                 for number, plans in enumerate([['', '+', '+++'], ['', '-', '+-+']] if everything else [['', '+']], 1):
                     for plan in plans if everything or release != this else ['-']:
-                        cases.append(Case([release.tag, 'this'], build, LINUX, plan, stale=release.stale, number=number * everything))
+                        cases.append(Case([release.tag, 'this'], build, LINUX, plan, stale=release.stale and not by_path, number=number * everything))
         if everything:
             cases += [Case([release.tag, 'this'], build, BARE, '+', 'refused') for release in refused]
         if newest:
             cases.append(Case(['this', newest.tag], build, BARE, '+', 'either'))
+            cases.append(Case([newest.tag, 'this'], build, BARE, '+', 'refused', other_id=True))
     return cases
 
 
@@ -128,8 +132,10 @@ class Runner:
 
     def host(self, case, folder, step, engine, *arguments):
         """Runs one machine to its end; its lines are kept in FOLDER/STEP.log."""
-        binary = f'{self.options.hosts}/{engine}-{case.build}'
-        command = [binary, '-plan', case.plan, '-limit', '120' if case.guest == BARE else '300', '-arg', '-smp', '-arg', str(case.cores), *arguments]
+        host = [f'{self.options.hosts}/{engine}-{case.build}']
+        if case.build == 'web':  # a folder with what a page loads
+            host = ['node', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'web.mjs'), *host]
+        command = [*host, '-plan', case.plan, '-limit', '120' if case.guest == BARE else '300', '-arg', '-smp', '-arg', str(case.cores), *arguments]
         path = f'{folder}/{step}.log'
         with open(path, 'wb') as log:
             process = subprocess.Popen(command, cwd=folder, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -184,14 +190,17 @@ class Runner:
                 except Wrong as error:
                     raise error if engine == 'this' else WrongBefore(error)
             saved = run.saved()
+            run.look_at_list(engine, saved.id, saves=True)
             facts.append(f'saved after {after} ms' + (f', {run.written()}' if step else f', id {saved.id}'))
-            if step + 2 == len(case.engines) and step and sys.platform == 'darwin' and run.pages_read() == RAM_MB[case.guest]:
+            if step + 2 == len(case.engines) and step and sys.platform == 'darwin' and case.build != 'web' and run.pages_read() == RAM_MB[case.guest]:
                 raise Wrong('the save of a resumed machine did not clone its session: the way that iOS saves was not tried')
             if session:
                 os.unlink(f'{folder}/{session}')
             session = f'{step}.snap'
             if goes_on:
                 os.replace(folder + '/disk.saved', folder + '/disk.img')
+        if case.other_id:
+            change_id(f'{folder}/{session}')
         engine = case.engines[-1]
         run = self.host(case, folder, 'resume', engine, '-resume', session)
         refused = run.refused()
@@ -204,6 +213,7 @@ class Runner:
             run.look('after the resume', saved, ended=True)
             if case.guest == LINUX:
                 run.look_at_open_file(case.stale)
+        run.look_at_list(engine, read_id(f'{folder}/{session}'), loads=not refused)
         for name in os.listdir(folder):  # of a case that is right only the logs stay
             if name.endswith(('.snap', '.img', '.saved')):
                 os.unlink(f'{folder}/{name}')
@@ -224,7 +234,7 @@ class Run:
         return next((found for line in self.lines if (found := re.search(pattern, line))), None)
 
     def refused(self):
-        found = self.find(r'error: tinyarm: (Snapshot\w+)')
+        found = self.find(r'error: (?:tinyarm: )?(Snapshot\w+)')
         return found and found[1]
 
     def guest_lines(self):
@@ -272,6 +282,33 @@ class Run:
         answer, expected = found and found[1], 'ESTALE' if stale else 'goes on'
         if answer != expected:
             raise Wrong(f'after the resume: a file that was open for writing: {answer}, expected: {expected} (resume-from.txt)')
+
+    def look_at_list(self, engine, id, saves=False, loads=True):
+        """What the wasm says it loads, it has to load, and it has to say what it saves: a page
+        decides by that. Releases up to v1.7.14 say nothing, nor does a library."""
+        found = self.find(r'^HOST loads: (.*)')
+        ids = re.findall(r'\b[0-9a-f]{16}\b', found[1]) if found else []
+        if found and not ids and engine == 'this':
+            raise Wrong("this tree's tinyarm.wasm does not say which sessions it loads (its section tinyarm.snapshots)")
+        if not ids:
+            return
+        if saves and ids[0] != id:
+            raise Wrong(f'the wasm of {engine} says that it saves sessions with the id {ids[0]}, and this one has {id}')
+        if loads != (id in ids):
+            raise Wrong(f"the wasm of {engine} {'loads' if loads else 'refuses'} a session with the id {id}, and says that it loads {', '.join(ids)}")
+
+
+def read_id(path):
+    with open(path, 'rb') as file:
+        return f"{struct.unpack('<8xQ', file.read(16))[0]:016x}"
+
+
+def change_id(path):
+    with open(path, 'r+b') as file:
+        file.seek(8)
+        last = file.read(1)[0]
+        file.seek(8)
+        file.write(bytes([last ^ 1]))
 
 
 def checksum(path):
