@@ -348,7 +348,7 @@ fn echo(comptime kind: Kind, count: u32) void {
     // Every interrupt had a cause, and there were no more of them than answers.
     const interrupts = on_core[0] + on_core[1];
     print("echo={s} answers={d} wrong={d} interrupts={s} cores={s}", .{
-        @tagName(kind),                          count, wrong, if (interrupts <= count + 1) "few" else "many",
+        @tagName(kind),                                                           count, wrong, if (interrupts <= count + 1) "few" else "many",
         if (on_core[1] == 0) "one" else if (on_core[0] == 0) "other" else "both",
     });
     var middle: u32 = 0;
@@ -381,7 +381,6 @@ const measures = [_]Measure{
 
 fn finished(number: u32) bool {
     return control.done >= number;
-
 }
 
 fn work(kind: Work, number: u32) void {
@@ -484,8 +483,7 @@ export fn coreMain(core: usize) void {
     const generation = mmio(0x0fc).*;
     const before = mmio(0x100).*;
     askConfig(14);
-    print(
-"config={d}->{d} generation={s} asked={d}", .{ before, mmio(0x100).*, if (mmio(0x0fc).* == generation +% 1) "next" else "wrong", mmio(0x108).* });
+    print("config={d}->{d} generation={s} asked={d}", .{ before, mmio(0x100).*, if (mmio(0x0fc).* == generation +% 1) "next" else "wrong", mmio(0x108).* });
 
     echo(.level, 20_000);
     echo(.edge, 2_000);

@@ -2730,7 +2730,6 @@ pub const Cpu = struct {
             if (single_block) break;
             if (comptime wasm_jit.enabled) if (wj_opt) |wj| if (wj.hostWaits()) break;
             if (prefer_fast) |pf| {
-
                 if (block_is_hw_simd) {
                     hw_simd_hits += 1;
                     if (hw_simd_hits >= 2) {

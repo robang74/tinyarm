@@ -173,7 +173,6 @@ export fn tinyarm_host_device_reset_done(index: c_int, resets: u32) void {
 }
 
 /// size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
-
 ///
 /// Thread-safe. Queues bytes for guest channel `channel` (a console, 0..15, or
 /// a port, TINYARM_PORT_CHANNEL(n)) and returns how many were accepted (fewer

@@ -1474,6 +1474,69 @@ test "the virt machine's transports" {
     }));
 }
 
+test "a device that the host serves sits in its transport and wakes the core it is routed to" {
+    const allocator = std.testing.allocator;
+    var bus = try DeviceBus.initVirt(allocator, std.testing.io, 1, &.{
+        .{ .slot = null, .kind = .rng },
+        .{ .slot = 2, .kind = .{ .host = .{ .device_id = 16 } } },
+        .{ .slot = 9, .kind = .{ .block = .{ .size = 4096, .writable = true } } },
+        .{ .slot = null, .kind = .{ .host = .{ .device_id = 42, .queues = 3 } } },
+    });
+    defer bus.deinit(allocator);
+    for (0..virt.virtio_slots) |slot| {
+        const id: u64 = switch (slot) {
+            0 => 4,
+            1 => 42,
+            2 => 16,
+            9 => 2,
+            else => 0,
+        };
+        try std.testing.expectEqual(@as(?u64, id), bus.read(virt.virtio_base + slot * virt.virtio_stride + 0x008, .u32));
+    }
+    // TinyARM's own keep their place in `virtio`, whatever stands between them.
+    try std.testing.expectEqual(@as(usize, 2), bus.virtio.len);
+    _ = bus.write(virt.virtio_base + 9 * virt.virtio_stride + 0x050, 0, .u32);
+    try std.testing.expectEqual(@as(usize, 1), bus.takePendingNotify().?.virtio_index);
+    // A notify for the host is nothing for the runtime.
+    const gpu = virt.virtio_base + 2 * virt.virtio_stride;
+    _ = bus.write(gpu + 0x050, 0, .u32);
+    try std.testing.expectEqual(@as(?VirtioNotify, null), bus.takePendingNotify());
+    try std.testing.expectEqual(@as(u32, 1), bus.hosts[0].record.kick);
+    try std.testing.expectEqual(@as(u32, 0), bus.hosts[1].record.kick);
+
+    // The cores come: the record says which words to change, and follows the route.
+    const Words = struct {
+        fn of(_: *anyopaque, cpu: u32) host_device.WakeWords {
+            return .{ .wake = 0x100 + cpu, .poll = 0x200 + cpu };
+        }
+    };
+    var gic = gicv3.testGic(3);
+    var nothing: u8 = 0;
+    bus.attachSmp(&gic, std.testing.io, .{ .context = &nothing, .func = undefined }, .{ .context = &nothing, .words = Words.of });
+    const record = bus.hosts[0].record;
+    try std.testing.expectEqual(@as(u64, 0x100), record.irq_wake);
+    try std.testing.expectEqual(@as(u64, 0x200), record.irq_poll);
+    const intid = 32 + virt.virtio_irq + 2;
+    // IROUTER, whose halves come one by one (memory.zig).
+    _ = bus.write(boot.gic_dist_base_addr + 0x6000 + 8 * intid, 2, .u32);
+    _ = bus.write(boot.gic_dist_base_addr + 0x6000 + 8 * intid + 4, 0, .u32);
+    try std.testing.expectEqual(@as(u64, 0x102), record.irq_wake);
+    try std.testing.expectEqual(@as(u64, 0x202), record.irq_poll);
+    try std.testing.expectEqual(@as(u64, 0x100), bus.hosts[1].record.irq_wake);
+    // What the host sets gets to that core once any core looks.
+    gic.spi_enabled[(intid - 32) / 32] = @as(u32, 1) << (intid % 32);
+    try std.testing.expect(!bus.hostIrqPending());
+    record.interrupt = 1;
+    try std.testing.expect(bus.hostIrqPending());
+    bus.syncHostIrqs();
+    try std.testing.expect(!bus.hostIrqPending());
+    try std.testing.expectEqual(gicv3.spurious, gic.acknowledge(0, 0xf0));
+    try std.testing.expectEqual(@as(u32, intid), gic.acknowledge(2, 0xf0));
+    // They go: a host that comes late changes words that are nobody's.
+    bus.detachSmp();
+    try std.testing.expect(record.irq_wake > 0x1000 and record.irq_poll > 0x1000);
+}
+
 test "the virt machine's UARTs raise their interrupts and wake the runtime" {
     const allocator = std.testing.allocator;
     var bus = try DeviceBus.initVirt(allocator, std.testing.io, 2, &.{});

@@ -1146,7 +1146,6 @@ test "mistakes in a virt config are errors" {
     const zeroes_64 = zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8;
     const host = "host0: { device_id: 16 }, ";
     const cases = [_]struct { []const u8, anyerror }{
-
         .{ "images: [{ file: \"a\" }]", error.MissingImageAddress },
         .{ "images: [{ addr: 1 }]", error.MissingImageFile },
         .{ "images: [{ file: \"a\", addr: 1 } { file: \"b\", addr: 2 }]", error.ExpectedCommaOrArrayEnd },

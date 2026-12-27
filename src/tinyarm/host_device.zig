@@ -178,8 +178,9 @@ pub const HostDevice = struct {
     }
 
     // -- The guest's registers -------------------------------------------------
+    // Not inline: they are called wherever the guest's loads and stores are.
 
-    pub fn read(self: *HostDevice, offset: u64, size: devices.AccessSize) u64 {
+    pub noinline fn read(self: *HostDevice, offset: u64, size: devices.AccessSize) u64 {
         const record = self.record;
         if (offset >= 0x100) return self.readConfig(offset - 0x100, size);
         if (size != .u32) return 0;
@@ -219,7 +220,7 @@ pub const HostDevice = struct {
         };
     }
 
-    pub fn write(self: *HostDevice, offset: u64, value: u64, size: devices.AccessSize) void {
+    pub noinline fn write(self: *HostDevice, offset: u64, value: u64, size: devices.AccessSize) void {
         if (offset >= 0x100) return self.writeConfig(offset - 0x100, value, size);
         if (size != .u32) return;
         const word: u32 = @truncate(value);
@@ -314,7 +315,6 @@ pub const HostDevice = struct {
         self.driver_features = 0;
         self.queue_sel = 0;
         store64(&record.driver_features, 0);
-
         self.clearQueues();
         self.acknowledge(~@as(u32, 0));
         if (load(&record.reset_seen) == number) @atomicStore(bool, &self.live, false, .seq_cst);
@@ -349,7 +349,6 @@ pub const HostDevice = struct {
                 store(&words[0], @truncate(value));
                 store(&words[1], @truncate(value >> 32));
             },
-
         }
         self.kick();
     }
@@ -379,8 +378,11 @@ pub const HostDevice = struct {
 
     /// Gives the GIC the level that `interrupt` says. Any core, and the host's
     /// thread in a native program.
-    pub fn sync(self: *HostDevice) void {
-        if (!self.irqChanged()) return;
+    pub inline fn sync(self: *HostDevice) void {
+        if (self.irqChanged()) self.syncNow();
+    }
+
+    noinline fn syncNow(self: *HostDevice) void {
         self.irq_mutex.lockUncancelable(self.io);
         defer self.irq_mutex.unlock(self.io);
         self.syncLocked();

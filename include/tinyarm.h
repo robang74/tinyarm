@@ -245,14 +245,13 @@ typedef struct {
 /*
  * All three are thread-safe; `index` is the device's place in the config. wait returns
  * the device's `kick` once it is not `seen` or `timeout_ns` have passed, also when the
- * machine ends. interrupt sets `bits` in `interrupt` and has the guest look at once; -1
+ * machine ends; it may return sooner. interrupt sets `bits` in `interrupt` and has the guest look at once; -1
  * when no machine with that device runs. reset_done tells the guest, which waits for
  * it, that the program is done with what it had before reset number `resets`.
  */
 uint32_t tinyarm_host_device_wait(int index, uint32_t seen, uint64_t timeout_ns);
 int tinyarm_host_device_interrupt(int index, uint32_t bits);
 void tinyarm_host_device_reset_done(int index, uint32_t resets);
-
 
 /*
  * Thread-safe: ask the running VM to stop. tinyarm_main (and

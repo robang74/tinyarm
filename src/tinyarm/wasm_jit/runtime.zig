@@ -1537,7 +1537,6 @@ pub const WasmJit = extern struct {
     }
 
     inline fn setBlockFp(self: *WasmJit, set_idx: usize, way: usize, fp: u8) void {
-
         const shift: u5 = @intCast(way * 8);
         const mask: u32 = @as(u32, 0xff) << shift;
         self.block_fp[set_idx] = (self.block_fp[set_idx] & ~mask) | (@as(u32, fp) << shift);
