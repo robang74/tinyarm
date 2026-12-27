@@ -18175,6 +18175,8 @@ pub const Cpu = struct {
             .block_generation = self.block_generation,
             .cache_epoch = self.cache_epoch,
             .user_epoch_last = self.user_epoch_last,
+            // What the interrupt controller has: it only hears changes.
+            .smp_timer_levels = self.smp_timer_levels,
             // One clock for the machine: the boot core's, which may be this one.
             .timer_started = boot_cpu.timer_started,
             .timer_start_ns = boot_cpu.timer_start_ns,
