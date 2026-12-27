@@ -17959,6 +17959,7 @@ pub const Cpu = struct {
             // Some of those may be other cores' that it has not acted on yet: to
             // take just its own number would say that it had.
             self.smpSyncDecodedEpoch();
+            self.leaveIfAsked();
         } else {
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.decoded_epoch +%= 1;
@@ -18218,10 +18219,10 @@ pub const Cpu = struct {
         per.user_global.store(0, .seq_cst);
     }
 
-    /// After an exception in decoded blocks: back to the run loop when another core waits
-    /// for this one, or wants it to stop. Compiled code looks at that itself, but a guest
-    /// that is lost takes one exception after another and never comes to any, and the
-    /// rest of a chunk takes up to 10 ms.
+    /// After an exception in decoded blocks, and a change of code: back to the run loop
+    /// when another core waits for this one, or wants it to stop. Compiled code looks at
+    /// that itself, but a guest that is lost takes one exception after another and never
+    /// comes to any, and the rest of a chunk takes up to 10 ms.
     inline fn leaveIfAsked(self: *Cpu) void {
         const shared = self.smpShared() orelse return;
         if (shared.per_cpu[self.cpu_index].poll_flags.load(.monotonic) != 0) self.irq_window = true;

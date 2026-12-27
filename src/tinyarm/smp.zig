@@ -2409,6 +2409,36 @@ test "an exception of a core that another one waits for ends its chunk" {
     }
 }
 
+test "a change of its own code by a core that another one waits for ends its chunk" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for ([_]ChangingCode.Engine{ .interpreter, .threaded, .fast }) |engine| {
+        if (engine == .fast and !fast_engine.enabled) continue;
+        errdefer std.debug.print("{t}\n", .{engine});
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const cpu = &cores.boot_cpu;
+        ChangingCode.use(cpu, engine);
+        cpu.pc = Lost.base;
+        cpu.regs[21] = Lost.base + 0x800;
+        for ([_]u32{
+            0x9100_0400, // l: add x0, x0, #1
+            0xf900_02a0, //    str x0, [x21]: in the page of this code
+            emitTestB(-2),
+        }, 0..) |insn, i| try cores.mem.writeInt(u32, Lost.base + i * 4, insn);
+        try cpu.runForWithHooks(&cores.mem, 2_000_000, null);
+        try std.testing.expect(cpu.regs[0] > 1000);
+        _ = cores.shared.requestTlbFlush(1, .all, null);
+        const before = cpu.regs[0];
+        if (engine == .fast) {
+            _ = try cpu.fast_engine.?.run(cpu, &cores.mem, 2_000_000, false, null);
+        } else {
+            _ = try cpu.runDecodedBlockHot(&cores.mem, 4096, null);
+        }
+        try std.testing.expect(cpu.regs[0] - before < 10);
+    }
+}
+
 test "the steps of a guest with many exceptions are not counted far too high" {
     if (comptime !enabled) return error.SkipZigTest;
     for (ChangingCode.engines) |engine| {

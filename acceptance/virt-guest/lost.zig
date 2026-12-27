@@ -1,11 +1,12 @@
 //! A guest of acceptance/virt-bare-metal.sh: what a core has to wait for that asks
 //! something of the others, while these three
-//! - changes: write to the pages of their own code, each write a change of code for
-//!   all cores, and this one's IC IALLUIS is a change of all code;
-//! - answers: are lost, one in fetches from where no memory is, one in the data
-//!   aborts of its own vector, and one in that of an SP that is not aligned. They take
-//!   one exception after another, and still answer a TLBI about as soon as when they
-//!   wait. Without that, a core first ends its turn, which takes long in the web build.
+//! - write to the pages of their own code, each write a change of code for all cores.
+//!   This one's IC IALLUIS, a change of all code, has to come through ("changes");
+//! - are lost, one in fetches from where no memory is, one in the data aborts of its
+//!   own vector, and one in that of an SP that is not aligned: they take one exception
+//!   after another.
+//! They answer a TLBI about as soon as when they wait ("answers"). Else a core first
+//! ends its turn, which takes long in the web build.
 //! Then it turns the machine off, which the others have to see too.
 const uart0 = 0x0900_0000;
 const writers = 0x4300_0000; // a page for each core
@@ -159,8 +160,9 @@ export fn guestMain(core: u64) void {
     for (1..4) |other| psci(0xc400_0003, other, @intFromPtr(&_core), other); // CPU_ON
     waitFor(u32, &ready, 3);
     for (0..20) |_| asm volatile ("ic ialluis\ndsb ish\nisb");
-    @atomicStore(u64, &written, 1, .release);
     write("changes=done");
+    const writing = answerTime();
+    @atomicStore(u64, &written, 1, .release);
     waitFor(u32, &ready, 0);
     const waiting = answerTime();
     @atomicStore(u32, &get_lost, 1, .release);
@@ -168,10 +170,11 @@ export fn guestMain(core: u64) void {
     const from = microseconds();
     while (microseconds() - from < 20_000) {} // until they are
     const lost = answerTime();
-    if (lost < waiting * 5 or lost < rounds * 1000) {
+    if (@max(writing, lost) < @max(waiting * 5, rounds * 1000)) {
         write(" answers=soon\n");
     } else {
         writeNumber(" answers=late waiting=", waiting / rounds);
+        writeNumber(" writing=", writing / rounds);
         writeNumber(" lost=", lost / rounds);
         write(" us\n");
     }
