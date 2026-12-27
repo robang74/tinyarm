@@ -7,14 +7,15 @@
 // DIR holds the guests (*.bin), hello.bin, the disks (*.img) and the configs.
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {Worker} from 'node:worker_threads';
 import {infoAt, startWorker, wake} from './web-worker.mjs';
 
 const [dir, web, ...flags] = process.argv.slice(2);
 const timeout = 240_000; // The slowest takes 50 s on two busy cores.
 
-/** Boots `config`; `prompted(machine)` is called when the guest prints "? ".
- *  Resolves with what it printed and its exit status. */
-function run(config, files, prompted) {
+/** Boots `config`; `prompted(machine)` is called when the guest prints "? ", and
+ *  `begun(machine)` before it starts. Resolves with what it printed and its exit status. */
+function run(config, files, prompted, begun) {
   return new Promise((resolve, reject) => {
     const thread = startWorker(web);
     const text = ['', ''];
@@ -31,8 +32,10 @@ function run(config, files, prompted) {
     const timer = setTimeout(() => end(reject, new Error(`${config}: no end after ${timeout / 1000} s\n${text[0].slice(-400)}\n${errors}`)), timeout);
     thread.on('error', error => end(reject, error));
     thread.on('message', message => {
-      if (message.type === 'machine') machine = message;
-      else if (message.type === 'stderr') errors += Buffer.from(message.buffer);
+      if (message.type === 'machine') {
+        machine = message;
+        begun?.(machine);
+      } else if (message.type === 'stderr') errors += Buffer.from(message.buffer);
       else if (message.type === 'status' && message.status === 'error') end(reject, new Error(message.detail));
       else if (message.type === 'status' && message.status === 'exit') end(resolve, {text, status: message.code, machine, errors});
       else if (message.type === 'stdout') {
@@ -65,6 +68,15 @@ function type(machine, text) {
   wake(machine);
 }
 
+/** Starts a worker for the device of `machine` once that runs. `times` gets how long its
+ *  interrupts take. */
+function serveDevice(machine, times) {
+  if (infoAt(machine).word(8) !== 1) return void setTimeout(serveDevice, 1, machine, times);
+  const host = new Worker(new URL('virt-host.mjs', import.meta.url), {workerData: {...machine, pings: 100}});
+  host.on('message', time => times.push(time));
+  host.on('error', error => times.push(error.stack));
+}
+
 function requestStop(machine) {
   Atomics.store(new Uint8Array(machine.memory.buffer), infoAt(machine).long(48), 1);
   wake(machine);
@@ -78,7 +90,8 @@ function check(name, ok, seen) {
 
 const files = ['guest.bin', 'hello.bin', 'disk.img', 'readonly.img'];
 let picture;
-const [guest, stopped, remap, syscalls, loops, crossing, code1, code2, codeLinux, ...spaces] = await Promise.all([
+const times = [];
+const [guest, stopped, remap, syscalls, loops, crossing, code1, code2, codeLinux, spaces1, spaces2, served] = await Promise.all([
   run('config', files, machine => {
     const {word, long} = infoAt(machine);
     const bytes = new Uint8Array(machine.memory.buffer);
@@ -98,6 +111,7 @@ const [guest, stopped, remap, syscalls, loops, crossing, code1, code2, codeLinux
   run('code-linux-config', ['code.bin', 'code.img']),
   run('spaces1-config', ['spaces.bin']),
   run('spaces2-config', ['spaces.bin']),
+  run('host2-config', ['host.bin'], undefined, machine => serveDevice(machine, times)),
 ]);
 
 if (guest.status !== 0) console.log(guest.errors.trim() || `ended with status ${guest.status}`);
@@ -121,8 +135,18 @@ check(`loads and stores across pages (${crossing.text[0].trim()})`, crossing.tex
 for (const [machine, {text}, others] of [['one core', code1, ''], ['two cores', code2, ' other=0'], ['one core, device tree', codeLinux, '']]) {
   check(`code that changes runs after its IC IVAU, ${machine} (${text[0].trim()} went wrong)`, text[0] === `disk=0 loop=0 mapping=0${others}\n`, text[0]);
 }
-for (const [i, {text}] of spaces.entries()) {
+for (const [i, {text}] of [spaces1, spaces2].entries()) {
   check(`address spaces that come back (${text[0].trim()})`, text[0] === `cores=${i + 1} faults=some wrong=0\n`, text[0]);
 }
+const said = served.text[0].split('\n').filter(line => !line.includes(' us')).join('\n');
+check('a device that a worker of the page serves', served.status === 0 && times.length === 9 && said === `device=42 version=2 shm=none size=8 third=0
+unknown feature=refused
+config=7->42 generation=next asked=0
+echo=level answers=20000 wrong=0 interrupts=few cores=one
+echo=edge answers=2000 wrong=0 interrupts=few cores=one
+echo=moving answers=20000 wrong=0 interrupts=few cores=both
+reset: waited, status=0, written afterwards=0
+echo=level answers=100 wrong=0 interrupts=few cores=one
+`, [said, times]);
 console.log(failed.length ? `TINYARM_VIRT_WEB_FAIL: ${failed.join(', ')}` : 'TINYARM_VIRT_WEB_OK');
 process.exit(failed.length ? 1 : 0);

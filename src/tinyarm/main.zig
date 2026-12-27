@@ -508,7 +508,7 @@ pub fn run(init: std.process.Init) !u8 {
         }
     }
     cpu.updateTimer(io);
-    machine_info.publish(image.ram, loaded.config.displays, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
+    machine_info.publish(image.ram, loaded.config.displays, device_bus.hosts, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
     defer machine_info.withdraw();
     var smp_hooks: smp.Shared.HookContext = undefined;
     var smp_preboot_hooks: smp.Shared.HookContext = undefined;
@@ -816,6 +816,7 @@ fn virtDeviceBus(allocator: std.mem.Allocator, io: std.Io, loaded: *const Loaded
         try specs.append(allocator, .{ .slot = slot, .kind = .{ .net = net } });
     }
     if (cfg.rng) try specs.append(allocator, .{ .slot = cfg.rng_slot, .kind = .rng });
+    for (cfg.host_devices) |device| try specs.append(allocator, .{ .slot = device.slot, .kind = .{ .host = device } });
     return devmod.DeviceBus.initVirt(allocator, io, cfg.uarts, specs.items);
 }
 
@@ -845,7 +846,10 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
 
     const machine = cfg.machineKind() orelse return error.UnsupportedMachine;
     switch (machine) {
-        .aarch64 => if (cfg.kernel.filename == null) return error.MissingKernel,
+        .aarch64 => {
+            if (cfg.kernel.filename == null) return error.MissingKernel;
+            if (cfg.host_devices.len != 0) return error.HostDevicesNeedVirtMachine;
+        },
         .virt => {
             if (cfg.entry == null) return error.MissingEntry;
             if (cfg.kernel.filename != null or cfg.initrd.filename != null or cfg.cmdline != null) return error.VirtMachineLoadsImages;
@@ -1235,6 +1239,9 @@ fn printVirtInspection(allocator: std.mem.Allocator, io: std.Io, loaded: LoadedV
     }
     for (cfg.displays, 0..) |display, index| {
         try stdout.interface.print("display{d}={d}x{d} addr=0x{x} stride={d} format={s}\n", .{ index, display.width, display.height, display.addr, display.rowBytes(), std.mem.asBytes(&display.format) });
+    }
+    for (cfg.host_devices, 0..) |device, index| {
+        try stdout.interface.print("host{d}=device {d} features=0x{x} queues={d}\n", .{ index, device.device_id, device.features, device.queues });
     }
     try stdout.end();
 }

@@ -848,6 +848,8 @@ pub const WasmJit = extern struct {
     smp_tlb_req_ptr: u32 = 0,
     smp_irq_sig_ptr: u32 = 0,
     smp_stop_ptr: u32 = 0,
+    /// smp_poll_ptr on a machine with devices that the host serves, else 0.
+    host_poll_ptr: u32 = 0,
     up_irq_pending: u32 = 0,
     cur_el: u32 = 0,
     entry_budget: i32 = 0,
@@ -1518,6 +1520,7 @@ pub const WasmJit = extern struct {
             self.smp_irq_sig_ptr = @intCast(@intFromPtr(&shared.gic.signal[cpu.cpu_index].val.raw));
             self.smp_stop_ptr = @intCast(@intFromPtr(&shared.stop.raw));
             self.smp_poll_ptr = @intCast(@intFromPtr(&per.poll_flags.raw));
+            self.host_poll_ptr = if (shared.bus.hosts.len != 0) self.smp_poll_ptr else 0;
             self.seen_tlb_req = cpu.smp_tlb_done;
         } else {
             self.smp_active = 0;
@@ -1525,7 +1528,16 @@ pub const WasmJit = extern struct {
         }
     }
 
+    /// Whether a host has an interrupt for the guest (host_device.zig), which does not
+    /// wait for the end of the chunk.
+    pub inline fn hostWaits(self: *const WasmJit) bool {
+        if (self.host_poll_ptr == 0) return false;
+        const flags: *const std.atomic.Value(u32) = @ptrFromInt(self.host_poll_ptr);
+        return flags.load(.monotonic) & smp.poll_host != 0;
+    }
+
     inline fn setBlockFp(self: *WasmJit, set_idx: usize, way: usize, fp: u8) void {
+
         const shift: u5 = @intCast(way * 8);
         const mask: u32 = @as(u32, 0xff) << shift;
         self.block_fp[set_idx] = (self.block_fp[set_idx] & ~mask) | (@as(u32, fp) << shift);
@@ -2643,6 +2655,7 @@ pub const WasmJit = extern struct {
         while (executed < limit and !cpu.power_down and !cpu.wfi_wait and !cpu.irq_window) {
             // The kernel may have returned to EL0 with FP access off.
             if (cpu.el0FpTrapped()) break;
+            if (self.hostWaits()) break;
             const do_sample = self.profile_enabled and ((self.stats.sample_ctr & 255) == 0);
             if (self.profile_enabled) self.stats.sample_ctr +%= 1;
             const maybe_target = if (pending_target) |pt| blk: {

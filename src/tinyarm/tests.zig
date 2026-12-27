@@ -22,6 +22,7 @@ test {
     _ = @import("virtio_queue.zig");
     _ = @import("virtio_runtime.zig");
     _ = @import("gicv3.zig");
+    _ = @import("host_device.zig");
     _ = @import("smp.zig");
     _ = @import("snapshot.zig");
     _ = @import("guest_view.zig");

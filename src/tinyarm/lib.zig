@@ -8,6 +8,7 @@
 const std = @import("std");
 const cli = @import("main.zig");
 const embed = @import("embed.zig");
+const host_device = @import("host_device.zig");
 const machine_info = @import("machine_info.zig");
 const snapshot = @import("snapshot.zig");
 
@@ -147,7 +148,32 @@ export fn tinyarm_machine_info() *const machine_info.Info {
     return machine_info.get();
 }
 
+/// uint32_t tinyarm_host_device_wait(int index, uint32_t seen, uint64_t timeout_ns);
+///
+/// Thread-safe. Waits until the `kick` of the running machine's host device `index`
+/// is not `seen`, at most `timeout_ns`, and returns it.
+export fn tinyarm_host_device_wait(index: c_int, seen: u32, timeout_ns: u64) u32 {
+    return host_device.wait(std.math.cast(usize, index) orelse return seen, seen, timeout_ns);
+}
+
+/// int tinyarm_host_device_interrupt(int index, uint32_t bits);
+///
+/// Thread-safe. Sets `bits` in the device's `interrupt` and interrupts the guest.
+/// Returns 0, or -1 when no machine with such a device runs.
+export fn tinyarm_host_device_interrupt(index: c_int, bits: u32) c_int {
+    return if (host_device.interrupt(std.math.cast(usize, index) orelse return -1, bits)) 0 else -1;
+}
+
+/// void tinyarm_host_device_reset_done(int index, uint32_t resets);
+///
+/// Thread-safe. The host has given back what it had of the queues before the device's
+/// reset number `resets`: the guest, which waits for that, goes on.
+export fn tinyarm_host_device_reset_done(index: c_int, resets: u32) void {
+    host_device.resetDone(std.math.cast(usize, index) orelse return, resets);
+}
+
 /// size_t tinyarm_console_input(int channel, const uint8_t *data, size_t len);
+
 ///
 /// Thread-safe. Queues bytes for guest channel `channel` (a console, 0..15, or
 /// a port, TINYARM_PORT_CHANNEL(n)) and returns how many were accepted (fewer
