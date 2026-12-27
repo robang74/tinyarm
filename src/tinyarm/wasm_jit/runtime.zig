@@ -3509,12 +3509,18 @@ fn helperWriteTtbr0(cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory, val: u64, s
     return @intFromBool(if (select == 0) cpu.writeTtbr0Fast(val) else cpu.writeTtbr1Fast(val));
 }
 
+/// Returns 1 to leave the instruction to the interpreter.
 fn helperIcIvau(cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, jit: *WasmJit, addr: u64) callconv(.c) i32 {
     const res = cpu.translateDataPageFastWithPaddr(mem, addr, .read) orelse return 1;
+    // This region may be made of the page's old code too, which must not go on.
+    if (cpu.mayHaveDecodedCode(res.paddr_base)) return 1;
     const vpage = addr & ~@as(u64, 0xfff);
     jit.fillTlbR(vpage, cpu.current_el, res.host_page);
     if (cpu.smpShared() != null) {
         cpu.smpInvalidateDecodedAt(res.paddr_base);
+        // Other cores' changes came along with this one, and the region may be made of
+        // what they changed. Its ISB would not end it: this core has seen them now.
+        if (cpu.decoded_epoch > jit.seen_epoch + 1) return 1;
         jit.seen_epoch = cpu.decoded_epoch;
     }
     jit.last_ic_vpage = vpage;

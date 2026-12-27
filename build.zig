@@ -506,8 +506,9 @@ pub fn build(b: *std.Build) void {
     const acceptance_aarch64_workspace_step = b.step("acceptance-aarch64-workspace", "Use a workspace share owned by uid 1000 as that user (mapped security model)");
     acceptance_aarch64_workspace_step.dependOn(&acceptance_aarch64_workspace.step);
 
-    const acceptance_virt = b.addSystemCommand(&.{ "bash", "acceptance/virt-bare-metal.sh" });
-    acceptance_virt.setEnvironmentVariable("ZIG", b.graph.zig_exe);
+    // Zig as an argument: setEnvironmentVariable would keep all of the environment
+    // that the first `zig build` had, and with it a PATH without node.
+    const acceptance_virt = b.addSystemCommand(&.{ "bash", "acceptance/virt-bare-metal.sh", b.graph.zig_exe });
     acceptance_virt.step.dependOn(b.getInstallStep());
     acceptance_virt.step.dependOn(web_step);
     const acceptance_virt_step = b.step("acceptance-virt", "Run a guest without an OS on the virt machine");

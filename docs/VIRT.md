@@ -141,5 +141,5 @@ wake it: `_start` then returns with status 78, which a terminated worker does no
 
 `make acceptance-virt` runs `acceptance/virt-guest/guest.zig`, a guest without
 an OS that uses everything above but the network, and checks the results from
-the host, natively and, where node is installed, in the web build. It needs no
-image pack.
+the host, natively and, where node is installed, in the web build. Other guests
+there do what the JITs take shortcuts in. It needs no image pack.

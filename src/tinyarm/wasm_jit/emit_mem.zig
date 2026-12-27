@@ -2463,8 +2463,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         ((insn & 0xffff_ffe0) == 0xd50b_7a20 or // DC CVAC
             (insn & 0xffff_ffe0) == 0xd50b_7c20 or // DC CVAP
             (insn & 0xffff_ffe0) == 0xd50b_7d20 or // DC CVADP
-            (insn & 0xffff_ffe0) == 0xd50b_7e20 or // DC CIVAC
-            (!ctx.smp_active and (insn & 0xffff_ffe0) == 0xd50b_7520))) // IC IVAU (single-core!)
+            (insn & 0xffff_ffe0) == 0xd50b_7e20)) // DC CIVAC
     {
         // Only requires read translation check (no cache to flush in coherent Wasm RAM).
         const rt_reg: u5 = @truncate(insn & 0x1f);
@@ -2494,9 +2493,9 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.end();
         return true;
     }
-    // Fast inline SMP `IC IVAU, Xt`: 63/64 cache lines per 4 KiB page match `last_ic_vpage`
+    // Fast inline `IC IVAU, Xt`: 63/64 cache lines per 4 KiB page match `last_ic_vpage`
     // + `tlb_r` hit -> zero helper call, zero spill! New pages invoke lightweight `helperIcIvau`.
-    if (ctx.uci_enabled and ctx.smp_active and (insn & 0xffff_ffe0) == 0xd50b_7520) {
+    if (ctx.uci_enabled and (insn & 0xffff_ffe0) == 0xd50b_7520) {
         const rt_reg: u5 = @truncate(insn & 0x1f);
         ctx.getX(rt_reg);
         b.localTee(EmitCtx.l_va);
@@ -2516,7 +2515,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         b.u32Const(ctx.helpers.ic_ivau);
         b.callIndirect(W.TypeIdx.dc_zva);
         b.ifCold(.void);
-        ctx.emitFaultExit(pc);
+        ctx.emitStepOneExit(pc);
         b.end();
         b.end();
         return true;

@@ -1018,17 +1018,27 @@ fn tryEmitNativeMem(ctx: *Ctx, pc: u64, insn: u32) bool {
     if (ctx.el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7b20) return true;
     // EL1 DC IVAC = NOP
     if (ctx.el >= 1 and (insn & 0xffff_ffe0) == 0xd508_7620) return true;
-    // Single-core IC IVAU: translation check only (no cross-core code flush needed!)
+    // Single-core IC IVAU: a translation check, and nothing more for the page of the last
+    // one (Cpu.smp_ic_last_page), as for 63 of a page's 64 cache lines.
     if (!ctx.smp_active and ctx.el0_sys_ok and (insn & 0xffff_ffe0) == 0xd50b_7520) {
         const rt_reg: u5 = @truncate(insn & 0x1f);
         const ht = ctx.loadX(rt_reg, r_tmp0);
         ctx.cb.movReg64(r_tmp0, ht);
         const miss_br = ctx.emitSoftTlbCheck(false, 1);
+        const fast_op = ctx.cb.pos;
+        ctx.cb.ubfx64(r_tmp1, ctx.loadX(rt_reg, r_tmp1), 0, 12);
+        ctx.cb.subReg64(r_tmp0, r_tmp0, r_tmp1); // host address of the page
+        ctx.cb.ldr64(r_tmp1, r_cpu, off_cpu_smp_ic_last_page);
+        ctx.cb.eorReg64(r_tmp0, r_tmp0, r_tmp1);
+        const same_br = ctx.cb.pos;
+        ctx.cb.cbz64(r_tmp0, 0);
+        ctx.emitFallbackStep(pc, insn);
         const done_br = ctx.cb.pos;
         ctx.cb.bRel(0);
         ctx.cb.patchImm19(miss_br, ctx.cb.pos);
-        ctx.emitTlbFillOrFallback(pc, insn, false, false, 1, done_br);
+        ctx.emitTlbFillOrFallback(pc, insn, false, false, 1, fast_op);
         ctx.cb.patchB(done_br, ctx.cb.pos);
+        ctx.cb.patchImm19(same_br, ctx.cb.pos);
         return true;
     }
     // DC ZVA = fast 64-byte zero via 4 native STP XZR, XZR (with fast SoftTLB refill!)

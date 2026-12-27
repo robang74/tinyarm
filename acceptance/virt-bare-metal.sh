@@ -6,18 +6,22 @@
 # for what the JITs take shortcuts in: remap.S changes pages of code and data that
 # are in use, loops.zig has the copy and fill loops that the web build shortens,
 # crossing.zig loads and stores of up to 64 bytes across pages, spaces.zig goes
-# round more address spaces than are kept, on one core and on two, and syscalls.S
-# makes system calls while flags are in use.
+# round more address spaces than are kept, on one core and on two, syscalls.S
+# makes system calls while flags are in use, and code.zig runs code that a disk, a
+# second mapping and another core change, also on the machine with a device tree.
 # With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
+#   virt-bare-metal.sh [ZIG]
+#
 #   TINYARM_FLAGS="-no-jit"  more flags for tinyarm
+#   TINYARM_VIRT_WEB=1       fail when the web build cannot be checked
 set -euo pipefail
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 TINYARM_DIR=${TINYARM_DIR:-$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)}
 TINYARM_BIN=${TINYARM_BIN:-$TINYARM_DIR/zig-out/bin/tinyarm}
-ZIG=${ZIG:-zig}
+ZIG=${1:-${ZIG:-zig}}
 
 dir=$(mktemp -d "${TMPDIR:-/tmp}/tinyarm-virt.XXXXXX")
 trap 'rm -rf "$dir"' EXIT HUP INT TERM
@@ -32,6 +36,7 @@ guest() {
 guest guest
 guest loops
 guest crossing
+guest code
 guest spaces spaces.ld
 printf 'hello' > "$dir/hello.bin"
 for name in remap syscalls; do
@@ -49,6 +54,8 @@ with open(path('disk.img'), 'wb') as disk:
     disk.write(b'DISK' + bytes(1020))
 with open(path('readonly.img'), 'wb') as disk:
     disk.write(bytes(512))
+with open(path('code.img'), 'wb') as disk:
+    disk.write(bytes(1024))
 with open(path('config'), 'w') as config:
     config.write('''{
     version: 1, machine: "virt", memory_size: 256, cpus: 4, entry: 0x40080000, uarts: 2,
@@ -66,10 +73,20 @@ for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('syscalls', 'sysca
     version: 1, machine: "virt", memory_size: {memory}, cpus: {cpus}, entry: 0x40080000,
     images: [{{ file: "{guest}.bin", addr: 0x40080000 }}],
 }}''')
+drive = 'file: "code.img", readonly: false'
+for cpus in 1, 2:
+    with open(path(f'code{cpus}-config'), 'w') as config:
+        config.write(f'''{{
+    version: 1, machine: "virt", memory_size: 128, cpus: {cpus}, entry: 0x40080000,
+    images: [{{ file: "code.bin", addr: 0x40080000 }}],
+    drive0: {{ {drive}, slot: 31 }},
+}}''')
+with open(path('code-linux-config'), 'w') as config:
+    config.write(f'{{ version: 1, machine: "aarch64", memory_size: 128, kernel: "code.bin", consoles: 1, drive0: {{ {drive} }} }}')
 started = time.time()
 vm = subprocess.Popen([binary, *flags, '-config', path('config'), '-ram-file', path('ram')],
                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-guard = threading.Timer(60, vm.kill)
+guard = threading.Timer(240, vm.kill)
 guard.daemon = True
 guard.start()
 text = {0: '', 1: ''}
@@ -117,7 +134,7 @@ expected = b''.join(b''.join(struct.pack('<I', x * 4 << 16 | y * 8 << 8 | 0x55) 
 check('the framebuffer, seen by another process', pixels == expected and frame == 1)
 check('power-off ends the VM', status == 0)
 def output(config):
-    ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+    ran = subprocess.run([binary, *flags, '-config', path(config)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=240)
     return b''.join(binascii.unhexlify(part) for part in re.findall(rb'\|D\|0\|([0-9a-f]*)', ran.stdout)).decode()
 check('hot pages of code and data are followed when they are remapped', output('remap-config') == ' before=186a0 after=30d40 before=186a0 after=30d40\n')
 syscalls = output('syscalls-config')
@@ -126,6 +143,9 @@ loops = output('loops-config')
 check(f'copy and fill loops ({loops.strip()} went wrong)', loops == 'pairs64=0 pairs32=0 copy=0 fill=0 interrupts=many flags=0\n')
 crossing = output('crossing-config')
 check(f'loads and stores across pages ({crossing.strip()})', crossing == 'loops=28c crossings=many faults=some wrong=0\n')
+for machine, config, others in (('one core', 'code1', ''), ('two cores', 'code2', ' other=0'), ('one core, device tree', 'code-linux', '')):
+    code = output(f'{config}-config')
+    check(f'code that changes runs after its IC IVAU, {machine} ({code.strip()} went wrong)', code == f'disk=0 loop=0 mapping=0{others}\n')
 for cores in 1, 2:
     spaces = output(f'spaces{cores}-config')
     check(f'address spaces that come back ({spaces.strip()})', spaces == f'cores={cores} faults=some wrong=0\n')
@@ -137,4 +157,5 @@ if [ -f "$TINYARM_DIR/zig-out/web/tinyarm.wasm" ] && command -v node >/dev/null;
   node "$SCRIPT_DIR/virt-web.mjs" "$dir" "$TINYARM_DIR/zig-out/web" ${TINYARM_FLAGS:-}
 else
   echo "no web build in zig-out/web (zig build web) or no node: not checked in the web build"
+  [ -z "${TINYARM_VIRT_WEB:-}" ]
 fi

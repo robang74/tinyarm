@@ -82,6 +82,7 @@
 #define FS_FAR_EL1      1560
 #define FS_EXCL_VA      1568
 #define FS_EXEC_GEN     1576
+#define FS_IC_PAGE_PTR  1584
 
 /* FastState.flags bit positions (kept live in x27) */
 #define FLAG_EL1        0

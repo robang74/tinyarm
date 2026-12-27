@@ -1964,6 +1964,8 @@ pub const Cpu = struct {
     /// Broadcast IC IVAU / IC IALLUIS since the last DSB: generation, last
     /// invalidated 4 KiB physical page in this batch, and target CPUs.
     smp_ic_generation: u64 = 0,
+    /// On a one-core machine: the host address of the page that the last IC IVAU
+    /// was for, until a page gets decoded code (invalidateDecodedAt).
     smp_ic_last_page: u64 = tlb_invalid_tag,
     smp_ic_targets: u64 = 0,
     /// Timer interrupt levels last sent to the GIC (bit 0 physical, 1 virtual).
@@ -2125,6 +2127,7 @@ pub const Cpu = struct {
         self.code_cache_page_ptr = undefined;
         self.code_cache_vtag = tlb_invalid_tag;
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
+        self.smp_ic_last_page = tlb_invalid_tag;
         self.timer_local_max_ticks = 0;
         self.decoded_cache.reset();
         self.el1_user_code_decoded = false;
@@ -2133,6 +2136,20 @@ pub const Cpu = struct {
         self.bumpDecodedEpoch();
         self.power_down = false;
         self.wfi_wait = false;
+    }
+
+    /// The boot core's `timer_last_ns` for a snapshot, which the guest clock goes on
+    /// from (rebaseTimer): the time now, with every core stopped. The time this core
+    /// last looked at the clock does not do: until they stopped, the other cores gave
+    /// the guest later ones, which it has in its memory.
+    pub fn snapshotTimerNs(self: *Cpu, io: std.Io) i96 {
+        if (!self.timer_started) return self.timer_last_ns;
+        const now_ns = @max(self.timer_last_ns, host_clock.awakeNs(io));
+        // In a browser the counter may be ahead of the clock, by less than one of the
+        // clock's steps (genericTimerCounter).
+        var given = self.timer_local_max_ticks;
+        if (self.smpShared()) |shared| given = @max(given, shared.timer_max_ticks.load(.seq_cst));
+        return @max(now_ns, self.timer_start_ns + @as(i96, given -| self.timer_start_insn) * 16);
     }
 
     /// Continues the guest clock from where the snapshot left it: guest time
@@ -10608,10 +10625,9 @@ pub const Cpu = struct {
             return;
         }
 
-        // IC IALLUIS / IC IALLU: on multi-core machines every decoded block
-        // goes (single-core machines track code stores exactly).
+        // IC IALLUIS / IC IALLU: every decoded block goes.
         if (op0 == 1 and op1 == 0 and crn == 7 and (crm == 1 or crm == 5) and op2 == 0) {
-            if (self.smpShared() != null) self.smpInvalidateAllDecoded();
+            self.invalidateAllDecoded();
             return;
         }
 
@@ -10626,8 +10642,9 @@ pub const Cpu = struct {
             return;
         }
 
-        // DC CVAC/CVAP/CVADP/CIVAC, IC IVAU: no cache to maintain, but
-        // the address must translate (a data abort, reported as a read).
+        // DC CVAC/CVAP/CVADP/CIVAC: no cache to maintain, but the address must
+        // translate (a data abort, reported as a read). IC IVAU: that too, and
+        // what was decoded from the page goes.
         if (op0 == 1 and op1 == 3 and crn == 7 and op2 == 1 and (crm == 5 or crm == 10 or crm == 12 or crm == 13 or crm == 14)) {
             const vaddr = self.readReg(rt, 64);
             const paddr = self.translateAddress(mem, vaddr, .read) catch |err| {
@@ -10635,9 +10652,7 @@ pub const Cpu = struct {
                 self.debug_fault_access = .read;
                 return err;
             };
-            // IC IVAU on a multi-core machine: code another core decoded may
-            // have changed under a store that missed the tracking bit.
-            if (self.smpShared() != null and crm == 5) self.smpInvalidateDecodedAt(paddr);
+            if (crm == 5) self.invalidateDecodedAt(mem, paddr);
             return;
         }
     }
@@ -17847,6 +17862,7 @@ pub const Cpu = struct {
             _ = atomic64.rmwU64(word, .Or, bit, .seq_cst);
         } else {
             word.* |= bit;
+            self.forgetIcPage();
         }
         return true;
     }
@@ -17868,8 +17884,17 @@ pub const Cpu = struct {
             const prev = word.*;
             if ((prev & bit) != 0) return false;
             word.* = prev | bit;
+            self.forgetIcPage();
             if (self.decoded_last_non_code_store_page == (paddr_base & ~min_page_mask)) self.decoded_last_non_code_store_page = tlb_invalid_tag;
             return true;
+        }
+    }
+
+    /// A page has decoded code now, so the next IC IVAU has to look (one core).
+    inline fn forgetIcPage(self: *Cpu) void {
+        self.smp_ic_last_page = tlb_invalid_tag;
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.last_ic_vpage = tlb_invalid_tag;
         }
     }
 
@@ -17918,42 +17943,11 @@ pub const Cpu = struct {
     fn invalidateDecodedPage(self: *Cpu, paddr: u64) void {
         const pa_page = paddr & ~min_page_mask;
         if (self.smpShared()) |shared| {
-            // Allocate epoch FIRST, update code_write_epoch, code_inv_ring, and unlink
-            // from SharedFastPagePool BEFORE publishing shared.decoded_epoch, so no
-            // reader can sync the new epoch and still hit stale code.
-            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(paddr)], .Max, new_epoch, .seq_cst);
-            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
-            ring_entry.pa_page.store(pa_page, .release);
-            ring_entry.epoch.store(new_epoch, .seq_cst);
-            if (shared.fast_pages) |pool| pool.invalidateCodePage(pa_page);
-            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
-            shared.signalPollOthers(self.cpu_index, smp.poll_code);
-            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
-            self.decoded_last_non_code_store_page = tlb_invalid_tag;
-            if (self.decodedPpageMarked(pa_page)) {
-                self.block_generation +%= 1;
-                self.user_block_generation = self.newUserEpoch();
-                self.refreshBlockValidity();
-            }
-            if (self.fast_engine) |fe| {
-                fe.bumpExecGen();
-                fe.seen_decoded_epoch = self.decoded_epoch;
-                fe.state.tlb_done = self.decoded_epoch;
-            }
-            if (comptime wasm_jit.enabled) {
-                if (self.wasm_jit) |wj| wj.invalidateCodePage(pa_page);
-            }
-            if (comptime arm64_jit.enabled) {
-                if (self.arm64_jit) |aj| aj.invalidateCode();
-            }
-            if (comptime x86_jit.enabled) {
-                if (self.x86_jit) |xj| xj.invalidateCode();
-            }
-            const per = &shared.per_cpu[self.cpu_index];
-            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
-                per.code_done.store(self.decoded_epoch, .seq_cst);
-            }
+            self.smpPublishCodeChange(shared, pa_page, shared.nextCodeEpoch());
+            // This core takes its own change as the others do, with all before it.
+            // Some of those may be other cores' that it has not acted on yet: to
+            // take just its own number would say that it had.
+            self.smpSyncDecodedEpoch();
         } else {
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.decoded_epoch +%= 1;
@@ -17981,24 +17975,35 @@ pub const Cpu = struct {
         }
     }
 
+    /// IC IVAU: the guest changed code in the page of `paddr`, or let a device do it.
+    /// The stores that an engine sees are not all there is. A disk or a share writes a
+    /// file's code into memory that had another program's before. And the fast engine
+    /// goes on storing to a page that it wrote at one address before it decoded code
+    /// from it at another. The guest knows, and tells with this instruction.
+    pub fn invalidateDecodedAt(self: *Cpu, mem: *memory.MachineMemory, paddr: u64) void {
+        if (self.smpShared() != null) return self.smpInvalidateDecodedAt(paddr);
+        const page = paddr >> page_shift;
+        if (self.mayHaveDecodedCode(paddr)) {
+            if (page < decoded_code_page_limit) self.code_page_bits[@intCast(page / 64)] &= ~(@as(u64, 1) << @intCast(page % 64));
+            self.decoded_code_writes +%= 1;
+            self.invalidateDecodedPage(paddr);
+        }
+        // The page's other lines have nothing left to do, which compiled code and
+        // the fast engine see by themselves.
+        const host = if (page < decoded_code_page_limit) mem.physicalPagePtr(paddr & ~min_page_mask) else null;
+        self.smp_ic_last_page = if (host) |ptr| @intFromPtr(ptr) else tlb_invalid_tag;
+    }
+
+    /// `isTrackedCodePage`, and true for the pages that are never tracked.
+    pub inline fn mayHaveDecodedCode(self: *const Cpu, paddr: u64) bool {
+        return paddr >> page_shift >= decoded_code_page_limit or self.isTrackedCodePage(paddr);
+    }
+
+    /// With one core, and for a restored one before it joins the others.
     inline fn bumpDecodedEpoch(self: *Cpu) void {
         self.decoded_last_non_code_store_page = tlb_invalid_tag;
-        if (self.smpShared()) |shared| {
-            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            const ring_entry = &shared.code_inv_ring[@intCast(new_epoch & (smp.code_inv_ring_size - 1))];
-            ring_entry.pa_page.store(std.math.maxInt(u64), .release);
-            ring_entry.epoch.store(new_epoch, .seq_cst);
-            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
-            shared.signalPollOthers(self.cpu_index, smp.poll_code);
-            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
-            const per = &shared.per_cpu[self.cpu_index];
-            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
-                per.code_done.store(self.decoded_epoch, .seq_cst);
-            }
-        } else {
-            self.decoded_epoch +%= 1;
-            if (self.decoded_epoch == 0) self.decoded_epoch = 1;
-        }
+        self.decoded_epoch +%= 1;
+        if (self.decoded_epoch == 0) self.decoded_epoch = 1;
         self.block_generation +%= 1;
         self.user_block_generation = self.newUserEpoch();
         self.refreshBlockValidity();
@@ -18210,6 +18215,10 @@ pub const Cpu = struct {
         if ((per.poll_flags.load(.monotonic) & smp.poll_stop) != 0) {
             _ = per.poll_flags.fetchAnd(~smp.poll_stop, .seq_cst);
         }
+        // The boot core saves a snapshot meanwhile (Shared.pauseOthers). First, as
+        // no core waits for a paused one: others may have gone on before this one,
+        // and what they asked of it comes before its next instruction.
+        if (self.cpu_index != 0 and shared.pause_requested.load(.monotonic)) shared.pausePoint(self);
         self.smpServiceTlb();
         self.smpSyncDecodedEpoch();
         // The page another core may since have decoded code from.
@@ -18218,8 +18227,6 @@ pub const Cpu = struct {
             self.power_down = true;
             return;
         }
-        // The boot core saves a snapshot meanwhile (Shared.pauseOthers).
-        if (self.cpu_index != 0 and shared.pause_requested.load(.monotonic)) shared.pausePoint(self);
         if (self.smp_parked) {
             try shared.park(self, hooks);
             return;
@@ -18235,7 +18242,9 @@ pub const Cpu = struct {
         if ((per.poll_flags.load(.acquire) & smp.poll_tlb) != 0) {
             _ = per.poll_flags.fetchAnd(~smp.poll_tlb, .seq_cst);
         }
-        const request = per.tlb_request.load(.acquire);
+        // Seq-cst: not before this core's `running` is set, where it was not. Whoever
+        // asks and finds it not running does not wait (Shared.waitTlbFlush).
+        const request = per.tlb_request.load(.seq_cst);
         if (request == self.smp_tlb_done) return;
         const skipped = per.tlbi_skipped.load(.seq_cst);
         // The pages queued for this core since the last service; a full
@@ -18268,6 +18277,29 @@ pub const Cpu = struct {
         per.stats.tlb_flushes += 1;
     }
 
+    /// Tells every core that the code in physical page `pa_page` changed, or any
+    /// code (null): `epoch` is what the change has from Shared.nextCodeEpoch.
+    ///
+    /// What was made of the code is marked as old before the epoch is published, so
+    /// that no core takes the epoch and still finds the old code good. But a later
+    /// one may have been published by then, as the host can stop this thread at any
+    /// place. Cores that took that one looked at the marks too early, and will not
+    /// look again for an epoch they are past. The change then gets a new one.
+    pub fn smpPublishCodeChange(self: *Cpu, shared: *smp.Shared, pa_page: ?u64, epoch: u64) void {
+        var number = epoch;
+        while (true) : (number = shared.nextCodeEpoch()) {
+            if (pa_page) |page| {
+                _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(page)], .Max, number, .seq_cst);
+                if (shared.fast_pages) |pool| pool.invalidateCodePage(page);
+            } else {
+                for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, number, .seq_cst);
+            }
+            shared.noteChangedPage(number, pa_page);
+            if (shared.decoded_epoch.fetchMax(number, .seq_cst) < number) break;
+        }
+        shared.signalPollOthers(self.cpu_index, smp.poll_code);
+    }
+
     /// Takes the newest decoded epoch: blocks decoded from code changed since
     /// are refetched or revalidated on their next use, and FastEngine drops
     /// its stale exec_cache + RAS.
@@ -18277,14 +18309,14 @@ pub const Cpu = struct {
         if ((per.poll_flags.load(.acquire) & smp.poll_code) != 0) {
             _ = per.poll_flags.fetchAnd(~smp.poll_code, .seq_cst);
         }
-        const epoch = shared.decoded_epoch.load(.acquire);
+        const epoch = shared.decoded_epoch.load(.seq_cst); // As in smpServiceTlb.
         if (epoch != self.decoded_epoch) {
             const prev_epoch = self.decoded_epoch;
             self.decoded_epoch = epoch;
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
 
-            // Try targeted per-page filtering via `shared.code_inv_ring` when the
-            // delta fits in the ring and every ring slot matches its exact epoch.
+            // Only what is made of the changed pages, when Shared.changedPage still
+            // has the page of each epoch.
             var full_flush = true;
             var hit_decoded = false;
             var pages: [smp.code_inv_ring_size]u64 = undefined;
@@ -18293,16 +18325,10 @@ pub const Cpu = struct {
                 full_flush = false;
                 var e: u64 = prev_epoch + 1;
                 while (e <= epoch) : (e += 1) {
-                    const entry = &shared.code_inv_ring[@intCast(e & (smp.code_inv_ring_size - 1))];
-                    if (entry.epoch.load(.acquire) != e) {
+                    const pa = shared.changedPage(e) orelse {
                         full_flush = true;
                         break;
-                    }
-                    const pa = entry.pa_page.load(.acquire);
-                    if (entry.epoch.load(.acquire) != e or pa == std.math.maxInt(u64)) {
-                        full_flush = true;
-                        break;
-                    }
+                    };
                     if (self.decodedPpageMarked(pa)) hit_decoded = true;
                     pages[page_count] = pa;
                     page_count += 1;
@@ -18423,6 +18449,9 @@ pub const Cpu = struct {
                     self.smp_ic_targets = 0;
                 }
                 self.smp_ic_last_page = tlb_invalid_tag;
+                if (comptime wasm_jit.enabled) {
+                    if (self.wasm_jit) |wj| wj.last_ic_vpage = tlb_invalid_tag;
+                }
             },
             5 => switch (option) {
                 1 => smp.fenceAcquire(),
@@ -18467,39 +18496,33 @@ pub const Cpu = struct {
         self.smp_ic_targets |= targets;
     }
 
-    fn smpInvalidateAllDecoded(self: *Cpu) void {
+    fn invalidateAllDecoded(self: *Cpu) void {
         if (self.smpShared()) |shared| {
-            const new_epoch = shared.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
-            for (self.code_write_epoch) |*slot| _ = atomic64.rmwU64(slot, .Max, new_epoch, .seq_cst);
-            _ = shared.decoded_epoch.fetchMax(new_epoch, .seq_cst);
-            shared.signalPollOthers(self.cpu_index, smp.poll_code);
-            self.decoded_epoch = @max(self.decoded_epoch, new_epoch);
-            self.decoded_last_non_code_store_page = tlb_invalid_tag;
-            self.block_generation +%= 1;
-            self.user_block_generation = self.newUserEpoch();
-            self.refreshBlockValidity();
-            if (self.fast_engine) |fe| {
-                fe.bumpExecGen();
-                fe.seen_decoded_epoch = self.decoded_epoch;
-                fe.state.tlb_done = self.decoded_epoch;
-            }
-            if (comptime wasm_jit.enabled) {
-                if (self.wasm_jit) |wj| wj.invalidateCode();
-            }
-            if (comptime arm64_jit.enabled) {
-                if (self.arm64_jit) |aj| aj.invalidateCode();
-            }
-            if (comptime x86_jit.enabled) {
-                if (self.x86_jit) |xj| xj.invalidateCode();
-            }
-            const per = &shared.per_cpu[self.cpu_index];
-            if (per.code_done.load(.monotonic) < self.decoded_epoch) {
-                per.code_done.store(self.decoded_epoch, .seq_cst);
-            }
-            self.smpBroadcastCodeFlush(shared, new_epoch);
+            self.smpPublishCodeChange(shared, null, shared.nextCodeEpoch());
+            self.smpSyncDecodedEpoch();
+            self.smpBroadcastCodeFlush(shared, self.decoded_epoch);
         } else {
             self.bumpDecodedEpoch();
             for (self.code_write_epoch) |*slot| slot.* = self.decoded_epoch;
+            self.invalidateAllCompiled();
+        }
+    }
+
+    /// What the engines made of the code before `decoded_epoch`.
+    fn invalidateAllCompiled(self: *Cpu) void {
+        if (self.fast_engine) |fe| {
+            fe.bumpExecGen();
+            fe.seen_decoded_epoch = self.decoded_epoch;
+            fe.state.tlb_done = self.decoded_epoch;
+        }
+        if (comptime wasm_jit.enabled) {
+            if (self.wasm_jit) |wj| wj.invalidateCode();
+        }
+        if (comptime arm64_jit.enabled) {
+            if (self.arm64_jit) |aj| aj.invalidateCode();
+        }
+        if (comptime x86_jit.enabled) {
+            if (self.x86_jit) |xj| xj.invalidateCode();
         }
     }
 
@@ -20425,6 +20448,18 @@ fn testMemory() !struct { low: []align(16) u8, ram: []align(16) u8, mem: memory.
         .ram = ram,
         .mem = .{ .low_ram = low, .ram = ram },
     };
+}
+
+/// The JIT of this host, where the system lets it work, compiled something.
+fn expectJitUsed(cpu: *const Cpu) !void {
+    if (comptime arm64_jit.enabled) {
+        const jit = cpu.arm64_jit orelse return error.JitNotUsed;
+        if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+    }
+    if (comptime x86_jit.enabled) {
+        const jit = cpu.x86_jit orelse return error.JitNotUsed;
+        if (jit.isAvailable()) try std.testing.expect(jit.stats.compiles_ok > 0);
+    }
 }
 
 test "aarch64 hot kernel preempt helper fast path" {
@@ -24583,6 +24618,166 @@ test "aarch64 code write re-decodes only blocks on the written page" {
     try std.testing.expectEqual(@as(u64, 3), cpu.regs[2]);
     // The block on the other page was revalidated, not decoded again.
     try std.testing.expectEqual(fills + 1, cpu.decoded_fills);
+}
+
+test "aarch64 code that a device wrote runs after the guest's IC, on one core too" {
+    // A page of the file cache gets another file's code from a disk, by no store
+    // that a core sees. Then the kernel maintains it, line by line.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const disk = code + 0x3000;
+    const rounds = 8;
+    const calls = 40;
+    const program = [_]u32{
+        0xd280_0000 | calls << 5 | 3, // round: mov x3, #calls
+        0xd63f_0280, // call: blr x20
+        0x8b00_00a5, // add x5, x5, x0
+        0xd63f_02a0, // blr x21
+        0x8b00_00c6, // add x6, x6, x0
+        0xf100_0463, // subs x3, x3, #1
+        0x54ff_ff61, // b.ne call
+        0xf900_02d7, // str x23, [x22]
+        0xf940_02c1, // wait: ldr x1, [x22]
+        0xb5ff_ffe1, // cbnz x1, wait
+        0xaa14_03e2, // mov x2, x20
+        0xf940_0044, // line: ldr x4, [x2] (its translation is known then)
+        0xd50b_7522, // ic ivau, x2
+        0x9101_0042, // add x2, x2, #64
+        0xeb16_005f, // cmp x2, x22
+        0x54ff_ff83, // b.lo line
+        0xd503_3b9f, // dsb ish
+        0xd503_3fdf, // isb
+        0xf100_06f7, // subs x23, x23, #1
+        0x54ff_fda1, // b.ne round
+        0xd503_207f, // wfi
+    };
+    const Disk = struct {
+        /// The two functions return `value` and `value` + 100.
+        fn read(ram: []u8, functions: [2]u64, value: u32) void {
+            for (functions, [_]u32{ value, value + 100 }) |function, result| {
+                writeInsn(ram, function, 0xd280_0000 | result << 5); // mov x0, #result
+                writeInsn(ram, function + 4, 0xd65f_03c0); // ret
+            }
+        }
+
+        fn afterStep(_: *anyopaque, cpu: *Cpu, mem: *memory.MachineMemory) anyerror!void {
+            const command = try mem.readInt(u64, disk, .read);
+            if (command != 0) {
+                read(mem.ram, cpu.regs[20..22].*, @intCast(command));
+                try mem.writeInt(u64, disk, 0);
+            }
+            if (cpu.wfi_wait) cpu.power_down = true;
+        }
+    };
+    const Engine = enum { interpreter, threaded, fast, jit };
+    for ([_]Engine{ .interpreter, .threaded, .fast, .jit }) |engine| {
+        for ([_]struct { maintenance: u32, functions: [2]u64 = .{ code + 0x1000, code + 0x2000 } }{
+            .{ .maintenance = 0xd50b_7522 }, // ic ivau, x2: two pages
+            .{ .maintenance = 0xd50b_7522, .functions = .{ code + 0x2000, code + 0x2800 } }, // and always the same one
+            .{ .maintenance = 0xd508_751f }, // ic iallu
+            .{ .maintenance = 0xd508_711f }, // ic ialluis
+        }) |case| {
+            for (program, 0..) |word, index| writeInsn(fixture.ram, code + index * 4, word);
+            writeInsn(fixture.ram, code + 12 * 4, case.maintenance);
+            Disk.read(fixture.ram, case.functions, rounds + 1);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine != .interpreter;
+            cpu.fast_enabled = engine == .fast or engine == .jit;
+            cpu.jit_enabled = engine == .jit;
+            cpu.jit_threshold = 2;
+            cpu.regs[20..22].* = case.functions;
+            cpu.regs[22] = disk;
+            cpu.regs[23] = rounds;
+            // Enough steps that the engines do not count them exactly.
+            try cpu.runForWithHooks(&fixture.mem, 100_000_000, .{ .context = undefined, .after_step = Disk.afterStep, .interval = 1000 });
+            try std.testing.expect(cpu.power_down);
+            const sum = calls * (rounds * (rounds + 3) / 2);
+            if (cpu.regs[5] != sum or cpu.regs[6] != sum + calls * rounds * 100) {
+                std.debug.print("{t}, {any}: {d} and {d}, expected {d} and {d}\n", .{ engine, case, cpu.regs[5], cpu.regs[6], sum, sum + calls * rounds * 100 });
+                return error.TestUnexpectedResult;
+            }
+            if (engine == .jit) try expectJitUsed(&cpu);
+        }
+    }
+}
+
+test "aarch64 code that one core wrote through another mapping runs after its IC" {
+    // A kernel writes a page of the file cache at one address, and a program runs
+    // it at another. The fast engine does not see the kernel's stores to a page
+    // that it already stored to when the code was decoded: only the IC tells.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    const code = boot.ram_base_addr;
+    const function = code + 0x1000;
+    const tables = [_]u64{ code + 0x3000, code + 0x2000 };
+    // Its place in a page table and in the fast engine's TLB is not the function's.
+    const alias = 0x8000_5000;
+    const rounds = 8;
+    const calls = 40;
+    const program = [_]u32{
+        0xd280_0000 | calls << 5 | 3, // round: mov x3, #calls
+        0xd63f_0280, // call: blr x20
+        0x8b00_00a5, // add x5, x5, x0
+        0xf100_0463, // subs x3, x3, #1
+        0x54ff_ffa1, // b.ne call
+        0x1100_8318, // add w24, w24, #1 << 5 (the next mov x0, #value)
+        0xb900_02d8, // str w24, [x22]
+        0xb900_06d9, // str w25, [x22, #4]
+        0xd503_3b9f, // dsb ish
+        0xd50b_7534, // ic ivau, x20
+        0xd503_3b9f, // dsb ish
+        0xd503_3fdf, // isb
+        0xf100_06f7, // subs x23, x23, #1
+        0x54ff_fe61, // b.ne round
+        0xd503_207f, // wfi
+    };
+    const stop = struct {
+        fn afterStep(_: *anyopaque, cpu: *Cpu, _: *memory.MachineMemory) anyerror!void {
+            if (cpu.wfi_wait) cpu.power_down = true;
+        }
+    };
+    try fixture.mem.writeInt(u64, tables[0] + 8, code | 0x701); // The memory at its own address.
+    try fixture.mem.writeInt(u64, tables[0] + 16, tables[1] | 3);
+    try fixture.mem.writeInt(u64, tables[1], tables[1] | 3); // The next level is the same table.
+    try fixture.mem.writeInt(u64, tables[1] + 5 * 8, function | 0x703);
+    for (program, 0..) |word, index| writeInsn(fixture.ram, code + index * 4, word);
+    const Engine = enum { interpreter, threaded, fast, jit };
+    for ([_]Engine{ .interpreter, .threaded, .fast, .jit }) |engine| {
+        for ([_]u32{ 0xd50b_7534, 0xd508_751f }) |maintenance| { // ic ivau, x20 and ic iallu
+            writeInsn(fixture.ram, code + 9 * 4, maintenance);
+            var cpu = Cpu.init(code, 0);
+            defer cpu.deinit();
+            cpu.aot_enabled = false;
+            cpu.threaded_enabled = engine != .interpreter;
+            cpu.fast_enabled = engine == .fast or engine == .jit;
+            cpu.jit_enabled = engine == .jit;
+            cpu.jit_threshold = 2;
+            cpu.ttbr0_el1 = tables[0];
+            cpu.tcr_el1 = 25;
+            cpu.sctlr_el1 = sctlr_m;
+            cpu.regs[20] = function;
+            cpu.regs[22] = alias;
+            cpu.regs[23] = rounds;
+            cpu.regs[24] = 0xd280_0020; // mov x0, #1
+            cpu.regs[25] = 0xd65f_03c0; // ret
+            writeInsn(fixture.ram, function, 0xd280_0020);
+            writeInsn(fixture.ram, function + 4, 0xd65f_03c0);
+            // Enough steps that the engines do not count them exactly.
+            try cpu.runForWithHooks(&fixture.mem, 100_000_000, .{ .context = undefined, .after_step = stop.afterStep, .interval = 1000 });
+            try std.testing.expect(cpu.power_down);
+            const sum = calls * rounds * (rounds + 1) / 2;
+            if (cpu.regs[5] != sum) {
+                std.debug.print("{t}, {x}: {d}, expected {d}\n", .{ engine, maintenance, cpu.regs[5], sum });
+                return error.TestUnexpectedResult;
+            }
+            if (engine == .jit) try expectJitUsed(&cpu);
+        }
+    }
 }
 
 test "aarch64 page caches do not leak EL1 permissions to EL0" {

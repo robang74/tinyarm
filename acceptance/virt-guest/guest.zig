@@ -2,13 +2,15 @@
 //! EL1 with the MMU off. It uses each part of the `virt` machine once, reports
 //! on the first UART and powers off.
 const std = @import("std");
+const virtio = @import("virtio.zig");
+const disk = virtio.disk;
 
 const gicd = 0x0800_0000;
 const gicr = 0x080a_0000;
 const uart0 = 0x0900_0000;
 const uart1 = 0x0904_0000;
 const rtc = 0x0901_0000;
-const virtio = 0x0a00_0000;
+const transports = 0x0a00_0000;
 
 /// What the script's config puts in RAM.
 const image_addr = 0x4800_0000;
@@ -99,75 +101,8 @@ export fn coreMain(core: usize) void {
     reg(u32, @intFromPtr(&online[core])).* = 1;
 }
 
-/// A virtqueue of one request at a time, polled.
-const Queue = struct {
-    const Desc = extern struct { addr: u64, len: u32, flags: u16, next: u16 };
-    const memory = 0x4400_0000;
-
-    base: usize,
-    ring: usize,
-    used: u16 = 0,
-
-    fn open(slot: usize) Queue {
-        const base = virtio + slot * 0x200;
-        const ring = memory + slot * 0x1000;
-        reg(u32, base + 0x070).* = 0;
-        reg(u32, base + 0x070).* = 1 | 2; // ACKNOWLEDGE, DRIVER
-        reg(u32, base + 0x024).* = 1;
-        reg(u32, base + 0x020).* = 1; // VERSION_1
-        reg(u32, base + 0x070).* = 1 | 2 | 8; // FEATURES_OK
-        reg(u32, base + 0x030).* = 0;
-        reg(u32, base + 0x038).* = 4;
-        for ([_]usize{ 0x080, 0x090, 0x0a0 }, [_]usize{ 0, 0x100, 0x200 }) |register, offset| {
-            reg(u32, base + register).* = @intCast(ring + offset);
-            reg(u32, base + register + 4).* = 0;
-        }
-        reg(u32, base + 0x044).* = 1;
-        reg(u32, base + 0x070).* = 1 | 2 | 8 | 4; // DRIVER_OK
-        return .{ .base = base, .ring = ring };
-    }
-
-    /// Returns the used length.
-    fn request(self: *Queue, parts: []const Desc) u32 {
-        for (parts, 0..) |part, index| {
-            const more: u16 = @intFromBool(index + 1 < parts.len);
-            reg(u64, self.ring + index * 16).* = part.addr;
-            reg(u32, self.ring + index * 16 + 8).* = part.len;
-            reg(u16, self.ring + index * 16 + 12).* = part.flags | more;
-            reg(u16, self.ring + index * 16 + 14).* = @intCast(index + 1);
-        }
-        reg(u16, self.ring + 0x104 + 2 * @as(usize, self.used % 4)).* = 0;
-        barrier();
-        reg(u16, self.ring + 0x102).* = self.used +% 1;
-        barrier();
-        reg(u32, self.base + 0x050).* = 0;
-        while (reg(u16, self.ring + 0x202).* == self.used) barrier();
-        defer self.used +%= 1;
-        return reg(u32, self.ring + 0x204 + 8 * @as(usize, self.used % 4) + 4).*;
-    }
-};
-
-fn barrier() void {
-    asm volatile ("dsb sy" ::: .{ .memory = true });
-}
-
-const device_writes = 2;
-
-/// One virtio-blk request; returns its status byte.
-fn disk(queue: *Queue, kind: u32, sector: u64, data: ?[]u8) u8 {
-    const header = 0x4500_0000;
-    const status = 0x4500_0010;
-    reg(u32, header).* = kind;
-    reg(u32, header + 4).* = 0;
-    reg(u64, header + 8).* = sector;
-    reg(u8, status).* = 0xff;
-    const head: Queue.Desc = .{ .addr = header, .len = 16, .flags = 0, .next = 0 };
-    const tail: Queue.Desc = .{ .addr = status, .len = 1, .flags = device_writes, .next = 0 };
-    if (data) |bytes| {
-        const flags: u16 = if (kind == 0) device_writes else 0;
-        _ = queue.request(&.{ head, .{ .addr = @intFromPtr(bytes.ptr), .len = @intCast(bytes.len), .flags = flags, .next = 0 }, tail });
-    } else _ = queue.request(&.{ head, tail });
-    return reg(u8, status).*;
+fn open(slot: usize) virtio.Queue {
+    return .open(transports + slot * 0x200, 0, 0x4400_0000 + slot * 0x1000);
 }
 
 export fn guestMain() void {
@@ -185,22 +120,22 @@ export fn guestMain() void {
     print("time={d}", .{reg(u32, rtc).*});
 
     var ids: [32]u8 = undefined;
-    for (&ids, 0..) |*id, slot| id.* = '0' + @as(u8, @intCast(reg(u32, virtio + slot * 0x200 + 8).*));
+    for (&ids, 0..) |*id, slot| id.* = '0' + @as(u8, @intCast(reg(u32, transports + slot * 0x200 + 8).*));
     print("virtio={s}", .{&ids});
 
     const random: [*]u8 = @ptrFromInt(0x4600_0000);
-    var entropy = Queue.open(30);
-    const filled = entropy.request(&.{.{ .addr = @intFromPtr(random), .len = 64, .flags = device_writes, .next = 0 }});
+    var entropy = open(30);
+    const filled = entropy.request(&.{.{ .addr = @intFromPtr(random), .len = 64, .flags = virtio.device_writes, .next = 0 }});
     print("random={d} {x}", .{ filled, random[0..16] });
 
     const sector: [*]u8 = @ptrFromInt(0x4700_0000);
-    var drive = Queue.open(31);
+    var drive = open(31);
     const read = disk(&drive, 0, 0, sector[0..512]);
     print("disk={s}", .{sector[0..4]});
     for (sector[0..512], 0..) |*byte, index| byte.* = "guest data "[index % 11];
     const wrote = disk(&drive, 1, 1, sector[0..512]);
     print("status={d}{d}{d}{d}", .{ read, wrote, disk(&drive, 4, 0, null), disk(&drive, 0, 1 << 40, sector[0..512]) });
-    var read_only = Queue.open(28);
+    var read_only = open(28);
     print("readonly={d}{d}", .{ disk(&read_only, 1, 0, sector[0..512]), disk(&read_only, 0, 0, sector[0..512]) });
 
     for (0..height) |y| for (0..width) |x| {
