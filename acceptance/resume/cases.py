@@ -100,6 +100,10 @@ class Wrong(Exception):
     pass
 
 
+class WrongBefore(Wrong):
+    """An earlier release's own fault, before its machine was saved."""
+
+
 class Runner:
     def __init__(self, options):
         self.options = options
@@ -140,10 +144,20 @@ class Runner:
 
     def run(self, case, folder):
         """Returns what is worth saying about a case that is right; raises Wrong."""
+        again = ''
+        for number in range(3):
+            try:
+                return self.attempt(case, folder, number) + again
+            except WrongBefore as error:
+                # Nobody can repair that, and it says nothing of this engine: another machine.
+                last, again = error, f'{again}; not the first machine, since {error}'
+        raise last
+
+    def attempt(self, case, folder, number):
         shutil.rmtree(folder, ignore_errors=True)
         os.makedirs(folder)
         self.config(case, folder)
-        moments = random.Random(f'{self.options.seed}/{case.name}')
+        moments = random.Random(f'{self.options.seed}/{case.name}' + f'/{number}' * (number > 0))
         facts = []
         # A machine of this build goes on after the save, and is looked at to its end like the
         # one that is resumed. Not one of an earlier release: nobody can repair that. Nor
@@ -162,8 +176,13 @@ class Runner:
                 run.look(f'{engine} resumed the machine and saved it again', saved, ended=False)
                 if checksum(f'{folder}/{session}') != before:
                     raise Wrong(f'the session that {engine} resumed is another file now')
+            elif goes_on:
+                run.look('the machine that was saved and went on', None, ended=True)
             else:
-                run.look(f'{engine}, before the save' if not goes_on else 'the machine that was saved and went on', None, ended=goes_on)
+                try:
+                    run.look(f'{engine}, before the save', None, ended=False)
+                except Wrong as error:
+                    raise error if engine == 'this' else WrongBefore(error)
             saved = run.saved()
             facts.append(f'saved after {after} ms' + (f', {run.written()}' if step else f', id {saved.id}'))
             if step + 2 == len(case.engines) and step and sys.platform == 'darwin' and run.pages_read() == RAM_MB[case.guest]:
