@@ -2116,9 +2116,16 @@ pub const Cpu = struct {
         if (comptime x86_jit.enabled) {
             if (self.x86_jit) |xj| xj.resetAll();
         }
+        // What the engine leaves for itself between two instructions: addresses in the
+        // process that saved, and errors by the numbers of the build that saved.
         self.threaded_error = error.Unexpected;
+        self.threaded_error_code = 0;
+        self.threaded_error_name = "";
         self.threaded_block = undefined;
         self.threaded_links = undefined;
+        self.cold_fault_err = error.UnsupportedInstruction;
+        self.cold_fault_flag = 0;
+        self.aot_exit_links = &no_decoded_block.links;
         // Page caches hold host pointers into the old guest RAM.
         @memset(&self.code_cache, .{});
         @memset(&self.page_caches, .{});
@@ -25009,6 +25016,56 @@ test "aarch64 cpu restored from snapshot bytes continues like the original" {
     try std.testing.expectEqual(original.insn_counter, restored.insn_counter);
     try std.testing.expectEqual(@as(u64, 0), restored.regs[4]);
     try std.testing.expectError(error.SnapshotLayoutMismatch, restored.restoreSnapshotBytes(saved[1..]));
+}
+
+/// Whether a `T` may hold something of this process or this build: an address or the
+/// number of an error.
+fn holdsHostState(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer, .error_set, .@"fn" => true,
+        .@"struct" => |info| for (info.field_types) |field_type| {
+            if (holdsHostState(field_type)) break true;
+        } else false,
+        .array => |info| holdsHostState(info.child),
+        .optional => |info| holdsHostState(info.child),
+        else => false,
+    };
+}
+
+test "a restored cpu takes no address and no error number from the file" {
+    @setEvalBranchQuota(100_000);
+    var restored = Cpu.init(0, 0);
+    defer restored.deinit();
+    const Bytes = [@sizeOf(Cpu)]u8;
+    const before = try std.testing.allocator.create(Bytes);
+    defer std.testing.allocator.destroy(before);
+    before.* = std.mem.asBytes(&restored).*;
+    const saved = try std.testing.allocator.create(Bytes);
+    defer std.testing.allocator.destroy(saved);
+    saved.* = before.*;
+    const info = @typeInfo(Cpu).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (comptime holdsHostState(T)) @memset(saved[@offsetOf(Cpu, name)..][0..@sizeOf(T)], 0x5a);
+    }
+    saved[@offsetOf(Cpu, "threaded_error_code")] = 0x5a;
+    saved[@offsetOf(Cpu, "cold_fault_flag")] = 0x5a;
+    try restored.restoreSnapshotBytes(saved);
+
+    try std.testing.expectEqual(@as(u8, 0), restored.threaded_error_code);
+    try std.testing.expectEqual(@as(u8, 0), restored.cold_fault_flag);
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (comptime !holdsHostState(T)) continue;
+        // These are undefined until the engine has written them, in a new Cpu too.
+        const unset = comptime for ([_][]const u8{ "threaded_block", "threaded_links", "code_cache_page_ptr" }) |undefined_name| {
+            if (std.mem.eql(u8, name, undefined_name)) break true;
+        } else false;
+        if (unset) continue;
+        const at = @offsetOf(Cpu, name);
+        std.testing.expectEqualSlices(u8, before[at..][0..@sizeOf(T)], std.mem.asBytes(&restored)[at..][0..@sizeOf(T)]) catch |err| {
+            std.debug.print("Cpu.{s} comes from the file\n", .{name});
+            return err;
+        };
+    }
 }
 
 /// Tests whose code is listed in aot_blocks_difftest.zig also check that the
