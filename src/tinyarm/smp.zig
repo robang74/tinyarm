@@ -2223,6 +2223,7 @@ const Lost = enum {
     tagged_jump, // To itself, with a tag in the address.
     load_in_handler, // The handler of a load that faults has the same load.
     sp_in_handler, // The same with an SP that is not aligned.
+    jump_in_handler, // It jumps to where no memory is.
 
     const base = RestoredCores.base;
     const nowhere = 0x1000;
@@ -2249,6 +2250,7 @@ const Lost = enum {
         const code: []const u32 = switch (self) {
             .same_load, .load_in_handler => &.{0xf940_0280}, // ldr x0, [x20]
             .sp_in_handler => &.{0xf940_03e0}, // ldr x0, [sp]
+            .jump_in_handler => &.{0xf940_0680}, // ldr x0, [x20, #8]
             .tagged_jump => &.{0xd61f_0280}, // br x20
             .ret_to_itself => &.{
                 0xd280_0500, //    mov x0, #40
@@ -2267,6 +2269,7 @@ const Lost = enum {
                 eret,
             },
             .load_in_handler, .sp_in_handler => code,
+            .jump_in_handler => &.{0xd61f_0280}, // br x20
             else => &.{eret},
         };
         for (code, 0..) |insn, i| try mem.writeInt(u32, base + i * 4, insn);
@@ -2367,7 +2370,7 @@ test "a core that is lost answers the others" {
 test "each engine counts the exceptions of a guest that is lost" {
     if (comptime !enabled) return error.SkipZigTest;
     for (std.enums.values(Lost)) |lost| {
-        var expected: ?[7]u64 = null;
+        var expected: ?[8]u64 = null;
         for (ChangingCode.engines) |engine| {
             errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
             var cores: RestoredCores = undefined;
@@ -2375,10 +2378,9 @@ test "each engine counts the exceptions of a guest that is lost" {
             defer cores.deinit();
             const cpu = &cores.boot_cpu;
             try lost.begin(cpu, &cores.mem, engine);
-            // So few that the engines count each instruction. FAR is not compared: the fast
-            // engine does not say where it was when there is no memory to fetch from.
+            // So few that the engines count each instruction.
             try cpu.runForWithHooks(&cores.mem, 100_001, null);
-            const now = [_]u64{ cpu.insn_counter, cpu.pc, cpu.elr_el1, cpu.spsr_el1, cpu.esr_el1, cpu.daif, cpu.regs[0] };
+            const now = [_]u64{ cpu.insn_counter, cpu.pc, cpu.elr_el1, cpu.spsr_el1, cpu.esr_el1, cpu.far_el1, cpu.daif, cpu.regs[0] };
             try std.testing.expectEqual(100_001, cpu.insn_counter);
             try std.testing.expectEqual(expected orelse now, now);
             expected = now;

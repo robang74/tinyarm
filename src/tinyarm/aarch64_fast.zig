@@ -3985,7 +3985,11 @@ pub const FastEngine = struct {
             return err;
         };
         const pa_page = paddr & ~@as(u64, 0xfff);
-        const page_ptr = mem.physicalPagePtr(pa_page) orelse return error.UnmappedAddress;
+        const page_ptr = mem.physicalPagePtr(pa_page) orelse {
+            cpu.debug_fault_addr = pc;
+            cpu.debug_fault_access = .execute;
+            return error.UnmappedAddress;
+        };
 
         // Drop any cached write TLB entry for this VA in case it was previously written.
         // Entries of other addresses for this page stay: what the guest writes there it
