@@ -2068,15 +2068,19 @@ const ChangingCode = struct {
 
     cores: RestoredCores,
 
-    fn init(self: *ChangingCode, engine: Engine) !void {
-        try self.cores.init();
-        errdefer self.cores.deinit();
-        const cpu = &self.cores.boot_cpu;
+    fn use(cpu: *aarch64_cpu.Cpu, engine: Engine) void {
         cpu.aot_enabled = false;
         cpu.threaded_enabled = engine != .interpreter;
         cpu.fast_enabled = engine == .fast or engine == .jit;
         cpu.jit_enabled = engine == .jit;
         cpu.jit_threshold = 2;
+    }
+
+    fn init(self: *ChangingCode, engine: Engine) !void {
+        try self.cores.init();
+        errdefer self.cores.deinit();
+        const cpu = &self.cores.boot_cpu;
+        use(cpu, engine);
         cpu.regs[20] = q;
         cpu.regs[21] = p;
         cpu.regs[22] = base + 0x4000;
@@ -2190,6 +2194,170 @@ test "a change of code that a later one overtakes is not lost" {
         // Then core 1 goes on too.
         shared.cpus[1].smpPublishCodeChange(shared, ChangingCode.q, epoch);
         try code.expectFromQ(2);
+    }
+}
+
+/// Guests that go on for ever without a jump back that an engine counts.
+const Lost = enum {
+    no_vectors, // Its vectors are where no memory is.
+    no_page_tables,
+    same_svc, // The handler goes back to the SVC.
+    same_load, // The handlers of these three do nothing.
+    same_fetch,
+    odd_pc,
+    ret_to_itself, // By a function that did not keep its return address.
+    tagged_jump, // To itself, with a tag in the address.
+
+    const base = RestoredCores.base;
+    const nowhere = 0x1000;
+    const eret = 0xd69f_03e0;
+
+    fn begin(self: Lost, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, engine: ChangingCode.Engine) !void {
+        ChangingCode.use(cpu, engine);
+        cpu.pc = switch (self) {
+            .same_fetch => nowhere,
+            .odd_pc => base + 2,
+            else => base,
+        };
+        cpu.vbar_el1 = if (self == .no_vectors) nowhere else base + 0x1000;
+        cpu.regs[20] = if (self == .tagged_jump) 0x3c << 56 | base else nowhere;
+        cpu.tcr_el1 = 0x12_b519_3519 | 1 << 37;
+        if (self == .no_page_tables) {
+            cpu.ttbr0_el1 = base + 0xe000;
+            cpu.sctlr_el1 = 1;
+        }
+        const code: []const u32 = switch (self) {
+            .same_load => &.{0xf940_0280}, // ldr x0, [x20]
+            .tagged_jump => &.{0xd61f_0280}, // br x20
+            .ret_to_itself => &.{
+                0xd280_0500, //    mov x0, #40
+                0xf100_0400, // l: subs x0, x0, #1
+                emitTestBcond(0, 2),
+                0x97ff_fffe, //    bl l
+                0xd65f_03c0, //    ret
+            },
+            else => &.{0xd400_0001}, // svc #0
+        };
+        const handler: []const u32 = if (self == .same_svc) &.{
+            0xd538_4020, // mrs x0, elr_el1
+            0xd100_1000, // sub x0, x0, #4
+            0xd518_4020, // msr elr_el1, x0
+            eret,
+        } else &.{eret};
+        for (code, 0..) |insn, i| try mem.writeInt(u32, base + i * 4, insn);
+        for (handler, 0..) |insn, i| try mem.writeInt(u32, base + 0x1200 + i * 4, insn);
+    }
+
+    /// The core on a thread of its own, with the host's hook.
+    const Running = struct {
+        cpu: *aarch64_cpu.Cpu,
+        mem: *memory.MachineMemory,
+        thread: std.Thread = undefined,
+        stop: bool = false,
+        ended: u64 = 0,
+
+        fn run(self: *Running) void {
+            self.cpu.runForWithHooks(self.mem, std.math.maxInt(u64), .{ .context = self, .after_step = atHook, .interval = 10_000 }) catch |err| {
+                std.debug.print("ended with {t}\n", .{err});
+                return;
+            };
+            @atomicStore(u64, &self.ended, 1, .release);
+        }
+
+        fn atHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory) anyerror!void {
+            const self: *Running = @ptrCast(@alignCast(context));
+            if (@atomicLoad(bool, &self.stop, .acquire)) cpu.power_down = true;
+        }
+
+        fn until(value: *const u64, least: u64) !void {
+            for (0..10_000) |_| {
+                if (@atomicLoad(u64, value, .acquire) >= least) return;
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            return error.CoreDoesNotLook;
+        }
+
+        /// Ends the thread also when the core looks at nothing that it is asked for.
+        fn join(self: *Running) void {
+            @atomicStore(bool, &self.cpu.power_down, true, .release);
+            if (@atomicLoad(u64, &self.ended, .acquire) == 0) {
+                if (self.cpu.fast_engine) |fe| {
+                    for (&fe.state.ras) |*entry| @atomicStore(u64, &entry.pc, 1, .release);
+                }
+            }
+            self.thread.join();
+        }
+    };
+
+    fn check(self: Lost, engine: ChangingCode.Engine, comptime with_others: bool) !void {
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const shared = cores.shared;
+        var alone = try aarch64_cpu.Cpu.initWithAllocator(std.testing.allocator, base, 0);
+        defer alone.deinit();
+        const cpu = if (with_others) &cores.boot_cpu else &alone;
+        try self.begin(cpu, &cores.mem, engine);
+        var running: Running = .{ .cpu = cpu, .mem = &cores.mem };
+        running.thread = try std.Thread.spawn(.{}, Running.run, .{&running});
+        defer running.join();
+        if (with_others) {
+            // What another core's DSB waits for: after a TLBI, and after an IC.
+            const per = &shared.per_cpu[0];
+            for (0..3) |_| {
+                const request = shared.requestTlbFlush(1, .all, null);
+                try std.testing.expectEqual(1, request.targets);
+                try Running.until(&per.tlb_done.raw, request.generation);
+            }
+            shared.cpus[1].smpInvalidateDecodedAt(base + 0x4000);
+            try Running.until(&per.code_done.raw, shared.cpus[1].decoded_epoch);
+        } else {
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        @atomicStore(bool, &running.stop, true, .release);
+        try Running.until(&running.ended, 1);
+    }
+};
+
+test "a guest that is lost can be stopped" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        for (ChangingCode.engines) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            try lost.check(engine, false);
+        }
+    }
+}
+
+test "a core that is lost answers the others" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        for (ChangingCode.engines) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            try lost.check(engine, true);
+        }
+    }
+}
+
+test "each engine counts the exceptions of a guest that is lost" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        var expected: ?[7]u64 = null;
+        for (ChangingCode.engines) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            var cores: RestoredCores = undefined;
+            try cores.init();
+            defer cores.deinit();
+            const cpu = &cores.boot_cpu;
+            try lost.begin(cpu, &cores.mem, engine);
+            // So few that the engines count each instruction. FAR is not compared: the fast
+            // engine does not say where it was when there is no memory to fetch from.
+            try cpu.runForWithHooks(&cores.mem, 100_001, null);
+            const now = [_]u64{ cpu.insn_counter, cpu.pc, cpu.elr_el1, cpu.spsr_el1, cpu.esr_el1, cpu.daif, cpu.regs[0] };
+            try std.testing.expectEqual(100_001, cpu.insn_counter);
+            try std.testing.expectEqual(expected orelse now, now);
+            expected = now;
+        }
     }
 }
 
