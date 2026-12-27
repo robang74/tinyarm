@@ -7,8 +7,9 @@
 # are in use, loops.zig has the copy and fill loops that the web build shortens,
 # crossing.zig loads and stores of up to 64 bytes across pages, spaces.zig goes
 # round more address spaces than are kept, on one core and on two, syscalls.S
-# makes system calls while flags are in use, and code.zig runs code that a disk, a
-# second mapping and another core change, also on the machine with a device tree.
+# makes system calls while flags are in use, code.zig runs code that a disk, a
+# second mapping and another core change, also on the machine with a device tree, and
+# lost.zig asks things of cores that take one exception after another.
 # With the web build in zig-out/web and node, runs all of them on it too
 # (virt-web.mjs). Needs zig and python3, no image pack.
 #
@@ -37,6 +38,7 @@ guest guest
 guest loops
 guest crossing
 guest code
+guest lost
 guest spaces spaces.ld
 printf 'hello' > "$dir/hello.bin"
 for name in remap syscalls; do
@@ -67,7 +69,7 @@ with open(path('config'), 'w') as config:
     rng: { slot: 30 },
 }''')
 for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('syscalls', 'syscalls', 64, 1), ('loops', 'loops', 128, 1), ('crossing', 'crossing', 128, 1),
-                                  ('spaces1', 'spaces', 128, 1), ('spaces2', 'spaces', 128, 2)):
+                                  ('spaces1', 'spaces', 128, 1), ('spaces2', 'spaces', 128, 2), ('lost', 'lost', 128, 4)):
     with open(path(name + '-config'), 'w') as config:
         config.write(f'''{{
     version: 1, machine: "virt", memory_size: {memory}, cpus: {cpus}, entry: 0x40080000,
@@ -149,6 +151,8 @@ for machine, config, others in (('one core', 'code1', ''), ('two cores', 'code2'
 for cores in 1, 2:
     spaces = output(f'spaces{cores}-config')
     check(f'address spaces that come back ({spaces.strip()})', spaces == f'cores={cores} faults=some wrong=0\n')
+lost = output('lost-config')
+check(f'cores that are lost, or change code all the time, answer the others ({lost.strip()})', lost == 'changes=done answers=soon\n')
 print('TINYARM_VIRT_OK' if not failed else 'TINYARM_VIRT_FAIL: ' + ', '.join(failed))
 sys.exit(bool(failed))
 PY

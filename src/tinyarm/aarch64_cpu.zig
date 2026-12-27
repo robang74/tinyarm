@@ -1772,6 +1772,7 @@ pub const Cpu = struct {
     /// window between two chunk boundaries, like the idle loop's, misses the
     /// interrupt: an IPI forever, a timer until a boundary happens to land
     /// in such a window (hundreds of microseconds late).
+    /// Also set for what other cores ask (leaveIfAsked).
     irq_window: bool = false,
     /// The device bus of the running machine (set by runForWithHooks), for
     /// that pending check on single-core machines.
@@ -2536,7 +2537,7 @@ pub const Cpu = struct {
                     try self.stepInstructionHot(mem);
                     chunk_steps += 1;
                 }
-                if (prefer_fast or self.wfi_wait or self.irq_window or self.smpAsked()) break;
+                if (prefer_fast or self.wfi_wait or self.irq_window) break;
             }
             steps +%= chunk_steps;
 
@@ -2770,9 +2771,6 @@ pub const Cpu = struct {
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
             const maybe_found = self.decodedBlockFor(mem, start_pc, wj_opt, skip_compiled_check, out_hint) catch |err| {
                 prev.* = null;
-                // That can go on for ever, and takes long: the caller looks whether
-                // another core waits for this one.
-                out_jit_stop.* = true;
                 return self.handleDecodedBlockFetchError(mem, start_pc, err);
             };
             const found = maybe_found orelse {
@@ -3214,6 +3212,7 @@ pub const Cpu = struct {
         self.debug_insn = insn;
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
+            self.leaveIfAsked();
             return completed_steps + 1;
         }
         return std.math.maxInt(u64);
@@ -3421,6 +3420,7 @@ pub const Cpu = struct {
         @branchHint(.unlikely);
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
+            self.leaveIfAsked();
             return 1;
         }
         return err;
@@ -3438,6 +3438,7 @@ pub const Cpu = struct {
         self.debug_insn = insn;
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
+            self.leaveIfAsked();
             return completed_steps + 1;
         }
         return err;
@@ -18217,10 +18218,13 @@ pub const Cpu = struct {
         per.user_global.store(0, .seq_cst);
     }
 
-    /// Another core waits for this one, or wants it to stop: smpService sees to it.
-    pub inline fn smpAsked(self: *const Cpu) bool {
-        const shared = self.smpShared() orelse return false;
-        return shared.per_cpu[self.cpu_index].poll_flags.load(.monotonic) != 0;
+    /// After an exception in decoded blocks: back to the run loop when another core waits
+    /// for this one, or wants it to stop. Compiled code looks at that itself, but a guest
+    /// that is lost takes one exception after another and never comes to any, and the
+    /// rest of a chunk takes up to 10 ms.
+    inline fn leaveIfAsked(self: *Cpu) void {
+        const shared = self.smpShared() orelse return;
+        if (shared.per_cpu[self.cpu_index].poll_flags.load(.monotonic) != 0) self.irq_window = true;
     }
 
     /// Between chunks: TLB requests, code other cores changed, machine stop,

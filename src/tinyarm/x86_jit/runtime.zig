@@ -714,9 +714,6 @@ pub const X86Jit = struct {
                 executed += 1;
                 self.stats.interp_insns += 1;
             }
-            // Compiled code looks at this itself. A fetch that faults again and again
-            // never gets there.
-            if (cpu.smpAsked()) break;
         }
         return executed;
     }

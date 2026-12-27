@@ -2221,6 +2221,8 @@ const Lost = enum {
     odd_pc,
     ret_to_itself, // By a function that did not keep its return address.
     tagged_jump, // To itself, with a tag in the address.
+    load_in_handler, // The handler of a load that faults has the same load.
+    sp_in_handler, // The same with an SP that is not aligned.
 
     const base = RestoredCores.base;
     const nowhere = 0x1000;
@@ -2235,13 +2237,18 @@ const Lost = enum {
         };
         cpu.vbar_el1 = if (self == .no_vectors) nowhere else base + 0x1000;
         cpu.regs[20] = if (self == .tagged_jump) 0x3c << 56 | base else nowhere;
+        if (self == .sp_in_handler) {
+            cpu.sp = base + 0x4004;
+            cpu.sctlr_el1 = 1 << 3;
+        }
         cpu.tcr_el1 = 0x12_b519_3519 | 1 << 37;
         if (self == .no_page_tables) {
             cpu.ttbr0_el1 = base + 0xe000;
             cpu.sctlr_el1 = 1;
         }
         const code: []const u32 = switch (self) {
-            .same_load => &.{0xf940_0280}, // ldr x0, [x20]
+            .same_load, .load_in_handler => &.{0xf940_0280}, // ldr x0, [x20]
+            .sp_in_handler => &.{0xf940_03e0}, // ldr x0, [sp]
             .tagged_jump => &.{0xd61f_0280}, // br x20
             .ret_to_itself => &.{
                 0xd280_0500, //    mov x0, #40
@@ -2252,12 +2259,16 @@ const Lost = enum {
             },
             else => &.{0xd400_0001}, // svc #0
         };
-        const handler: []const u32 = if (self == .same_svc) &.{
-            0xd538_4020, // mrs x0, elr_el1
-            0xd100_1000, // sub x0, x0, #4
-            0xd518_4020, // msr elr_el1, x0
-            eret,
-        } else &.{eret};
+        const handler: []const u32 = switch (self) {
+            .same_svc => &.{
+                0xd538_4020, // mrs x0, elr_el1
+                0xd100_1000, // sub x0, x0, #4
+                0xd518_4020, // msr elr_el1, x0
+                eret,
+            },
+            .load_in_handler, .sp_in_handler => code,
+            else => &.{eret},
+        };
         for (code, 0..) |insn, i| try mem.writeInt(u32, base + i * 4, insn);
         for (handler, 0..) |insn, i| try mem.writeInt(u32, base + 0x1200 + i * 4, insn);
     }
@@ -2371,6 +2382,27 @@ test "each engine counts the exceptions of a guest that is lost" {
             try std.testing.expectEqual(100_001, cpu.insn_counter);
             try std.testing.expectEqual(expected orelse now, now);
             expected = now;
+        }
+    }
+}
+
+test "an exception of a core that another one waits for ends its chunk" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        switch (lost) {
+            .same_svc, .ret_to_itself, .tagged_jump => continue, // They take no faults.
+            else => {},
+        }
+        for ([_]ChangingCode.Engine{ .interpreter, .threaded }) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            var cores: RestoredCores = undefined;
+            try cores.init();
+            defer cores.deinit();
+            const cpu = &cores.boot_cpu;
+            try lost.begin(cpu, &cores.mem, engine);
+            try std.testing.expect(try cpu.runDecodedBlockHot(&cores.mem, 4096, null) > 1000);
+            _ = cores.shared.requestTlbFlush(1, .all, null);
+            try std.testing.expect(try cpu.runDecodedBlockHot(&cores.mem, 4096, null) < 10);
         }
     }
 }

@@ -3182,9 +3182,6 @@ pub const WasmJit = extern struct {
                         executed += 1;
                         self.stats.interp_insns += 1;
                     }
-                    // Compiled code looks at this itself. A fetch that faults again and
-                    // again never gets there, and the rest of the chunk takes 10 ms.
-                    if (cpu.smpAsked()) break;
                 },
             }
         }

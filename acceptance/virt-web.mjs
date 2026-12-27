@@ -100,6 +100,9 @@ const [guest, stopped, remap, syscalls, loops, crossing, code1, code2, codeLinux
   run('spaces2-config', ['spaces.bin']),
 ]);
 
+// Alone, as the guest measures time.
+const lost = await run('lost-config', ['lost.bin']);
+
 if (guest.status !== 0) console.log(guest.errors.trim() || `ended with status ${guest.status}`);
 const field = name => new RegExp(`${name}=(\\S+(?: \\S+)?)`).exec(guest.text[0])?.[1] ?? '';
 check('the cores of the config, without -smp', field('cores') === '4', field('cores'));
@@ -124,5 +127,6 @@ for (const [machine, {text}, others] of [['one core', code1, ''], ['two cores', 
 for (const [i, {text}] of spaces.entries()) {
   check(`address spaces that come back (${text[0].trim()})`, text[0] === `cores=${i + 1} faults=some wrong=0\n`, text[0]);
 }
+check(`cores that are lost, or change code all the time, answer the others (${lost.text[0].trim()})`, lost.text[0] === 'changes=done answers=soon\n', lost.text[0]);
 console.log(failed.length ? `TINYARM_VIRT_WEB_FAIL: ${failed.join(', ')}` : 'TINYARM_VIRT_WEB_OK');
 process.exit(failed.length ? 1 : 0);
