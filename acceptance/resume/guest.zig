@@ -543,6 +543,7 @@ fn lead() void {
     for (cores[1..core_count], 1..) |*core, index| {
         if (core.works == 0) continue;
         if (@atomicLoad(u64, &core.calls_got, .acquire) != core.calls_sent) continue;
+        called[index] = now();
         @atomicStore(u64, &core.calls_sent, core.calls_sent + 1, .release);
         does("dsb ishst");
         msr("icc_sgi1r_el1", @as(u64, other_core) << 24 | @as(u64, 1) << @intCast(index));
@@ -770,7 +771,9 @@ var plan: [max_cores]u8 = @splat('+');
 var turning = false;
 var watch_since: [max_cores]u64 = @splat(0);
 var watch_rounds: [max_cores]u64 = @splat(0);
-var watch_calls: [max_cores]u64 = @splat(0);
+/// When core 0 sent the interrupt that a core has not had yet. The time counts from here: on
+/// a busy computer core 0 itself may stand still for seconds before it sends one.
+var called: [max_cores]u64 = @splat(0);
 
 /// One round of what core 0 does besides its own work. Everything it waits for, it
 /// waits for in here.
@@ -801,11 +804,9 @@ fn round() void {
             say("core {d} stands still", .{index});
             powerOff();
         }
-        if (@atomicLoad(u64, &core.calls_got, .acquire) == core.calls_sent) {
-            watch_calls[index] = at;
-        } else if (at - watch_calls[index] > 3 * hz) {
+        if (@atomicLoad(u64, &core.calls_got, .acquire) != core.calls_sent and at - called[index] > 3 * hz) {
             wrong(.core_interrupt, index, core.calls_got, core.calls_sent);
-            watch_calls[index] = at;
+            called[index] = at;
         }
     }
 }
