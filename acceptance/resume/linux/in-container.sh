@@ -3,6 +3,7 @@
 # this folder's parent, /assets layers-converter's assets, /sources keeps the downloads.
 # Dates, names and identifiers are fixed, so the same compiler makes the same bytes.
 set -euo pipefail
+shopt -s inherit_errexit # a source that cannot be fetched, or is another one, ends it
 export DEBIAN_FRONTEND=noninteractive SOURCE_DATE_EPOCH=1766793600 TZ=UTC LC_ALL=C
 export KBUILD_BUILD_TIMESTAMP="@$SOURCE_DATE_EPOCH" KBUILD_BUILD_USER=resume KBUILD_BUILD_HOST=resume KBUILD_BUILD_VERSION=1
 
@@ -12,12 +13,13 @@ step tools
 { apt-get update && apt-get install -y gcc libc6-dev linux-libc-dev make bison flex bc gperf libelf-dev patch curl bzip2 xz-utils unzip; } > /tmp/apt.log 2>&1 ||
   { tail -20 /tmp/apt.log; exit 1; }
 
-# source SHA256 ADDRESS: the file in /sources, checked
+# source_file SHA256 ADDRESS: the file in /sources, checked. Its name is all that this may print:
+# Ubuntu's sha256sum names a file that is not there even with --status.
 source_file() {
   local file=/sources/${2##*/}
-  if ! echo "$1  $file" | sha256sum -c --status 2>/dev/null; then
+  if ! echo "$1  $file" | sha256sum -c --status > /dev/null 2>&1; then
     curl -fsSL --retry 3 -o "$file.part" "$2"
-    echo "$1  $file.part" | sha256sum -c --quiet
+    echo "$1  $file.part" | sha256sum -c --quiet >&2
     mv "$file.part" "$file"
   fi
   echo "$file"
