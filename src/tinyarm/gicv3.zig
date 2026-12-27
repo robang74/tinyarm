@@ -146,8 +146,11 @@ pub const Gic3 = struct {
         try w.writeAll(std.mem.sliceAsBytes(self.cpus[0..self.cpu_count]));
     }
 
-    pub fn readState(self: *Gic3, bytes: []const u8) !void {
-        if (bytes.len != stateSize(self.cpu_count)) return error.SnapshotCorrupt;
+    /// `saved_cpus`: the cores of the machine that was saved. Of cores that only one of
+    /// the two machines has nothing is restored: they are off (Snapshot.restore).
+    pub fn readState(self: *Gic3, saved_cpus: u32, bytes: []const u8) !void {
+        if (bytes.len != stateSize(saved_cpus)) return error.SnapshotCorrupt;
+        const cpu_count = @min(saved_cpus, self.cpu_count);
         var r: std.Io.Reader = .fixed(bytes);
         self.lock();
         @memcpy(std.mem.asBytes(&self.ctlr), try r.take(@sizeOf(u32)));
@@ -156,7 +159,7 @@ pub const Gic3 = struct {
         }
         @memcpy(std.mem.asBytes(&self.spi_prio), try r.take(@sizeOf([spi_count]u8)));
         @memcpy(std.mem.asBytes(&self.spi_route), try r.take(@sizeOf([spi_count]u64)));
-        @memcpy(std.mem.sliceAsBytes(self.cpus[0..self.cpu_count]), try r.take(self.cpu_count * @sizeOf(CpuState)));
+        @memcpy(std.mem.sliceAsBytes(self.cpus[0..cpu_count]), try r.take(cpu_count * @sizeOf(CpuState)));
         var kicks: KickSet = .{};
         self.recomputeAll(&kicks);
         self.unlock();

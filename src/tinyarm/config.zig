@@ -94,6 +94,15 @@ pub fn fourcc(text: *const [4]u8) u32 {
     return std.mem.readInt(u32, text, .little);
 }
 
+/// The `virt` machine's generation ID (`generation`): 16 random bytes at `addr` that are
+/// others whenever a machine starts or goes on from a file, and the SPI that says so to a
+/// guest that goes on. Linux gives them to its random numbers (`microsoft,vmgenid` in the
+/// device tree), so that two machines from one file do not draw the same ones.
+pub const Generation = struct {
+    addr: u64,
+    irq: u32,
+};
+
 pub const Drive = struct {
     file: []const u8,
     device: ?[]const u8 = null,
@@ -141,6 +150,8 @@ pub const HostDevice = struct {
     queue_size: u16 = 256,
     /// The device's config space at the start.
     config: [host_config_size]u8 = @splat(0),
+    /// The host can go on with a saved machine whose driver uses the device (docs/VIRT.md).
+    resumable: bool = false,
     /// The virtio-mmio transport; null: the first free.
     slot: ?u8 = null,
 };
@@ -227,6 +238,7 @@ pub const Config = struct {
     rng_slot: ?u8 = null,
     displays: []Display = &.{},
     host_devices: []HostDevice = &.{},
+    generation: ?Generation = null,
 
     pub fn machineKind(self: Config) ?Machine {
         return std.meta.stringToEnum(Machine, self.machine);
@@ -353,6 +365,7 @@ const Parser = struct {
         var cpus: u32 = 1;
         var rng = false;
         var rng_slot: ?u8 = null;
+        var generation: ?Generation = null;
         errdefer {
             for (images.items) |image| self.allocator.free(image.file);
             images.deinit(self.allocator);
@@ -436,6 +449,8 @@ const Parser = struct {
             } else if (std.mem.eql(u8, key, "rng")) {
                 rng = true;
                 rng_slot = try self.parseRng();
+            } else if (std.mem.eql(u8, key, "generation")) {
+                generation = try self.parseGeneration();
             } else if (std.mem.eql(u8, key, "images")) {
                 try self.expectByte('[');
                 while (!self.consumeByte(']')) {
@@ -530,6 +545,7 @@ const Parser = struct {
             .rng_slot = rng_slot,
             .displays = owned_displays,
             .host_devices = owned_host_devices,
+            .generation = generation,
         };
     }
 
@@ -568,6 +584,27 @@ const Parser = struct {
             try self.endMember();
         }
         return slot;
+    }
+
+    /// `{ addr: 0x7ffff000, irq: 9 }`.
+    fn parseGeneration(self: *Parser) !Generation {
+        var addr: ?u64 = null;
+        var irq: ?u32 = null;
+        try self.expectByte('{');
+        while (!self.consumeByte('}')) {
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "addr")) {
+                addr = try self.parseInteger();
+            } else if (std.mem.eql(u8, key, "irq")) {
+                irq = try self.parseU32();
+            } else {
+                try self.skipValue();
+            }
+            try self.endMember();
+        }
+        return .{ .addr = addr orelse return error.MissingGenerationAddress, .irq = irq orelse return error.MissingGenerationIrq };
     }
 
     /// `{ file: "kernel.bin", addr: 0x48000000 }`.
@@ -683,6 +720,8 @@ const Parser = struct {
                 }
             } else if (std.mem.eql(u8, key, "slot")) {
                 device.slot = try self.parseSlot();
+            } else if (std.mem.eql(u8, key, "resumable")) {
+                device.resumable = try self.parseBool();
             } else {
                 try self.skipValue();
             }

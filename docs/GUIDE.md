@@ -168,8 +168,9 @@ tinyarm -config pack/config -snapshot vm.snap -entrypoint /bin/uname -- -a
 
 Guest RAM is stored sparsely and mapped copy-on-write, so one file can be
 resumed any number of times. It loads only with the same pack. A multi-core
-snapshot resumes with the core count it was saved with. The `virt` machine has
-no snapshots. `include/tinyarm.h` documents live snapshots of a running VM.
+snapshot resumes with the core count it was saved with. `include/tinyarm.h`
+documents live snapshots of a running VM, which the [`virt` machine](VIRT.md#saving-it)
+has too.
 
 After an update of TinyARM saved machines go on: a version loads the snapshots of
 earlier ones, here back to v1.7.10. The other way round it refuses those of a format

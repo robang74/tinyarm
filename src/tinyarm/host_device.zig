@@ -119,6 +119,8 @@ pub const HostDevice = struct {
     intid: u32,
     features: u64,
     queue_size_max: u32,
+    /// The host can go on with a saved machine whose driver uses the device.
+    resumable: bool = false,
     /// Null until the machine has its cores; a unit test may do without.
     gic: ?*gicv3.Gic3 = null,
     stop: ?*const std.atomic.Value(bool) = null,
@@ -151,9 +153,66 @@ pub const HostDevice = struct {
             .intid = intid,
             .features = spec.features | version_1,
             .queue_size_max = spec.queue_size,
+            .resumable = spec.resumable,
         };
         device.clearQueues();
         return device;
+    }
+
+    /// Saved machines (snapshot.zig). What the host keeps of the device is not in the file.
+    /// So a device whose queues the host serves can only be saved when the config says that
+    /// its host goes on without that (`resumable`), and while the host has nothing of the
+    /// guest's to answer: its place in the queues is the used ring's index then.
+    pub fn writeState(self: *HostDevice, w: *std.Io.Writer) !void {
+        if (@atomicLoad(bool, &self.live, .seq_cst) and !self.resumable) return error.HostDeviceInUse;
+        const record = self.record;
+        try w.writeInt(u32, load(&record.device_id), .little);
+        try w.writeInt(u32, load(&record.status), .little);
+        try w.writeInt(u32, load(&record.interrupt), .little);
+        try w.writeInt(u32, load(&record.config_generation), .little);
+        try w.writeAll(&record.config);
+        try w.writeInt(u32, self.raised.load(.seq_cst), .little);
+        try w.writeInt(u32, self.device_features_sel, .little);
+        try w.writeInt(u32, self.driver_features_sel, .little);
+        try w.writeInt(u64, self.driver_features, .little);
+        try w.writeInt(u64, record.driver_features, .little);
+        try w.writeInt(u32, self.queue_sel, .little);
+        try w.writeByte(@intFromBool(self.live));
+        for (&record.queues) |*queue| {
+            try w.writeInt(u32, load(&queue.ready), .little);
+            try w.writeInt(u32, queue.size, .little);
+            inline for (.{ "desc", "avail", "used" }) |name| try w.writeInt(u64, @field(queue, name), .little);
+        }
+    }
+
+    pub fn readState(self: *HostDevice, r: *std.Io.Reader) !void {
+        const record = self.record;
+        // A host that has taken the device away does not get it back.
+        const device_id = try r.takeInt(u32, .little);
+        if (device_id != load(&record.device_id)) return error.SnapshotDeviceMismatch;
+        const status = try r.takeInt(u32, .little);
+        store(&record.interrupt, try r.takeInt(u32, .little));
+        store(&record.config_generation, try r.takeInt(u32, .little));
+        const saved_config = try r.take(config_size);
+        self.raised.store(try r.takeInt(u32, .little), .seq_cst);
+        self.device_features_sel = try r.takeInt(u32, .little);
+        self.driver_features_sel = try r.takeInt(u32, .little);
+        self.driver_features = try r.takeInt(u64, .little);
+        store64(&record.driver_features, try r.takeInt(u64, .little));
+        self.queue_sel = try r.takeInt(u32, .little);
+        self.live = try r.takeByte() != 0;
+        if (self.live) {
+            if (!self.resumable) return error.HostDeviceInUse;
+            @memcpy(&record.config, saved_config);
+        }
+        for (&record.queues) |*queue| {
+            const ready = try r.takeInt(u32, .little);
+            queue.size = try r.takeInt(u32, .little);
+            inline for (.{ "desc", "avail", "used" }) |name| @field(queue, name) = try r.takeInt(u64, .little);
+            store(&queue.ready, ready);
+        }
+        store(&record.status, status);
+        self.kick();
     }
 
     /// Tells the host which core to wake: the one that the guest has the interrupt go to.

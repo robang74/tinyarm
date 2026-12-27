@@ -34,6 +34,8 @@ const boot = @import("boot.zig");
 const devmod = @import("devices.zig");
 const virtio_runtime = @import("virtio_runtime.zig");
 const gicv3 = @import("gicv3.zig");
+const virt = @import("virt.zig");
+const host_device = @import("host_device.zig");
 const memory = @import("memory.zig");
 const smp = @import("smp.zig");
 const cpu_profile_options = @import("cpu_profile_options");
@@ -50,6 +52,7 @@ pub const header_size = 4096;
 pub const ram_alignment = 64 * 1024;
 /// Page granularity for packed sparse RAM runs (matches Linux guest 4 KiB pages).
 const sparse_page_size = 4096;
+const sparse_write_size = 4 << 20;
 
 const is_wasm = builtin.target.cpu.arch.isWasm();
 pub const supported = true;
@@ -82,6 +85,24 @@ pub const Header = extern struct {
 /// 6: what a copy of that file looks like (its size and time), and which folder
 /// the share was. And the boot core of a multi-core machine may be off.
 pub const machine_format = 6;
+
+/// The format of the `virt` machine's files, a count of its own: what the two machines
+/// have in common may change for one of them only. 1: the first.
+///
+/// Not in a release yet, so its ids are not in a table that the build checks. The release
+/// that has it needs one, as `released_ids`.
+pub const virt_format = 1;
+const loaded_virt_formats = [_]LoadedFormat{.{ .format = virt_format, .id = virtLayoutHash(virt_format) }};
+
+/// The machines whose files this build tells apart (`machine` in the config).
+pub const Kind = enum { linux, virt };
+
+fn formatsOf(kind: Kind) []const LoadedFormat {
+    return switch (kind) {
+        .linux => &loaded_formats,
+        .virt => &loaded_virt_formats,
+    };
+}
 
 /// The builds whose saved types are laid out differently. The mode, the CPU model and
 /// the C library do not matter, nor does the system: `arm64_jit` is macOS and Linux.
@@ -147,7 +168,10 @@ pub const loaded_formats = blk: {
 
 comptime {
     checkReleasedIds();
-    if (is_wasm) asm (formatsSection());
+    if (is_wasm) {
+        asm (formatsSection("tinyarm.snapshots", &loaded_formats));
+        asm (formatsSection("tinyarm.virt_snapshots", &loaded_virt_formats));
+    }
 }
 
 fn checkReleasedIds() void {
@@ -181,9 +205,10 @@ fn checkReleasedIds() void {
 /// The section `tinyarm.snapshots` of the wasm: a line per format with its id and its
 /// number, "9c59b3cda5b1f4e4 4". A page compares the 8 bytes at offset 8 of a file with
 /// them (a little-endian number) and knows without a start whether this build takes it.
-fn formatsSection() []const u8 {
-    var section: []const u8 = ".section .custom_section.tinyarm.snapshots,\"\",@\n";
-    for (loaded_formats) |loaded| section = section ++ std.fmt.comptimePrint(".ascii \"{x:0>16} {d}\\n\"\n", .{ loaded.id, loaded.format });
+/// `tinyarm.virt_snapshots` has the ones of the `virt` machine.
+fn formatsSection(comptime name: []const u8, comptime formats: []const LoadedFormat) []const u8 {
+    var section: []const u8 = ".section .custom_section." ++ name ++ ",\"\",@\n";
+    for (formats) |loaded| section = section ++ std.fmt.comptimePrint(".ascii \"{x:0>16} {d}\\n\"\n", .{ loaded.id, loaded.format });
     return section ++ ".text\n";
 }
 
@@ -214,6 +239,20 @@ fn layoutHash(comptime format: u32) u64 {
         @import("config.zig").max_console_devices,
         @import("config.zig").max_ports,
         devmod.gic_max_irqs,
+    }));
+    for (saved_types) |T| hashLayout(&hasher, T);
+    return hasher.final();
+}
+
+/// The same for the `virt` machine.
+fn virtLayoutHash(comptime format: u32) u64 {
+    @setEvalBranchQuota(1_000_000);
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(std.fmt.comptimePrint("virt_format={d};max_uarts={d};gic_irqs={d};host_queues={d}", .{
+        format,
+        @import("config.zig").max_uarts,
+        devmod.gic_max_irqs,
+        host_device.max_queues,
     }));
     for (saved_types) |T| hashLayout(&hasher, T);
     return hasher.final();
@@ -322,6 +361,7 @@ pub fn writeState(io: std.Io, w: *std.Io.Writer, machine: Machine) !void {
     try w.writeInt(u64, machine.image.low_ram.len, .little);
     try w.writeAll(machine.image.low_ram);
     try machine.runtime.writeSnapshot(w);
+    if (devices.virt_devices != null) try devices.writeVirtState(w);
 }
 
 /// Writes the machine to `path`. The header goes in last, so a file cut short
@@ -330,8 +370,8 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     var stats: SaveStats = .{};
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     if (!supported) return error.SnapshotUnsupported;
-    // The `virt` machine's UARTs, clock and transports are not in the file.
-    if (machine.devices.virt_devices != null) return error.SnapshotMachineUnsupported;
+    const kind: Kind = if (machine.devices.virt_devices != null) .virt else .linux;
+    const id = formatsOf(kind)[0].id;
     var blob: std.Io.Writer.Allocating = .init(allocator);
     defer blob.deinit();
     try writeState(io, &blob.writer, machine);
@@ -350,7 +390,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         try fresh.writePositionalAll(io, &zero, 0);
         try fresh.writePositionalAll(io, state, header_size);
         try writeRamSparse(io, fresh, ram, ram_offset, &stats);
-        try writeHeader(io, fresh, sparse_magic, pack_identity, ram.len, ram_offset, state.len);
+        try writeHeader(io, fresh, sparse_magic, id, pack_identity, ram.len, ram_offset, state.len);
         stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
         return stats;
     }
@@ -363,15 +403,15 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
         break :fresh fresh;
     };
     defer file.close(io);
-    try writeHeader(io, file, magic, pack_identity, ram.len, ram_offset, state.len);
+    try writeHeader(io, file, magic, id, pack_identity, ram.len, ram_offset, state.len);
     stats.ram_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t1);
     return stats;
 }
 
-fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
+fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, id: u64, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
     const header: Header = .{
         .magic = file_magic,
-        .layout_hash = loaded_formats[0].id,
+        .layout_hash = id,
         .pack_identity = pack_identity,
         .ram_size = ram_size,
         .ram_offset = ram_offset,
@@ -410,9 +450,14 @@ fn writeSparseRun(io: std.Io, file: std.Io.File, file_pos: u64, ram_off: usize, 
     std.mem.writeInt(u64, hdr[0..8], @intCast(ram_off), .little);
     std.mem.writeInt(u64, hdr[8..16], @intCast(bytes.len), .little);
     try file.writePositionalAll(io, &hdr, file_pos);
-    try file.writePositionalAll(io, bytes, file_pos + hdr.len);
+    // The page copies what it is given before it writes it.
+    var at: usize = 0;
+    while (at < bytes.len) : (at += sparse_write_size) {
+        try file.writePositionalAll(io, bytes[at..@min(at + sparse_write_size, bytes.len)], file_pos + hdr.len + at);
+        stats.writes += 1;
+    }
     stats.bytes_written += hdr.len + bytes.len;
-    stats.writes += 2;
+    stats.writes += 1;
     return file_pos + hdr.len + bytes.len;
 }
 
@@ -546,8 +591,8 @@ fn isZero(bytes: []align(8) const u8) bool {
     return acc == 0;
 }
 
-fn formatOf(id: u64) ?u32 {
-    return for (loaded_formats) |loaded| {
+fn formatOf(kind: Kind, id: u64) ?u32 {
+    return for (formatsOf(kind)) |loaded| {
         if (loaded.id == id) break loaded.format;
     } else null;
 }
@@ -564,7 +609,7 @@ pub fn loads(io: std.Io, path: []const u8) !bool {
     var header: Header = undefined;
     if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
     if (!isMagic(header.magic)) return error.NotASnapshot;
-    return formatOf(header.layout_hash) != null;
+    return formatOf(.linux, header.layout_hash) != null or formatOf(.virt, header.layout_hash) != null;
 }
 
 /// An opened snapshot: the header and state are read; RAM is mapped by
@@ -572,7 +617,8 @@ pub fn loads(io: std.Io, path: []const u8) !bool {
 pub const Snapshot = struct {
     file: std.Io.File,
     header: Header,
-    /// One of loaded_formats.
+    kind: Kind,
+    /// One that the build loads for this kind of machine.
     format: u32,
     is_sparse: bool,
     blob: []u8,
@@ -598,19 +644,23 @@ pub const Snapshot = struct {
     };
 
     pub fn open(allocator: std.mem.Allocator, io: std.Io, path: []const u8, pack_identity: u64) !Snapshot {
+        return openKind(allocator, io, path, .linux, pack_identity);
+    }
+
+    pub fn openKind(allocator: std.mem.Allocator, io: std.Io, path: []const u8, kind: Kind, pack_identity: u64) !Snapshot {
         if (!supported) return error.SnapshotUnsupported;
         var file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
         errdefer file.close(io);
         var header: Header = undefined;
         if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
         if (!isMagic(header.magic)) return error.NotASnapshot;
-        const format = formatOf(header.layout_hash) orelse return error.SnapshotFromOtherBuild;
+        const format = formatOf(kind, header.layout_hash) orelse return error.SnapshotFromOtherBuild;
         if (header.pack_identity != pack_identity) return error.SnapshotFromOtherPack;
         if (header.ram_offset % ram_alignment != 0) return error.SnapshotCorrupt;
         const blob = try allocator.alloc(u8, std.math.cast(usize, header.blob_len) orelse return error.SnapshotCorrupt);
         errdefer allocator.free(blob);
         if (try file.readPositionalAll(io, blob, header.blob_offset) != blob.len) return error.SnapshotTruncated;
-        return .{ .file = file, .header = header, .format = format, .is_sparse = std.mem.eql(u8, &header.magic, &sparse_magic), .blob = blob, .parts = try parse(blob) };
+        return .{ .file = file, .header = header, .kind = kind, .format = format, .is_sparse = std.mem.eql(u8, &header.magic, &sparse_magic), .blob = blob, .parts = try parse(kind, blob) };
     }
 
     pub fn close(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io) void {
@@ -618,14 +668,14 @@ pub const Snapshot = struct {
         allocator.free(self.blob);
     }
 
-    fn parse(blob: []const u8) !Parts {
+    fn parse(kind: Kind, blob: []const u8) !Parts {
         var r: std.Io.Reader = .fixed(blob);
         var parts: Parts = undefined;
         parts.cores = try r.takeInt(u32, .little);
         if (parts.cores < 1 or parts.cores > smp.max_cpus) return error.SnapshotCorrupt;
         parts.cpu = try r.take(@sizeOf(aarch64_cpu.Cpu));
         parts.secondaries = try r.take((parts.cores - 1) * (@sizeOf(aarch64_cpu.Cpu) + @sizeOf(smp.Shared.SavedCore)));
-        parts.gic3 = if (parts.cores > 1) try r.take(gicv3.Gic3.stateSize(parts.cores)) else &.{};
+        parts.gic3 = if (parts.cores > 1 or kind == .virt) try r.take(gicv3.Gic3.stateSize(parts.cores)) else &.{};
         parts.layout = try r.take(@sizeOf(boot.Layout));
         parts.htif = try r.take(@sizeOf(devmod.Htif));
         parts.plic = try r.take(@sizeOf(devmod.Plic));
@@ -643,6 +693,13 @@ pub const Snapshot = struct {
     /// Guest memory: low RAM copied from the snapshot; main RAM restored from
     /// packed sparse runs (TASNAP02 / Wasm) or mapped copy-on-write (TASNAP01 native).
     pub fn loadImage(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io) !boot.LoadedImage {
+        return self.loadImageInto(allocator, io, self.header.ram_size, null);
+    }
+
+    /// `ram_size`: the `virt` machine may have more than the one that was saved. Its guest
+    /// finds zeros there, and does not know of it unless somebody tells it.
+    /// `ram_file`: keeps the RAM, as in boot.loadVirtImages.
+    pub fn loadImageInto(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io, ram_size: u64, ram_file: ?std.posix.fd_t) !boot.LoadedImage {
         var layout: boot.Layout = undefined;
         @memcpy(std.mem.asBytes(&layout), self.parts.layout);
         if (layout.ram_size != self.header.ram_size) return error.SnapshotCorrupt;
@@ -650,6 +707,19 @@ pub const Snapshot = struct {
         errdefer allocator.free(low_ram);
         @memcpy(low_ram, self.parts.low_ram);
         const ram_len = std.math.cast(usize, self.header.ram_size) orelse return error.SnapshotCorrupt;
+        if (ram_size != self.header.ram_size or ram_file != null) {
+            if (self.kind != .virt or ram_size < self.header.ram_size) return error.SnapshotRamSizeMismatch;
+            const new_len = std.math.cast(usize, ram_size) orelse return error.RamTooLarge;
+            const ram = if (ram_file) |fd| blk: {
+                if (comptime is_wasm) return error.RamFileUnsupported;
+                break :blk try std.posix.mmap(null, new_len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+            } else try boot.allocGuestRam(new_len);
+            if (self.is_sparse) {
+                try readRamSparse(io, self.file, self.header.ram_offset, ram[0..ram_len]);
+            } else if (try self.file.readPositionalAll(io, ram[0..ram_len], self.header.ram_offset) != ram_len) return error.SnapshotTruncated;
+            layout.ram_size = ram_size;
+            return .{ .ram = ram, .low_ram = low_ram, .layout = layout, .ram_mapped = ram_file != null };
+        }
         if (self.is_sparse) {
             const ram = try boot.allocGuestRam(ram_len);
             errdefer boot.freeGuestRam(ram);
@@ -696,19 +766,24 @@ pub const Snapshot = struct {
     pub fn restore(self: *Snapshot, io: std.Io, machine: Machine) !void {
         const parts = self.parts;
         const machine_cores: u32 = if (smpOf(machine)) |shared| shared.cpu_count else 1;
-        if (machine_cores != parts.cores) return error.SnapshotCoreCountMismatch;
+        // The `virt` machine's guest brings its own list of cores, and some of them may be
+        // off: it can go on with fewer or more of them.
+        if (machine_cores != parts.cores and self.kind != .virt) return error.SnapshotCoreCountMismatch;
         try machine.cpu.restoreSnapshotBytes(parts.cpu);
         machine.cpu.rebaseTimer(host_clock.awakeNs(io));
         if (smpOf(machine)) |shared| {
-            var saved: [smp.max_cpus]smp.Shared.SavedCore = undefined;
+            var saved: [smp.max_cpus]smp.Shared.SavedCore = @splat(.{ .power = @backingInt(smp.PowerState.off), .entry = 0, .context = 0 });
             saved[0] = .{ .power = @backingInt(smp.PowerState.on), .entry = 0, .context = 0 };
             var r: std.Io.Reader = .fixed(parts.secondaries);
             for (1..parts.cores) |index| {
-                try shared.cpus[index].restoreSnapshotBytes(try r.take(@sizeOf(aarch64_cpu.Cpu)));
+                const cpu_bytes = try r.take(@sizeOf(aarch64_cpu.Cpu));
                 @memcpy(std.mem.asBytes(&saved[index]), try r.take(@sizeOf(smp.Shared.SavedCore)));
+                if (index < machine_cores) {
+                    try shared.cpus[index].restoreSnapshotBytes(cpu_bytes);
+                } else if (saved[index].power != @backingInt(smp.PowerState.off)) return error.SnapshotCoreCountMismatch;
             }
-            try shared.afterRestore(saved[0..parts.cores]);
-            try shared.gic.readState(parts.gic3);
+            try shared.afterRestore(saved[0..machine_cores]);
+            try shared.gic.readState(parts.cores, parts.gic3);
         }
         const devices = machine.devices;
         if (parts.virtio_count != devices.virtio.len) return error.SnapshotDeviceMismatch;
@@ -721,7 +796,8 @@ pub const Snapshot = struct {
         devices.pending_notify_head = @intCast(parts.pending_notify_head);
         devices.pending_notify_len = @intCast(parts.pending_notify_len);
         var r: std.Io.Reader = .fixed(parts.runtime);
-        try machine.runtime.readSnapshot(&r, self.format > 4);
+        try machine.runtime.readSnapshot(&r, self.kind == .virt or self.format > 4);
+        if (devices.virt_devices != null) try devices.readVirtState(&r);
     }
 };
 

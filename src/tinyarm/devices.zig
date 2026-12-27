@@ -957,6 +957,31 @@ pub const DeviceBus = struct {
         self.syncUartIrq(index);
     }
 
+    /// Saved machines (snapshot.zig): what the `virt` machine has besides `virtio` and the
+    /// GIC. The transports are where the config says, as when the machine was saved.
+    pub fn writeVirtState(self: *DeviceBus, w: *std.Io.Writer) !void {
+        const machine = self.virt_devices.?;
+        try w.writeByte(machine.uart_count);
+        for (self.uarts()) |*uart| try uart.writeState(w);
+        inline for (saved_rtc) |name| try w.writeInt(u32, @field(machine.rtc, name), .little);
+        try w.writeByte(@intCast(self.hosts.len));
+        for (self.hosts) |*host| try host.writeState(w);
+    }
+
+    /// After the GIC and `virtio`: the levels of the interrupt lines are in the GIC.
+    pub fn readVirtState(self: *DeviceBus, r: *std.Io.Reader) !void {
+        const machine = self.virt_devices.?;
+        if (try r.takeByte() != machine.uart_count) return error.SnapshotDeviceMismatch;
+        for (self.uarts()) |*uart| try uart.readState(r);
+        inline for (saved_rtc) |name| @field(machine.rtc, name) = try r.takeInt(u32, .little);
+        if (try r.takeByte() != self.hosts.len) return error.SnapshotDeviceMismatch;
+        for (self.hosts) |*host| try host.readState(r);
+        self.routeHosts();
+        self.host_work.store(true, .seq_cst);
+    }
+
+    const saved_rtc = .{ "offset", "load", "match", "imsc" };
+
     fn syncUartIrq(self: *DeviceBus, index: usize) void {
         self.setSpi(virt.uart_irqs[index], self.uarts()[index].interruptLevel());
     }
