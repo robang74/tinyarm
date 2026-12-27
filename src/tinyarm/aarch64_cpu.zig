@@ -18241,6 +18241,7 @@ pub const Cpu = struct {
         }
         if (shared.bus.hosts.len != 0) shared.serviceHosts(self.cpu_index);
         self.smp_chunks +%= 1;
+        if (self.smp_chunks % 8 == 0) shared.publishCore(self, true);
         if (self.smp_chunks % 256 == 0) shared.sampleHostCpu(self.cpu_index);
     }
 

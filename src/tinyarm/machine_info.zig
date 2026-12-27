@@ -12,6 +12,7 @@ const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const config = @import("config.zig");
 const host_device = @import("host_device.zig");
+const atomic64 = @import("atomic64.zig");
 
 pub const magic: u32 = std.mem.readInt(u32, "TARM", .little);
 pub const version: u32 = 1;
@@ -36,6 +37,31 @@ pub const Display = extern struct {
     format: u32,
 };
 
+pub const cores_magic: u32 = std.mem.readInt(u32, "TCPU", .little);
+pub const max_cores = 16;
+
+/// What a core has done since the machine started. The core itself writes it, every few
+/// chunks of guest code and at each sleep, so it is never older than some milliseconds.
+pub const Core = extern struct {
+    /// Time asleep in WFI.
+    idle_ns: atomic64.Value = .init(0),
+    /// Guest instructions.
+    insns: atomic64.Value = .init(0),
+    sleeps: atomic64.Value = .init(0),
+    /// 1 unless it sleeps or is off.
+    active: u32 = 0,
+    /// Regions of compiled code (web build).
+    jit_blocks: u32 = 0,
+
+    pub fn publish(self: *Core, now: struct { idle_ns: u64, insns: u64, sleeps: u64, active: bool, jit_blocks: u32 }) void {
+        self.idle_ns.store(now.idle_ns, .monotonic);
+        self.insns.store(now.insns, .monotonic);
+        self.sleeps.store(now.sleeps, .monotonic);
+        @atomicStore(u32, &self.active, @intFromBool(now.active), .monotonic);
+        @atomicStore(u32, &self.jit_blocks, now.jit_blocks, .monotonic);
+    }
+};
+
 pub const Info = extern struct {
     magic: u32 = magic,
     version: u32 = version,
@@ -53,19 +79,24 @@ pub const Info = extern struct {
     /// as tinyarm_request_stop does (wake it too). 0 elsewhere.
     stop_host: u64 = 0,
     displays: [config.max_displays]Display = @splat(std.mem.zeroes(Display)),
-    /// Devices whose queues the host serves, and the address of the first one's
-    /// record (host_device.zig); the others follow it.
+    /// `cores_magic` while `cores` is kept up to date, and how many of them there are.
+    cores_magic: u32 = 0,
+    core_count: u32 = 0,
+    /// Devices whose queues the host serves: the address of the first one's
+    /// record (host_device.zig), the others follow it, and their number.
+    host_devices: u64 = 0,
     host_device_count: u32 = 0,
     _pad: u32 = 0,
-    host_devices: u64 = 0,
+    cores: [max_cores]Core = @splat(.{}),
 };
 
 comptime {
     std.debug.assert(@sizeOf(Display) == 32);
     std.debug.assert(@offsetOf(Info, "ram_addr") == 16);
     std.debug.assert(@offsetOf(Info, "displays") == 56);
-    std.debug.assert(@offsetOf(Info, "host_device_count") == 120);
-    std.debug.assert(@offsetOf(Info, "host_devices") == 128 and @sizeOf(Info) == 136);
+    std.debug.assert(@offsetOf(Info, "cores_magic") == 120);
+    std.debug.assert(@offsetOf(Info, "host_devices") == 128 and @offsetOf(Info, "host_device_count") == 136);
+    std.debug.assert(@offsetOf(Info, "cores") == 144 and @sizeOf(Core) == 32);
 }
 
 var info: Info = .{};
@@ -96,8 +127,18 @@ pub fn publish(ram: []u8, displays: []const config.Display, hosts: []host_device
     @atomicStore(u32, &info.state, State.running, .seq_cst);
 }
 
+/// The place of each core of a machine with `count` of them, from its start on.
+pub fn publishCores(count: usize) []Core {
+    const cores = info.cores[0..@min(count, max_cores)];
+    @memset(cores, .{});
+    info.core_count = @intCast(cores.len);
+    @atomicStore(u32, &info.cores_magic, cores_magic, .release);
+    return cores;
+}
+
 /// The machine is about to free its RAM.
 pub fn withdraw() void {
+    @atomicStore(u32, &info.cores_magic, 0, .release);
     @atomicStore(u32, &info.state, State.none, .seq_cst);
     host_device.withdraw();
 }
@@ -113,4 +154,16 @@ test "published RAM and displays" {
     try std.testing.expectEqual(@as(u32, 32), seen.displays[0].stride);
     try std.testing.expectEqual(config.fourcc("XR24"), seen.displays[0].format);
     try std.testing.expectEqual(@as(u32, 0), seen.host_device_count);
+}
+
+test "published cores" {
+    const cores = publishCores(max_cores + 1);
+    try std.testing.expectEqual(@as(usize, max_cores), cores.len);
+    cores[1].publish(.{ .idle_ns = 5_000_000, .insns = 1 << 40, .sleeps = 2, .active = true, .jit_blocks = 7 });
+    const seen = get();
+    try std.testing.expectEqual(cores_magic, seen.cores_magic);
+    try std.testing.expectEqual(@as(u64, 1 << 40), seen.cores[1].insns.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), seen.cores[1].active);
+    withdraw();
+    try std.testing.expectEqual(@as(u32, 0), seen.cores_magic);
 }
