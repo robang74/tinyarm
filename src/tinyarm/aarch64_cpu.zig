@@ -1772,6 +1772,7 @@ pub const Cpu = struct {
     /// window between two chunk boundaries, like the idle loop's, misses the
     /// interrupt: an IPI forever, a timer until a boundary happens to land
     /// in such a window (hundreds of microseconds late).
+    /// Also set for what other cores ask (leaveIfAsked).
     irq_window: bool = false,
     /// The device bus of the running machine (set by runForWithHooks), for
     /// that pending check on single-core machines.
@@ -2728,6 +2729,7 @@ pub const Cpu = struct {
             if (jit_stop) break;
             if (block_steps == 0) break;
             if (single_block) break;
+            if (comptime wasm_jit.enabled) if (wj_opt) |wj| if (wj.hostWaits()) break;
             if (prefer_fast) |pf| {
                 if (block_is_hw_simd) {
                     hw_simd_hits += 1;
@@ -2859,7 +2861,9 @@ pub const Cpu = struct {
                 try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)) else try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps),
             .user_scalar => blk: {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
+                // Another core changed the page while it was decoded: such a block runs once,
+                // and its tag, by which threaded code knows its PC, is gone.
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len and block.tag == start_pc) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
                 if (comptime builtin.target.cpu.arch.isWasm()) {
                     var last_block: *DecodedBlock = block;
                     var chained_action: wasm_jit.ColdAction = .none;
@@ -2901,7 +2905,7 @@ pub const Cpu = struct {
             },
             .general => blk: {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len and block.tag == start_pc) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
                 if (comptime builtin.target.cpu.arch.isWasm()) {
                     var last_block: *DecodedBlock = block;
                     var chained_action: wasm_jit.ColdAction = .none;
@@ -3211,6 +3215,7 @@ pub const Cpu = struct {
         self.debug_insn = insn;
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
+            self.leaveIfAsked();
             return completed_steps + 1;
         }
         return std.math.maxInt(u64);
@@ -3418,6 +3423,7 @@ pub const Cpu = struct {
         @branchHint(.unlikely);
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
+            self.leaveIfAsked();
             return 1;
         }
         return err;
@@ -3435,6 +3441,7 @@ pub const Cpu = struct {
         self.debug_insn = insn;
         if (self.tryTakeSyncException(mem, pc_before, err)) {
             self.insn_counter +%= 1;
+            self.leaveIfAsked();
             return completed_steps + 1;
         }
         return err;
@@ -17955,6 +17962,7 @@ pub const Cpu = struct {
             // Some of those may be other cores' that it has not acted on yet: to
             // take just its own number would say that it had.
             self.smpSyncDecodedEpoch();
+            self.leaveIfAsked();
         } else {
             self.decoded_last_non_code_store_page = tlb_invalid_tag;
             self.decoded_epoch +%= 1;
@@ -18214,6 +18222,15 @@ pub const Cpu = struct {
         per.user_global.store(0, .seq_cst);
     }
 
+    /// After an exception in decoded blocks, and a change of code: back to the run loop
+    /// when another core waits for this one, or wants it to stop. Compiled code looks at
+    /// that itself, but a guest that is lost takes one exception after another and never
+    /// comes to any, and the rest of a chunk takes up to 10 ms.
+    inline fn leaveIfAsked(self: *Cpu) void {
+        const shared = self.smpShared() orelse return;
+        if (shared.per_cpu[self.cpu_index].poll_flags.load(.monotonic) != 0) self.irq_window = true;
+    }
+
     /// Between chunks: TLB requests, code other cores changed, machine stop,
     /// power-off. Zero atomic RMWs on the common clean path!
     fn smpService(self: *Cpu, hooks: ?StepHooks) !void {
@@ -18238,7 +18255,9 @@ pub const Cpu = struct {
             try shared.park(self, hooks);
             return;
         }
+        if (shared.bus.hosts.len != 0) shared.serviceHosts(self.cpu_index);
         self.smp_chunks +%= 1;
+        if (self.smp_chunks % 8 == 0) shared.publishCore(self, true);
         if (self.smp_chunks % 256 == 0) shared.sampleHostCpu(self.cpu_index);
     }
 
@@ -18291,10 +18310,13 @@ pub const Cpu = struct {
     /// that no core takes the epoch and still finds the old code good. But a later
     /// one may have been published by then, as the host can stop this thread at any
     /// place. Cores that took that one looked at the marks too early, and will not
-    /// look again for an epoch they are past. The change then gets a new one.
+    /// look again for an epoch they are past. The change then gets a new one, and until
+    /// it is published the others get none: to mark all code takes so long that one of
+    /// them would be earlier each time.
     pub fn smpPublishCodeChange(self: *Cpu, shared: *smp.Shared, pa_page: ?u64, epoch: u64) void {
         var number = epoch;
-        while (true) : (number = shared.nextCodeEpoch()) {
+        var overtaken = false;
+        while (true) : (number = shared.takeCodeEpoch()) {
             if (pa_page) |page| {
                 _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(page)], .Max, number, .seq_cst);
                 if (shared.fast_pages) |pool| pool.invalidateCodePage(page);
@@ -18303,7 +18325,11 @@ pub const Cpu = struct {
             }
             shared.noteChangedPage(number, pa_page);
             if (shared.decoded_epoch.fetchMax(number, .seq_cst) < number) break;
+            if (!overtaken) _ = shared.code_changes_overtaken.fetchAdd(1, .seq_cst);
+            overtaken = true;
+            shared.per_cpu[self.cpu_index].stats.code_retries += 1;
         }
+        if (overtaken) _ = shared.code_changes_overtaken.fetchSub(1, .seq_cst);
         shared.signalPollOthers(self.cpu_index, smp.poll_code);
     }
 

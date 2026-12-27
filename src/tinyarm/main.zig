@@ -348,8 +348,9 @@ pub fn run(init: std.process.Init) !u8 {
     defer loaded.deinit(allocator);
     const is_virt = loaded.machine == .virt;
     if (is_virt) {
-        // Snapshots stop at the Linux guest's init handshake.
-        if (options.snapshot != null or options.snapshot_save != null) return error.SnapshotMachineUnsupported;
+        // It stops at the handshake with init of the other machine's Linux guest. This
+        // one is saved while it runs (tinyarm_snapshot_request).
+        if (options.snapshot_save != null) return error.SnapshotMachineUnsupported;
         if (!smp.enabled) return error.VirtMachineNeedsThreads; // its GICv3 is smp.zig's
     } else if (options.ram_file != null) return error.RamFileNeedsVirtMachine;
 
@@ -388,12 +389,13 @@ pub fn run(init: std.process.Init) !u8 {
     }
 
     var snapshot_file: ?snapshot.Snapshot = if (options.snapshot) |path|
-        try snapshot.Snapshot.open(allocator, io, path, loaded.identity)
+        try snapshot.Snapshot.openKind(allocator, io, path, if (is_virt) .virt else .linux, loaded.identity)
     else
         null;
     defer if (snapshot_file) |*file| file.close(allocator, io);
-    // A snapshot has the cores it was taken with.
-    const cores: u32 = if (snapshot_file) |*file| file.cores() else configured_cores;
+    // A snapshot has the cores it was taken with. The `virt` machine's may have others:
+    // Snapshot.restore looks whether its guest can do with them.
+    const cores: u32 = if (snapshot_file) |*file| (if (is_virt) configured_cores else file.cores()) else configured_cores;
     if (options.smp_given and cores != options.smp) return error.SnapshotCoreCountMismatch;
     if (cores > 1 and !smp.enabled) return error.MultiCoreUnsupported;
 
@@ -401,7 +403,7 @@ pub fn run(init: std.process.Init) !u8 {
     defer allocator.free(boot_cmdline);
 
     boot.releaseRetiredRam();
-    const image = if (snapshot_file) |*file| try file.loadImage(allocator, io) else if (is_virt) try loadVirtMachine(allocator, io, &loaded, options.ram_file) else try boot.loadRawImages(
+    const image = if (is_virt) try loadVirtMachine(allocator, io, &loaded, options.ram_file, if (snapshot_file) |*file| file else null) else if (snapshot_file) |*file| try file.loadImage(allocator, io) else try boot.loadRawImages(
         allocator,
         loaded.config.ram_size,
         loaded.config.bios.data orelse &.{},
@@ -506,9 +508,15 @@ pub fn run(init: std.process.Init) !u8 {
         for (loaded.drives, 0..) |drive, index| {
             if (drive.writable) device_bus.updateBlockCapacity(index, drive.size);
         }
+        if (is_virt) if (loaded.config.generation) |generation| {
+            // An edge: the line is up for as long as it takes to say so.
+            const shared = machine_smp.?;
+            for ([_]bool{ true, false }) |level| shared.gic.setSpiLevel(32 + generation.irq, level);
+        };
     }
     cpu.updateTimer(io);
-    machine_info.publish(image.ram, loaded.config.displays, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
+    machine_info.publish(image.ram, loaded.config.displays, device_bus.hosts, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
+    if (machine_smp) |shared| shared.core_info = machine_info.publishCores(shared.cpu_count);
     defer machine_info.withdraw();
     var smp_hooks: smp.Shared.HookContext = undefined;
     var smp_preboot_hooks: smp.Shared.HookContext = undefined;
@@ -768,8 +776,9 @@ fn consolesOf(devices: boot.RuntimeDevices) devmod.DeviceBus.Consoles {
     return .{ .count = devices.console_count, .ports = devices.port_count };
 }
 
-/// Guest RAM of the `virt` machine with the config's images and words in it.
-fn loadVirtMachine(allocator: std.mem.Allocator, io: std.Io, loaded: *const LoadedVm, ram_file: ?[]const u8) !boot.LoadedImage {
+/// Guest RAM of the `virt` machine with the config's images and words in it, or what was
+/// saved of it, and the words.
+fn loadVirtMachine(allocator: std.mem.Allocator, io: std.Io, loaded: *const LoadedVm, ram_file: ?[]const u8, saved: ?*snapshot.Snapshot) !boot.LoadedImage {
     const cfg = &loaded.config;
     var file: ?std.Io.File = null;
     defer if (file) |open_file| open_file.close(io); // the mapping keeps it
@@ -795,9 +804,20 @@ fn loadVirtMachine(allocator: std.mem.Allocator, io: std.Io, loaded: *const Load
                 const dest = try virt.ramRange(ram, image.addr, (try source.stat(self.io)).size);
                 if (try source.readPositionalAll(self.io, dest, 0) != dest.len) return error.EndOfStream;
             }
-            try virt.storeWords(ram, self.cfg.words);
+            try storeAll(self.io, ram, self.cfg);
+        }
+
+        fn storeAll(loader_io: std.Io, ram: []u8, config: *const cfgmod.Config) !void {
+            try virt.storeWords(ram, config.words);
+            if (config.generation) |generation| try loader_io.randomSecure(try virt.ramRange(ram, generation.addr, 16));
         }
     };
+    if (saved) |snapshot_file| {
+        const image = try snapshot_file.loadImageInto(allocator, io, cfg.ram_size, if (file) |open_file| open_file.handle else null);
+        errdefer image.deinit(allocator);
+        try Loader.storeAll(io, image.ram, cfg);
+        return image;
+    }
     return boot.loadVirtImages(allocator, cfg.ram_size, cfg.entry.?, if (file) |open_file| open_file.handle else null, Loader{ .allocator = allocator, .io = io, .cfg = cfg }, Loader.loadAll);
 }
 
@@ -816,6 +836,7 @@ fn virtDeviceBus(allocator: std.mem.Allocator, io: std.Io, loaded: *const Loaded
         try specs.append(allocator, .{ .slot = slot, .kind = .{ .net = net } });
     }
     if (cfg.rng) try specs.append(allocator, .{ .slot = cfg.rng_slot, .kind = .rng });
+    for (cfg.host_devices) |device| try specs.append(allocator, .{ .slot = device.slot, .kind = .{ .host = device } });
     return devmod.DeviceBus.initVirt(allocator, io, cfg.uarts, specs.items);
 }
 
@@ -845,7 +866,10 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
 
     const machine = cfg.machineKind() orelse return error.UnsupportedMachine;
     switch (machine) {
-        .aarch64 => if (cfg.kernel.filename == null) return error.MissingKernel,
+        .aarch64 => {
+            if (cfg.kernel.filename == null) return error.MissingKernel;
+            if (cfg.host_devices.len != 0) return error.HostDevicesNeedVirtMachine;
+        },
         .virt => {
             if (cfg.entry == null) return error.MissingEntry;
             if (cfg.kernel.filename != null or cfg.initrd.filename != null or cfg.cmdline != null) return error.VirtMachineLoadsImages;
@@ -892,8 +916,52 @@ fn loadVm(allocator: std.mem.Allocator, io: std.Io, config_path: []const u8, loa
         .config = cfg,
         .devices = devices,
         .drives = try drives.toOwnedSlice(allocator),
-        .identity = identity.final(),
+        .identity = if (machine == .virt) virtIdentity(&cfg) else identity.final(),
     };
+}
+
+/// What a guest of the `virt` machine has found, and must find again when it goes on: which
+/// devices it has and where. Not what is in RAM and on the drives, which the config names
+/// anew each time (`words`): whoever keeps the files knows which of them belong together.
+/// Nor the size of RAM and the number of cores: Snapshot.restore looks at those.
+fn virtIdentity(cfg: *const cfgmod.Config) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    const add = struct {
+        fn add(to: *std.hash.Wyhash, value: anytype) void {
+            to.update(std.mem.asBytes(&@as(u64, value)));
+        }
+    }.add;
+    const none: u64 = 0xffff;
+    hasher.update("virt");
+    add(&hasher, cfg.uarts);
+    for (cfg.drives, 0..) |drive, index| {
+        hasher.update("drive");
+        add(&hasher, if (drive.slot) |slot| slot else none);
+        add(&hasher, @intFromBool(drive.isReadOnly(index)));
+    }
+    for (cfg.eths) |eth| {
+        hasher.update("eth");
+        add(&hasher, if (eth.slot) |slot| slot else none);
+        hasher.update(eth.mac orelse "");
+    }
+    if (cfg.rng) {
+        hasher.update("rng");
+        add(&hasher, if (cfg.rng_slot) |slot| slot else none);
+    }
+    for (cfg.host_devices) |device| {
+        hasher.update("host");
+        add(&hasher, if (device.slot) |slot| slot else none);
+        add(&hasher, device.device_id);
+        add(&hasher, device.features);
+        add(&hasher, device.queues);
+        add(&hasher, device.queue_size);
+    }
+    if (cfg.generation) |generation| {
+        hasher.update("generation");
+        add(&hasher, generation.addr);
+        add(&hasher, generation.irq);
+    }
+    return hasher.final();
 }
 
 fn identifyFile(identity: *std.hash.Wyhash, io: std.Io, path: []const u8) !void {
@@ -1235,6 +1303,9 @@ fn printVirtInspection(allocator: std.mem.Allocator, io: std.Io, loaded: LoadedV
     }
     for (cfg.displays, 0..) |display, index| {
         try stdout.interface.print("display{d}={d}x{d} addr=0x{x} stride={d} format={s}\n", .{ index, display.width, display.height, display.addr, display.rowBytes(), std.mem.asBytes(&display.format) });
+    }
+    for (cfg.host_devices, 0..) |device, index| {
+        try stdout.interface.print("host{d}=device {d} features=0x{x} queues={d}\n", .{ index, device.device_id, device.features, device.queues });
     }
     try stdout.end();
 }

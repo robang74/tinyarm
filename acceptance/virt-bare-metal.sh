@@ -7,10 +7,12 @@
 # are in use, loops.zig has the copy and fill loops that the web build shortens,
 # crossing.zig loads and stores of up to 64 bytes across pages, spaces.zig goes
 # round more address spaces than are kept, on one core and on two, syscalls.S
-# makes system calls while flags are in use, and code.zig runs code that a disk, a
-# second mapping and another core change, also on the machine with a device tree.
-# With the web build in zig-out/web and node, runs all of them on it too
-# (virt-web.mjs). Needs zig and python3, no image pack.
+# makes system calls while flags are in use, code.zig runs code that a disk, a
+# second mapping and another core change, also on the machine with a device tree, and
+# lost.zig asks things of cores that take one exception after another.
+# host.zig has a virtio device that the host serves: with the library in zig-out/lib,
+# virt-host.c does that. With the web build in zig-out/web and node, runs all of them
+# on it too (virt-web.mjs, virt-host.mjs). Needs zig and python3, no image pack.
 #
 #   virt-bare-metal.sh [ZIG]
 #
@@ -34,11 +36,19 @@ guest() {
   "$ZIG" objcopy -O binary "$dir/$1.elf" "$dir/$1.bin"
 }
 guest guest
+guest host
 guest loops
 guest crossing
 guest code
+guest lost
 guest spaces spaces.ld
 printf 'hello' > "$dir/hello.bin"
+if [ -f "$TINYARM_DIR/zig-out/lib/libtinyarm.a" ]; then
+  "$ZIG" cc -O2 -I"$TINYARM_DIR/include" -o "$dir/virt-host" "$SCRIPT_DIR/virt-host.c" \
+    "$TINYARM_DIR/zig-out/lib/libtinyarm.a" -lpthread
+else
+  echo "no library in zig-out/lib (zig build lib): a device that a program serves is not checked"
+fi
 for name in remap syscalls; do
   "$ZIG" cc -target aarch64-freestanding-none -nostdlib -Wl,-T,"$SCRIPT_DIR/virt-guest/guest.ld" \
     "$SCRIPT_DIR/virt-guest/$name.S" -o "$dir/$name.elf"
@@ -67,7 +77,7 @@ with open(path('config'), 'w') as config:
     rng: { slot: 30 },
 }''')
 for name, guest, memory, cpus in (('remap', 'remap', 64, 1), ('syscalls', 'syscalls', 64, 1), ('loops', 'loops', 128, 1), ('crossing', 'crossing', 128, 1),
-                                  ('spaces1', 'spaces', 128, 1), ('spaces2', 'spaces', 128, 2)):
+                                  ('spaces1', 'spaces', 128, 1), ('spaces2', 'spaces', 128, 2), ('lost', 'lost', 128, 4)):
     with open(path(name + '-config'), 'w') as config:
         config.write(f'''{{
     version: 1, machine: "virt", memory_size: {memory}, cpus: {cpus}, entry: 0x40080000,
@@ -80,6 +90,13 @@ for cpus in 1, 2:
     version: 1, machine: "virt", memory_size: 128, cpus: {cpus}, entry: 0x40080000,
     images: [{{ file: "code.bin", addr: 0x40080000 }}],
     drive0: {{ {drive}, slot: 31 }},
+}}''')
+for cpus in 2, 4:
+    with open(path(f'host{cpus}-config'), 'w') as config:
+        config.write(f'''{{
+    version: 1, machine: "virt", memory_size: 256, cpus: {cpus}, entry: 0x40080000,
+    images: [{{ file: "host.bin", addr: 0x40080000 }}],
+    host0: {{ device_id: 42, features: "0x8", queues: 2, queue_size: 8, config: [7], slot: 5 }},
 }}''')
 with open(path('code-linux-config'), 'w') as config:
     config.write(f'{{ version: 1, machine: "aarch64", memory_size: 128, kernel: "code.bin", consoles: 1, drive0: {{ {drive} }} }}')
@@ -149,6 +166,28 @@ for machine, config, others in (('one core', 'code1', ''), ('two cores', 'code2'
 for cores in 1, 2:
     spaces = output(f'spaces{cores}-config')
     check(f'address spaces that come back ({spaces.strip()})', spaces == f'cores={cores} faults=some wrong=0\n')
+lost = output('lost-config')
+check(f'cores that are lost, or change code all the time, answer the others ({lost.strip()})', lost == 'changes=done answers=soon\n')
+if os.path.exists(path('virt-host')):
+    served = '''device=42 version=2 shm=none size=8 third=0
+unknown feature=refused
+config=7->42 generation=next asked=0
+echo=level answers=20000 wrong=0 interrupts=few cores=one
+echo=edge answers=2000 wrong=0 interrupts=few cores=one
+echo=moving answers=20000 wrong=0 interrupts=few cores=both
+reset: waited, status=0, written afterwards=0
+echo=level answers=100 wrong=0 interrupts=few cores=one
+status=0
+'''
+    for cores in 2, 4:
+        ran = subprocess.run([path('virt-host'), *flags, '-config', path(f'host{cores}-config')], stdout=subprocess.PIPE, timeout=240)
+        lines = ran.stdout.decode().splitlines(True)
+        times = [line for line in lines if ' us' in line]
+        print(''.join(times), end='')
+        said = ''.join(line for line in lines if line not in times)
+        check(f'a device that a program serves, {cores} cores', said == served and len(times) == 13)
+        if said != served:
+            print(said)
 print('TINYARM_VIRT_OK' if not failed else 'TINYARM_VIRT_FAIL: ' + ', '.join(failed))
 sys.exit(bool(failed))
 PY

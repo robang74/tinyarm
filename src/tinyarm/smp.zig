@@ -33,9 +33,11 @@ const memory = @import("memory.zig");
 const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
 const virt = @import("virt.zig");
+const host_device = @import("host_device.zig");
 const hostwake = @import("hostwake.zig");
 const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
+const machine_info = @import("machine_info.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
@@ -170,6 +172,8 @@ const full_flush_page = std.math.maxInt(u64);
 pub const poll_stop: u32 = 1 << 0;
 pub const poll_tlb: u32 = 1 << 1;
 pub const poll_code: u32 = 1 << 2;
+/// Set by a web host that has an interrupt for the guest (host_device.zig, docs/VIRT.md).
+pub const poll_host: u32 = 1 << 3;
 
 pub const PerCpu = struct {
     /// Single cache-line-isolated SMP poll word checked by compiled Wasm JIT
@@ -246,6 +250,8 @@ pub const Stats = struct {
     tlb_flushes: u64 = 0,
     tlb_waits: u64 = 0,
     tlb_wait_ns: u64 = 0,
+    /// How often a change of code by this core had to get a new epoch.
+    code_retries: u64 = 0,
     /// Host CPU the thread ran on, sampled between chunks (Darwin).
     host_cpu_samples: [64]u32 = @splat(0),
 };
@@ -277,6 +283,8 @@ pub const Shared = struct {
     /// Cpu.smpPublishCodeChange.
     decoded_epoch_alloc: atomic64.Value align(std.atomic.cache_line) = .init(1),
     decoded_epoch: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    /// Cores whose change of code was overtaken by a later one, and is not published yet.
+    code_changes_overtaken: std.atomic.Value(u32) = .init(0),
     /// The latest epochs' pages (`noteChangedPage`), by epoch.
     /// Lets `smpSyncDecodedEpoch` filter unrelated page zeroes via per-core
     /// Bloom filters instead of wiping `xfer` and invalidating all decoded blocks.
@@ -284,6 +292,8 @@ pub const Shared = struct {
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
+    /// Where each core says what it has done, for the host's meters (machine_info.zig).
+    core_info: []machine_info.Core = &.{},
     /// Shared monotonic floor for CNTVCT_EL0 across all SMP cores so cross-core
     /// migration never observes a backwards timer tick under browser timer jitter.
     timer_max_ticks: atomic64.Value align(std.atomic.cache_line) = .init(0),
@@ -343,7 +353,8 @@ pub const Shared = struct {
         for (self.cpus[1..cpu_count]) |cpu| cpu.smp_parked = true;
         per_cpu[0].power.store(.on, .release);
         per_cpu[0].running.store(1, .release);
-        bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu });
+        bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu }, if (is_wasm_smp) .{ .context = self, .words = hostWakeWords } else null);
+        for (bus.hosts) |*host| host.stop = &self.stop;
         return self;
     }
 
@@ -498,6 +509,22 @@ pub const Shared = struct {
         self.kick(0);
     }
 
+    /// The words that core `index` sleeps on and polls while it runs.
+    fn hostWakeWords(context: *anyopaque, index: u32) host_device.WakeWords {
+        const self: *Shared = @ptrCast(@alignCast(context));
+        const per = &self.per_cpu[index];
+        return .{ .wake = @intFromPtr(&per.wake.raw), .poll = @intFromPtr(&per.poll_flags.raw) };
+    }
+
+    /// Between chunks: interrupts that a host has set without calling us.
+    pub fn serviceHosts(self: *Shared, index: u32) void {
+        const per = &self.per_cpu[index];
+        // First, as in smpServiceTlb: a host that sets the bit again after this one
+        // was cleared is seen next time.
+        if ((per.poll_flags.load(.monotonic) & poll_host) != 0) _ = per.poll_flags.fetchAnd(~poll_host, .seq_cst);
+        self.bus.syncHostIrqs();
+    }
+
     // -- PSCI ----------------------------------------------------------------
 
     pub const psci_success: u64 = 0;
@@ -542,6 +569,7 @@ pub const Shared = struct {
         // Only transition .on -> .off (CPU_OFF); never clobber an already-pending
         // CPU_ON (.on_pending) that arrived before a newly spawned core entered park().
         _ = per.power.cmpxchgStrong(.on, .off, .seq_cst, .seq_cst);
+        self.publishCore(cpu, false);
         while (!self.stop.load(.seq_cst)) {
             per.running.store(0, .seq_cst);
             const seq = per.wake.load(.seq_cst);
@@ -683,12 +711,27 @@ pub const Shared = struct {
         }
     }
 
+    /// For the host's meters. Cheap, but not for every instruction: the core calls it
+    /// between chunks of guest code and around its sleeps.
+    pub fn publishCore(self: *Shared, cpu: *const aarch64_cpu.Cpu, active: bool) void {
+        if (cpu.cpu_index >= self.core_info.len) return;
+        const stats = &self.per_cpu[cpu.cpu_index].stats;
+        self.core_info[cpu.cpu_index].publish(.{
+            .idle_ns = stats.idle_ns,
+            .insns = cpu.insn_counter,
+            .sleeps = stats.wfi_sleeps,
+            .active = active,
+            .jit_blocks = if (comptime wasm_jit.enabled) (if (cpu.wasm_jit) |wj| wj.valid_count else 0) else 0,
+        });
+    }
+
     // -- Sleeping --------------------------------------------------------------
 
     /// WFI with nothing pending: sleeps up to `max_ns` or until kicked.
     pub fn idle(self: *Shared, cpu: *aarch64_cpu.Cpu, max_ns: u64, hooks: ?aarch64_cpu.Cpu.StepHooks) void {
         const per = &self.per_cpu[cpu.cpu_index];
         const began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+        self.publishCore(cpu, false);
         per.running.store(0, .seq_cst);
         const seq = per.wake.load(.seq_cst);
         const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
@@ -696,6 +739,7 @@ pub const Shared = struct {
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
             !self.pause_requested.load(.seq_cst) and
+            !self.bus.hostIrqPending() and
             self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
             (cpu.cpu_index != 0 or !self.bus.host_work.load(.seq_cst)) and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);
@@ -737,6 +781,7 @@ pub const Shared = struct {
         per.running.store(1, .seq_cst);
         const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
         per.stats.idle_ns += @intCast(@max(now - began, 0));
+        self.publishCore(cpu, true);
     }
 
     /// Marks core `index` as not running guest code across a host wait (the
@@ -854,7 +899,17 @@ pub const Shared = struct {
     }
 
     /// An epoch for a change of code, which Cpu.smpPublishCodeChange gives to the others.
+    /// First come the cores whose changes were overtaken. They wait for no other core.
     pub fn nextCodeEpoch(self: *Shared) u64 {
+        var spins: u32 = 0;
+        while (self.code_changes_overtaken.load(.monotonic) != 0 and !self.stop.load(.monotonic)) {
+            spins += 1;
+            if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
+        }
+        return self.takeCodeEpoch();
+    }
+
+    pub fn takeCodeEpoch(self: *Shared) u64 {
         return self.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
     }
 
@@ -2068,15 +2123,19 @@ const ChangingCode = struct {
 
     cores: RestoredCores,
 
-    fn init(self: *ChangingCode, engine: Engine) !void {
-        try self.cores.init();
-        errdefer self.cores.deinit();
-        const cpu = &self.cores.boot_cpu;
+    fn use(cpu: *aarch64_cpu.Cpu, engine: Engine) void {
         cpu.aot_enabled = false;
         cpu.threaded_enabled = engine != .interpreter;
         cpu.fast_enabled = engine == .fast or engine == .jit;
         cpu.jit_enabled = engine == .jit;
         cpu.jit_threshold = 2;
+    }
+
+    fn init(self: *ChangingCode, engine: Engine) !void {
+        try self.cores.init();
+        errdefer self.cores.deinit();
+        const cpu = &self.cores.boot_cpu;
+        use(cpu, engine);
         cpu.regs[20] = q;
         cpu.regs[21] = p;
         cpu.regs[22] = base + 0x4000;
@@ -2190,6 +2249,319 @@ test "a change of code that a later one overtakes is not lost" {
         // Then core 1 goes on too.
         shared.cpus[1].smpPublishCodeChange(shared, ChangingCode.q, epoch);
         try code.expectFromQ(2);
+    }
+}
+
+/// Guests that go on for ever without a jump back that an engine counts.
+const Lost = enum {
+    no_vectors, // Its vectors are where no memory is.
+    no_page_tables,
+    same_svc, // The handler goes back to the SVC.
+    same_load, // The handlers of these three do nothing.
+    same_fetch,
+    odd_pc,
+    ret_to_itself, // By a function that did not keep its return address.
+    tagged_jump, // To itself, with a tag in the address.
+    load_in_handler, // The handler of a load that faults has the same load.
+    sp_in_handler, // The same with an SP that is not aligned.
+    jump_in_handler, // It jumps to where no memory is.
+
+    const base = RestoredCores.base;
+    const nowhere = 0x1000;
+    const eret = 0xd69f_03e0;
+
+    fn begin(self: Lost, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, engine: ChangingCode.Engine) !void {
+        ChangingCode.use(cpu, engine);
+        cpu.pc = switch (self) {
+            .same_fetch => nowhere,
+            .odd_pc => base + 2,
+            else => base,
+        };
+        cpu.vbar_el1 = if (self == .no_vectors) nowhere else base + 0x1000;
+        cpu.regs[20] = if (self == .tagged_jump) 0x3c << 56 | base else nowhere;
+        if (self == .sp_in_handler) {
+            cpu.sp = base + 0x4004;
+            cpu.sctlr_el1 = 1 << 3;
+        }
+        cpu.tcr_el1 = 0x12_b519_3519 | 1 << 37;
+        if (self == .no_page_tables) {
+            cpu.ttbr0_el1 = base + 0xe000;
+            cpu.sctlr_el1 = 1;
+        }
+        const code: []const u32 = switch (self) {
+            .same_load, .load_in_handler => &.{0xf940_0280}, // ldr x0, [x20]
+            .sp_in_handler => &.{0xf940_03e0}, // ldr x0, [sp]
+            .jump_in_handler => &.{0xf940_0680}, // ldr x0, [x20, #8]
+            .tagged_jump => &.{0xd61f_0280}, // br x20
+            .ret_to_itself => &.{
+                0xd280_0500, //    mov x0, #40
+                0xf100_0400, // l: subs x0, x0, #1
+                emitTestBcond(0, 2),
+                0x97ff_fffe, //    bl l
+                0xd65f_03c0, //    ret
+            },
+            else => &.{0xd400_0001}, // svc #0
+        };
+        const handler: []const u32 = switch (self) {
+            .same_svc => &.{
+                0xd538_4020, // mrs x0, elr_el1
+                0xd100_1000, // sub x0, x0, #4
+                0xd518_4020, // msr elr_el1, x0
+                eret,
+            },
+            .load_in_handler, .sp_in_handler => code,
+            .jump_in_handler => &.{0xd61f_0280}, // br x20
+            else => &.{eret},
+        };
+        for (code, 0..) |insn, i| try mem.writeInt(u32, base + i * 4, insn);
+        for (handler, 0..) |insn, i| try mem.writeInt(u32, base + 0x1200 + i * 4, insn);
+    }
+
+    /// The core on a thread of its own, with the host's hook.
+    const Running = struct {
+        cpu: *aarch64_cpu.Cpu,
+        mem: *memory.MachineMemory,
+        thread: std.Thread = undefined,
+        stop: bool = false,
+        ended: u64 = 0,
+
+        fn run(self: *Running) void {
+            self.cpu.runForWithHooks(self.mem, std.math.maxInt(u64), .{ .context = self, .after_step = atHook, .interval = 10_000 }) catch |err| {
+                std.debug.print("ended with {t}\n", .{err});
+                return;
+            };
+            @atomicStore(u64, &self.ended, 1, .release);
+        }
+
+        fn atHook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory) anyerror!void {
+            const self: *Running = @ptrCast(@alignCast(context));
+            if (@atomicLoad(bool, &self.stop, .acquire)) cpu.power_down = true;
+        }
+
+        fn until(value: *const u64, least: u64) !void {
+            for (0..10_000) |_| {
+                if (@atomicLoad(u64, value, .acquire) >= least) return;
+                std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+            }
+            return error.CoreDoesNotLook;
+        }
+
+        /// Ends the thread also when the core looks at nothing that it is asked for.
+        fn join(self: *Running) void {
+            @atomicStore(bool, &self.cpu.power_down, true, .release);
+            if (@atomicLoad(u64, &self.ended, .acquire) == 0) {
+                if (self.cpu.fast_engine) |fe| {
+                    for (&fe.state.ras) |*entry| @atomicStore(u64, &entry.pc, 1, .release);
+                }
+            }
+            self.thread.join();
+        }
+    };
+
+    fn check(self: Lost, engine: ChangingCode.Engine, comptime with_others: bool) !void {
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const shared = cores.shared;
+        var alone = try aarch64_cpu.Cpu.initWithAllocator(std.testing.allocator, base, 0);
+        defer alone.deinit();
+        const cpu = if (with_others) &cores.boot_cpu else &alone;
+        try self.begin(cpu, &cores.mem, engine);
+        var running: Running = .{ .cpu = cpu, .mem = &cores.mem };
+        running.thread = try std.Thread.spawn(.{}, Running.run, .{&running});
+        defer running.join();
+        if (with_others) {
+            // What another core's DSB waits for: after a TLBI, and after an IC.
+            const per = &shared.per_cpu[0];
+            for (0..3) |_| {
+                const request = shared.requestTlbFlush(1, .all, null);
+                try std.testing.expectEqual(1, request.targets);
+                try Running.until(&per.tlb_done.raw, request.generation);
+            }
+            shared.cpus[1].smpInvalidateDecodedAt(base + 0x4000);
+            try Running.until(&per.code_done.raw, shared.cpus[1].decoded_epoch);
+        } else {
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        }
+        @atomicStore(bool, &running.stop, true, .release);
+        try Running.until(&running.ended, 1);
+    }
+};
+
+test "a guest that is lost can be stopped" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        for (ChangingCode.engines) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            try lost.check(engine, false);
+        }
+    }
+}
+
+test "a core that is lost answers the others" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        for (ChangingCode.engines) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            try lost.check(engine, true);
+        }
+    }
+}
+
+test "each engine counts the exceptions of a guest that is lost" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        var expected: ?[8]u64 = null;
+        for (ChangingCode.engines) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            var cores: RestoredCores = undefined;
+            try cores.init();
+            defer cores.deinit();
+            const cpu = &cores.boot_cpu;
+            try lost.begin(cpu, &cores.mem, engine);
+            // So few that the engines count each instruction.
+            try cpu.runForWithHooks(&cores.mem, 100_001, null);
+            const now = [_]u64{ cpu.insn_counter, cpu.pc, cpu.elr_el1, cpu.spsr_el1, cpu.esr_el1, cpu.far_el1, cpu.daif, cpu.regs[0] };
+            try std.testing.expectEqual(100_001, cpu.insn_counter);
+            try std.testing.expectEqual(expected orelse now, now);
+            expected = now;
+        }
+    }
+}
+
+test "an exception of a core that another one waits for ends its chunk" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (std.enums.values(Lost)) |lost| {
+        switch (lost) {
+            .same_svc, .ret_to_itself, .tagged_jump => continue, // They take no faults.
+            else => {},
+        }
+        for ([_]ChangingCode.Engine{ .interpreter, .threaded }) |engine| {
+            errdefer std.debug.print("{t}, {t}\n", .{ lost, engine });
+            var cores: RestoredCores = undefined;
+            try cores.init();
+            defer cores.deinit();
+            const cpu = &cores.boot_cpu;
+            try lost.begin(cpu, &cores.mem, engine);
+            try std.testing.expect(try cpu.runDecodedBlockHot(&cores.mem, 4096, null) > 1000);
+            _ = cores.shared.requestTlbFlush(1, .all, null);
+            try std.testing.expect(try cpu.runDecodedBlockHot(&cores.mem, 4096, null) < 10);
+        }
+    }
+}
+
+test "a change of its own code by a core that another one waits for ends its chunk" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for ([_]ChangingCode.Engine{ .interpreter, .threaded, .fast }) |engine| {
+        if (engine == .fast and !fast_engine.enabled) continue;
+        errdefer std.debug.print("{t}\n", .{engine});
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const cpu = &cores.boot_cpu;
+        ChangingCode.use(cpu, engine);
+        cpu.pc = Lost.base;
+        cpu.regs[21] = Lost.base + 0x800;
+        for ([_]u32{
+            0x9100_0400, // l: add x0, x0, #1
+            0xf900_02a0, //    str x0, [x21]: in the page of this code
+            emitTestB(-2),
+        }, 0..) |insn, i| try cores.mem.writeInt(u32, Lost.base + i * 4, insn);
+        try cpu.runForWithHooks(&cores.mem, 2_000_000, null);
+        try std.testing.expect(cpu.regs[0] > 1000);
+        _ = cores.shared.requestTlbFlush(1, .all, null);
+        const before = cpu.regs[0];
+        if (engine == .fast) {
+            _ = try cpu.fast_engine.?.run(cpu, &cores.mem, 2_000_000, false, null);
+        } else {
+            _ = try cpu.runDecodedBlockHot(&cores.mem, 4096, null);
+        }
+        try std.testing.expect(cpu.regs[0] - before < 10);
+    }
+}
+
+test "the steps of a guest with many exceptions are not counted far too high" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (ChangingCode.engines) |engine| {
+        errdefer std.debug.print("{t}\n", .{engine});
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const cpu = &cores.boot_cpu;
+        ChangingCode.use(cpu, engine);
+        cpu.pc = Lost.base;
+        cpu.vbar_el1 = Lost.base + 0x1000;
+        for ([_]u32{
+            0xd400_0001, // l: svc #0
+            0x9100_0400, //    add x0, x0, #1
+            emitTestB(-2),
+        }, 0..) |insn, i| try cores.mem.writeInt(u32, Lost.base + i * 4, insn);
+        try cores.mem.writeInt(u32, Lost.base + 0x1200, Lost.eret);
+        // Enough steps that the fast engine only estimates them.
+        try cpu.runForWithHooks(&cores.mem, 20_000_000, null);
+        const steps = cpu.regs[0] * 4;
+        errdefer std.debug.print("{d} steps, counted as {d}\n", .{ steps, cpu.insn_counter });
+        try std.testing.expect(cpu.insn_counter < steps * 10 and steps < cpu.insn_counter * 10);
+    }
+}
+
+test "a change of all code comes through while other cores change code all the time" {
+    if (comptime !enabled) return error.SkipZigTest;
+    // Core 1's guest does, and these as more cores would.
+    const Others = struct {
+        cpu: *aarch64_cpu.Cpu,
+        ended: bool = false,
+
+        fn run(self: *@This()) void {
+            const shared = self.cpu.smpShared().?;
+            while (!@atomicLoad(bool, &self.ended, .acquire)) {
+                self.cpu.smpPublishCodeChange(shared, Lost.base + 0x4000, shared.nextCodeEpoch());
+            }
+        }
+    };
+    for (ChangingCode.engines) |engine| {
+        errdefer std.debug.print("{t}\n", .{engine});
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const shared = cores.shared;
+        for ([_]u32{
+            0xd280_0c83, //    mov x3, #100
+            0xd508_711f, // l: ic ialluis
+            0xf100_0463, //    subs x3, x3, #1
+            emitTestBcond(1, -2), // b.ne l
+            0xf900_0295, //    str x21, [x20]
+            emitTestB(0),
+        }, 0..) |insn, i| try cores.mem.writeInt(u32, Lost.base + 0x3000 + i * 4, insn);
+        const cpu = &cores.boot_cpu;
+        ChangingCode.use(cpu, engine);
+        cpu.pc = Lost.base + 0x3000;
+        cpu.regs[20] = Lost.base + 0x2000;
+        cpu.regs[21] = 1;
+        ChangingCode.use(shared.cpus[1], engine);
+        shared.cpus[1].regs[21] = RestoredCores.kernel_va + 0x800;
+        try cores.start(&.{
+            0xf940_0280, // l: ldr x0, [x20]
+            0x9100_0400, //    add x0, x0, #1
+            0xf900_0280, //    str x0, [x20]
+            0xf900_02a0, //    str x0, [x21]: in the page of this code
+            emitTestB(-4),
+        });
+        var running: Lost.Running = .{ .cpu = cpu, .mem = &cores.mem };
+        running.thread = try std.Thread.spawn(.{}, Lost.Running.run, .{&running});
+        var others: Others = .{ .cpu = shared.cpus[1] };
+        var threads: [3]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Others.run, .{&others});
+        defer {
+            // First those that core 0 may still wait for.
+            @atomicStore(bool, &others.ended, true, .release);
+            for (threads) |thread| thread.join();
+            shared.stopAll();
+            running.join();
+        }
+        try Lost.Running.until(cores.word(0x2000), 1);
+        // Each of the others can be ahead once more, as it had its epoch already.
+        try std.testing.expect(shared.per_cpu[0].stats.code_retries < 100 * 10);
     }
 }
 

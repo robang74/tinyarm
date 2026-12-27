@@ -5,6 +5,9 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mountpoint -q /dev || mount -t devtmpfs dev /dev
 mount -t tmpfs tmpfs /tmp
+# The machine does not know the date. In the first second of 1970 a file is deleted at the time 0,
+# which e2fsck takes for an inode that was not deleted properly.
+date -s @1766793600 > /dev/null || echo "WRONG the date cannot be set"
 guest random
 mke2fs -q -t ext4 /dev/vdb
 mount -t ext4 /dev/vdb /data || echo "WRONG the disk cannot be mounted"

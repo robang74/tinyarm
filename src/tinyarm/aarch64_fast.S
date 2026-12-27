@@ -805,6 +805,9 @@ Lret_have_x13:
     and x14, x12, #0xfff
     eor x14, x14, x23
     cbnz x14, Lcross_page
+    /* The RAS goes round, and so can a RET to itself: 16 count like one of the other branches */
+    sub x28, x28, #1 << 8
+    tbnz x28, #63, Lcross_slow
     bfi x28, x15, #0, #4
     mov x25, x11
     and x26, x12, #0xfffffffffffff000

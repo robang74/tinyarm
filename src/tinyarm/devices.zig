@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const config = @import("config.zig");
 const gicv3 = @import("gicv3.zig");
+const host_device = @import("host_device.zig");
 const virt = @import("virt.zig");
 
 pub const mip_ssip: u32 = 1 << 1;
@@ -793,6 +794,16 @@ pub const DeviceBus = struct {
     /// A device has work for the runtime that is not a virtqueue notify
     /// (output in a UART). Cleared when the runtime looks.
     host_work: std.atomic.Value(bool) = .init(false),
+    /// The `virt` machine's devices whose queues the host serves. They take no
+    /// device lock and need no boot core.
+    hosts: []host_device.HostDevice = &.{},
+    host_wake: ?HostWake = null,
+
+    /// Web build: the words that a host changes to have core `cpu` look.
+    pub const HostWake = struct {
+        context: *anyopaque,
+        words: *const fn (context: *anyopaque, cpu: u32) host_device.WakeWords,
+    };
 
     pub const VirtDevices = struct {
         io: std.Io,
@@ -801,6 +812,8 @@ pub const DeviceBus = struct {
         rtc: virt.Pl031 = .{},
         /// Index into `virtio` of the device in each transport.
         slots: [virt.virtio_slots]?u8 = @splat(null),
+        /// Likewise into `hosts`.
+        host_slots: [virt.virtio_slots]?u8 = @splat(null),
 
         fn hostSeconds(self: *const VirtDevices) u32 {
             const seconds = std.Io.Timestamp.now(self.io, .real).toSeconds();
@@ -815,10 +828,11 @@ pub const DeviceBus = struct {
             block: struct { size: u64, writable: bool },
             net: NetDeviceSpec,
             rng,
+            host: config.HostDevice,
         },
     };
 
-    /// The devices of the `virt` machine. `virtio` is in the order of `specs`.
+    /// The devices of the `virt` machine. `virtio` and `hosts` are in the order of `specs`.
     pub fn initVirt(allocator: std.mem.Allocator, io: std.Io, uart_count: u8, specs: []const VirtSpec) !DeviceBus {
         std.debug.assert(uart_count <= config.max_uarts);
         if (specs.len > virt.virtio_slots) return error.TooManyVirtioDevices;
@@ -827,15 +841,28 @@ pub const DeviceBus = struct {
         for (specs, 0..) |spec, index| requests[index] = spec.slot;
         try virt.assignSlots(requests[0..specs.len], assigned[0..specs.len]);
 
-        const virtio = try allocator.alloc(VirtioDevice, specs.len);
+        var host_count: usize = 0;
+        for (specs) |spec| host_count += @intFromBool(spec.kind == .host);
+        const hosts = try allocator.alloc(host_device.HostDevice, host_count);
+        errdefer allocator.free(hosts);
+        const virtio = try allocator.alloc(VirtioDevice, specs.len - host_count);
         errdefer allocator.free(virtio);
         const machine = try allocator.create(VirtDevices);
         errdefer allocator.destroy(machine);
         const output = try allocator.alloc([virt.Pl011.output_size]u8, config.max_uarts);
         machine.* = .{ .io = io, .uart_count = uart_count, .uarts = undefined };
         for (&machine.uarts, output) |*uart, *bytes| uart.* = .{ .output = bytes };
-        for (specs, virtio, assigned[0..specs.len], 0..) |spec, *dev, slot, index| {
+        var index: usize = 0;
+        host_count = 0;
+        for (specs, assigned[0..specs.len]) |spec, slot| {
             const irq = virt.virtio_irq + slot;
+            if (spec.kind == .host) {
+                hosts[host_count] = .init(io, host_count, 32 + irq, spec.kind.host);
+                machine.host_slots[slot] = @intCast(host_count);
+                host_count += 1;
+                continue;
+            }
+            const dev = &virtio[index];
             dev.* = switch (spec.kind) {
                 .block => |block| blk: {
                     var disk = VirtioDevice.block(irq, block.size);
@@ -844,12 +871,14 @@ pub const DeviceBus = struct {
                 },
                 .net => |net| VirtioDevice.net(irq, net.mac),
                 .rng => VirtioDevice.rng(irq),
+                .host => unreachable,
             };
             dev.queue_num_max = VirtioDevice.virt_queue_num;
             dev.configureQueues();
             machine.slots[slot] = @intCast(index);
+            index += 1;
         }
-        return .{ .virtio = virtio, .virt_devices = machine };
+        return .{ .virtio = virtio, .virt_devices = machine, .hosts = hosts };
     }
 
     /// The console devices: `count` single-port consoles (hvc0..), then the
@@ -898,6 +927,7 @@ pub const DeviceBus = struct {
 
     pub fn deinit(self: *DeviceBus, allocator: std.mem.Allocator) void {
         allocator.free(self.virtio);
+        allocator.free(self.hosts);
         const machine = self.virt_devices orelse return;
         const output: *[config.max_uarts][virt.Pl011.output_size]u8 = @ptrCast(machine.uarts[0].output);
         allocator.free(output[0..]);
@@ -926,6 +956,31 @@ pub const DeviceBus = struct {
         self.uarts()[index].clearOutput();
         self.syncUartIrq(index);
     }
+
+    /// Saved machines (snapshot.zig): what the `virt` machine has besides `virtio` and the
+    /// GIC. The transports are where the config says, as when the machine was saved.
+    pub fn writeVirtState(self: *DeviceBus, w: *std.Io.Writer) !void {
+        const machine = self.virt_devices.?;
+        try w.writeByte(machine.uart_count);
+        for (self.uarts()) |*uart| try uart.writeState(w);
+        inline for (saved_rtc) |name| try w.writeInt(u32, @field(machine.rtc, name), .little);
+        try w.writeByte(@intCast(self.hosts.len));
+        for (self.hosts) |*host| try host.writeState(w);
+    }
+
+    /// After the GIC and `virtio`: the levels of the interrupt lines are in the GIC.
+    pub fn readVirtState(self: *DeviceBus, r: *std.Io.Reader) !void {
+        const machine = self.virt_devices.?;
+        if (try r.takeByte() != machine.uart_count) return error.SnapshotDeviceMismatch;
+        for (self.uarts()) |*uart| try uart.readState(r);
+        inline for (saved_rtc) |name| @field(machine.rtc, name) = try r.takeInt(u32, .little);
+        if (try r.takeByte() != self.hosts.len) return error.SnapshotDeviceMismatch;
+        for (self.hosts) |*host| try host.readState(r);
+        self.routeHosts();
+        self.host_work.store(true, .seq_cst);
+    }
+
+    const saved_rtc = .{ "offset", "load", "match", "imsc" };
 
     fn syncUartIrq(self: *DeviceBus, index: usize) void {
         self.setSpi(virt.uart_irqs[index], self.uarts()[index].interruptLevel());
@@ -999,13 +1054,41 @@ pub const DeviceBus = struct {
         return .{ .slot = @intCast(delta / virt.virtio_stride), .offset = delta % virt.virtio_stride };
     }
 
-    pub fn attachSmp(self: *DeviceBus, gic: *gicv3.Gic3, io: std.Io, notify_kick: gicv3.Kick) void {
+    /// The device in the transport at `addr` that the host serves, and the register.
+    fn hostAt(self: *DeviceBus, addr: u64) ?struct { device: *host_device.HostDevice, offset: u64 } {
+        const transport = virtTransport(addr) orelse return null;
+        const index = self.virt_devices.?.host_slots[transport.slot] orelse return null;
+        return .{ .device = &self.hosts[index], .offset = transport.offset };
+    }
+
+    /// Whether a host's interrupt waits for a core to look (syncHostIrqs).
+    pub fn hostIrqPending(self: *const DeviceBus) bool {
+        for (self.hosts) |*host| if (host.irqChanged()) return true;
+        return false;
+    }
+
+    /// Gives the GIC what the hosts have set since. Any core, for all of them.
+    pub fn syncHostIrqs(self: *DeviceBus) void {
+        for (self.hosts) |*host| host.sync();
+    }
+
+    fn routeHosts(self: *DeviceBus) void {
+        const wake = self.host_wake orelse return;
+        for (self.hosts) |*host| host.route(wake);
+    }
+
+    pub fn attachSmp(self: *DeviceBus, gic: *gicv3.Gic3, io: std.Io, notify_kick: gicv3.Kick, host_wake: ?HostWake) void {
         self.gic3 = gic;
         self.smp_io = io;
         self.notify_kick = notify_kick;
+        self.host_wake = host_wake;
+        for (self.hosts) |*host| host.gic = gic;
+        self.routeHosts();
     }
 
     pub fn detachSmp(self: *DeviceBus) void {
+        for (self.hosts) |*host| host.detach();
+        self.host_wake = null;
         self.gic3 = null;
         self.smp_io = null;
         self.notify_kick = null;
@@ -1020,6 +1103,7 @@ pub const DeviceBus = struct {
     }
 
     pub fn read(self: *DeviceBus, addr: u64, size: AccessSize) ?u64 {
+        if (self.hosts.len != 0) if (self.hostAt(addr)) |host| return host.device.read(host.offset, size);
         if (self.gic3) |gic| {
             if (gic.claims(addr)) return gic.read(addr, size);
             self.lockDevices();
@@ -1033,9 +1117,14 @@ pub const DeviceBus = struct {
     }
 
     pub fn write(self: *DeviceBus, addr: u64, value: u64, size: AccessSize) ?u32 {
+        if (self.hosts.len != 0) if (self.hostAt(addr)) |host| {
+            host.device.write(host.offset, value, size);
+            return 0;
+        };
         if (self.gic3) |gic| {
             if (gic.claims(addr)) {
                 gic.write(addr, value, size);
+                if (self.hosts.len != 0 and gicv3.Gic3.isRoute(addr)) self.routeHosts();
                 return 0;
             }
             self.lockDevices();
@@ -1408,6 +1497,69 @@ test "the virt machine's transports" {
         .{ .slot = 3, .kind = .rng },
         .{ .slot = 3, .kind = .rng },
     }));
+}
+
+test "a device that the host serves sits in its transport and wakes the core it is routed to" {
+    const allocator = std.testing.allocator;
+    var bus = try DeviceBus.initVirt(allocator, std.testing.io, 1, &.{
+        .{ .slot = null, .kind = .rng },
+        .{ .slot = 2, .kind = .{ .host = .{ .device_id = 16 } } },
+        .{ .slot = 9, .kind = .{ .block = .{ .size = 4096, .writable = true } } },
+        .{ .slot = null, .kind = .{ .host = .{ .device_id = 42, .queues = 3 } } },
+    });
+    defer bus.deinit(allocator);
+    for (0..virt.virtio_slots) |slot| {
+        const id: u64 = switch (slot) {
+            0 => 4,
+            1 => 42,
+            2 => 16,
+            9 => 2,
+            else => 0,
+        };
+        try std.testing.expectEqual(@as(?u64, id), bus.read(virt.virtio_base + slot * virt.virtio_stride + 0x008, .u32));
+    }
+    // TinyARM's own keep their place in `virtio`, whatever stands between them.
+    try std.testing.expectEqual(@as(usize, 2), bus.virtio.len);
+    _ = bus.write(virt.virtio_base + 9 * virt.virtio_stride + 0x050, 0, .u32);
+    try std.testing.expectEqual(@as(usize, 1), bus.takePendingNotify().?.virtio_index);
+    // A notify for the host is nothing for the runtime.
+    const gpu = virt.virtio_base + 2 * virt.virtio_stride;
+    _ = bus.write(gpu + 0x050, 0, .u32);
+    try std.testing.expectEqual(@as(?VirtioNotify, null), bus.takePendingNotify());
+    try std.testing.expectEqual(@as(u32, 1), bus.hosts[0].record.kick);
+    try std.testing.expectEqual(@as(u32, 0), bus.hosts[1].record.kick);
+
+    // The cores come: the record says which words to change, and follows the route.
+    const Words = struct {
+        fn of(_: *anyopaque, cpu: u32) host_device.WakeWords {
+            return .{ .wake = 0x100 + cpu, .poll = 0x200 + cpu };
+        }
+    };
+    var gic = gicv3.testGic(3);
+    var nothing: u8 = 0;
+    bus.attachSmp(&gic, std.testing.io, .{ .context = &nothing, .func = undefined }, .{ .context = &nothing, .words = Words.of });
+    const record = bus.hosts[0].record;
+    try std.testing.expectEqual(@as(u64, 0x100), record.irq_wake);
+    try std.testing.expectEqual(@as(u64, 0x200), record.irq_poll);
+    const intid = 32 + virt.virtio_irq + 2;
+    // IROUTER, whose halves come one by one (memory.zig).
+    _ = bus.write(boot.gic_dist_base_addr + 0x6000 + 8 * intid, 2, .u32);
+    _ = bus.write(boot.gic_dist_base_addr + 0x6000 + 8 * intid + 4, 0, .u32);
+    try std.testing.expectEqual(@as(u64, 0x102), record.irq_wake);
+    try std.testing.expectEqual(@as(u64, 0x202), record.irq_poll);
+    try std.testing.expectEqual(@as(u64, 0x100), bus.hosts[1].record.irq_wake);
+    // What the host sets gets to that core once any core looks.
+    gic.spi_enabled[(intid - 32) / 32] = @as(u32, 1) << (intid % 32);
+    try std.testing.expect(!bus.hostIrqPending());
+    record.interrupt = 1;
+    try std.testing.expect(bus.hostIrqPending());
+    bus.syncHostIrqs();
+    try std.testing.expect(!bus.hostIrqPending());
+    try std.testing.expectEqual(gicv3.spurious, gic.acknowledge(0, 0xf0));
+    try std.testing.expectEqual(@as(u32, intid), gic.acknowledge(2, 0xf0));
+    // They go: a host that comes late changes words that are nobody's.
+    bus.detachSmp();
+    try std.testing.expect(record.irq_wake > 0x1000 and record.irq_poll > 0x1000);
 }
 
 test "the virt machine's UARTs raise their interrupts and wake the runtime" {

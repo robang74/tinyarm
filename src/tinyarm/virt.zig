@@ -165,6 +165,36 @@ pub const Pl011 = struct {
         self.output_len = 0;
         self.output_seen_ns = null;
     }
+
+    const saved_registers = .{ "ibrd", "fbrd", "lcr_h", "cr", "ifls", "imsc", "dmacr" };
+
+    /// Saved machines (snapshot.zig): the registers, input that the guest has not read,
+    /// and output that has not been passed on.
+    pub fn writeState(self: *const Pl011, w: *std.Io.Writer) !void {
+        inline for (saved_registers) |name| try w.writeInt(u32, @field(self, name), .little);
+        try w.writeByte(@intFromBool(self.tx_done));
+        try w.writeInt(u32, @intCast(self.input_len), .little);
+        for (0..self.input_len) |i| try w.writeByte(self.input[(self.input_head + i) % input_size]);
+        try w.writeInt(u32, @intCast(self.output_len), .little);
+        try w.writeAll(self.pendingOutput());
+    }
+
+    pub fn readState(self: *Pl011, r: *std.Io.Reader) !void {
+        inline for (saved_registers) |name| @field(self, name) = try r.takeInt(u32, .little);
+        const tx_done = try r.takeByte() != 0;
+        const input_len = try r.takeInt(u32, .little);
+        if (input_len > input_size) return error.SnapshotCorrupt;
+        self.input_head = 0;
+        self.input_len = 0;
+        _ = self.pushInput(try r.take(input_len));
+        const output_len = try r.takeInt(u32, .little);
+        if (output_len > self.output.len) return error.SnapshotCorrupt;
+        @memcpy(self.output[0..output_len], try r.take(output_len));
+        self.output_len = output_len;
+        self.output_seen_ns = null;
+        self.tx_done = tx_done;
+        self.input_refused = false;
+    }
 };
 
 /// ARM PrimeCell real-time clock: seconds since 1970 (UTC) from the host's
