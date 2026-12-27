@@ -299,6 +299,8 @@ const Core = extern struct {
     calls_sent: u64 = 0,
     calls_got: u64 = 0,
     ticks: u64 = 0,
+    /// The virtual timer has fired since the core was turned on.
+    ticked: bool = false,
     nap_is_over: u32 = 0,
     adds: u64 = 0,
     moves: u64 = 1,
@@ -400,6 +402,7 @@ fn startInterrupts(core: usize) void {
         msr("icc_igrpen1_el1", 1);
     }
     does("isb");
+    cores[core].ticked = false;
     msr("cntv_cval_el0", now() + hz / ticks_per_second);
     msr("cntv_ctl_el0", 1);
     does("isb\nmsr daifclr, #2");
@@ -414,10 +417,16 @@ export fn interrupt() void {
         virtual_timer => {
             const due = mrs("cntv_cval_el0");
             const at = now();
-            if (at < due) wrong(.timer, core, at, due);
-            self.ticks += 1;
-            msr("cntv_cval_el0", due + hz / ticks_per_second);
-            does("isb");
+            if (at >= due) {
+                self.ticks += 1;
+                self.ticked = true;
+                msr("cntv_cval_el0", due + hz / ticks_per_second);
+                does("isb");
+            } else if (self.ticked) {
+                wrong(.timer, core, at, due);
+            }
+            // Else the core was turned off while the timer's line was high, and the engine leaves it
+            // high (v1.7.14 too), until the timer fires. Linux ignores such interrupts as well.
         },
         physical_timer => {
             msr("cntp_ctl_el0", 0);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the Linux guest of acceptance/resume.sh from sources with fixed versions, in a
-# container (docker, arm64; about ten minutes with 4 cores), and prints its size and
+# container (docker, arm64; six minutes on a Mac's 3 cores), and prints its size and
 # checksum: the kernel that apps get (layers-converter's config and patches), busybox,
 # e2fsprogs, SQLite and guest.c.
 #

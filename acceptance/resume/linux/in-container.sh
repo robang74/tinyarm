@@ -36,7 +36,7 @@ tar -xf "$linux"; tar -xf "$busybox"; tar -xf "$e2fsprogs"; unzip -q "$sqlite"
 step busybox
 cd /build/busybox-1.37.0
 make defconfig > /dev/null
-# The last three do not compile with today's headers, as in layers-converter/Dockerfile.
+# Without what does not compile with today's headers, as in layers-converter/Dockerfile.
 sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
   -e 's/^\(CONFIG_SHA1_HWACCEL\|CONFIG_SHA256_HWACCEL\|CONFIG_TC\|CONFIG_FEATURE_TC_INGRESS\)=y/# \1 is not set/' .config
 make -s -j"$JOBS" busybox > /tmp/log 2>&1 || { tail -30 /tmp/log; exit 1; }
