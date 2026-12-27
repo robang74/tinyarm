@@ -246,6 +246,8 @@ pub const Stats = struct {
     tlb_flushes: u64 = 0,
     tlb_waits: u64 = 0,
     tlb_wait_ns: u64 = 0,
+    /// How often a change of code by this core had to get a new epoch.
+    code_retries: u64 = 0,
     /// Host CPU the thread ran on, sampled between chunks (Darwin).
     host_cpu_samples: [64]u32 = @splat(0),
 };
@@ -277,6 +279,8 @@ pub const Shared = struct {
     /// Cpu.smpPublishCodeChange.
     decoded_epoch_alloc: atomic64.Value align(std.atomic.cache_line) = .init(1),
     decoded_epoch: atomic64.Value align(std.atomic.cache_line) = .init(1),
+    /// Cores whose change of code was overtaken by a later one, and is not published yet.
+    code_changes_overtaken: std.atomic.Value(u32) = .init(0),
     /// The latest epochs' pages (`noteChangedPage`), by epoch.
     /// Lets `smpSyncDecodedEpoch` filter unrelated page zeroes via per-core
     /// Bloom filters instead of wiping `xfer` and invalidating all decoded blocks.
@@ -854,7 +858,17 @@ pub const Shared = struct {
     }
 
     /// An epoch for a change of code, which Cpu.smpPublishCodeChange gives to the others.
+    /// First come the cores whose changes were overtaken. They wait for no other core.
     pub fn nextCodeEpoch(self: *Shared) u64 {
+        var spins: u32 = 0;
+        while (self.code_changes_overtaken.load(.monotonic) != 0 and !self.stop.load(.monotonic)) {
+            spins += 1;
+            if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
+        }
+        return self.takeCodeEpoch();
+    }
+
+    pub fn takeCodeEpoch(self: *Shared) u64 {
         return self.decoded_epoch_alloc.fetchAdd(1, .seq_cst) + 1;
     }
 
@@ -2358,6 +2372,66 @@ test "each engine counts the exceptions of a guest that is lost" {
             try std.testing.expectEqual(expected orelse now, now);
             expected = now;
         }
+    }
+}
+
+test "a change of all code comes through while other cores change code all the time" {
+    if (comptime !enabled) return error.SkipZigTest;
+    // Core 1's guest does, and these as more cores would.
+    const Others = struct {
+        cpu: *aarch64_cpu.Cpu,
+        ended: bool = false,
+
+        fn run(self: *@This()) void {
+            const shared = self.cpu.smpShared().?;
+            while (!@atomicLoad(bool, &self.ended, .acquire)) {
+                self.cpu.smpPublishCodeChange(shared, Lost.base + 0x4000, shared.nextCodeEpoch());
+            }
+        }
+    };
+    for (ChangingCode.engines) |engine| {
+        errdefer std.debug.print("{t}\n", .{engine});
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const shared = cores.shared;
+        for ([_]u32{
+            0xd280_0c83, //    mov x3, #100
+            0xd508_711f, // l: ic ialluis
+            0xf100_0463, //    subs x3, x3, #1
+            emitTestBcond(1, -2), // b.ne l
+            0xf900_0295, //    str x21, [x20]
+            emitTestB(0),
+        }, 0..) |insn, i| try cores.mem.writeInt(u32, Lost.base + 0x3000 + i * 4, insn);
+        const cpu = &cores.boot_cpu;
+        ChangingCode.use(cpu, engine);
+        cpu.pc = Lost.base + 0x3000;
+        cpu.regs[20] = Lost.base + 0x2000;
+        cpu.regs[21] = 1;
+        ChangingCode.use(shared.cpus[1], engine);
+        shared.cpus[1].regs[21] = RestoredCores.kernel_va + 0x800;
+        try cores.start(&.{
+            0xf940_0280, // l: ldr x0, [x20]
+            0x9100_0400, //    add x0, x0, #1
+            0xf900_0280, //    str x0, [x20]
+            0xf900_02a0, //    str x0, [x21]: in the page of this code
+            emitTestB(-4),
+        });
+        var running: Lost.Running = .{ .cpu = cpu, .mem = &cores.mem };
+        running.thread = try std.Thread.spawn(.{}, Lost.Running.run, .{&running});
+        var others: Others = .{ .cpu = shared.cpus[1] };
+        var threads: [3]std.Thread = undefined;
+        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Others.run, .{&others});
+        defer {
+            // First those that core 0 may still wait for.
+            @atomicStore(bool, &others.ended, true, .release);
+            for (threads) |thread| thread.join();
+            shared.stopAll();
+            running.join();
+        }
+        try Lost.Running.until(cores.word(0x2000), 1);
+        // Each of the others can be ahead once more, as it had its epoch already.
+        try std.testing.expect(shared.per_cpu[0].stats.code_retries < 100 * 10);
     }
 }
 

@@ -18300,10 +18300,13 @@ pub const Cpu = struct {
     /// that no core takes the epoch and still finds the old code good. But a later
     /// one may have been published by then, as the host can stop this thread at any
     /// place. Cores that took that one looked at the marks too early, and will not
-    /// look again for an epoch they are past. The change then gets a new one.
+    /// look again for an epoch they are past. The change then gets a new one, and until
+    /// it is published the others get none: to mark all code takes so long that one of
+    /// them would be earlier each time.
     pub fn smpPublishCodeChange(self: *Cpu, shared: *smp.Shared, pa_page: ?u64, epoch: u64) void {
         var number = epoch;
-        while (true) : (number = shared.nextCodeEpoch()) {
+        var overtaken = false;
+        while (true) : (number = shared.takeCodeEpoch()) {
             if (pa_page) |page| {
                 _ = atomic64.rmwU64(&self.code_write_epoch[codeWriteSlot(page)], .Max, number, .seq_cst);
                 if (shared.fast_pages) |pool| pool.invalidateCodePage(page);
@@ -18312,7 +18315,11 @@ pub const Cpu = struct {
             }
             shared.noteChangedPage(number, pa_page);
             if (shared.decoded_epoch.fetchMax(number, .seq_cst) < number) break;
+            if (!overtaken) _ = shared.code_changes_overtaken.fetchAdd(1, .seq_cst);
+            overtaken = true;
+            shared.per_cpu[self.cpu_index].stats.code_retries += 1;
         }
+        if (overtaken) _ = shared.code_changes_overtaken.fetchSub(1, .seq_cst);
         shared.signalPollOthers(self.cpu_index, smp.poll_code);
     }
 
