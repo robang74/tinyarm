@@ -137,7 +137,13 @@ function end(status) {
 
 const args = ['-config', `pack/${options.config}`, ...options.arg];
 if (options.resume) args.push('-snapshot', `pack/${options.resume}`);
-const worker = startWorker(web, fileURLToPath(new URL('web-files.cjs', import.meta.url)), {folder: process.cwd(), save: options.save, copy: options.copy.split('=')});
+const worker = startWorker(web, fileURLToPath(new URL('web-files.cjs', import.meta.url)), {
+  folder: process.cwd(),
+  save: options.save,
+  copy: options.copy.split('='),
+  // A machine is saved in a page that was open for an hour, and goes on in a new one.
+  open: options.resume ? 0 : 3_600_000,
+});
 worker.on('error', error => {
   say(`HOST WRONG the page's worker failed: ${error.stack ?? error}`);
   end(70);

@@ -5,7 +5,8 @@ import {Worker} from 'node:worker_threads';
 // What a web worker has and node's lacks. It also hands out the machine's
 // memory, which TinyARM's own worker keeps to itself, and takes the place of
 // Math.random, which nothing may use for the guest's entropy. `also` is a module that
-// sees TinyARM's own worker from inside, as resume/web-files.cjs does.
+// sees TinyARM's own worker from inside, as resume/web-files.cjs does. `options.open` is
+// how long the page has been open, in ms: the machine's clock is performance.now().
 const glue = `
 const {parentPort, workerData, Worker: Thread} = require('node:worker_threads');
 const {readFileSync} = require('node:fs');
@@ -27,6 +28,8 @@ globalThis.Worker = class {
   terminate() { this.thread.terminate(); }
 };
 Math.random = () => { throw new Error('Math.random() is not random enough'); };
+const now = performance.now.bind(performance);
+Object.defineProperty(performance, 'now', {value: () => now() + (workerData.options?.open ?? 0)});
 const also = workerData.also && workerData.name === 'tinyarm-worker.js' ? require(workerData.also) : undefined;
 let machine;
 const instantiate = WebAssembly.instantiate;
