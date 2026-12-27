@@ -3994,7 +3994,10 @@ pub const FastEngine = struct {
         const cw_slot: usize = @intCast((pa_page >> 12) & (cpu.code_write_epoch.len - 1));
         const cw_ptr: *u64 = &cpu.code_write_epoch[cw_slot];
 
-        while (true) {
+        // Another core that changes the page all the time must not keep this one here:
+        // after some tries it looks at its requests (fastResolve). Not after each: the
+        // other's DSB waits for this core, and so leaves the page alone meanwhile.
+        for (0..8) |_| {
             // Track code page BEFORE reading code_write_epoch and decoding so
             // any concurrent store / IC IVAU either happens before decode or
             // clears the tracking bit and bumps code_write_epoch.
@@ -4018,6 +4021,7 @@ pub const FastEngine = struct {
             }
             return pg;
         }
+        return null;
     }
 
     fn fillTlbForAccess(self: *FastEngine, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, va: u64, is_write: bool) void {
@@ -4202,7 +4206,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
         const pg = engine.findOrDecodePage(cpu, mem, pc) catch |err| {
             if (takeFetchException(engine, cpu, mem, err)) continue;
             return null;
-        } orelse return null;
+        } orelse continue;
 
         if (engine.enterAssembly(cpu) or engine.pool.pool_epoch.load(.acquire) != pe_before) {
             engine.leaveAssembly(cpu);
