@@ -34,10 +34,12 @@
   //   cycles (`~CalleeGroup` queues `Heap::reportWasmCalleePendingDestruction`
   //   in GC #1, and `finalizeWasmCalleeCleanup` frees `ExecutableAllocator` in
   //   GC #2), with extra-memory GC thresholds scaled proportional to live Wasm
-  //   linear memory (~3.8 GiB): bursting 32 x 256 MiB detached ArrayBuffers
-  //   (8 GiB reported, 0 bytes retained) every 16 frees forces both GC cycles
-  //   synchronously in <0.3 ms so `FixedVMPoolExecutableAllocator` never
-  //   overflows into `IPInt`.
+  //   linear memory (~3.8 GiB). One untouched 256 MiB buffer that changes hands four
+  //   times every 16 frees forces both cycles, so `FixedVMPoolExecutableAllocator` never
+  //   overflows into `IPInt`. It takes 0.4 ms on an M4 iPad. New buffers do the same,
+  //   but JSC zeroes each with `madvise`, which costs the more the more memory the page
+  //   has used before: 32 of 256 MiB took 6 ms there in a new page, 70 to 150 ms on average
+  //   and up to 350 ms in one that had run machines before, one to two cores in all.
   // - SpiderMonkey/Firefox rounds every Wasm CodeSegment up to 64 KiB
   //   (~192-320 KiB per module across Baseline + entry stub + Tier-2 Ion)
   //   inside a hard 2,044 MiB per-process ProcessExecutableMemory pool shared
@@ -63,6 +65,7 @@
   const FREED_PER_NUDGE_SPIDERMONKEY = 16;
   const NUDGE_BYTES_WEBKIT = 256 << 20;
   const NUDGE_BURST_WEBKIT = 32;
+  const NUDGE_MOVES_WEBKIT = 4;
   const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
 
   // WebKit/JSC pins any Wasm module that tiers up from BBQ to OMG inside the
@@ -419,6 +422,7 @@
         : this.spiderMonkey
           ? NUDGE_BYTES_SPIDERMONKEY
           : 0;
+      this.nudgeBuffer = null;
       this.freedSinceNudge = 0;
       this.slowCompiles = false;
       this.costLevel = 1;
@@ -475,6 +479,14 @@
       try {
         if (!this.webkit && !this.spiderMonkey) {
           this._fullGc();
+          return;
+        }
+        if (this.webkit && this.detachNudges) {
+          // Nobody ever writes to this buffer, so it takes addresses and no memory. A page
+          // that has few addresses left gets a smaller one (see below).
+          this.nudgeBuffer ??= new ArrayBuffer(this.nudgeBytes);
+          for (let i = 0; i < NUDGE_MOVES_WEBKIT; i += 1) this.nudgeBuffer = this.nudgeBuffer.transfer();
+          this.gcNudges += 1;
           return;
         }
         const bursts = this.webkit ? NUDGE_BURST_WEBKIT : 1;
