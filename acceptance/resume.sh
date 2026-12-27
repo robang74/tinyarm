@@ -11,7 +11,8 @@
 #
 #   resume.sh [--release | --chain] [--only TEXT] [--seed N] [--jobs N] [--list]
 #
-#   (nothing)   for a pull request: the newest release and the oldest that loads
+#   (nothing)   for a pull request: the newest release, the oldest that loads, and the newest
+#               that is refused
 #   --release   for a tag: every release in the list, 1, 2 and 4 cores, five moments
 #   --chain     on a Mac, before a tag: without the JIT, as on an iPhone, sessions of the
 #               earlier releases are resumed, saved, resumed, saved and resumed. There a
@@ -73,6 +74,9 @@ fi
 newest=$(git -C "$root" tag --list 'v[0-9]*' --sort=-v:refname --no-contains HEAD | grep -v -- - | head -1 || true)
 [ -n "$newest" ] || fail "no release tags here: fetch them (actions/checkout: fetch-depth: 0)"
 grep -q "^$newest " "$releases" || fail "$newest, the newest release, is not in acceptance/resume/resume-from.txt: say there whether its machines load"
+# The version that is released next may be there before its tag is, and is this tree.
+coming=$(sed -n 's/^\(v[^ ]*\) .*/\1/p' "$releases" | head -1)
+if [ -n "$(git -C "$root" tag --list "$coming" --no-contains HEAD)" ]; then coming=; else echo "$coming has no tag yet, or is this commit: it saves no machine"; fi
 
 work=${TINYARM_RESUME_WORK:-}
 if [ -n "$work" ]; then
@@ -84,7 +88,7 @@ else
   trap 'exit 1' HUP INT TERM
 fi
 cases() {
-  python3 "$here/cases.py" --releases "$releases" --mode $mode --only "$only" --builds "$builds" --jobs "$jobs" \
+  python3 "$here/cases.py" --releases "$releases" --coming "$coming" --mode $mode --only "$only" --builds "$builds" --jobs "$jobs" \
     --seed "$seed" --again "$again --seed $seed" --work "$work/cases" --hosts "$work/hosts" --guest "$work/guest.bin" --pack "$pack" "$@"
 }
 
@@ -111,30 +115,39 @@ host() {
   case $1 in *-web) ln -sfn "$2/web" "$work/hosts/$1"; return ;; esac
   "$ZIG" cc -target "$target" -O2 -I"$2/include" -o "$work/hosts/$1" "$here/host.c" "$2/lib/libtinyarm.a" -lpthread
 }
-# The engine of this tree, all of its builds at the same time.
-builders=()
-for build in $builds; do
-  case $build in
+# All engines, four builds at a time: each takes a core and 1.5 GB of memory. Those of the
+# releases that are kept take no time.
+this() {
+  local started=$SECONDS steps
+  case $1 in
     jit) steps=(lib "-Dtarget=$target" -Djit=true) ;;
     nojit) steps=(lib "-Dtarget=$target" -Djit=false) ;;
     web) steps=(web) ;;
-    *) fail "$build is not jit, nojit or web" ;;
+    *) echo "$1 is not jit, nojit or web"; return 1 ;;
   esac
-  (cd "$tree" && started=$SECONDS && "$ZIG" build ${ZIG_BUILD_FLAGS:-} "${steps[@]}" --prefix "$work/this-$build" &&
-    echo "this $build: built in $((SECONDS - started)) s") > "$work/this-$build.log" 2>&1 &
+  cd "$tree"
+  "$ZIG" build ${ZIG_BUILD_FLAGS:-} "${steps[@]}" --prefix "$work/this-$1" || return
+  echo "this $1: built in $((SECONDS - started)) s"
+}
+release() { "$here/engine.sh" "$@" > /dev/null; }
+builders=()
+start() { # start LOG COMMAND...
+  while [ "$(jobs -rp | wc -l)" -ge 4 ]; do sleep 1; done
+  "${@:2}" > "$work/$1.log" 2>&1 &
   builders+=($!)
-done
+}
 tags=$(cases --list | grep -o 'v[0-9][0-9.]*' | sort -u || true)
+for build in $builds; do start "this-$build" this "$build"; done
 for tag in $tags; do
-  for build in $builds; do
-    engine=$("$here/engine.sh" "$tag" $build) || fail "$tag $build could not be built"
-    host "$tag-$build" "$engine"
-  done
+  for build in $builds; do start "$tag-$build" release "$tag" "$build"; done
 done
 broken=
 for builder in "${builders[@]}"; do wait "$builder" || broken=1; done
-for build in $builds; do cat "$work/this-$build.log"; done
-[ -z "$broken" ] || fail "this tree's engine does not build: see above"
-for build in $builds; do host "this-$build" "$work/this-$build"; done
+cat "$work"/*.log
+[ -z "$broken" ] || fail "an engine could not be built: see above"
+for build in $builds; do
+  host "this-$build" "$work/this-$build"
+  for tag in $tags; do host "$tag-$build" "$("$here/engine.sh" "$tag" "$build" 2>/dev/null)"; done
+done
 
 cases

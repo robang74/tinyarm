@@ -92,8 +92,7 @@ def choose(mode, releases, builds, linux):
                 for number, plans in enumerate([['', '+', '+++'], ['', '-', '+-+']] if everything else [['', '+']], 1):
                     for plan in plans if everything or release != this else ['-']:
                         cases.append(Case([release.tag, 'this'], build, LINUX, plan, stale=release.stale and not by_path, number=number * everything))
-        if everything:
-            cases += [Case([release.tag, 'this'], build, BARE, '+', 'refused') for release in refused]
+        cases += [Case([release.tag, 'this'], build, BARE, '+', 'refused') for release in (refused if everything else refused[:1])]
         if newest:
             cases.append(Case(['this', newest.tag], build, BARE, '+', 'either'))
             cases.append(Case([newest.tag, 'this'], build, BARE, '+', 'refused', other_id=True))
@@ -321,12 +320,13 @@ def checksum(path):
 
 def main():
     parser = argparse.ArgumentParser()
-    for name in 'hosts', 'guest', 'pack', 'work', 'releases', 'mode', 'only', 'builds', 'seed', 'again':
+    for name in 'hosts', 'guest', 'pack', 'work', 'releases', 'coming', 'mode', 'only', 'builds', 'seed', 'again':
         parser.add_argument('--' + name, default='')
     parser.add_argument('--jobs', type=int)
     parser.add_argument('--list', action='store_true')
     options = parser.parse_args()
-    cases = [case for case in choose(options.mode, read_releases(options.releases), options.builds.split(), bool(options.pack))
+    releases = [release for release in read_releases(options.releases) if release.tag != options.coming]
+    cases = [case for case in choose(options.mode, releases, options.builds.split(), bool(options.pack))
              if options.only in case.name]
     if options.list:
         for case in cases:
