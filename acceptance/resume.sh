@@ -115,10 +115,10 @@ host() {
   case $1 in *-web) ln -sfn "$2/web" "$work/hosts/$1"; return ;; esac
   "$ZIG" cc -target "$target" -O2 -I"$2/include" -o "$work/hosts/$1" "$here/host.c" "$2/lib/libtinyarm.a" -lpthread
 }
-# All engines, four builds at a time: each takes a core and up to 2 GB of memory. Those of
+# All engines, four builds at a time: each takes a core and up to 2.7 GB of memory. Those of
 # the releases that are kept take no time.
 at_once=4
-if [ -r /proc/meminfo ] && [ "$(awk '/^MemTotal/ {print int($2 / 1000000)}' /proc/meminfo)" -lt 10 ]; then at_once=3; fi
+if [ -r /proc/meminfo ] && [ "$(awk '/^MemTotal/ {print int($2 / 1000000)}' /proc/meminfo)" -lt 10 ]; then at_once=2; fi
 this() {
   local started=$SECONDS steps
   case $1 in
