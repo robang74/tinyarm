@@ -557,13 +557,24 @@ pub const Shared = struct {
             }
             const timeout_ns: u64 = if (hooks != null) std.time.ns_per_ms else 100 * std.time.ns_per_ms;
             self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }) catch {};
-            if (hooks) |step_hooks| try step_hooks.after_step(step_hooks.context, cpu, self.mem);
+            if (hooks) |step_hooks| {
+                try step_hooks.after_step(step_hooks.context, cpu, self.mem);
+                // The host stops the machine, or saves it. This core stays off, and
+                // comes back here if the machine goes on.
+                if (cpu.power_down) return;
+            }
         }
         per.running.store(1, .seq_cst);
         if (self.stop.load(.seq_cst)) {
             cpu.power_down = true;
             return;
         }
+        self.powerOn(cpu);
+    }
+
+    /// Carries out the CPU_ON that `cpu` has pending.
+    fn powerOn(self: *Shared, cpu: *aarch64_cpu.Cpu) void {
+        const per = &self.per_cpu[cpu.cpu_index];
         cpu.powerOnReset(per.entry, per.context);
         per.power.store(.on, .release);
     }
@@ -585,6 +596,9 @@ pub const Shared = struct {
                 if (spins % 64 == 0) yield() else std.atomic.spinLoopHint();
             }
         }
+        // A snapshot tells of the boot core that it is off, but has no place for a
+        // CPU_ON that one of the others made before it stopped.
+        if (self.per_cpu[0].power.load(.seq_cst) == .on_pending) self.powerOn(self.cpus[0]);
     }
 
     pub fn resumeOthers(self: *Shared) void {
@@ -642,7 +656,11 @@ pub const Shared = struct {
             // made: without it ASID-scoped shootdowns would skip the core.
             cpu.smpPublishAsid();
             self.per_cpu[index].user_global.store(0, .seq_cst);
-            if (index == 0) continue;
+            if (index == 0) {
+                // Saved while it was off (`park`): the others can turn it on at once.
+                if (cpu.smp_parked) self.per_cpu[0].power.store(.off, .release);
+                continue;
+            }
             // One machine clock: the boot core's.
             cpu.timer_started = boot_cpu.timer_started;
             cpu.timer_start_ns = boot_cpu.timer_start_ns;
@@ -1914,6 +1932,70 @@ test "a core that is turned on while the machine is saved starts after that" {
     }, shared.savedCore(1));
     shared.resumeOthers();
     try cores.goesOn();
+}
+
+test "the host stops and saves a machine whose boot core is off" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    try cores.start(counter[1..]);
+    const shared = cores.shared;
+    const boot = &cores.boot_cpu;
+    const power = &shared.per_cpu[0].power;
+    const Host = struct {
+        power: *std.atomic.Value(PowerState),
+        asked: u32 = 0,
+
+        /// As Runtime.stepHook, for a host that asks when the core is off.
+        fn hook(context: *anyopaque, cpu: *aarch64_cpu.Cpu, _: *memory.MachineMemory) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.power.load(.seq_cst) != .off) return;
+            self.asked += 1;
+            if (self.asked > 100) return error.CoreStaysParked;
+            cpu.power_down = true;
+        }
+    };
+    var host: Host = .{ .power = power };
+    var hooks: Shared.HookContext = .{ .shared = shared, .inner = .{ .context = &host, .after_step = Host.hook, .interval = 1000 } };
+    var code: [64]u32 = undefined;
+    var n: usize = 0;
+    emitTestLoadImm64(&code, &n, 0, 0x8400_0002); // PSCI CPU_OFF
+    code[n] = 0xd400_0002; // hvc #0
+    for (code[0 .. n + 1], 0..) |insn, i| try cores.mem.writeInt(u32, RestoredCores.base + 0x3000 + i * 4, insn);
+    boot.pc = RestoredCores.base + 0x3000;
+
+    // It leaves each time, and stays off. A save goes on after the first one.
+    for (0..2) |_| {
+        boot.power_down = false;
+        host.asked = 0;
+        try boot.runForWithHooks(&cores.mem, std.math.maxInt(u64), hooks.hooks());
+        try std.testing.expect(boot.power_down and boot.smp_parked);
+        shared.pauseOthers();
+        try std.testing.expectEqual(.off, power.load(.seq_cst));
+        shared.resumeOthers();
+        try cores.goesOn();
+    }
+    // Another core turns it on before that one is stopped too. It is saved as one that
+    // is about to start.
+    const entry = RestoredCores.base + 0x4000;
+    try std.testing.expectEqual(Shared.psci_success, shared.cpuOn(0, entry, 7));
+    shared.pauseOthers();
+    try std.testing.expectEqual(.on, power.load(.seq_cst));
+    try std.testing.expect(!boot.smp_parked and !boot.power_down);
+    try std.testing.expectEqual(entry, boot.pc);
+    try std.testing.expectEqual(7, boot.regs[0]);
+    shared.resumeOthers();
+}
+
+test "a boot core that was saved while it was off can be turned on at once" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    cores.boot_cpu.smp_parked = true;
+    try cores.restored();
+    try std.testing.expectEqual(Shared.psci_success, cores.shared.cpuOn(0, RestoredCores.base, 0));
 }
 
 test "no core runs while the machine is saved, however soon after the last time" {
