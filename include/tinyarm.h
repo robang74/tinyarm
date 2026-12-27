@@ -58,7 +58,9 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  * that saved it or a later one whose saved state is alike; otherwise resuming
  * fails with an error. Paths the guest has open over 9p are reopened relative
  * to the working directory, so take and resume a snapshot from the same
- * directory layout, with or without ./workspace alike.
+ * directory layout, with or without ./workspace alike. In a copy of that
+ * directory the files must have kept their times (clonefile, cp -Rp), or reading
+ * and writing what was open fails with ESTALE.
  *
  * Networking: the NIC is part of the machine, so a snapshot saved with
  * `-net <mode>` resumes only with `-net` (and one saved without, only

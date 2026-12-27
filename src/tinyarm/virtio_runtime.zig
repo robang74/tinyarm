@@ -327,7 +327,7 @@ pub const Runtime = struct {
         try w.writeByte(@as(u8, @intFromBool(self.acceptance_seen_boot)) |
             @as(u8, @intFromBool(self.acceptance_seen_arch)) << 1 |
             @as(u8, @intFromBool(self.acceptance_seen_alpine)) << 2);
-        for (&self.ninep_backends) |*backend| try backend.writeSnapshot(w);
+        for (&self.ninep_backends) |*backend| try backend.writeSnapshot(self.io, w);
         try w.writeAll(std.mem.asBytes(&self.ports));
     }
 

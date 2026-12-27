@@ -70,8 +70,10 @@ const Header = extern struct {
 /// 3: multi-core machines (core count, every core, GICv3).
 /// 4: consoles and the multiport console from the config, its port state.
 /// 5: which file a 9p fid had open (its inode number), and whether the guest
-/// deleted it.
-const machine_format = 5;
+/// deleted it. No version was released with it.
+/// 6: what a copy of that file looks like (its size and time), and which folder
+/// the share was.
+const machine_format = 6;
 /// The formats that `Snapshot.open` takes; `save` writes the first. One that is
 /// left out is rejected (SnapshotFromOtherBuild), like any that is not known.
 const machine_formats = [_]u32{ machine_format, 4 };
@@ -583,7 +585,7 @@ pub const Snapshot = struct {
         devices.pending_notify_head = @intCast(parts.pending_notify_head);
         devices.pending_notify_len = @intCast(parts.pending_notify_len);
         var r: std.Io.Reader = .fixed(parts.runtime);
-        try machine.runtime.readSnapshot(&r, self.format >= 5);
+        try machine.runtime.readSnapshot(&r, self.format > 4);
     }
 };
 
@@ -689,14 +691,15 @@ test "a snapshot of another machine format is loaded if it is a known one, and r
     saved.runtime.console.init_str_pos = 7;
     _ = try save(allocator, io, path, saved.machine, 7);
 
-    // Without 9p fids the state of formats 4 and 5 is the same.
+    // Without 9p fids the state of formats 4 and 6 is the same.
     const Case = struct { hash: u64, format: ?u32 };
     for ([_]Case{
-        .{ .hash = comptime layoutHash(5), .format = 5 },
+        .{ .hash = comptime layoutHash(6), .format = 6 },
         .{ .hash = comptime layoutHash(4), .format = 4 },
         .{ .hash = comptime layoutHash(3), .format = null },
-        .{ .hash = comptime layoutHash(6), .format = null },
-        .{ .hash = comptime layoutHash(5) +% 1, .format = null },
+        .{ .hash = comptime layoutHash(5), .format = null },
+        .{ .hash = comptime layoutHash(7), .format = null },
+        .{ .hash = comptime layoutHash(6) +% 1, .format = null },
         .{ .hash = 0, .format = null },
     }) |case| {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });

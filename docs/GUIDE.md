@@ -88,10 +88,13 @@ disk. What differs:
 A saved machine resumes when files it had open were changed, moved or deleted
 meanwhile. A descriptor goes on with its own file (the same inode number at the
 path it had); if that was deleted, moved or replaced by another, reading and
-writing fail with `ESTALE`. Snapshots of v1.7.14 and before do not have these
-numbers: a file that was open for reading only is opened by its path, and a
-descriptor that was open for writing fails with `ESTALE`, as it could damage
-another file that has the name by now. The program has to open its file again.
+writing fail with `ESTALE`. If the whole folder is another one, as when the
+snapshot and its folder were copied together, a file of the same size and time of
+the last change counts as the same: copy the times too (`clonefile`, `cp -Rp`).
+Snapshots of v1.7.14 and before do not have these numbers: a file that was open
+for reading only is opened by its path, and a descriptor that was open for
+writing fails with `ESTALE`, as it could damage another file that has the name by
+now. The program has to open its file again.
 
 - `attach` (the default): every file shows as owned by whichever guest user
   asks. The guest kernel caches one owner per file, so after root has looked

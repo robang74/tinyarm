@@ -240,11 +240,12 @@ pub const Backend = struct {
     /// Snapshot support: the negotiated msize and the fid table. Paths are
     /// host paths relative to the working directory, so a snapshot restores
     /// from the same directory layout it was taken in.
-    pub fn writeSnapshot(self: *const Backend, w: *std.Io.Writer) !void {
+    pub fn writeSnapshot(self: *const Backend, io: std.Io, w: *std.Io.Writer) !void {
         try w.writeInt(u32, @intCast(self.root_path.len), .little);
         try w.writeAll(self.root_path);
         try w.writeInt(u32, self.msize, .little);
         try w.writeInt(u32, @intCast(self.fids.items.len), .little);
+        if (self.fids.items.len != 0) try w.writeInt(u64, self.inodeAt(io, self.root_path) orelse 0, .little);
         for (self.fids.items) |fid| {
             try w.writeInt(u32, fid.fid, .little);
             try w.writeInt(u32, fid.uid, .little);
@@ -256,6 +257,9 @@ pub const Backend = struct {
                 @as(u8, @intFromBool(fid.gone != 0)) << 5;
             try w.writeByte(flags);
             try w.writeInt(u64, fid.inode, .little);
+            const now: FileStamp = if (fid.host_file) |file| (if (file.stat(io)) |stat| .from(stat) else |_| .{}) else .{};
+            try w.writeInt(u64, now.size, .little);
+            try w.writeInt(i96, now.mtime, .little);
             try w.writeInt(u32, @intCast(fid.path.len), .little);
             try w.writeAll(fid.path);
         }
@@ -266,7 +270,8 @@ pub const Backend = struct {
     /// any more, or is another file now (the host deleted, moved or replaced it
     /// while the machine was saved), must not keep the machine from resuming:
     /// its fid stays without a host file, and what is asked of it fails.
-    /// Before machine format 5 a table was without inode numbers (`has_inodes`).
+    /// Before machine format 6 a table did not say which files those were
+    /// (`has_inodes`).
     pub fn readSnapshot(self: *Backend, allocator: std.mem.Allocator, io: std.Io, r: *std.Io.Reader, has_inodes: bool) !void {
         for (self.fids.items) |*fid| {
             fid.closeHostFile(io);
@@ -279,11 +284,19 @@ pub const Backend = struct {
         if (!std.mem.eql(u8, root_path, self.root_path)) return error.SnapshotNinePRootMismatch;
         self.msize = try r.takeInt(u32, .little);
         const count = try r.takeInt(u32, .little);
+        // In a copy of the share (the embedder copied the saved machine with its
+        // folder, or it is on another device now) every file has a new number.
+        const is_copy = count != 0 and has_inodes and
+            try r.takeInt(u64, .little) != (self.inodeAt(io, self.root_path) orelse 0);
         for (0..count) |_| {
             const fid_number = try r.takeInt(u32, .little);
             const uid = try r.takeInt(u32, .little);
             const flags = try r.takeByte();
             const inode = if (has_inodes) try r.takeInt(u64, .little) else 0;
+            const stamp: FileStamp = if (has_inodes) .{
+                .size = try r.takeInt(u64, .little),
+                .mtime = try r.takeInt(i96, .little),
+            } else .{};
             const path = try allocator.dupe(u8, try r.take(try r.takeInt(u32, .little)));
             errdefer allocator.free(path);
             var fid: Fid = .{
@@ -298,20 +311,32 @@ pub const Backend = struct {
                 .inode = inode,
                 .gone = if (flags & 32 != 0) gone_before else 0,
             };
-            if (fid.opened and !fid.is_dir and fid.gone == 0 and !self.isInfoPath(path)) self.reopen(io, &fid, has_inodes) catch {};
+            if (fid.opened and !fid.is_dir and fid.gone == 0 and !self.isInfoPath(path)) {
+                const was: Was = if (!has_inodes) .unknown else if (is_copy) .{ .copy_of = stamp } else .itself;
+                self.reopen(io, &fid, was) catch {};
+            }
             errdefer fid.closeHostFile(io);
             try self.fids.append(allocator, fid);
         }
     }
 
-    /// Opens the file that `fid` had open, if its path still leads to it. If its
-    /// inode number was not saved nobody can tell (the guest may have renamed
-    /// it and made another of that name): what is there now is opened to read,
-    /// but a fid that could write stays without a file, not to damage another.
-    fn reopen(self: Backend, io: std.Io, fid: *Fid, has_inode: bool) !void {
+    /// How to know a file again that a fid had open in the saved machine.
+    const Was = union(enum) {
+        /// By its inode number.
+        itself,
+        /// By its number, or as a copy: this size and time of the last change.
+        copy_of: FileStamp,
+        /// Not at all (the guest may have renamed it and made another of that
+        /// name): what is there now is opened to read, but a fid that could
+        /// write stays without a file, not to damage another.
+        unknown,
+    };
+
+    /// Opens the file that `fid` had open, if its path still leads to it.
+    fn reopen(self: Backend, io: std.Io, fid: *Fid, was: Was) !void {
         // A browser's page numbers its files anew: there the path has to do.
         const by_path = builtin.target.os.tag == .wasi;
-        if (!by_path and !has_inode and fid.writable) return error.FileNotFound;
+        if (!by_path and was == .unknown and fid.writable) return error.FileNotFound;
         const at = try self.place(io, fid.path);
         const file = try std.Io.Dir.cwd().openFile(io, at.path, .{
             .mode = if (fid.readable and fid.writable) .read_write else if (fid.writable) .write_only else .read_only,
@@ -319,9 +344,13 @@ pub const Backend = struct {
             .follow_symlinks = false,
         });
         errdefer file.close(io);
-        const inode = (try file.stat(io)).inode;
-        if (!by_path and has_inode and inode != fid.inode) return error.FileNotFound;
-        fid.inode = inode;
+        const stat = try file.stat(io);
+        if (!by_path) switch (was) {
+            .itself => if (stat.inode != fid.inode) return error.FileNotFound,
+            .copy_of => |stamp| if (stat.inode != fid.inode and !FileStamp.from(stat).eql(stamp)) return error.FileNotFound,
+            .unknown => {},
+        };
+        fid.inode = stat.inode;
         fid.host_file = file;
     }
 
@@ -390,6 +419,12 @@ pub const Backend = struct {
             allocator.free(fid.path);
             fid.path = path;
         }
+    }
+
+    fn inodeAt(self: Backend, io: std.Io, path: []const u8) ?u64 {
+        if (self.isInfoRoot(path)) return null;
+        const at = self.place(io, path) catch return null;
+        return (at.stat(io) catch return null).inode;
     }
 
     /// What a request about `fid` is about: its open file, or what is at its
@@ -659,12 +694,15 @@ pub const Backend = struct {
 
 /// A file's size and modification time: whether it changed.
 const FileStamp = struct {
-    size: u64,
-    mtime: i96,
+    size: u64 = 0,
+    mtime: i96 = 0,
 
     fn of(io: std.Io, path: []const u8) ?FileStamp {
-        const st = std.Io.Dir.cwd().statFile(io, hostPath(path), .{}) catch return null;
-        return .{ .size = st.size, .mtime = st.mtime.nanoseconds };
+        return from(std.Io.Dir.cwd().statFile(io, hostPath(path), .{}) catch return null);
+    }
+
+    fn from(stat: std.Io.File.Stat) FileStamp {
+        return .{ .size = stat.size, .mtime = stat.mtime.nanoseconds };
     }
 
     fn eql(a: FileStamp, b: FileStamp) bool {
@@ -2812,7 +2850,7 @@ test "after a resume an open file is the one it was, or none" {
     try t.unlink(root, "deleted", 0);
     var saved: std.Io.Writer.Allocating = .init(allocator);
     defer saved.deinit();
-    try t.backend.writeSnapshot(&saved.writer);
+    try t.backend.writeSnapshot(std.testing.io, &saved.writer);
 
     // Other files get the names meanwhile.
     const dir = t.tmp.dir;
@@ -2837,6 +2875,60 @@ test "after a resume an open file is the one it was, or none" {
         try std.testing.expectEqualStrings("other", try dir.readFile(io, path, &buf));
     }
     try std.testing.expectEqualStrings("still", try dir.readFile(io, "workspace/there", &buf));
+}
+
+test "a machine that was copied with its folder has the copies open" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var t = try ShareTest.init(allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    const root = ShareTest.user_fid;
+    try t.attach(root, 1000);
+    const names = [_][]const u8{ "log", "touched", "grown", "gone" };
+    for (names, 20..) |name, fid| {
+        try t.create(root, name, 0o644, 1000);
+        try t.walk(root, @intCast(fid), name);
+        try t.open(@intCast(fid), if (fid == 20) p9_o_rdwr | p9_o_append else p9_o_rdonly);
+        const path = try std.fs.path.join(allocator, &.{ "workspace", name });
+        defer allocator.free(path);
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = name });
+    }
+    var saved: std.Io.Writer.Allocating = .init(allocator);
+    defer saved.deinit();
+    try t.backend.writeSnapshot(io, &saved.writer);
+
+    // What clonefile(2) or `cp -Rp` of the folder gives, and what is no copy.
+    const dir = t.tmp.dir;
+    try dir.rename("workspace", dir, "original", io);
+    try dir.createDir(io, "workspace", .default_dir);
+    var from = try dir.openDir(io, "original", .{});
+    defer from.close(io);
+    var to = try dir.openDir(io, "workspace", .{});
+    defer to.close(io);
+    for (names[0..3]) |name| {
+        try to.writeFile(io, .{ .sub_path = name, .data = if (std.mem.eql(u8, name, "grown")) "grown since" else name });
+        const file = try to.openFile(io, name, .{ .mode = .write_only });
+        defer file.close(io);
+        const mtime = (try from.statFile(io, name, .{})).mtime;
+        const later: std.Io.Timestamp = .{ .nanoseconds = mtime.nanoseconds + 1000 };
+        const time: std.Io.Timestamp = if (std.mem.eql(u8, name, "touched")) later else mtime;
+        try file.setTimestamps(io, .{ .access_timestamp = .{ .new = time }, .modify_timestamp = .{ .new = time } });
+    }
+
+    for (0..2) |_| {
+        var reader: std.Io.Reader = .fixed(saved.written());
+        try t.backend.readSnapshot(allocator, io, &reader, true);
+        try std.testing.expectEqual(@as(usize, 0), reader.bufferedLen());
+        try std.testing.expect(std.mem.startsWith(u8, try t.read(20), "log"));
+        try t.write(20, "+");
+        for (21..24) |fid| try std.testing.expectError(P9Error.Stale, t.read(@intCast(fid)));
+        // Saved again, the copy is itself.
+        saved.clearRetainingCapacity();
+        try t.backend.writeSnapshot(io, &saved.writer);
+    }
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("log++", try to.readFile(io, "log", &buf));
+    try std.testing.expectEqualStrings("log", try from.readFile(io, "log", &buf));
 }
 
 /// Backend.writeSnapshot of machine format 4: no inode numbers.
@@ -2916,7 +3008,7 @@ test "a fid table of machine format 4 loads, and nothing is written to a file th
         try std.testing.expectEqualStrings("both", try t.tmp.dir.readFile(io, "workspace/d/both", &buf));
 
         saved.clearRetainingCapacity();
-        try t.backend.writeSnapshot(&saved.writer);
+        try t.backend.writeSnapshot(std.testing.io, &saved.writer);
         reader = .fixed(saved.written());
         try t.backend.readSnapshot(allocator, io, &reader, true);
     }
@@ -2951,7 +3043,7 @@ test "a snapshot resumes when an open file is gone, renamed or a directory now" 
     }
     var saved: std.Io.Writer.Allocating = .init(allocator);
     defer saved.deinit();
-    try t.backend.writeSnapshot(&saved.writer);
+    try t.backend.writeSnapshot(std.testing.io, &saved.writer);
 
     const gone = try t.hostPath_("gone");
     defer allocator.free(gone);
