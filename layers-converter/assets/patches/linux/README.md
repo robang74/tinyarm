@@ -11,6 +11,7 @@ All are for the folders shared with the guest (9p, mounted with `cache=none`):
 | `0002-9p-times-to-the-nanosecond` | `cp -p`, `tar -x` and `touch -d` keep fractions of a second. |
 | `0003-9p-a-file-that-grew-has-data` | A mapped or watched file that grew on the host shows what was added, not zeros. |
 | `0004-9p-a-name-that-is-gone-is-free` | A file or folder deleted on the host can be made again at once, also while a process has it open or stands in it. Stock Linux says "File exists" until its last user is gone. |
+| `0005-9p-a-replaced-file-is-the-new-one` | A file that the host replaced (how most programs save) is the new one by its name also while a process has the old one open, and that process sees the old one's size, times and inode number: `tail -F` and log readers follow it. Stock Linux mixes the two until the last user of the old one is gone. |
 
 A change made on the host makes no inotify event by itself in any kernel: the
 guest hears of it when something in it touches the file (VibeDuo's guest

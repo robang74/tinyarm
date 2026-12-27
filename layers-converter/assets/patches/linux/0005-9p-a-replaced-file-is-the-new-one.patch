@@ -1,0 +1,145 @@
+9p: without a cache, a file that was replaced on the server is the new one
+
+Programs save by renaming a new file over the old one. While somebody had the
+old one open, cache=none kept its dentry and inode for the name: stat() of the
+path showed the new file's size with the old one's inode number, a watched or
+mapped inode was not the file that the name has now, and fstat() and fchmod() of
+the open file went by its name too, to the new one (`tail -F` said "file
+truncated" and stayed with it).
+
+A lookup that finds the dentry of a regular file in use now asks for the name,
+one walk, and drops the dentry if the server has another file there, or none.
+And a regular file that is open is asked for its attributes by the fid that it
+is open with.
+
+--- a/fs/9p/fid.c
++++ b/fs/9p/fid.c
+@@ -314,3 +314,28 @@
+ 	return v9fs_fid_lookup_with_uid(dentry, uid, any);
+ }
+ 
++/**
++ * v9fs_fid_lookup_attr - lookup for a fid to ask for a file's attributes, or to
++ * set them
++ * @dentry: dentry to look for fid in
++ *
++ * A dentry's own fids were walked to by its name, and the server may have
++ * another file of that name by now. Without a cache a regular file that somebody
++ * has open is asked for by the fid that it is open with: fstat() and fchmod()
++ * are about the open file, and a dentry that a lookup found was compared with
++ * the server's file just then.
++ */
++struct p9_fid *v9fs_fid_lookup_attr(struct dentry *dentry)
++{
++	struct inode *inode = d_inode(dentry);
++	struct p9_fid *fid;
++
++	if (!v9fs_dentry2v9ses(dentry)->cache && S_ISREG(inode->i_mode)) {
++		/* The owner that a server shows can depend on who asks. */
++		fid = v9fs_fid_find_inode(inode, false, current_fsuid(),
++					  d_unhashed(dentry));
++		if (fid)
++			return fid;
++	}
++	return v9fs_fid_lookup(dentry);
++}
+--- a/fs/9p/fid.h
++++ b/fs/9p/fid.h
+@@ -12,6 +12,7 @@
+ struct p9_fid *v9fs_fid_find_inode(struct inode *inode, bool want_writeable,
+ 	kuid_t uid, bool any);
+ struct p9_fid *v9fs_fid_lookup(struct dentry *dentry);
++struct p9_fid *v9fs_fid_lookup_attr(struct dentry *dentry);
+ static inline struct p9_fid *v9fs_parent_fid(struct dentry *dentry)
+ {
+ 	return v9fs_fid_lookup(dentry->d_parent);
+--- a/fs/9p/vfs_dentry.c
++++ b/fs/9p/vfs_dentry.c
+@@ -198,7 +198,7 @@
+ }
+ 
+ /**
+- * v9fs_uncached_lookup_revalidate - is this name still taken on the server?
++ * v9fs_uncached_lookup_revalidate - is this still the name's file on the server?
+  * @dir: directory that the name is looked up in
+  * @name: the name
+  * @dentry: dentry in question
+@@ -206,11 +206,13 @@
+  *
+  * Without a cache a dentry stays only while something uses it: a process that
+  * stands in the directory, or has the file open. The server may have removed
+- * the file meanwhile, or have one of another type there. Where the name is to
+- * be made, such a dentry must not answer for it: mkdir() would say EEXIST and
+- * open(O_CREAT) ENOENT. Other lookups go on without asking: a process keeps the
+- * dentries of all directories above it, and what is done with a file that is
+- * gone fails on the server.
++ * the file meanwhile, or have another there. Then such a dentry must not answer
++ * for the name: where it is to be made, mkdir() would say EEXIST and
++ * open(O_CREAT) ENOENT, and a file that was replaced (programs save so: a new
++ * file is renamed over the old one) would be shown with the old one's inode, for
++ * as long as somebody has that open. Lookups of directories go on without
++ * asking: a process keeps the dentries of all directories above it, and what is
++ * done in one that is gone fails on the server.
+  */
+ static int v9fs_uncached_lookup_revalidate(struct inode *dir,
+ 					   const struct qstr *name,
+@@ -221,18 +223,20 @@
+ 	struct p9_fid *dfid, *fid;
+ 	struct dentry *parent;
+ 	struct inode *inode;
++	bool regular;
+ 	int valid = 1;
+ 
+-	if (!(flags & LOOKUP_CREATE))
++	inode = d_inode_rcu(dentry);
++	if (!inode)
+ 		return 1;
+ 
++	regular = S_ISREG(READ_ONCE(inode->i_mode));
++	if (!regular && !(flags & LOOKUP_CREATE))
++		return 1;
++
+ 	if (flags & LOOKUP_RCU)
+ 		return -ECHILD;
+ 
+-	inode = d_inode(dentry);
+-	if (!inode)
+-		return 1;
+-
+ 	v9ses = v9fs_dentry2v9ses(dentry);
+ 	parent = dget_parent(dentry);
+ 	dfid = v9fs_fid_lookup(parent);
+@@ -244,7 +248,9 @@
+ 	if (dentry->d_parent == parent && !d_unhashed(dentry)) {
+ 		fid = p9_client_walk(dfid, 1, &dentry->d_name.name, 1);
+ 		if (!IS_ERR(fid)) {
+-			valid = fid->qid.type == V9FS_I(inode)->qid.type;
++			valid = fid->qid.type == V9FS_I(inode)->qid.type &&
++				(!regular ||
++				 fid->qid.path == V9FS_I(inode)->qid.path);
+ 			p9_fid_put(fid);
+ 		} else if (fid == ERR_PTR(-ENOENT)) {
+ 			valid = 0;
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -507,7 +507,7 @@
+ 				    "flushing writeback during getattr returned %d\n", retval);
+ 		}
+ 	}
+-	fid = v9fs_fid_lookup(dentry);
++	fid = v9fs_fid_lookup_attr(dentry);
+ 	if (IS_ERR(fid))
+ 		return PTR_ERR(fid);
+ 
+@@ -623,7 +623,10 @@
+ 		WARN_ON(!fid);
+ 	}
+ 	if (!fid) {
+-		fid = v9fs_fid_lookup(dentry);
++		if (iattr->ia_valid & ATTR_SIZE)
++			fid = v9fs_fid_lookup(dentry);
++		else
++			fid = v9fs_fid_lookup_attr(dentry);
+ 		use_dentry = 1;
+ 	}
+ 	if (IS_ERR(fid))

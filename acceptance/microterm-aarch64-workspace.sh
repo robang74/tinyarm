@@ -8,8 +8,9 @@
 # read-only mode lives in an extended attribute, not in the host permissions.
 # Meanwhile the host moves and deletes folders and files that guest processes
 # use: what was moved is found under its new name, and rm there leaves the new
-# folder of the old name alone; what was deleted can be made again (both need
-# the kernel patches of layers-converter/assets/patches/linux).
+# folder of the old name alone; what was deleted can be made again; a file that
+# was replaced is the new one by its name and the old one for who has it open
+# (all need the kernel patches of layers-converter/assets/patches/linux).
 #
 # The pack's image needs a user with uid 1000 (`user`, say) and su.
 #
@@ -73,10 +74,10 @@ mkdir rmme && touch rmme/a && rm -r rmme
 " || fail "as the user"
 stat -c "%u:%g" d/e/f | grep -qx 1000:1000 || fail "the user file is $(stat -c %u:%g d/e/f) for root"
 # In use, and one of them watched, while the host changes them (see below).
-as_user "mkdir proj gone && echo old > proj/f && echo held > held" || fail "mkdir proj gone"
+as_user "mkdir proj gone && echo old > proj/f && echo held > held && echo first > log" || fail "mkdir proj gone"
 as_user "cd proj && exec sleep 600" &
 as_user "cd gone && exec sleep 600" &
-exec 9<held
+exec 8<log 9<held
 if command -v inotifyd >/dev/null; then
   inotifyd - proj >/dev/null &
 elif command -v node >/dev/null; then
@@ -96,6 +97,9 @@ as_user "rm -rf moved && [ ! -e moved ] && grep -q new proj/f" || fail "rm of th
 as_user "mkdir gone" || fail "mkdir of a folder that the host deleted while it was in use"
 as_user "echo again > held" || fail "a file that the host deleted while it was open"
 cat <&9 | grep -q held || fail "the open file itself"
+sizes="$(stat -c %s log) $(stat -Lc %s /proc/self/fd/8)"
+[ "$sizes" = "11 6" ] && [ "$(stat -c %i log)" != "$(stat -Lc %i /proc/self/fd/8)" ] ||
+  fail "a file that the host replaced while it was open: $sizes"
 echo TINYARM_WORKSPACE_OK'
 
 (
@@ -103,6 +107,7 @@ echo TINYARM_WORKSPACE_OK'
   until [ -e host-turn ]; do sleep 0.2; done
   mv proj moved && mkdir proj && echo new > proj/f
   rm -r gone held
+  echo "second one" > log.new && mv log.new log
   touch host-done
 ) &
 host_pid=$!
