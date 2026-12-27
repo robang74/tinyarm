@@ -2729,6 +2729,7 @@ pub const Cpu = struct {
             if (jit_stop) break;
             if (block_steps == 0) break;
             if (single_block) break;
+            if (comptime wasm_jit.enabled) if (wj_opt) |wj| if (wj.hostWaits()) break;
             if (prefer_fast) |pf| {
                 if (block_is_hw_simd) {
                     hw_simd_hits += 1;
@@ -18252,6 +18253,7 @@ pub const Cpu = struct {
             try shared.park(self, hooks);
             return;
         }
+        if (shared.bus.hosts.len != 0) shared.serviceHosts(self.cpu_index);
         self.smp_chunks +%= 1;
         if (self.smp_chunks % 256 == 0) shared.sampleHostCpu(self.cpu_index);
     }

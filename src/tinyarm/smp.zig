@@ -33,6 +33,7 @@ const memory = @import("memory.zig");
 const devices = @import("devices.zig");
 const gicv3 = @import("gicv3.zig");
 const virt = @import("virt.zig");
+const host_device = @import("host_device.zig");
 const hostwake = @import("hostwake.zig");
 const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
@@ -170,6 +171,8 @@ const full_flush_page = std.math.maxInt(u64);
 pub const poll_stop: u32 = 1 << 0;
 pub const poll_tlb: u32 = 1 << 1;
 pub const poll_code: u32 = 1 << 2;
+/// Set by a web host that has an interrupt for the guest (host_device.zig, docs/VIRT.md).
+pub const poll_host: u32 = 1 << 3;
 
 pub const PerCpu = struct {
     /// Single cache-line-isolated SMP poll word checked by compiled Wasm JIT
@@ -347,7 +350,8 @@ pub const Shared = struct {
         for (self.cpus[1..cpu_count]) |cpu| cpu.smp_parked = true;
         per_cpu[0].power.store(.on, .release);
         per_cpu[0].running.store(1, .release);
-        bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu });
+        bus.attachSmp(&self.gic, io, .{ .context = self, .func = kickBootCpu }, if (is_wasm_smp) .{ .context = self, .words = hostWakeWords } else null);
+        for (bus.hosts) |*host| host.stop = &self.stop;
         return self;
     }
 
@@ -500,6 +504,22 @@ pub const Shared = struct {
         _ = index;
         const self: *Shared = @ptrCast(@alignCast(context));
         self.kick(0);
+    }
+
+    /// The words that core `index` sleeps on and polls while it runs.
+    fn hostWakeWords(context: *anyopaque, index: u32) host_device.WakeWords {
+        const self: *Shared = @ptrCast(@alignCast(context));
+        const per = &self.per_cpu[index];
+        return .{ .wake = @intFromPtr(&per.wake.raw), .poll = @intFromPtr(&per.poll_flags.raw) };
+    }
+
+    /// Between chunks: interrupts that a host has set without calling us.
+    pub fn serviceHosts(self: *Shared, index: u32) void {
+        const per = &self.per_cpu[index];
+        // First, as in smpServiceTlb: a host that sets the bit again after this one
+        // was cleared is seen next time.
+        if ((per.poll_flags.load(.monotonic) & poll_host) != 0) _ = per.poll_flags.fetchAnd(~poll_host, .seq_cst);
+        self.bus.syncHostIrqs();
     }
 
     // -- PSCI ----------------------------------------------------------------
@@ -700,6 +720,7 @@ pub const Shared = struct {
         // then kicks sees this core not running, or this core sees the change.
         const nothing_pending = !self.stop.load(.seq_cst) and
             !self.pause_requested.load(.seq_cst) and
+            !self.bus.hostIrqPending() and
             self.gic.signal[cpu.cpu_index].val.load(.seq_cst) >= cpu.icc_pmr_el1 and
             (cpu.cpu_index != 0 or !self.bus.host_work.load(.seq_cst)) and
             (idle_wait == null or @atomicLoad(usize, &self.bus.pending_notify_len, .seq_cst) == 0);

@@ -11,6 +11,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const boot = @import("boot.zig");
 const config = @import("config.zig");
+const host_device = @import("host_device.zig");
 
 pub const magic: u32 = std.mem.readInt(u32, "TARM", .little);
 pub const version: u32 = 1;
@@ -52,12 +53,19 @@ pub const Info = extern struct {
     /// as tinyarm_request_stop does (wake it too). 0 elsewhere.
     stop_host: u64 = 0,
     displays: [config.max_displays]Display = @splat(std.mem.zeroes(Display)),
+    /// Devices whose queues the host serves, and the address of the first one's
+    /// record (host_device.zig); the others follow it.
+    host_device_count: u32 = 0,
+    _pad: u32 = 0,
+    host_devices: u64 = 0,
 };
 
 comptime {
     std.debug.assert(@sizeOf(Display) == 32);
     std.debug.assert(@offsetOf(Info, "ram_addr") == 16);
     std.debug.assert(@offsetOf(Info, "displays") == 56);
+    std.debug.assert(@offsetOf(Info, "host_device_count") == 120);
+    std.debug.assert(@offsetOf(Info, "host_devices") == 128 and @sizeOf(Info) == 136);
 }
 
 var info: Info = .{};
@@ -67,7 +75,7 @@ pub fn get() callconv(.c) *const Info {
 }
 
 /// The machine's RAM is loaded: publish it.
-pub fn publish(ram: []u8, displays: []const config.Display, wake: ?*const u32, stop: ?*const u8) void {
+pub fn publish(ram: []u8, displays: []const config.Display, hosts: []host_device.HostDevice, wake: ?*const u32, stop: ?*const u8) void {
     info.display_count = @intCast(displays.len);
     info.ram_addr = boot.ram_base_addr;
     info.ram_size = ram.len;
@@ -82,17 +90,21 @@ pub fn publish(ram: []u8, displays: []const config.Display, wake: ?*const u32, s
         .stride = @intCast(display.rowBytes()),
         .format = display.format,
     };
+    info.host_device_count = @intCast(hosts.len);
+    info.host_devices = if (hosts.len != 0) host_device.recordsAddress() else 0;
+    host_device.publish(hosts);
     @atomicStore(u32, &info.state, State.running, .seq_cst);
 }
 
 /// The machine is about to free its RAM.
 pub fn withdraw() void {
     @atomicStore(u32, &info.state, State.none, .seq_cst);
+    host_device.withdraw();
 }
 
 test "published RAM and displays" {
     var ram: [4096]u8 = undefined;
-    publish(&ram, &.{.{ .addr = boot.ram_base_addr, .width = 8, .height = 4, .frame_addr = boot.ram_base_addr + 128 }}, null, null);
+    publish(&ram, &.{.{ .addr = boot.ram_base_addr, .width = 8, .height = 4, .frame_addr = boot.ram_base_addr + 128 }}, &.{}, null, null);
     defer withdraw();
     const seen = get();
     try std.testing.expectEqual(State.running, seen.state);
@@ -100,4 +112,5 @@ test "published RAM and displays" {
     try std.testing.expectEqual(@as(u32, 1), seen.display_count);
     try std.testing.expectEqual(@as(u32, 32), seen.displays[0].stride);
     try std.testing.expectEqual(config.fourcc("XR24"), seen.displays[0].format);
+    try std.testing.expectEqual(@as(u32, 0), seen.host_device_count);
 }

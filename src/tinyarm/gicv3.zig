@@ -214,6 +214,13 @@ pub const Gic3 = struct {
         self.sendKicks(kicks);
     }
 
+    /// The core that SPI `intid` goes to now.
+    pub fn spiCpu(self: *Gic3, intid: u32) u32 {
+        self.lock();
+        defer self.unlock();
+        return self.spiTarget(intid);
+    }
+
     // -- CPU interface (ICC_* system registers) -----------------------------
 
     /// ICC_IAR1_EL1: acknowledges the interrupt core `cpu` signals, if its
@@ -361,6 +368,11 @@ pub const Gic3 = struct {
     }
 
     pub const CpuRegister = enum { ctlr, igrpen1, bpr1 };
+
+    /// Whether a write to `addr` may send an SPI to another core.
+    pub fn isRoute(addr: u64) bool {
+        return addr >= boot.gic_dist_base_addr + 0x6000 and addr < boot.gic_dist_base_addr + 0x6000 + 8 * max_irqs;
+    }
 
     // -- MMIO ----------------------------------------------------------------
 
@@ -639,7 +651,8 @@ fn compressEdge(value: u32) u32 {
     return bits;
 }
 
-fn testGic(cpu_count: u32) Gic3 {
+/// One that is on and takes every interrupt that a test enables.
+pub fn testGic(cpu_count: u32) Gic3 {
     var gic = Gic3.init(std.testing.io, cpu_count);
     gic.ctlr = gicd_ctlr_grp1ns;
     for (0..cpu_count) |cpu| {

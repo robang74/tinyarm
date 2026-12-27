@@ -26,6 +26,11 @@ pub const max_displays = 2;
 pub const max_uarts = 2;
 /// virtio-mmio transports of the `virt` machine, as on QEMU's.
 pub const virt_virtio_slots = 32;
+/// Devices of the `virt` machine whose queues the host serves (`hostN`), and what
+/// one has room for in its record (host_device.zig).
+pub const max_host_devices = 4;
+pub const max_host_queues = 4;
+pub const host_config_size = 64;
 
 /// `machine` in the config.
 pub const Machine = enum {
@@ -124,6 +129,22 @@ pub const Eth = struct {
     }
 };
 
+/// A virtio device whose queues the host serves: TinyARM is only its transport
+/// (host_device.zig).
+pub const HostDevice = struct {
+    /// The virtio device ID, 16 for a GPU.
+    device_id: u32,
+    /// Bits of the features that the host offers. VIRTIO_F_VERSION_1 always is.
+    features: u64 = 0,
+    queues: u8 = 1,
+    /// The largest queue that a driver may make, a power of two.
+    queue_size: u16 = 256,
+    /// The device's config space at the start.
+    config: [host_config_size]u8 = @splat(0),
+    /// The virtio-mmio transport; null: the first free.
+    slot: ?u8 = null,
+};
+
 /// How a 9p share presents ownership and permissions to the guest. `fsN`
 /// configures the share the guest mounts with tag `wasiN` (0: the host
 /// root, 1: the pack, 2: the workspace).
@@ -205,6 +226,7 @@ pub const Config = struct {
     rng: bool = false,
     rng_slot: ?u8 = null,
     displays: []Display = &.{},
+    host_devices: []HostDevice = &.{},
 
     pub fn machineKind(self: Config) ?Machine {
         return std.meta.stringToEnum(Machine, self.machine);
@@ -233,6 +255,7 @@ pub const Config = struct {
         allocator.free(self.images);
         allocator.free(self.words);
         allocator.free(self.displays);
+        allocator.free(self.host_devices);
     }
 
     /// Feeds the source to `hasher`, minus the `fsN` entries.
@@ -324,6 +347,7 @@ const Parser = struct {
         var images: std.ArrayList(Image) = .empty;
         var words: std.ArrayList(Word) = .empty;
         var displays: std.ArrayList(Display) = .empty;
+        var host_devices: std.ArrayList(HostDevice) = .empty;
         var entry: ?u64 = null;
         var uarts: u8 = 1;
         var cpus: u32 = 1;
@@ -334,6 +358,7 @@ const Parser = struct {
             images.deinit(self.allocator);
             words.deinit(self.allocator);
             displays.deinit(self.allocator);
+            host_devices.deinit(self.allocator);
             if (machine) |value| self.allocator.free(value);
             bios.deinit(self.allocator);
             kernel.deinit(self.allocator);
@@ -436,6 +461,9 @@ const Parser = struct {
                     try displays.append(self.allocator, try self.parseDisplay());
                     try self.endArrayItem();
                 }
+            } else if (isNumberedKey(key, "host")) {
+                if (host_devices.items.len == max_host_devices) return error.TooManyHostDevices;
+                try host_devices.append(self.allocator, try self.parseHostDevice());
             } else {
                 try self.skipValue();
             }
@@ -476,6 +504,8 @@ const Parser = struct {
         const owned_words = try words.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(owned_words);
         const owned_displays = try displays.toOwnedSlice(self.allocator);
+        errdefer self.allocator.free(owned_displays);
+        const owned_host_devices = try host_devices.toOwnedSlice(self.allocator);
         return .{
             .cfg_filename = cfg_filename_copy,
             .machine = machine.?,
@@ -499,6 +529,7 @@ const Parser = struct {
             .rng = rng,
             .rng_slot = rng_slot,
             .displays = owned_displays,
+            .host_devices = owned_host_devices,
         };
     }
 
@@ -620,6 +651,53 @@ const Parser = struct {
         if (row > std.math.maxInt(u32)) return error.InvalidDisplayStride;
         if (if (display.isRgb32()) row < @as(u64, display.width) * 4 else display.stride == 0) return error.InvalidDisplayStride;
         return display;
+    }
+
+    /// `{ device_id: 16, features: "0x3", queues: 2, config: [0, 0, 0, 0, 1], slot: 4 }`.
+    fn parseHostDevice(self: *Parser) !HostDevice {
+        var device: HostDevice = .{ .device_id = 0 };
+        try self.expectByte('{');
+        while (!self.consumeByte('}')) {
+            const key = try self.parsePropertyName();
+            defer self.allocator.free(key);
+            try self.expectByte(':');
+            if (std.mem.eql(u8, key, "device_id")) {
+                device.device_id = try self.parseU32();
+            } else if (std.mem.eql(u8, key, "features")) {
+                device.features = try self.parseBits();
+            } else if (std.mem.eql(u8, key, "queues")) {
+                const count = try self.parseInteger();
+                if (count < 1 or count > max_host_queues) return error.InvalidQueueCount;
+                device.queues = @intCast(count);
+            } else if (std.mem.eql(u8, key, "queue_size")) {
+                const size = try self.parseInteger();
+                if (!std.math.isPowerOfTwo(size) or size > 1024) return error.InvalidQueueSize;
+                device.queue_size = @intCast(size);
+            } else if (std.mem.eql(u8, key, "config")) {
+                try self.expectByte('[');
+                var len: usize = 0;
+                while (!self.consumeByte(']')) : (len += 1) {
+                    if (len == host_config_size) return error.DeviceConfigTooLarge;
+                    device.config[len] = std.math.cast(u8, try self.parseInteger()) orelse return error.IntegerTooLarge;
+                    try self.endArrayItem();
+                }
+            } else if (std.mem.eql(u8, key, "slot")) {
+                device.slot = try self.parseSlot();
+            } else {
+                try self.skipValue();
+            }
+            try self.endMember();
+        }
+        if (device.device_id == 0) return error.MissingDeviceId;
+        return device;
+    }
+
+    /// 64 bits: a number, or one in a string, for what JSON writers round.
+    fn parseBits(self: *Parser) !u64 {
+        if (self.peekByte() != '"') return self.parseInteger();
+        const text = try self.parseString();
+        defer self.allocator.free(text);
+        return std.fmt.parseInt(u64, text, 0);
     }
 
     fn parseShare(self: *Parser) !Share {
@@ -1005,7 +1083,10 @@ test "the virt machine" {
         \\  displays: [{ addr: 0x79450000, width: 720, height: 1600, stride: 2944,
         \\               format: "AB24", frame_addr: 0x798b500c }],
         \\  drive0: { file: "data.img", readonly: false, slot: 31 },
-        \\  eth0: { driver: "wsproxy", mac: "52:54:00:12:34:56", slot: 29 } }
+        \\  eth0: { driver: "wsproxy", mac: "52:54:00:12:34:56", slot: 29 },
+        \\  host0: { device_id: 16, features: "0x8000000000000003", queues: 2, queue_size: 128,
+        \\           config: [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x02], slot: 28 },
+        \\  host1: { device_id: 4, features: 0x10 } }
     );
     defer cfg.deinit(allocator);
     try std.testing.expectEqual(Machine.virt, cfg.machineKind().?);
@@ -1031,6 +1112,15 @@ test "the virt machine" {
     try std.testing.expect(!cfg.drives[0].isReadOnly(0));
     try std.testing.expectEqualStrings("52:54:00:12:34:56", cfg.eths[0].mac.?);
     try std.testing.expectEqual(@as(?u8, 29), cfg.eths[0].slot);
+    const gpu: HostDevice = .{
+        .device_id = 16,
+        .features = 1 << 63 | 0b11,
+        .queues = 2,
+        .queue_size = 128,
+        .config = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2 } ++ @as([51]u8, @splat(0)),
+        .slot = 28,
+    };
+    try std.testing.expectEqualDeep(@as([]const HostDevice, &.{ gpu, .{ .device_id = 4, .features = 0x10 } }), cfg.host_devices);
 }
 
 test "virt defaults leave the other machine as it was" {
@@ -1044,7 +1134,7 @@ test "virt defaults leave the other machine as it was" {
     try std.testing.expectEqual(@as(?u64, null), cfg.entry);
     try std.testing.expectEqual(@as(u8, 1), cfg.uarts);
     try std.testing.expect(!cfg.rng);
-    try std.testing.expectEqual(@as(usize, 0), cfg.images.len + cfg.words.len + cfg.displays.len);
+    try std.testing.expectEqual(@as(usize, 0), cfg.images.len + cfg.words.len + cfg.displays.len + cfg.host_devices.len);
     try std.testing.expectEqual(@as(?u8, null), cfg.drives[0].slot);
     try std.testing.expectEqual(@as(?[]const u8, null), cfg.eths[0].mac);
 }
@@ -1052,6 +1142,9 @@ test "virt defaults leave the other machine as it was" {
 test "mistakes in a virt config are errors" {
     // The allocator also checks that a failed parse frees what it had.
     const allocator = std.testing.allocator;
+    const zeroes_8 = "0, 0, 0, 0, 0, 0, 0, 0, ";
+    const zeroes_64 = zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8 ++ zeroes_8;
+    const host = "host0: { device_id: 16 }, ";
     const cases = [_]struct { []const u8, anyerror }{
         .{ "images: [{ file: \"a\" }]", error.MissingImageAddress },
         .{ "images: [{ addr: 1 }]", error.MissingImageFile },
@@ -1071,6 +1164,15 @@ test "mistakes in a virt config are errors" {
         .{ "displays: [{ addr: 0x40000000, width: 8, height: 8 }], memory_size: 0x100000000000", error.Overflow },
         .{ "uarts: 3", error.TooManyUarts },
         .{ "cpus: 0", error.InvalidCoreCount },
+        .{ "host0: { queues: 1 }", error.MissingDeviceId },
+        .{ "host0: { device_id: 16, queues: 5 }", error.InvalidQueueCount },
+        .{ "host0: { device_id: 16, queue_size: 100 }", error.InvalidQueueSize },
+        .{ "host0: { device_id: 16, queue_size: 2048 }", error.InvalidQueueSize },
+        .{ "host0: { device_id: 16, features: \"0x10000000000000000\" }", error.Overflow },
+        .{ "host0: { device_id: 16, config: [256] }", error.IntegerTooLarge },
+        .{ "host0: { device_id: 16, config: [" ++ zeroes_64 ++ "0] }", error.DeviceConfigTooLarge },
+        .{ "host0: { device_id: 16, slot: 32 }", error.InvalidVirtioSlot },
+        .{ "displays: [{ addr: 0x40000000, width: 8, height: 8 }], " ++ host ++ host ++ host ++ host ++ host, error.TooManyHostDevices },
     };
     for (cases) |case| {
         const text, const expected = case;

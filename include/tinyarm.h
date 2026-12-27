@@ -192,9 +192,66 @@ typedef struct {
   uint64_t wake_host; /* web build only (docs/VIRT.md), else 0 */
   uint64_t stop_host; /* likewise */
   tinyarm_display displays[2];
+  uint32_t host_device_count; /* `hostN` in the config, see below */
+  uint32_t reserved;
+  uint64_t host_devices; /* address of the first one's tinyarm_host_device; the others follow */
 } tinyarm_machine;
 
 const tinyarm_machine *tinyarm_machine_info(void);
+
+/*
+ * virtio devices that this program serves (`hostN` in the config of the `virt`
+ * machine): TinyARM is the transport, the program reads and writes the queues in guest
+ * RAM. docs/VIRT.md, "Devices the host serves", says what each field is for. The words
+ * the two sides change while the machine runs are read and written atomically: `status`,
+ * `kick`, `interrupt`, `resets`, `config_generation`, the queues' `ready`, `config`.
+ *
+ * A thread of the program goes round like this:
+ *
+ *   seen = tinyarm_host_device_wait(0, seen, UINT64_MAX);
+ *   if (machine->state != TINYARM_MACHINE_RUNNING) end;
+ *   if (device->resets != device->reset_seen) {
+ *     forget every queue and request;
+ *     tinyarm_host_device_reset_done(0, device->resets);
+ *   }
+ *   for each queue with `ready`: serve what is in the available ring, write the used ring;
+ *   if anything was used: tinyarm_host_device_interrupt(0, 1);
+ */
+typedef struct {
+  uint32_t ready;
+  uint32_t size;
+  uint64_t desc; /* guest-physical, like the next two */
+  uint64_t avail;
+  uint64_t used;
+} tinyarm_host_queue;
+
+typedef struct {
+  uint32_t device_id; /* the program stores 0 to take the device away before the guest looks */
+  uint32_t status;    /* the virtio status register */
+  uint32_t kick;      /* +1 at a queue notify and a change of `status` or `config` */
+  uint32_t interrupt; /* 1: used buffers, 2: `config` changed; the guest clears them */
+  uint32_t reset_seen;
+  uint32_t resets;
+  uint64_t driver_features; /* valid once FEATURES_OK (8) is in `status` */
+  uint32_t queue_count;
+  uint32_t config_generation; /* the program counts it up when it changes `config` */
+  uint64_t irq_wake;          /* web build only, else 0 */
+  uint8_t config[64];
+  tinyarm_host_queue queues[4];
+  uint64_t irq_poll; /* web build only, else 0 */
+  uint64_t reserved;
+} tinyarm_host_device;
+
+/*
+ * All three are thread-safe; `index` is the device's place in the config. wait returns
+ * the device's `kick` once it is not `seen` or `timeout_ns` have passed, also when the
+ * machine ends; it may return sooner. interrupt sets `bits` in `interrupt` and has the guest look at once; -1
+ * when no machine with that device runs. reset_done tells the guest, which waits for
+ * it, that the program is done with what it had before reset number `resets`.
+ */
+uint32_t tinyarm_host_device_wait(int index, uint32_t seen, uint64_t timeout_ns);
+int tinyarm_host_device_interrupt(int index, uint32_t bits);
+void tinyarm_host_device_reset_done(int index, uint32_t resets);
 
 /*
  * Thread-safe: ask the running VM to stop. tinyarm_main (and
