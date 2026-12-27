@@ -38,7 +38,7 @@
 #define FS_PAD_STATE    798
 
 #define FS_BUDGET       800
-#define FS_STOP_REASON  804
+#define FS_EXCEPTION_COST 804
 #define FS_CPU_PTR      808
 #define FS_MEM_PTR      816
 

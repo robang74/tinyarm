@@ -3092,7 +3092,9 @@ pub const FastState = extern struct {
     _pad_state: [2]u8 = @splat(0),
 
     budget: i32 = 0,
-    stop_reason: u32 = 0,
+    /// What an exception takes from the budget: as much as several branches, for it takes
+    /// longer, but only one in the short bursts of the JIT.
+    exception_cost: i32 = 16,
     cpu_ptr: ?*aarch64_cpu.Cpu = null,
     mem_ptr: ?*memory.MachineMemory = null,
 
@@ -3747,6 +3749,7 @@ pub const FastEngine = struct {
         self.active_hooks = hooks;
         self.poll_count = 0;
         self.burst_budget = 16384;
+        self.state.exception_cost = 16;
         // Normal mode: poll every ~2048 backedges/cross-page jumps.
         // Exit back to runForWithHooks after a few polls (or immediately on IRQ/WFI/stop).
         // When AOT blocks are active in hybrid mode, yield slightly sooner so execution
@@ -3778,6 +3781,7 @@ pub const FastEngine = struct {
         self.syncFromCpu(cpu, mem, false, 65536, null);
         self.burst_budget = branch_budget;
         self.state.budget = branch_budget;
+        self.state.exception_cost = 1;
         self.active_err = null;
         self.active_hooks = null;
         self.poll_count = 0;
@@ -4161,35 +4165,34 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
 
     engine.leaveAssembly(cpu);
 
-    if (exact and state.retired >= state.exact_rem) return null;
-    if (cpu.power_down or cpu.wfi_wait or cpu.irq_window) return null;
-    if ((state.flags & (flag_fp_trap | flag_fp_special)) != 0) return null;
-    if (comptime FastEngine.enable_cold_stats) engine.stat_resolves += 1;
-
-    if (!exact) {
-        // Quick async/budget check on resolve
-        if (state.budget <= 0 or engine.pool.reclaim_requested.load(.acquire) != 0) {
-            if (fastPoll(state) == 0) return null;
-        }
-    }
-
-    const pc = state.pc;
-    if ((pc & 3) != 0) {
-        engine.syncToCpu(cpu);
-        cpu.debug_fault_addr = pc;
-        cpu.debug_fault_access = .execute;
-        if (cpu.tryTakeSyncException(mem, pc, error.PcAlignmentFault)) {
-            state.retired += 1;
-            engine.refreshAfterSlow(cpu, exact);
-            if (exact and state.retired >= state.exact_rem) return null;
-            return fastResolve(state);
-        }
-        engine.active_err = error.PcAlignmentFault;
-        return null;
-    }
-
-    const va_page = pc & ~@as(u64, 0xfff);
+    // Goes round when the fetch takes an exception, and when another core changed
+    // the code or the pages meanwhile.
     while (true) {
+        if (exact and state.retired >= state.exact_rem) return null;
+        if (cpu.power_down or cpu.wfi_wait or cpu.irq_window) return null;
+        if ((state.flags & (flag_fp_trap | flag_fp_special)) != 0) return null;
+        if (comptime FastEngine.enable_cold_stats) engine.stat_resolves += 1;
+
+        if (!exact) {
+            // Every exception comes through here, and a guest can take nothing else
+            // for ever, as one does whose vectors cannot be fetched. So they count, as
+            // the branches do.
+            state.budget -= state.exception_cost;
+            // Quick async/budget check on resolve
+            if (state.budget <= 0 or engine.pool.reclaim_requested.load(.acquire) != 0) {
+                if (fastPoll(state) == 0) return null;
+            }
+        }
+
+        const pc = state.pc;
+        if ((pc & 3) != 0) {
+            cpu.debug_fault_addr = pc;
+            cpu.debug_fault_access = .execute;
+            if (takeFetchException(engine, cpu, mem, error.PcAlignmentFault)) continue;
+            return null;
+        }
+
+        const va_page = pc & ~@as(u64, 0xfff);
         if (cpu.smpShared()) |shared| {
             if (shared.decoded_epoch.load(.seq_cst) != cpu.decoded_epoch) {
                 cpu.smpSyncDecodedEpoch();
@@ -4197,14 +4200,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
         }
         const pe_before = engine.pool.pool_epoch.load(.acquire);
         const pg = engine.findOrDecodePage(cpu, mem, pc) catch |err| {
-            engine.syncToCpu(cpu);
-            if (cpu.tryTakeSyncException(mem, pc, err)) {
-                state.retired += 1;
-                engine.refreshAfterSlow(cpu, exact);
-                if (exact and state.retired >= state.exact_rem) return null;
-                return fastResolve(state);
-            }
-            engine.active_err = err;
+            if (takeFetchException(engine, cpu, mem, err)) continue;
             return null;
         } orelse return null;
 
@@ -4233,6 +4229,19 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
         if (exact) return engine.applyExactPatch(pg, insn_idx);
         return @ptrCast(&pg.insns[insn_idx]);
     }
+}
+
+/// False: the guest cannot take it, and the machine ends with `err`.
+fn takeFetchException(engine: *FastEngine, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, err: anyerror) bool {
+    const state = &engine.state;
+    engine.syncToCpu(cpu);
+    if (!cpu.tryTakeSyncException(mem, state.pc, err)) {
+        engine.active_err = err;
+        return false;
+    }
+    state.retired += 1;
+    engine.refreshAfterSlow(cpu, (state.flags & flag_exact) != 0);
+    return true;
 }
 
 fn fastCold(state: *FastState, ir: *FastInsn) callconv(.c) ?[*]FastInsn {
