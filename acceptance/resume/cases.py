@@ -336,18 +336,23 @@ def main():
         sys.exit(f'no case has "{options.only}" in its name')
     runner = Runner(options)
     turn = threading.Condition()
-    free, failed, waiting = [options.jobs], [], list(enumerate(cases))
+    # A machine with more than two cores has the host for itself. These come last, so that
+    # nobody waits for the host in between.
+    waiting = sorted(enumerate(cases), key=lambda numbered: numbered[1].cores > 2)
+    free, failed = [options.jobs], []
     started = time.monotonic()
+
+    def share_of(case):
+        return min(options.jobs, 1 if case.cores <= 2 else 2)
 
     def worker():
         while True:
             with turn:
+                turn.wait_for(lambda: not waiting or free[0] >= share_of(waiting[0][1]))
                 if not waiting:
                     return
                 number, case = waiting.pop(0)
-                # A machine with more than two cores has the host for itself.
-                share = min(options.jobs, 1 if case.cores <= 2 else 2)
-                turn.wait_for(lambda: free[0] >= share)
+                share = share_of(case)
                 free[0] -= share
             began, folder = time.monotonic(), f'{options.work}/{number:03d}'
             try:
