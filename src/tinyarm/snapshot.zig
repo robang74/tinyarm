@@ -41,13 +41,13 @@ const wasm_jit = @import("wasm_jit/runtime.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
 
-const magic = "TASNAP01".*;
+pub const magic = "TASNAP01".*;
 /// Packed sparse RAM snapshot format used on WebAssembly (OPFS files are not
 /// guaranteed sparse on all browser filesystems and Wasm cannot mmap files).
-const sparse_magic = "TASNAP02".*;
-const header_size = 4096;
+pub const sparse_magic = "TASNAP02".*;
+pub const header_size = 4096;
 /// RAM offset alignment: a multiple of every host page size, so it can be mapped.
-const ram_alignment = 64 * 1024;
+pub const ram_alignment = 64 * 1024;
 /// Page granularity for packed sparse RAM runs (matches Linux guest 4 KiB pages).
 const sparse_page_size = 4096;
 
@@ -61,7 +61,7 @@ fn hostPath(path: []const u8) []const u8 {
     return if (relative.len == 0) "." else relative;
 }
 
-const Header = extern struct {
+pub const Header = extern struct {
     magic: [8]u8,
     layout_hash: u64,
     pack_identity: u64,
@@ -300,7 +300,12 @@ pub fn writeState(io: std.Io, w: *std.Io.Writer, machine: Machine) !void {
     if (smpOf(machine)) |shared| {
         for (1..cores) |index| {
             try w.writeAll(std.mem.asBytes(shared.cpus[index]));
-            try w.writeAll(std.mem.asBytes(&shared.savedCore(@intCast(index))));
+            // SavedCore field by field: between them there is what the host's stack had.
+            const core = shared.savedCore(@intCast(index));
+            comptime std.debug.assert(@offsetOf(smp.Shared.SavedCore, "entry") == 8 and @offsetOf(smp.Shared.SavedCore, "context") == 16);
+            try w.writeInt(u64, core.power, .little);
+            try w.writeInt(u64, core.entry, .little);
+            try w.writeInt(u64, core.context, .little);
         }
         try shared.gic.writeState(w);
     }
@@ -750,15 +755,15 @@ test "packed sparse RAM roundtrip preserves non-zero runs and holes" {
     try std.testing.expectEqualSlices(u8, src, dst);
 }
 
-/// A machine without a guest, for save and restore.
-const TestMachine = struct {
+/// A machine without a guest, for tests.
+pub const TestMachine = struct {
     cpu: aarch64_cpu.Cpu,
     bus: devmod.DeviceBus,
     mem: memory.MachineMemory,
     runtime: virtio_runtime.Runtime,
     machine: Machine,
 
-    fn init(self: *TestMachine, cores: u32, image: boot.LoadedImage) !void {
+    pub fn init(self: *TestMachine, cores: u32, image: boot.LoadedImage) !void {
         const allocator = std.testing.allocator;
         const io = std.testing.io;
         self.bus = try .init(allocator, &.{}, &.{});
@@ -777,14 +782,14 @@ const TestMachine = struct {
         };
     }
 
-    fn deinit(self: *TestMachine) void {
+    pub fn deinit(self: *TestMachine) void {
         if (self.machine.smp) |shared| shared.destroy();
         self.cpu.deinit();
         self.runtime.deinit();
         self.bus.deinit(std.testing.allocator);
     }
 
-    fn imageOf(ram: []align(std.heap.page_size_min) u8) boot.LoadedImage {
+    pub fn imageOf(ram: []align(std.heap.page_size_min) u8) boot.LoadedImage {
         return .{ .ram = ram, .low_ram = &.{}, .layout = .{
             .ram_size = ram.len,
             .kernel_offset = 0,

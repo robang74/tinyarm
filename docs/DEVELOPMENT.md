@@ -44,8 +44,8 @@ loads, for each kind of build. The web build tells them to the page (section
 
 **Raise `machine_format`** when a guest that goes on, or the file, can notice the change:
 
-- what the guest sees is another thing: ID registers, device tree, addresses, interrupts, virtio
-  features, firmware calls;
+- a line of `src/tinyarm/guest-view.txt` is another one: ID registers, device tree, addresses,
+  interrupts, virtio features, firmware calls, the order of the saved state;
 - the state has more in it, or something else;
 - a saved field means something else, or the code that saves or restores works differently;
 - the build can save a state that earlier ones never wrote.
@@ -80,6 +80,10 @@ code, and says which are new.
   `zig build web`, `zig build lib -Djit=false`, `zig build lib -Dtarget=aarch64-linux`,
   `zig build lib -Dtarget=x86_64-linux`.
 - To give formats up, delete their rows.
+
+**`guest-view.txt`** is written by a unit test from the running code. When it differs, `make test`
+fails, shows the first line, and puts the new text into `.zig-cache/guest-view.txt`. If the change
+is meant, raise `machine_format`, run the tests again and copy that file over the old one.
 
 ## Acceptance Gates
 

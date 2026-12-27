@@ -923,7 +923,7 @@ pub fn service(
     }
 }
 
-fn handleRequest(
+pub fn handleRequest(
     allocator: std.mem.Allocator,
     io: std.Io,
     backend: *Backend,
@@ -1847,7 +1847,7 @@ fn readDirectory(
     }
 }
 
-const P9Reader = struct {
+pub const P9Reader = struct {
     data: []const u8,
     pos: usize = 0,
 

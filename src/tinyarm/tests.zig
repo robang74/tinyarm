@@ -24,6 +24,7 @@ test {
     _ = @import("gicv3.zig");
     _ = @import("smp.zig");
     _ = @import("snapshot.zig");
+    _ = @import("guest_view.zig");
     _ = @import("hostwake.zig");
     _ = @import("host_clock.zig");
     _ = @import("virt.zig");
