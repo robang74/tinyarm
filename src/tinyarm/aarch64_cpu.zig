@@ -2861,7 +2861,9 @@ pub const Cpu = struct {
                 try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps)) else try self.runDecodedGeneralBlockHot(mem, start_pc, block, max_steps),
             .user_scalar => blk: {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
+                // Another core changed the page while it was decoded: such a block runs once,
+                // and its tag, by which threaded code knows its PC, is gone.
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len and block.tag == start_pc) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
                 if (comptime builtin.target.cpu.arch.isWasm()) {
                     var last_block: *DecodedBlock = block;
                     var chained_action: wasm_jit.ColdAction = .none;
@@ -2903,7 +2905,7 @@ pub const Cpu = struct {
             },
             .general => blk: {
                 self.recordDecodedBlockTrace(start_pc, block);
-                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
+                if (threaded_dispatch and self.threaded_enabled and max_steps >= block.len and block.tag == start_pc) break :blk try self.runThreadedBlocks(mem, block, max_steps, prev);
                 if (comptime builtin.target.cpu.arch.isWasm()) {
                     var last_block: *DecodedBlock = block;
                     var chained_action: wasm_jit.ColdAction = .none;
