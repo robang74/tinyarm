@@ -145,10 +145,15 @@ jobs:
         run: CPUS=$(nproc) acceptance/resume/linux/build-pack.sh ~/resume-guest/pack.tar.xz
 
   # Machines that people have saved go on after an update. For a pull request the newest
-  # release saves some, for a tag every release in acceptance/resume/resume-from.txt.
+  # release saves some, for a tag every release in acceptance/resume/resume-from.txt. A tag
+  # takes some two minutes longer with each release there: `not-run` in the list leaves one out.
   resume:
-    name: resume (ubuntu-latest-arm)
+    name: resume (${{ matrix.build }}, ubuntu-latest-arm)
     needs: resume-guest
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [jit, nojit, web]
     runs-on: ubuntu-latest-arm
     timeout-minutes: 30
     steps:
@@ -173,6 +178,7 @@ jobs:
           curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ --strip-components=1 -C ~/zig
       - run: echo "$HOME/zig" >> "$GITHUB_PATH"
       - uses: actions/setup-node@v4
+        if: matrix.build == 'web'
         with:
           node-version: 26
       # When a release is added to the list, the others' engines come from the older cache.
@@ -180,9 +186,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/tinyarm-resume
-          key: resume-engines-${{ env.ZIG_VERSION }}-${{ hashFiles('acceptance/resume/engine.sh', 'acceptance/resume/target.sh') }}-${{ hashFiles('acceptance/resume/resume-from.txt') }}
+          key: resume-${{ matrix.build }}-${{ env.ZIG_VERSION }}-${{ hashFiles('acceptance/resume/engine.sh', 'acceptance/resume/target.sh') }}-${{ hashFiles('acceptance/resume/resume-from.txt') }}
           restore-keys: |
-            resume-engines-${{ env.ZIG_VERSION }}-${{ hashFiles('acceptance/resume/engine.sh', 'acceptance/resume/target.sh') }}-
+            resume-${{ matrix.build }}-${{ env.ZIG_VERSION }}-${{ hashFiles('acceptance/resume/engine.sh', 'acceptance/resume/target.sh') }}-
       - name: Get the Linux guest from the cache
         uses: actions/cache@v4
         with:
@@ -190,7 +196,7 @@ jobs:
           key: resume-guest-${{ hashFiles('acceptance/resume/linux/**', 'acceptance/resume/work.S', 'layers-converter/assets/patches/linux/**', 'layers-converter/assets/config/tinyarm/linux_arm64_config') }}
       - name: Machines of earlier releases go on
         env:
-          TINYARM_RESUME_BUILDS: jit nojit web
+          TINYARM_RESUME_BUILDS: ${{ matrix.build }}
         run: |
           export TINYARM_RESUME_PACK=~/resume-guest/pack.tar.xz
           TINYARM_RESUME_PACK_SHA256=$(sha256sum "$TINYARM_RESUME_PACK" | cut -d' ' -f1)

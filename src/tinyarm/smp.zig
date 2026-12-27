@@ -760,8 +760,12 @@ pub const Shared = struct {
     /// A broadcast TLBI from core `from` (already flushed locally): asks the
     /// cores that may hold affected entries to flush. Returns the generation
     /// and the cores a following DSB waits for.
+    ///
+    /// Another core can take a later number, ask and be answered between our taking of
+    /// this one and our asking. The core we ask is past our number then: it would not
+    /// look at what we queued, and we would not wait for it. Then we take a new one.
     pub fn requestTlbFlush(self: *Shared, from: u32, scope: TlbScope, page: ?u64) struct { generation: u64, targets: u64 } {
-        const generation = self.tlb_generation.fetchAdd(1, .seq_cst) + 1;
+        var generation = self.tlb_generation.fetchAdd(1, .seq_cst) + 1;
         var targets: u64 = 0;
         for (self.per_cpu, 0..) |*per, index| {
             if (index == from) continue;
@@ -777,7 +781,9 @@ pub const Shared = struct {
                 },
             }
             per.queueTlbPage(page orelse full_flush_page);
-            _ = per.tlb_request.fetchMax(generation, .seq_cst);
+            while (per.tlb_request.fetchMax(generation, .seq_cst) >= generation) {
+                generation = self.tlb_generation.fetchAdd(1, .seq_cst) + 1;
+            }
             _ = per.poll_flags.fetchOr(poll_tlb, .seq_cst);
             targets |= @as(u64, 1) << @intCast(index);
         }
@@ -1814,6 +1820,43 @@ test "a core restored from a snapshot takes no TLBI for one it acted on before" 
     try std.testing.expectEqual(2, cores.shared.requestTlbFlush(0, .{ .asid = 1 }, 0).targets);
     cpu.smpServiceTlb();
     try std.testing.expectEqual(RestoredCores.base + 0x3000, try cpu.translateAddress(&cores.mem, 0, .read));
+}
+
+test "a TLBI that another core's later one overtakes is not lost" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const shared = cores.shared;
+    const cpu = shared.cpus[1];
+    const per = &shared.per_cpu[1];
+    try cores.restored();
+    try std.testing.expectEqual(RestoredCores.base + 0x2000, try cpu.translateAddress(&cores.mem, 0, .read));
+    cores.map(2, 3);
+    // A third core took the number after the one that this TLBI gets, and had its answer.
+    const later = shared.tlb_generation.load(.seq_cst) + 2;
+    per.tlb_request.store(later, .seq_cst);
+    per.tlb_done.store(later, .seq_cst);
+    cpu.smp_tlb_done = later;
+    const request = shared.requestTlbFlush(0, .{ .asid = 1 }, 0);
+    try std.testing.expect(per.tlb_done.load(.seq_cst) < @min(request.generation, per.tlb_request.load(.seq_cst)));
+    cpu.smpServiceTlb();
+    try std.testing.expectEqual(RestoredCores.base + 0x3000, try cpu.translateAddress(&cores.mem, 0, .read));
+}
+
+test "a core that was off does not get its timer's interrupt from before" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const cpu = cores.shared.cpus[1];
+    const state = &cores.shared.gic.cpus[1];
+    cpu.cntv_ctl_el0 = 1; // and the time it waits for is 0
+    cpu.smpRefreshTimers(cores.shared);
+    try std.testing.expectEqual(1 << 27, state.level);
+    cpu.powerOnReset(RestoredCores.base, 0);
+    cpu.smpRefreshTimers(cores.shared);
+    try std.testing.expectEqual(0, state.level);
 }
 
 test "a paused core acts on TLBIs before it goes on" {
