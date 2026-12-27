@@ -270,13 +270,21 @@ The engines differ so much that most of what follows holds for one of them only.
 
 ### What worked on WebKit
 
-- JavaScriptCore keeps optimized (OMG) code until the worker ends, and its memory for
-  machine code is fixed. When that is full, new code runs 4 to 20 times slower, for good.
-  So regions are padded beyond the size that JavaScriptCore optimizes, and only hot ones
-  are compiled again without padding.
+- JavaScriptCore's memory for machine code is fixed: 372 MiB for WebAssembly, on a Mac and
+  on an M4 iPad alike. When that is full, new code runs 4 to 20 times slower. Its best
+  compiler (OMG) works on helper threads, and what waits for it keeps its memory: 1,600 new
+  modules a second from four workers filled it on the iPad, 200 a second did not. So regions
+  are padded beyond the size that JavaScriptCore optimizes, and only hot ones are compiled
+  again without padding. Without any padding Luma's boot took 110 s in place of 92.
+- Dead OMG code goes with the next collection like any other. So a promotion ends with its
+  region, and regions are promoted after 1 M instructions (without a loop 256 K) in place of
+  16 M and 4 M: Luma's boot on the iPad takes 59 s in place of 65.
 - One pool of slots and one of promotions for all cores help here too, but the sums must
   stay as they are: with 15,360 slots and 7,680 promotions Safari on an iPad fell off that
   cliff in the ninth test of Geekbench 6, and without padding in the fifteenth.
+- What makes JavaScriptCore collect must not touch fresh memory (`_nudgeGc`): 32 new buffers
+  of 256 MiB each time took 6 ms in a new page, and up to 350 ms in one that had run a
+  machine before. Luma's boot there took 153 s, 212 s, and once more than 330 s.
 
 - Guest state in `Cpu` between blocks, as on V8: the game's frame took 56 ms instead of 67 ms
   (drawn by four cores), Clang 138 s instead of 140 s. It was long left out because the first

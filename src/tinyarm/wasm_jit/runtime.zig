@@ -81,24 +81,24 @@ pub const jit_slot_pool_v8_smp_min: u32 = 1024;
 pub const jit_slot_pool_webkit: u32 = 3072;
 pub const jit_slot_pool_mobile: u32 = 2048;
 /// WebKit JSC allocates all Wasm BBQ/OMG machine code across the entire
-/// `WebContent` process out of a fixed `FixedVMPoolExecutableAllocator`
-/// (`512 MiB` on macOS ARM64; an iPad M4 with iPadOS 27.3 still compiled natively
-/// with more than 300 MiB in it). `tinyarm-jit.js`
-/// compiles initial regions (including multi-cluster modules) as 100%
-/// synchronously GC-reclaimable BBQ code (~3–9 KiB/slot) and selectively promotes
-/// proven hot regions (`webkitOmgThreshold`) to pinned B3/Air OMG code
-/// (`compile_flag_allow_omg`).
-/// All cores share a pool of 8,192 slots on mobile, 12,288 on desktop Safari.
+/// `WebContent` process out of a fixed `FixedVMPoolExecutableAllocator` (`512 MiB`, of which
+/// Wasm code gets 372 MiB, on a Mac and on an M4 iPad alike). `tinyarm-jit.js`
+/// compiles initial regions (including multi-cluster modules) as BBQ code (~3–12 KiB/slot)
+/// and promotes hot regions (`webkitOmgThreshold`) to B3/Air OMG code
+/// (`compile_flag_allow_omg`), about half as large and up to three times as fast.
+/// All cores share a pool of 8,192 slots on mobile, 12,288 on desktop Safari. Promoted
+/// regions take their places in it, up to the half that is each core's in any case
+/// (`slot_min`), and go on beside it from there.
 pub const jit_slot_pool_mobile_webkit_total: u32 = 8192;
 pub const jit_slot_pool_mobile_webkit_min: u32 = 384;
 pub const jit_slot_pool_webkit_total: u32 = 12288;
 pub const jit_slot_pool_webkit_min: u32 = 768;
-/// Promotions to OMG, which JSC pins, for all cores together: each core may have half of
-/// its even share in any case, the rest goes to whoever has hot code. On mobile WebKit
-/// half of the slots may be promoted: up to v1.7.7 all 2,048 slots of a core (2,560 on an
-/// iPad) could reach OMG, so this stays below what iPhones and iPads have run with.
-pub const webkit_omg_pool_mobile_total: u32 = 4096;
-pub const webkit_omg_pool_desktop_total: u32 = 6144;
+/// Regions in OMG code at a time, for all cores together: each core may have a quarter of
+/// its even share in any case, the rest goes to whoever has hot code. JSC gives the memory
+/// of dead OMG code back with the next collection as it does with BBQ code (16,000 modules
+/// that called each other through one table, all of them in OMG code: 19 MiB at the end),
+/// so a promotion ends with its region, and a new one takes the place of the coldest.
+pub const webkit_omg_pool_total: u32 = 8192;
 pub const compile_flag_allow_omg: u32 = 0x8000_0000;
 /// SpiderMonkey (`ProcessExecutableMemory`) enforces a 2,044 MiB per-process
 /// executable ceiling shared across all Web Workers + the main-thread JS JIT,
@@ -143,23 +143,16 @@ pub inline fn desktopWebkitSlotsForSmp(smp_cpus: u32) u32 {
 
 /// Retired guest instructions after which a region is worth OMG. The loopless
 /// DAGs (`shape_code` 2) are where an interpreter such as CPython's spends nearly
-/// all its time: in BBQ alone it ran at about a third of its speed.
+/// all its time: in BBQ alone it ran at about a third of its speed. A promotion costs about
+/// 0.3 ms of the core and a few ms of a helper thread of the browser, so one pays off after
+/// about 10 ms of BBQ code.
 pub inline fn webkitOmgThreshold(shape_code: u32) u32 {
-    return if (shape_code == 2) 4_194_304 else 16_777_216;
+    return if (shape_code == 2) 262_144 else 1_048_576;
 }
 
-/// A DAG must retire its threshold within this time. The budget is never given
-/// back, and code that is only lukewarm would use it up within minutes.
+/// A DAG must retire its threshold within this time: code that is only lukewarm is not
+/// worth the compile.
 pub const webkit_omg_dag_window_ns: u64 = 4_000_000_000;
-
-/// DAGs use at most a quarter of the OMG budget (CPython + `_json.c` need ~76
-/// slots), which leaves three quarters to loops across long multi-stage
-/// workloads. Compare it with the count of promoted DAGs, not with all
-/// promotions: else a few loops lock out every interpreter that starts later.
-/// Recompiles of regions already promoted may still draw on the full budget.
-pub inline fn webkitOmgBudgetForShape(budget: u32, shape_code: u32) u32 {
-    return if (shape_code == 2) budget / 4 else budget;
-}
 
 pub const EvictPressure = enum { up, hold, down };
 
@@ -664,7 +657,7 @@ var shared_live: u32 = 0;
 var shared_dead: u32 = 0;
 /// 1 while a core collects garbage.
 var shared_collecting: u32 = 0;
-/// Promotions to OMG beyond each core's own share.
+/// Regions in OMG code in all cores.
 var shared_omg: u32 = 0;
 
 /// V8 frees a dead module only after a full garbage collection of every worker that had it,
@@ -921,9 +914,9 @@ pub const WasmJit = extern struct {
     /// Modules this core dropped since its last collection, and `shared_dead` at that time.
     frees_since_gc: u32 = 0,
     dead_at_gc: u32 = 0,
-    /// Promotions to OMG that are a core's in any case, and those that all share.
+    /// Regions in OMG code that a core may have in any case, and how many all may have.
     omg_min: u32 = 0,
-    omg_shared: u32 = 0,
+    omg_total: u32 = 0,
     valid_count: u32 = 0,
     free_top: u32 = 0,
     cpu_index: u32 = 0,
@@ -934,10 +927,8 @@ pub const WasmJit = extern struct {
     evict_last_ns: u64 = 0,
     pending_compile_pc: u64 = 0,
     omg_promote_slot: u32 = 0,
-    omg_budget: u32 = 0,
     omg_count: u32 = 0,
-    /// The DAGs among `omg_count`.
-    omg_dag_count: u32 = 0,
+    omg_cursor: u32 = 0,
     js_poll_ctr: u32 = 0,
     stats_enabled: bool = false,
     profile_enabled: bool = false,
@@ -1030,11 +1021,8 @@ pub const WasmJit = extern struct {
                         self.slot_count = want_slots;
                         if ((self.caps & (cap_mobile_webkit | cap_webkit_desktop)) != 0) {
                             self.is_webkit = true;
-                            const n = @max(smp_cpus, 1);
-                            const total: u32 = if ((self.caps & cap_mobile_webkit) != 0) webkit_omg_pool_mobile_total else webkit_omg_pool_desktop_total;
-                            self.omg_min = total / n / 2;
-                            self.omg_shared = total - self.omg_min * n;
-                            self.omg_budget = self.omg_min + self.omg_shared;
+                            self.omg_total = webkit_omg_pool_total;
+                            self.omg_min = self.omg_total / @max(smp_cpus, 1) / 4;
                             if (base_threshold == 0) {
                                 self.base_threshold = base_threshold_webkit;
                                 self.recomputeThreshold();
@@ -1086,6 +1074,7 @@ pub const WasmJit = extern struct {
                 for (0..self.slot_limit) |i| {
                     if (self.slotAt(i).valid) {
                         host_api.tinyarm_jit_free(self.base_slot + @as(u32, @intCast(i)));
+                        self.demote(@intCast(i));
                         self.releaseModule(@intCast(i));
                     }
                 }
@@ -1115,17 +1104,42 @@ pub const WasmJit = extern struct {
     }
 
     inline fn canPromote(self: *const WasmJit) bool {
-        return self.omg_count < self.omg_min or @atomicLoad(u32, &shared_omg, .monotonic) < self.omg_shared;
+        return self.omg_count < self.omg_min or @atomicLoad(u32, &shared_omg, .monotonic) < self.omg_total;
     }
 
-    inline fn countPromotion(self: *WasmJit) void {
+    fn promote(self: *WasmJit, slot_off: u16) void {
+        self.slotAt(slot_off).omg_promoted = true;
+        self.slot_ref[slot_off] = 7;
         self.omg_count += 1;
-        if (self.omg_count > self.omg_min) _ = @atomicRmw(u32, &shared_omg, .Add, 1, .monotonic);
+        _ = @atomicRmw(u32, &shared_omg, .Add, 1, .monotonic);
     }
 
-    inline fn omgBudgetLeft(self: *const WasmJit, shape_code: u32) bool {
-        if (!self.canPromote()) return false;
-        return shape_code != 2 or self.omg_dag_count < webkitOmgBudgetForShape(self.omg_budget, shape_code);
+    /// The region in `slot_off` is no longer a promoted one, if it was.
+    fn demote(self: *WasmJit, slot_off: u16) void {
+        const slot = self.slotAt(slot_off);
+        if (!slot.omg_promoted) return;
+        slot.omg_promoted = false;
+        self.omg_count -= 1;
+        _ = @atomicRmw(u32, &shared_omg, .Sub, 1, .monotonic);
+    }
+
+    /// Makes room for one more promoted region: second chance over those of this core. False
+    /// when all belong to other cores, or all of this one's are in use.
+    fn evictPromoted(self: *WasmJit, cpu: *aarch64_cpu.Cpu) bool {
+        if (self.omg_count == 0) return false;
+        for (0..self.slot_limit * 2) |_| {
+            const cand: u16 = @intCast(self.omg_cursor);
+            self.omg_cursor = (self.omg_cursor + 1) % self.slot_limit;
+            const slot = self.slotAt(cand);
+            if (!slot.valid or !slot.omg_promoted) continue;
+            if (self.slot_ref[cand] != 0) {
+                self.slot_ref[cand] -= 1;
+                continue;
+            }
+            self.freeSlot(cpu, cand);
+            return true;
+        }
+        return false;
     }
 
     inline fn recomputeThreshold(self: *WasmJit) void {
@@ -1330,6 +1344,7 @@ pub const WasmJit = extern struct {
         for (0..self.slot_limit) |i| {
             if (self.slotAt(i).valid) {
                 host_api.tinyarm_jit_free(self.base_slot + @as(u32, @intCast(i)));
+                self.demote(@intCast(i));
                 self.releaseModule(@intCast(i));
                 self.free_slots[self.free_top] = @intCast(i);
                 self.free_top += 1;
@@ -1576,6 +1591,7 @@ pub const WasmJit = extern struct {
             }
         }
         host_api.tinyarm_jit_free(self.base_slot + slot_off);
+        self.demote(slot_off);
         self.releaseModule(slot_off);
         self.free_slots[self.free_top] = slot_off;
         self.free_top += 1;
@@ -1692,8 +1708,8 @@ pub const WasmJit = extern struct {
         if (quiet) self.collectIfDue(true);
     }
 
-    /// Second-chance clock over the slots. OMG code stays: JSC keeps it for as long
-    /// as the worker lives, so nothing would be gained.
+    /// Second-chance clock over the slots. Promoted regions go when another one is worth
+    /// more (`evictPromoted`).
     fn evictOne(self: *WasmJit, cpu: *aarch64_cpu.Cpu) bool {
         var scanned: u32 = 0;
         while (scanned < self.slot_limit * 4) : (scanned += 1) {
@@ -1711,10 +1727,6 @@ pub const WasmJit = extern struct {
         const fallback: u16 = @intCast(self.next_slot_cursor);
         self.next_slot_cursor = (self.next_slot_cursor + 1) % self.slot_limit;
         if (!self.slotAt(fallback).valid) return false;
-        if (self.slotAt(fallback).omg_promoted and self.omg_count > 0) {
-            self.omg_count -= 1;
-            if (self.slotAt(fallback).prof_meta & 0x3 == 2) self.omg_dag_count -|= 1;
-        }
         self.freeSlot(cpu, fallback);
         return true;
     }
@@ -2197,7 +2209,7 @@ pub const WasmJit = extern struct {
                 continue;
             }
             region.stale = false;
-            self.recompileSlot(cpu, mem, region.slot_off, !slot.no_coalesce, false, false);
+            self.recompileSlot(cpu, mem, region.slot_off, !slot.no_coalesce, false);
         }
         var places: [128]HotPlace = undefined;
         var n: usize = 0;
@@ -2459,20 +2471,12 @@ pub const WasmJit = extern struct {
     /// Detaches old member entries and bumps `xfer_gen` before re-registering so
     /// changed CFGs / `entry_pos` layouts (e.g. newly demand-paged code pages)
     /// can never leave stale `entry_pos` pointers in `blocks` or `xfer`.
-    fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool, is_omg_promotion: bool) void {
+    fn recompileSlot(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, slot_off: u16, allow_coalesce: bool, inline_slow_mem: bool) void {
         const slot = self.slotAt(slot_off);
         if (!slot.valid) return;
         const pc = slot.entry_pc;
         const mode_bits = slot.mode_bits;
         if (mode_bits != currentModeBits(cpu)) return;
-        if (slot.omg_promoted and !is_omg_promotion) {
-            if (self.canPromote()) {
-                self.countPromotion();
-                if (slot.prof_meta & 0x3 == 2) self.omg_dag_count += 1;
-            } else {
-                slot.omg_promoted = false;
-            }
-        }
         const el: u2 = @truncate(mode_bits & 3);
         const sa_enabled = (mode_bits & (1 << 2)) != 0;
         const uci_enabled = (mode_bits & (1 << 3)) != 0;
@@ -2709,14 +2713,13 @@ pub const WasmJit = extern struct {
                         const promo_off: u16 = @intCast(promo_off_u32);
                         const ps = self.slotAt(promo_off);
                         const shape = ps.prof_meta & 0x3;
-                        if (ps.valid and !ps.omg_promoted and self.omgBudgetLeft(shape)) {
+                        if (ps.valid and !ps.omg_promoted) {
                             const now = nowNs();
-                            if (ps.mode_bits == currentModeBits(cpu) and webkitOmgHotEnough(shape, now -% ps.hot_since_ns)) {
-                                ps.omg_promoted = true;
-                                self.slot_ref[promo_off] = 7;
-                                self.countPromotion();
-                                if (shape == 2) self.omg_dag_count += 1;
-                                self.recompileSlot(cpu, mem, promo_off, !ps.no_coalesce, ps.inline_slow_mem, true);
+                            if (ps.mode_bits == currentModeBits(cpu) and webkitOmgHotEnough(shape, now -% ps.hot_since_ns) and
+                                (self.canPromote() or self.evictPromoted(cpu)))
+                            {
+                                self.promote(promo_off);
+                                self.recompileSlot(cpu, mem, promo_off, !ps.no_coalesce, ps.inline_slow_mem);
                                 self.syncSmpPointers(cpu);
                             } else {
                                 // Lukewarm, or crossed at an SVC or ERET, after which the other
@@ -2772,7 +2775,7 @@ pub const WasmJit = extern struct {
                                     if (ms.paddr_count > 0) {
                                         recordSharedInlineMemPaddr(ms.paddrs[0] | (ms.entry_pc & 0xfff));
                                     }
-                                    self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, true, false);
+                                    self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, true);
                                     self.syncSmpPointers(cpu);
                                 }
                             } else if (!streams and (((mf_word >> 26) & 1) != 0 or cpu.current_el == 1 or is_coal) and (is_pair or is_uimm or is_unsc or is_struct) and
@@ -2814,7 +2817,7 @@ pub const WasmJit = extern struct {
                                             if (ms.hot_region != 0) {
                                                 self.hot_regions[ms.hot_region - 1].stale = true;
                                             } else {
-                                                self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false, false);
+                                                self.recompileSlot(cpu, mem, miss_slot, !ms.no_coalesce, false);
                                                 self.syncSmpPointers(cpu);
                                             }
                                         }
@@ -2916,14 +2919,14 @@ pub const WasmJit = extern struct {
                                                     s.no_coal_pcs[s.no_coal_pc_count] = fault_pc;
                                                     s.no_coal_pc_count += 1;
                                                     self.stats.recomp_straddle += 1;
-                                                    self.recompileSlot(cpu, mem, fault_slot, true, s.inline_slow_mem, false);
+                                                    self.recompileSlot(cpu, mem, fault_slot, true, s.inline_slow_mem);
                                                     self.syncSmpPointers(cpu);
                                                     promoted_pc = true;
                                                 }
                                             }
                                             if (!promoted_pc) {
                                                 self.stats.recomp_coal += 1;
-                                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem, false);
+                                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
                                                 self.syncSmpPointers(cpu);
                                             }
                                         }
@@ -2946,7 +2949,7 @@ pub const WasmJit = extern struct {
                                                 s.straddle_pc_count += 1;
                                                 recordSharedStraddlePaddr(f_paddr);
                                                 self.stats.recomp_straddle += 1;
-                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false, false);
+                                                self.recompileSlot(cpu, mem, fault_slot, !s.no_coalesce, false);
                                                 self.syncSmpPointers(cpu);
                                             } else {
                                                 s.straddles = 0;
@@ -3010,7 +3013,7 @@ pub const WasmJit = extern struct {
                             s.faults +|= 1;
                             if (s.faults >= 8) {
                                 self.stats.recomp_coal += 1;
-                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem, false);
+                                self.recompileSlot(cpu, mem, fault_slot, false, s.inline_slow_mem);
                                 self.syncSmpPointers(cpu);
                             }
                         }
@@ -3117,7 +3120,7 @@ pub const WasmJit = extern struct {
                                                     recordSharedNoteHotEdge(s.paddrs[0] | (s.entry_pc & 0xfff), s.entry_pc, dst_pc);
                                                 }
                                                 self.stats.recomp_notehot += 1;
-                                                self.recompileSlot(cpu, mem, src_slot_off, !s.no_coalesce, s.inline_slow_mem, false);
+                                                self.recompileSlot(cpu, mem, src_slot_off, !s.no_coalesce, s.inline_slow_mem);
                                                 self.syncSmpPointers(cpu);
                                             }
                                         }
@@ -3249,7 +3252,7 @@ pub const WasmJit = extern struct {
                 self.stats.el1_jit_insns / 1_000_000,
                 self.stats.el1_interp_insns / 1_000_000,
                 self.omg_count,
-                self.omg_budget,
+                self.omg_total,
                 self.stats.xfer_bumps_tlb,
                 self.stats.xfer_bumps_tlbp,
                 self.stats.xfer_bumps_code,
@@ -3760,9 +3763,11 @@ test "each engine's pool leaves room for code that is not promoted" {
     try std.testing.expectEqual(null, slotPoolForCaps(cap_spidermonkey));
     try std.testing.expectEqual(jit_slot_pool_v8_smp_total, slotPoolForCaps(cap_simd128).?);
     try std.testing.expectEqual(jit_slot_pool_v8_smp_total, slotPoolForCaps(cap_android_v8).?);
-    // `evictOne` passes over promoted slots: others must always be left.
-    try std.testing.expect(webkit_omg_pool_mobile_total <= slotPoolForCaps(cap_mobile_webkit).? / 2);
-    try std.testing.expect(webkit_omg_pool_desktop_total <= slotPoolForCaps(cap_webkit_desktop).? / 2);
+    // JSC has 372 MiB for Wasm code: 20 KiB a region, in OMG code 10, and room for dead ones.
+    for ([_]u32{ cap_mobile_webkit, cap_webkit_desktop }) |caps| {
+        const promoted = webkit_omg_pool_total + webkit_omg_pool_total / 4;
+        try std.testing.expect(slotPoolForCaps(caps).? / 2 * 20 + promoted * 10 < 300 * 1024);
+    }
 }
 
 test "the compile threshold follows churn, not a full pool" {
@@ -4058,31 +4063,33 @@ test "a core follows the choices of one that holds the region, and makes the res
     try testing.expectEqual(@as(?bool, null), b.followed());
 }
 
-test "promoted loops do not use up the share of the DAGs" {
-    var j: WasmJit = undefined;
-    j.omg_budget = 512;
-    j.omg_min = 512;
-    j.omg_shared = 0;
-    j.omg_count = 300;
-    j.omg_dag_count = 10;
-    try std.testing.expect(j.omgBudgetLeft(2));
-    j.omg_dag_count = 128;
-    try std.testing.expect(!j.omgBudgetLeft(2));
-    try std.testing.expect(j.omgBudgetLeft(1));
-    j.omg_count = 512;
-    try std.testing.expect(!j.omgBudgetLeft(1));
-    j.omg_dag_count = 10;
-    try std.testing.expect(!j.omgBudgetLeft(2));
+test "a promotion ends with its region, and room for one more comes from the coldest" {
+    const testing = std.testing;
+    const jit = try WasmJit.create(testing.allocator, 0, false, 1);
+    defer jit.destroy();
+    jit.omg_total = 2;
+    for (0..3) |i| jit.slotAt(i).valid = true;
+    const before = shared_omg;
+    defer shared_omg = before;
+    shared_omg = 0;
+    jit.promote(0);
+    try testing.expect(jit.canPromote());
+    jit.promote(1);
+    try testing.expect(!jit.canPromote());
+    jit.demote(2); // was never promoted
+    try testing.expectEqual(2, jit.omg_count);
+    jit.demote(1);
+    try testing.expect(jit.canPromote());
+    try testing.expectEqual(1, shared_omg);
+    try testing.expect(!jit.slotAt(1).omg_promoted and jit.slotAt(0).omg_promoted);
 }
 
-test "loopless regions reach OMG when hot now, and leave three quarters of the budget to loops" {
+test "loopless regions reach OMG when hot now" {
     const dag = 2;
     for ([_]u32{ 0, 1, 3 }) |loop| {
         try std.testing.expect(webkitOmgThreshold(dag) < webkitOmgThreshold(loop));
-        try std.testing.expectEqual(@as(u32, 1024), webkitOmgBudgetForShape(1024, loop));
         try std.testing.expect(webkitOmgHotEnough(loop, std.math.maxInt(u64)));
     }
-    try std.testing.expectEqual(@as(u32, 256), webkitOmgBudgetForShape(1024, dag));
     try std.testing.expect(webkitOmgHotEnough(dag, webkit_omg_dag_window_ns));
     try std.testing.expect(!webkitOmgHotEnough(dag, webkit_omg_dag_window_ns + 1));
 }

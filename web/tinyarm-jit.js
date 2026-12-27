@@ -68,19 +68,20 @@
   const NUDGE_MOVES_WEBKIT = 4;
   const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
 
-  // WebKit/JSC pins any Wasm module that tiers up from BBQ to OMG inside the
-  // Worker VM's FixedVMPoolExecutableAllocator until the Worker terminates,
-  // whereas BBQ-only modules are 100% reclaimed synchronously by `_nudgeGc()`.
-  // JSC skips BBQ->OMG tier-up checks and background OMGPlan compilation when a
-  // Wasm function body exceeds `Options::maximumOMGCandidateCost` (100,000 B),
-  // while `FunctionParser<BBQJIT>` skips unreachable ops after `return` (0x0f)
-  // in polymorphic stack state without emitting a single byte of machine code.
+  // JSC compiles a Wasm function again in its best tier (OMG) after about 3,000 entries,
+  // on helper threads. For every region of a guest that boots this is too much work beside
+  // the cores (Luma's boot took 110 s in place of 92), so only regions that the engine
+  // found hot get there. JSC skips BBQ->OMG tier-up checks and background OMGPlan
+  // compilation when a Wasm function body exceeds `Options::maximumOMGCandidateCost`
+  // (100,000 B), while `FunctionParser<BBQJIT>` skips unreachable ops after `return` (0x0f)
+  // in polymorphic stack state without emitting a single byte of machine code. The memory
+  // of both tiers comes back with `_nudgeGc()`.
   const WEBKIT_OMG_COST_LIMIT = 100000;
   const WEBKIT_PAD_PAIR_BYTES = 10; // `f64.const 0.0` (9 B) + `drop` (1 B), stack-neutral Wasm 1.0
   // `WasmJit` sets `tableSlot | 0x80000000` (`compile_flag_allow_omg`) ONLY when a
-  // compiled region has retired >= 16M guest instructions (4M within 4 s for
-  // loopless DAGs). `webkit_omg_pool_*` in wasm_jit/runtime.zig bounds the
-  // promotions of all workers together.
+  // compiled region has retired >= 1M guest instructions (256K within 4 s for
+  // loopless DAGs). `webkit_omg_pool_total` in wasm_jit/runtime.zig bounds the
+  // promoted regions of all workers together.
   const SLOT_FLAG_ALLOW_OMG = 0x80000000;
   let cachedWebKitPadSlab = null;
 
@@ -432,8 +433,7 @@
       this.webkitPadScratch = { buf: null };
       this.copyScratch = null;
       this._cachedCaps = null;
-      this.webkitOmgBudget = 0;
-      this.webkitOmgUsed = 0;
+      this.webkitOmgCount = 0;
       this.occupiedSlots = new Set();
       this.registry = (opts.trackFinalization === true && typeof FinalizationRegistry === 'function')
         ? new FinalizationRegistry(() => {
@@ -470,8 +470,6 @@
       const base = this.table.grow(count, stub);
       this.baseSlot = base;
       this.slotCount = count;
-      // The engine counts the promotions of all cores (`canPromote`); this bounds one core's.
-      if (this.webkit) this.webkitOmgBudget = count >> 1;
       return base | 0;
     }
 
@@ -649,8 +647,8 @@
         const view = new Uint8Array(this.memory.buffer, ptr, len);
         let bytes = null;
         if (this.webkit) {
-          if (allowOmg && this.webkitOmgUsed < this.webkitOmgBudget) {
-            this.webkitOmgUsed += 1;
+          if (allowOmg) {
+            this.webkitOmgCount += 1;
           } else {
             bytes = padWebKitBbqOnly(view, this.webkitPadScratch);
           }
@@ -752,7 +750,7 @@
     summary() {
       const usPerKiB = this.compileBytes > 0 ? (this.compileMs * 1000) / (this.compileBytes / 1024) : 0;
       const errSuffix = this.compileErrors > 0 ? ` err=${this.compileErrors}(${this.firstErrorMsg || ''})` : '';
-      const omgSuffix = this.webkit ? ` omg=${this.webkitOmgUsed}/${this.webkitOmgBudget}` : '';
+      const omgSuffix = this.webkit ? ` omg=${this.webkitOmgCount}` : '';
       return `tinyarm-jit-host[cpu${this.cpuIndex}]: compiled=${this.compiledCount} live=${this.liveModules} maxLive=${this.maxLive} freed=${this.freedCount} bytes=${this.compileBytes} compileMs=${this.compileMs.toFixed(1)} (${usPerKiB.toFixed(1)} us/KiB, max=${this.maxCompileMs.toFixed(2)}ms) collected=${this.collectedCount} retained=${this.retained} maxRet=${this.maxRetained} gcNudges=${this.gcNudges} gcMs=${this.gcMs.toFixed(0)} maxGc=${this.maxGcMs.toFixed(1)} gcRefused=${this.gcRefused} gcMissed=${this.gcMissed} refused=${this.refusedCount}${omgSuffix}${errSuffix}`;
     }
 
