@@ -33,8 +33,7 @@ is read to its guest-physical address, then every 32-bit little-endian word of
 `words` is stored. Core 0 starts at `entry` in EL1 with the MMU off, interrupts
 masked and all registers 0. There is no device tree and no firmware; the other
 cores wait for PSCI `CPU_ON` (HVC or SMC), and `SYSTEM_OFF` ends the VM.
-`-smp` overrides `cpus`. Snapshots are not supported (a live request fails and
-the machine goes on). The machine needs threads, so the wasm build must be the
+`-smp` overrides `cpus`. The machine needs threads, so the wasm build must be the
 multi-core one. `-inspect` checks a config and its files without starting it.
 
 ## Devices
@@ -78,6 +77,28 @@ than that (`src/tinyarm/host_clock.zig`). In the browser it is `performance.now(
 Windows also counts the time asleep. The PL031 has the time of day.
 
 EL0 may use the timers that the kernel opens in `CNTKCTL_EL1`.
+
+## Saving it
+
+`tinyarm_snapshot_request` saves the machine while it runs, and `-snapshot FILE`
+goes on with it; `-snapshot-save` is for the other machine. The config has to give
+the guest the same devices in the same slots. `images` are not loaded again,
+`words` are stored again. RAM may be larger than it was, and there may be more
+cores, or fewer if those were off: the guest has to be told of them.
+
+The files on the drives are not in the snapshot. Keep a copy of what they were when
+it was taken: a guest that goes on with another disk destroys it.
+
+`generation: { addr: 0x7ffff000, irq: 9 }` puts 16 random bytes at `addr`, others
+at every start, and raises SPI 9 when a saved machine goes on. A Linux guest with
+`microsoft,vmgenid` in its device tree then draws new random numbers, so that two
+machines from one file do not share their keys.
+
+With a device that the host serves the machine is saved only if its config says
+`resumable: true`, and only while the host owes the guest no answer. What the
+host itself knows of the device is not in the file.
+
+The format of these files may still change with every version.
 
 ## Displays
 
