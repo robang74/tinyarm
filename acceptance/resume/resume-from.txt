@@ -13,6 +13,7 @@
 # tag is there. When machine_format goes up and an older format no longer loads, its releases
 # become `refused`.
 
+v1.7.16  loads
 v1.7.15  loads
 v1.7.14  loads  open-for-writing=ESTALE
 
