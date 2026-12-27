@@ -2536,7 +2536,7 @@ pub const Cpu = struct {
                     try self.stepInstructionHot(mem);
                     chunk_steps += 1;
                 }
-                if (prefer_fast or self.wfi_wait or self.irq_window) break;
+                if (prefer_fast or self.wfi_wait or self.irq_window or self.smpAsked()) break;
             }
             steps +%= chunk_steps;
 
@@ -2770,6 +2770,9 @@ pub const Cpu = struct {
         const block = self.chainedDecodedBlock(prev.*, start_pc) orelse blk: {
             const maybe_found = self.decodedBlockFor(mem, start_pc, wj_opt, skip_compiled_check, out_hint) catch |err| {
                 prev.* = null;
+                // That can go on for ever, and takes long: the caller looks whether
+                // another core waits for this one.
+                out_jit_stop.* = true;
                 return self.handleDecodedBlockFetchError(mem, start_pc, err);
             };
             const found = maybe_found orelse {
@@ -18212,6 +18215,12 @@ pub const Cpu = struct {
         per.code_done.store(self.decoded_epoch, .seq_cst);
         per.asid.store(0, .seq_cst);
         per.user_global.store(0, .seq_cst);
+    }
+
+    /// Another core waits for this one, or wants it to stop: smpService sees to it.
+    pub inline fn smpAsked(self: *const Cpu) bool {
+        const shared = self.smpShared() orelse return false;
+        return shared.per_cpu[self.cpu_index].poll_flags.load(.monotonic) != 0;
     }
 
     /// Between chunks: TLB requests, code other cores changed, machine stop,
