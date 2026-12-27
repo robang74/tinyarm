@@ -70,9 +70,9 @@ const page_fast_slots = if (cpu_profile_options.page_fast_slots_enabled) 2 else 
 /// while growing max superblock length to 48 instructions!
 const wasm_superblocks = builtin.target.cpu.arch.isWasm() and cpu_profile_options.decode_cache_enabled and !cpu_profile_options.threaded_dispatch_enabled;
 const wasm_op_arena = wasm_superblocks and !cpu_profile_options.trace_fusion_enabled and !cpu_profile_options.enabled;
-const wasm_op_arena_size: usize = if (cpu_profile_options.wasm_jit_enabled) 131_072 else 524_288;
+const wasm_op_arena_size: usize = 524_288;
 const wasm_op_arena_mask: u64 = wasm_op_arena_size - 1;
-const decoded_block_cache_sets = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena and !cpu_profile_options.wasm_jit_enabled) 16384 else 8192;
+const decoded_block_cache_sets = if (!cpu_profile_options.decode_cache_enabled) 1 else if (wasm_op_arena) 16384 else 8192;
 const decoded_block_cache_ways = 4;
 const decoded_block_cache_size = decoded_block_cache_sets * decoded_block_cache_ways;
 const decoded_code_write_slots = if (cpu_profile_options.decode_cache_enabled) 65536 else 1;
@@ -585,7 +585,7 @@ const DecodedBlock = struct {
     /// An exception ends the block after `steps` instructions. The one that raised it counts
     /// as run where it is the last (SVC). Such a run brings the block closer to its compile
     /// like any other: without that, code that ends in a system call was interpreted for ever.
-    fn noteException(self: *DecodedBlock, steps: u32, wj_opt: ?*wasm_jit.WasmJit) void {
+    fn noteException(self: *DecodedBlock, steps: u32, wj_opt: if (wasm_jit.enabled) ?*wasm_jit.WasmJit else ?*anyopaque) void {
         if (comptime !wasm_jit.enabled) return;
         const ran = if (steps + 1 == self.len) steps + 1 else steps;
         self.noteRan(ran);
@@ -18237,6 +18237,7 @@ pub const Cpu = struct {
             return;
         }
         self.smp_chunks +%= 1;
+        if (self.smp_chunks % 64 == 0) shared.publishCoreTelemetry(self, 1);
         if (self.smp_chunks % 256 == 0) shared.sampleHostCpu(self.cpu_index);
     }
 

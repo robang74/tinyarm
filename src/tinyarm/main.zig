@@ -509,6 +509,11 @@ pub fn run(init: std.process.Init) !u8 {
     }
     cpu.updateTimer(io);
     machine_info.publish(image.ram, loaded.config.displays, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
+    if (machine_smp) |shared| {
+        machine_info.initTelemetry(shared.cpu_count, @intCast(@max(shared.start_ns, 0)));
+    } else {
+        machine_info.initTelemetry(1, @intCast(@max(std.Io.Timestamp.now(io, .awake).toNanoseconds(), 0)));
+    }
     defer machine_info.withdraw();
     var smp_hooks: smp.Shared.HookContext = undefined;
     var smp_preboot_hooks: smp.Shared.HookContext = undefined;
@@ -619,9 +624,6 @@ pub fn run(init: std.process.Init) !u8 {
     // What the guest printed just before the end.
     try runtime.serviceUartOutput(&mem, null);
 
-    // Stopped on the host's request (tinyarm_request_stop): not a fault.
-    if (runtime.stopped) return exit_vm_stopped;
-
     var stderr_buffer: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
     if (try containsUnemptyEnv(init, "TINYARM_JIT_STATS")) {
@@ -638,6 +640,11 @@ pub fn run(init: std.process.Init) !u8 {
             try stderr.interface.print("tinyarm: core {d} failed at pc=0x{x} insn=0x{x} el={d}.\n", .{ index, failed.pc, failed.debug_insn, failed.current_el });
             try printExtendedCpuState(&stderr.interface, failed.*);
         }
+    }
+    // Stopped on the host's request (tinyarm_request_stop): not a fault.
+    if (runtime.stopped) {
+        try stderr.end();
+        return exit_vm_stopped;
     }
     if (runtime.acceptanceComplete() or cpu.power_down or device_bus.htif.power_down) {
         if (dump_exit_enabled) {

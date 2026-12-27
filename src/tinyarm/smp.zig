@@ -36,6 +36,7 @@ const virt = @import("virt.zig");
 const hostwake = @import("hostwake.zig");
 const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
+const machine_info = @import("machine_info.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
@@ -111,8 +112,7 @@ const wasm_smp_host = if (is_wasm_smp) struct {
             \\ drop
             :
             : [ptr] "r" (&wt.done.raw),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
 
     fn cpuAbort(arg: usize) callconv(.c) void {
@@ -128,8 +128,7 @@ const wasm_smp_host = if (is_wasm_smp) struct {
             \\ drop
             :
             : [ptr] "r" (&wt.done.raw),
-            : .{ .memory = true }
-        );
+            : .{ .memory = true });
     }
 
     comptime {
@@ -544,6 +543,7 @@ pub const Shared = struct {
         _ = per.power.cmpxchgStrong(.on, .off, .seq_cst, .seq_cst);
         while (!self.stop.load(.seq_cst)) {
             per.running.store(0, .seq_cst);
+            self.publishCoreNow(cpu, 0, @intCast(@max(std.Io.Timestamp.now(self.io, .awake).toNanoseconds(), 0)));
             const seq = per.wake.load(.seq_cst);
             // Seq-cst, as in cpuOn and pauseOthers: that did not wait for this core
             // if it was off then, and in that case the pause is seen here.
@@ -630,7 +630,7 @@ pub const Shared = struct {
 
     pub fn savedCore(self: *Shared, index: u32) SavedCore {
         const per = &self.per_cpu[index];
-        return .{ .power = @intFromEnum(per.power.load(.acquire)), .entry = per.entry, .context = per.context };
+        return .{ .power = @backingInt(per.power.load(.acquire)), .entry = per.entry, .context = per.context };
     }
 
     /// After every core's Cpu was restored from a snapshot (before start).
@@ -690,6 +690,7 @@ pub const Shared = struct {
         const per = &self.per_cpu[cpu.cpu_index];
         const began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
         per.running.store(0, .seq_cst);
+        self.publishCoreNow(cpu, 0, @intCast(@max(began, 0)));
         const seq = per.wake.load(.seq_cst);
         const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
         // Seq-cst loads after the store above: whoever changes these and
@@ -710,12 +711,16 @@ pub const Shared = struct {
             } else {
                 var wait_ns = max_ns;
                 if (comptime is_wasm_smp) {
-                    // Cap Wasm Worker `memory.atomic.wait32` sleep on all cores (5 ms
-                    // on core 0, 10 ms on secondary cores) so an idle NO_HZ secondary
-                    // core promptly crosses WASI `clock_time_get` into JS and services
-                    // V8 cross-isolate `WASM_CODE_GC` StackGuard interrupts instead of
-                    // stalling compiling sibling workers for 10-150s.
-                    wait_ns = @min(wait_ns, (if (cpu.cpu_index == 0) @as(u64, 5) else 10) * std.time.ns_per_ms);
+                    // Use fast 5/10 ms sleeps only while V8 is actively compiling or
+                    // collecting Wasm modules (cross-isolate WASM_CODE_GC). On WebKit /
+                    // SpiderMonkey or once V8 compilation settles, sleep up to 50/250 ms
+                    // (waking immediately on GIC futex kick or host wake_host notify).
+                    const fast_poll = wasm_jit.enabled and if (cpu.wasm_jit) |wj| wj.needsFastIdlePoll() else false;
+                    const cap_ms: u64 = if (fast_poll)
+                        (if (cpu.cpu_index == 0) 5 else 10)
+                    else
+                        (if (cpu.cpu_index == 0) 50 else 250);
+                    wait_ns = @min(wait_ns, cap_ms * std.time.ns_per_ms);
                     if (cpu.cpu_index == 0) {
                         // As in Runtime.idleWait: a held line waits for its end only.
                         for (self.bus.uarts()) |uart| {
@@ -737,6 +742,29 @@ pub const Shared = struct {
         per.running.store(1, .seq_cst);
         const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
         per.stats.idle_ns += @intCast(@max(now - began, 0));
+        self.publishCoreNow(cpu, 1, @intCast(@max(now, 0)));
+    }
+
+    pub fn publishCoreTelemetry(self: *Shared, cpu: *aarch64_cpu.Cpu, active: u32) void {
+        const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+        self.publishCoreNow(cpu, active, @intCast(@max(now, 0)));
+    }
+
+    pub fn publishCoreNow(self: *Shared, cpu: *aarch64_cpu.Cpu, active: u32, now_ns: u64) void {
+        const per = &self.per_cpu[cpu.cpu_index];
+        const jit_blocks: u32 = if (comptime wasm_jit.enabled)
+            (if (cpu.wasm_jit) |wj| wj.valid_count else 0)
+        else
+            0;
+        machine_info.updateCoreTelemetry(
+            cpu.cpu_index,
+            now_ns,
+            per.stats.idle_ns,
+            cpu.insn_counter,
+            per.stats.wfi_sleeps,
+            active,
+            jit_blocks,
+        );
     }
 
     /// Marks core `index` as not running guest code across a host wait (the
@@ -988,7 +1016,7 @@ pub fn applyHostQos(qos: HostQos) void {
     if (comptime builtin.target.os.tag == .linux) {
         // Linux delays timeouts by the thread's timer slack (50 us by
         // default); guest high-resolution timers want them on time.
-        _ = std.os.linux.prctl(@intFromEnum(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
+        _ = std.os.linux.prctl(@backingInt(std.os.linux.PR.SET_TIMERSLACK), 1, 0, 0, 0);
         return;
     }
     if (comptime !builtin.target.os.tag.isDarwin()) return;

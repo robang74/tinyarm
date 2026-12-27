@@ -22,8 +22,8 @@
   const CAP_ANDROID_V8 = 1 << 9;
 
   // Compile-cost feedback thresholds (microseconds per KiB of Wasm emitted).
-  const COST_SLOW_US_PER_KIB = 68;
-  const COST_NORMAL_US_PER_KIB = 54;
+  const COST_SLOW_US_PER_KIB = 120;
+  const COST_NORMAL_US_PER_KIB = 95;
   const COST_MIN_COMPILES = 64;
 
   // Periodic GC nudge in synchronous Web Workers: FinalizationRegistry
@@ -50,7 +50,7 @@
   //   three memory mappings, because V8 unmaps the first tier's code in its middle. Linux
   //   and Android allow a process 65,530 (`vm.max_map_count`), and V8 ends the page beyond
   //   them. Eight Clangs reached 57,500 before `_fullGc`, and stay below 35,000 with it.
-  const COST_VERY_SLOW_US_PER_KIB = 180;
+  const COST_VERY_SLOW_US_PER_KIB = 240;
   const COST_WINDOW_COMPILES = 128;
   const V8_GC_STEP_BYTES = 128 << 20;
   const V8_GC_BYTES_CAP = 2 ** 30;

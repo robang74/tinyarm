@@ -76,9 +76,9 @@ pub const jit_slot_pool_desktop: u32 = 16384;
 /// cores. Modules that several cores have count once: V8 gives them the same code.
 /// Phones get as many: with half of it, eight Clangs compiled nearly three times as often
 /// and took 136 s instead of 80 s.
-pub const jit_slot_pool_v8_smp_total: u32 = 12288;
+pub const jit_slot_pool_v8_smp_total: u32 = 16384;
 pub const jit_slot_pool_v8_smp_min: u32 = 1024;
-pub const jit_slot_pool_webkit: u32 = 3072;
+pub const jit_slot_pool_webkit: u32 = 4096;
 pub const jit_slot_pool_mobile: u32 = 2048;
 /// WebKit JSC allocates all Wasm BBQ/OMG machine code across the entire
 /// `WebContent` process out of a fixed `FixedVMPoolExecutableAllocator`
@@ -91,7 +91,7 @@ pub const jit_slot_pool_mobile: u32 = 2048;
 /// All cores share a pool of 8,192 slots on mobile, 12,288 on desktop Safari.
 pub const jit_slot_pool_mobile_webkit_total: u32 = 8192;
 pub const jit_slot_pool_mobile_webkit_min: u32 = 384;
-pub const jit_slot_pool_webkit_total: u32 = 12288;
+pub const jit_slot_pool_webkit_total: u32 = 16384;
 pub const jit_slot_pool_webkit_min: u32 = 768;
 /// Promotions to OMG, which JSC pins, for all cores together: each core may have half of
 /// its even share in any case, the rest goes to whoever has hot code. On mobile WebKit
@@ -223,8 +223,8 @@ pub inline fn blockFingerprint(pc: u64, pa_page: u64, mode_bits: u8) u8 {
 /// eviction pressure) with non-loop charge capped at 8 so multi-block loops in
 /// gcc/g++/sqlite/node stay hot while giant cold superblocks stay well inside
 /// JSC's fixed executable pool (~215 MB total across 4 workers).
-pub const base_threshold_default: u32 = 8192;
-pub const base_threshold_webkit: u32 = 16384;
+pub const base_threshold_default: u32 = 4096;
+pub const base_threshold_webkit: u32 = 8192;
 pub const max_cost_shift: u32 = 2;
 pub const max_evict_backoff: u32 = 4;
 pub const max_total_shift: u32 = 5;
@@ -1021,7 +1021,7 @@ pub const WasmJit = extern struct {
                         self.slot_share = even_share;
                         self.slot_min = @max(even_share / @as(u32, if (self.is_v8) 8 else 2), 64);
                     }
-                    const want_slots: u32 = if (self.pool_total != 0) self.pool_total else even_share;
+                    const want_slots: u32 = @min(if (self.pool_total != 0) self.pool_total else even_share, jit_slot_pool_max);
                     const base = host_api.tinyarm_jit_init_slots(want_slots);
                     if (base >= 0) {
                         self.base_slot = @intCast(base);
@@ -1592,7 +1592,9 @@ pub const WasmJit = extern struct {
 
     fn releaseModule(self: *WasmJit, slot_off: u16) void {
         self.valid_count -= 1;
-        @atomicStore(u32, &shared_cores[self.cpu_index % shared_cores.len].used, self.valid_count -| self.omg_count, .monotonic);
+        const me = &shared_cores[self.cpu_index % shared_cores.len];
+        @atomicStore(u32, &me.used, self.valid_count -| self.omg_count, .monotonic);
+        @atomicStore(u32, &me.last_ms, @truncate(nowNs() / 1_000_000), .monotonic);
         if (self.is_v8) {
             self.frees_since_gc += 1;
             if (@atomicRmw(u16, &shared_modules[self.slot_module[slot_off]], .Sub, 1, .monotonic) != 1) return;
@@ -1676,6 +1678,17 @@ pub const WasmJit = extern struct {
 
     /// For a core without work, while no other waits for it. `quiet`: nothing has come for
     /// it meanwhile that a collection would delay.
+    pub fn needsFastIdlePoll(self: *const WasmJit) bool {
+        if (!self.is_v8) return false;
+        if (@atomicLoad(u32, &shared_collecting, .monotonic) != 0) return true;
+        const now_ms: u32 = @truncate(nowNs() / 1_000_000);
+        for (&shared_cores) |*core| {
+            const last = @atomicLoad(u32, &core.last_ms, .monotonic);
+            if (last != 0 and now_ms -% last < 350) return true;
+        }
+        return false;
+    }
+
     pub fn whileIdle(self: *WasmJit, cpu: *aarch64_cpu.Cpu, quiet: bool) void {
         self.trimForOthers(cpu);
         if (quiet) self.collectIfDue(true);
@@ -3729,18 +3742,21 @@ test "webkit and desktop slot pools scale across SMP cores" {
     try std.testing.expectEqual(@as(u32, 2048), mobileWebkitSlotsForSmp(4));
     try std.testing.expectEqual(@as(u32, 1365), mobileWebkitSlotsForSmp(6));
     try std.testing.expectEqual(@as(u32, 1024), mobileWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 819), mobileWebkitSlotsForSmp(10));
     try std.testing.expectEqual(@as(u32, 384), mobileWebkitSlotsForSmp(64));
 
-    try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(1));
-    try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(2));
-    try std.testing.expectEqual(@as(u32, 3072), desktopWebkitSlotsForSmp(4));
-    try std.testing.expectEqual(@as(u32, 1536), desktopWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 4096), desktopWebkitSlotsForSmp(1));
+    try std.testing.expectEqual(@as(u32, 4096), desktopWebkitSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 4096), desktopWebkitSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 2048), desktopWebkitSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 1638), desktopWebkitSlotsForSmp(10));
     try std.testing.expectEqual(@as(u32, 768), desktopWebkitSlotsForSmp(64));
 
     try std.testing.expectEqual(@as(u32, 16384), desktopSlotsForSmp(1));
-    try std.testing.expectEqual(@as(u32, 6144), desktopSlotsForSmp(2));
-    try std.testing.expectEqual(@as(u32, 3072), desktopSlotsForSmp(4));
-    try std.testing.expectEqual(@as(u32, 1536), desktopSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 8192), desktopSlotsForSmp(2));
+    try std.testing.expectEqual(@as(u32, 4096), desktopSlotsForSmp(4));
+    try std.testing.expectEqual(@as(u32, 2048), desktopSlotsForSmp(8));
+    try std.testing.expectEqual(@as(u32, 1638), desktopSlotsForSmp(10));
     try std.testing.expectEqual(@as(u32, 1024), desktopSlotsForSmp(64));
 }
 

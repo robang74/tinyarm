@@ -118,7 +118,12 @@ the worker. A page's own worker calls the export of the same name on the core 0 
 | 32 | `ram_host` u64 | offset of guest RAM in the memory |
 | 40 | `wake_host` u64 | offset of a word to wake the machine with |
 | 48 | `stop_host` u64 | offset of a byte: 1 asks the machine to stop |
-| 56 | `displays` | 32 bytes each: `addr` u64, `frame_addr` u64, `width`, `height`, `stride`, `format` u32 |
+| 56 | `displays` | 2 × 32 bytes: `addr` u64, `frame_addr` u64, `width`, `height`, `stride`, `format` u32 |
+| 120 | `telemetry_magic` u32 | `TCPU` while live per-core counters are published |
+| 124 | `cpu_count` u32 | number of cores reported in `cores` (up to 16) |
+| 128 | `start_ns` u64 | awake-clock timestamp when the machine started |
+| 136 | `now_ns` u64 | latest awake-clock timestamp published by any core |
+| 144 | `cores` | 16 × 32 bytes: `idle_ns` u64, `insns` u64, `wfi_sleeps` u64, `active` u32, `jit_blocks` u32 |
 
 ```js
 const view = new DataView(memory.buffer);
