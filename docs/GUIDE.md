@@ -85,6 +85,10 @@ disk. What differs:
 - with a stock kernel, a name that the host deleted cannot be made again while a
   process has the file open or stands in the folder.
 
+On a host that takes several spellings for one name (Apple's file systems:
+composed and decomposed letters; a Mac also upper and lower case) the guest has a
+file by each of them, as programs on the host do.
+
 A saved machine resumes when files it had open were changed, moved or deleted
 meanwhile. A descriptor goes on with its own file (the same inode number at the
 path it had); if that was deleted, moved or replaced by another, reading and

@@ -421,6 +421,44 @@ pub const Backend = struct {
         }
     }
 
+    /// Fids that know the file at `path` by another path.
+    const Aliases = struct {
+        path: []const u8,
+        inode: u64 = 0,
+        fids: std.ArrayList(u32) = .empty,
+    };
+
+    /// To be asked before what is at `path` is deleted or renamed. On some hosts
+    /// a name can be spelled in more than one way: composed or decomposed letters
+    /// on Apple's, on a Mac and on Windows also upper or lower case. The guest
+    /// takes those for different names, so a fid may have another than `path`.
+    fn aliasesOf(self: *const Backend, allocator: std.mem.Allocator, io: std.Io, path: []const u8) !Aliases {
+        var aliases: Aliases = .{ .path = path };
+        errdefer aliases.fids.deinit(allocator);
+        if (builtin.target.os.tag == .wasi) return aliases;
+        for (self.fids.items) |fid| {
+            const other = aliasIn(fid.path, path) orelse continue;
+            if (fid.gone != 0) continue;
+            if (aliases.fids.items.len == 0) aliases.inode = self.inodeAt(io, path) orelse break;
+            if (self.inodeAt(io, other) == aliases.inode) try aliases.fids.append(allocator, fid.fid);
+        }
+        return aliases;
+    }
+
+    /// Afterwards: a fid whose path does not lead to the file any more had the
+    /// same name as `aliases.path`, and gets that. One whose path still does has
+    /// another of the file's names (a hard link), which nothing happened to.
+    fn aliasesEnd(self: *Backend, allocator: std.mem.Allocator, io: std.Io, aliases: Aliases) !void {
+        for (aliases.fids.items) |number| {
+            const fid = self.find(number) orelse continue;
+            const other = aliasIn(fid.path, aliases.path) orelse continue;
+            if (self.inodeAt(io, other) == aliases.inode) continue;
+            const path = try std.mem.concat(allocator, u8, &.{ aliases.path, fid.path[other.len..] });
+            allocator.free(fid.path);
+            fid.path = path;
+        }
+    }
+
     fn inodeAt(self: Backend, io: std.Io, path: []const u8) ?u64 {
         if (self.isInfoRoot(path)) return null;
         const at = self.place(io, path) catch return null;
@@ -1137,8 +1175,18 @@ fn handleRequest(
             if (std.mem.eql(u8, old_path, new_path)) return;
             const from = try backend.place(io, old_path);
             const to = try backend.place(io, new_path);
+            var moved = try backend.aliasesOf(allocator, io, old_path);
+            defer moved.fids.deinit(allocator);
+            var replaced = try backend.aliasesOf(allocator, io, new_path);
+            defer replaced.fids.deinit(allocator);
+            // One file by two names: hard links, or `mv readme README` on a host
+            // that takes these for one name. Nothing is replaced then.
+            const inode = backend.inodeAt(io, old_path);
+            const is_same = inode != null and inode == backend.inodeAt(io, new_path);
             std.Io.Dir.cwd().rename(from.path, std.Io.Dir.cwd(), to.path, io) catch |err| return mapFileError(err);
-            backend.fidsGone(new_path);
+            try backend.aliasesEnd(allocator, io, moved);
+            try backend.aliasesEnd(allocator, io, replaced);
+            if (!is_same) backend.fidsGone(new_path);
             try backend.fidsMoved(allocator, old_path, new_path);
             try backend.workspaceModeRenamePrefix(allocator, io, old_path, new_path);
         },
@@ -1151,11 +1199,14 @@ fn handleRequest(
             defer allocator.free(path);
             if (isHiddenMetaPath(path)) return P9Error.Perm;
             const at = try backend.place(io, path);
+            var aliases = try backend.aliasesOf(allocator, io, path);
+            defer aliases.fids.deinit(allocator);
             if ((flags & p9_at_removedir) != 0) {
                 std.Io.Dir.cwd().deleteDir(io, at.path) catch |err| return mapFileError(err);
             } else {
                 std.Io.Dir.cwd().deleteFile(io, at.path) catch |err| return mapFileError(err);
             }
+            try backend.aliasesEnd(allocator, io, aliases);
             backend.fidsGone(path);
             backend.workspaceModeRemovePrefix(allocator, io, path);
         },
@@ -1614,6 +1665,24 @@ fn trimLeadingSlash(path: []const u8) []const u8 {
 fn pathEqualsOrBelow(path: []const u8, prefix: []const u8) bool {
     if (std.mem.eql(u8, path, prefix)) return true;
     return std.mem.startsWith(u8, path, prefix) and path.len > prefix.len and path[prefix.len] == '/';
+}
+
+/// The start of `path` that some host may take for `of`, though it is spelled
+/// in another way.
+fn aliasIn(path: []const u8, of: []const u8) ?[]const u8 {
+    var theirs = std.mem.splitScalar(u8, path, '/');
+    var ours = std.mem.splitScalar(u8, of, '/');
+    while (ours.next()) |name| if (!mayBeSameName(theirs.next() orelse return null, name)) return null;
+    const start = if (theirs.index) |next| path[0 .. next - 1] else path;
+    return if (std.mem.eql(u8, start, of)) null else start;
+}
+
+fn mayBeSameName(a: []const u8, b: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(a, b)) return true;
+    for ([_][]const u8{ a, b }) |name| {
+        for (name) |byte| if (!std.ascii.isAscii(byte)) return true;
+    }
+    return false;
 }
 
 fn isHiddenMetaPath(path: []const u8) bool {
@@ -2791,6 +2860,82 @@ test "an open file is itself, whatever has its name" {
     try t.unlink(root, "g", 0);
     try t.setTimes(10, mtime, 0, 1_100_000_000, 0);
     try std.testing.expectEqualStrings("first", try t.read(10));
+}
+
+test "a fid knows its file by whatever spelling of the name the host takes" {
+    const Names = struct { made: []const u8, other: []const u8 };
+    for ([_]Names{
+        .{ .made = "cafe\u{301}", .other = "caf\u{e9}" }, // decomposed (as Files stores it) and composed
+        .{ .made = "Proj", .other = "proj" },
+    }) |names| {
+        var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+        defer t.deinit();
+        const root = ShareTest.user_fid;
+        try t.attach(root, 1000);
+        try t.mkdir(root, names.made, 0o755, 1000);
+        // Is it one name here? On Linux these are two.
+        t.walk(root, 10, names.other) catch continue;
+        try t.create(10, "f", 0o640, 1000);
+        try t.walk(10, 11, "f");
+
+        // A folder renamed by one spelling, which the fids have the other of.
+        try t.rename(root, names.made, "old");
+        try t.mkdir(root, names.other, 0o755, 1000);
+        try t.walk(root, 12, names.made);
+        try t.create(12, "f", 0o600, 1000);
+        try std.testing.expectEqual(p9_s_ifreg | 0o640, (try t.getattr(11, "")).mode);
+        try t.unlink(10, "f", 0);
+        try std.testing.expectError(error.FileNotFound, t.hostBits("old/f"));
+        try std.testing.expectError(P9Error.NoEnt, t.getattr(11, ""));
+
+        // Renamed to its own name in another spelling, it is what it was.
+        try t.walk(root, 13, names.other);
+        try t.rename(root, names.other, names.made);
+        for ([_]u32{ 12, 13 }) |fid| try std.testing.expectEqual(p9_s_ifreg | 0o600, (try t.getattr(fid, "f")).mode);
+
+        // Deleted, and a file replaced: the next one of the name is another.
+        try t.unlink(12, "f", 0);
+        try t.unlink(root, names.other, p9_at_removedir);
+        try t.create(root, names.made, 0o644, 1000);
+        for ([_]u32{ 12, 13 }) |fid| try std.testing.expectError(P9Error.NoEnt, t.getattr(fid, ""));
+        try t.walk(root, 14, names.other);
+        try t.walk(root, 15, names.other);
+        try t.open(15, p9_o_rdwr);
+        try t.write(15, "first");
+        try t.create(root, "new", 0o600, 1000);
+        try t.rename(root, "new", names.made);
+        try std.testing.expectEqual(p9_s_ifreg | 0o644, (try t.getattr(14, "")).mode);
+        try std.testing.expectEqualStrings("first", try t.read(15));
+        try std.testing.expectError(P9Error.NoEnt, t.open(14, p9_o_rdonly));
+        try std.testing.expectEqual(@as(u32, 0o600), try t.hostBits(names.other));
+    }
+}
+
+test "names that are not one, though they could be, stay two" {
+    const io = std.testing.io;
+    var t = try ShareTest.init(std.testing.allocator, .{ .security_model = .mapped, .uid = 1000, .gid = 1000 });
+    defer t.deinit();
+    const root = ShareTest.user_fid;
+    try t.attach(root, 1000);
+    // Two names of one file.
+    try t.create(root, "\u{e4}", 0o640, 1000);
+    try t.tmp.dir.hardLink("workspace/\u{e4}", t.tmp.dir, "workspace/\u{f6}", io, .{});
+    try t.walk(root, 10, "\u{e4}");
+    try t.walk(root, 11, "\u{f6}");
+    try t.unlink(root, "\u{e4}", 0);
+    try std.testing.expectError(P9Error.NoEnt, t.getattr(10, ""));
+    try std.testing.expectEqual(p9_s_ifreg | 0o640, (try t.getattr(11, "")).mode);
+    // Of two hard links, renaming one to the other changes neither.
+    try t.tmp.dir.hardLink("workspace/\u{f6}", t.tmp.dir, "workspace/a", io, .{});
+    try t.walk(root, 12, "a");
+    try t.rename(root, "\u{f6}", "a");
+    for ([_]u32{ 11, 12 }) |fid| try std.testing.expectEqual(p9_s_ifreg | 0o640, (try t.getattr(fid, "")).mode);
+
+    try std.testing.expectEqualStrings("/w/\u{e4}", aliasIn("/w/\u{e4}/f", "/w/a\u{308}").?);
+    try std.testing.expectEqualStrings("/w/A/b", aliasIn("/w/A/b", "/w/a/B").?);
+    for ([_][2][]const u8{ .{ "/w/a/f", "/w/a" }, .{ "/w/\u{e4}", "/w/\u{e4}/f" }, .{ "/w/ab", "/w/a" }, .{ "/w", "/x" } }) |pair| {
+        try std.testing.expectEqual(null, aliasIn(pair[0], pair[1]));
+    }
 }
 
 test "no symlink below the share's root is followed" {
