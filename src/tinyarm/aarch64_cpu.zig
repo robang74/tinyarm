@@ -18168,6 +18168,15 @@ pub const Cpu = struct {
             .block_generation = self.block_generation,
             .cache_epoch = self.cache_epoch,
             .user_epoch_last = self.user_epoch_last,
+            // One clock for the machine: the boot core's, which may be this one.
+            .timer_started = boot_cpu.timer_started,
+            .timer_start_ns = boot_cpu.timer_start_ns,
+            .timer_start_insn = boot_cpu.timer_start_insn,
+            .timer_last_ns = boot_cpu.timer_last_ns,
+            .timer_quantum_ticks = boot_cpu.timer_quantum_ticks,
+            .timer_base_ticks = boot_cpu.timer_base_ticks,
+            .timer_local_max_ticks = boot_cpu.timer_local_max_ticks,
+            .timer_io = boot_cpu.timer_io orelse shared.io,
         };
         self.* = .{};
         inline for (@typeInfo(@TypeOf(saved)).@"struct".field_names) |name| @field(self, name) = @field(saved, name);
@@ -18186,17 +18195,6 @@ pub const Cpu = struct {
             if (self.x86_jit) |xj| xj.resetAll();
         }
         self.bumpPageCacheEpoch();
-        // One clock for the machine: the boot core's.
-        self.timer_started = boot_cpu.timer_started;
-        self.timer_start_ns = boot_cpu.timer_start_ns;
-        self.timer_start_insn = boot_cpu.timer_start_insn;
-        self.timer_last_ns = boot_cpu.timer_last_ns;
-        self.timer_quantum_ticks = boot_cpu.timer_quantum_ticks;
-        self.timer_base_ticks = boot_cpu.timer_base_ticks;
-        self.timer_base_insns = 0;
-        self.timer_sub_reads = 0;
-        self.timer_local_max_ticks = boot_cpu.timer_local_max_ticks;
-        self.timer_io = boot_cpu.timer_io orelse shared.io;
         const per = &shared.per_cpu[self.cpu_index];
         self.smp_tlb_done = per.tlb_request.load(.seq_cst);
         self.smp_tlb_seq_done = per.tlb_seq.load(.seq_cst);

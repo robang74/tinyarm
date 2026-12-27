@@ -1867,6 +1867,22 @@ test "a core that was saved while it turned itself off is off" {
     try cores.goesOn();
 }
 
+test "a core that is turned on has the machine's clock, the boot core too" {
+    if (comptime !enabled) return error.SkipZigTest;
+    var cores: RestoredCores = undefined;
+    try cores.init();
+    defer cores.deinit();
+    const boot = &cores.boot_cpu;
+    boot.updateTimer(std.testing.io);
+    for ([_]u32{ 1, 0, 1 }) |index| {
+        var given: u64 = 0;
+        while (given < 1000) given = boot.genericTimerCounter();
+        cores.shared.cpus[index].powerOnReset(RestoredCores.base, 0);
+        const counter_now = cores.shared.cpus[index].genericTimerCounter();
+        try std.testing.expect(counter_now >= given and counter_now - given < std.time.ns_per_min / 16);
+    }
+}
+
 test "a core that is turned on while the machine is saved starts after that" {
     if (comptime !enabled) return error.SkipZigTest;
     var cores: RestoredCores = undefined;
