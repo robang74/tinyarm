@@ -509,6 +509,7 @@ pub fn run(init: std.process.Init) !u8 {
     }
     cpu.updateTimer(io);
     machine_info.publish(image.ram, loaded.config.displays, device_bus.hosts, if (comptime smp.is_wasm_smp) (if (machine_smp) |shared| &shared.per_cpu[0].wake.raw else null) else null, if (comptime smp.is_wasm_smp) embed.stopByte() else null);
+    if (machine_smp) |shared| shared.core_info = machine_info.publishCores(shared.cpu_count);
     defer machine_info.withdraw();
     var smp_hooks: smp.Shared.HookContext = undefined;
     var smp_preboot_hooks: smp.Shared.HookContext = undefined;

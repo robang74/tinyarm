@@ -37,6 +37,7 @@ const host_device = @import("host_device.zig");
 const hostwake = @import("hostwake.zig");
 const host_clock = @import("host_clock.zig");
 const atomic64 = @import("atomic64.zig");
+const machine_info = @import("machine_info.zig");
 const arm64_jit = @import("arm64_jit/runtime.zig");
 const wasm_jit = @import("wasm_jit/runtime.zig");
 const x86_jit = @import("x86_jit/runtime.zig");
@@ -291,6 +292,8 @@ pub const Shared = struct {
     /// Shared read-only predecoded page pool for FastEngine on aarch64 hosts.
     fast_pages: ?*fast_engine.SharedFastPagePool = null,
     start_ns: i96 = 0,
+    /// Where each core says what it has done, for the host's meters (machine_info.zig).
+    core_info: []machine_info.Core = &.{},
     /// Shared monotonic floor for CNTVCT_EL0 across all SMP cores so cross-core
     /// migration never observes a backwards timer tick under browser timer jitter.
     timer_max_ticks: atomic64.Value align(std.atomic.cache_line) = .init(0),
@@ -566,6 +569,7 @@ pub const Shared = struct {
         // Only transition .on -> .off (CPU_OFF); never clobber an already-pending
         // CPU_ON (.on_pending) that arrived before a newly spawned core entered park().
         _ = per.power.cmpxchgStrong(.on, .off, .seq_cst, .seq_cst);
+        self.publishCore(cpu, false);
         while (!self.stop.load(.seq_cst)) {
             per.running.store(0, .seq_cst);
             const seq = per.wake.load(.seq_cst);
@@ -707,12 +711,27 @@ pub const Shared = struct {
         }
     }
 
+    /// For the host's meters. Cheap, but not for every instruction: the core calls it
+    /// between chunks of guest code and around its sleeps.
+    pub fn publishCore(self: *Shared, cpu: *const aarch64_cpu.Cpu, active: bool) void {
+        if (cpu.cpu_index >= self.core_info.len) return;
+        const stats = &self.per_cpu[cpu.cpu_index].stats;
+        self.core_info[cpu.cpu_index].publish(.{
+            .idle_ns = stats.idle_ns,
+            .insns = cpu.insn_counter,
+            .sleeps = stats.wfi_sleeps,
+            .active = active,
+            .jit_blocks = if (comptime wasm_jit.enabled) (if (cpu.wasm_jit) |wj| wj.valid_count else 0) else 0,
+        });
+    }
+
     // -- Sleeping --------------------------------------------------------------
 
     /// WFI with nothing pending: sleeps up to `max_ns` or until kicked.
     pub fn idle(self: *Shared, cpu: *aarch64_cpu.Cpu, max_ns: u64, hooks: ?aarch64_cpu.Cpu.StepHooks) void {
         const per = &self.per_cpu[cpu.cpu_index];
         const began = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
+        self.publishCore(cpu, false);
         per.running.store(0, .seq_cst);
         const seq = per.wake.load(.seq_cst);
         const idle_wait = if (hooks) |step_hooks| step_hooks.idle_wait else null;
@@ -762,6 +781,7 @@ pub const Shared = struct {
         per.running.store(1, .seq_cst);
         const now = std.Io.Timestamp.now(self.io, .awake).toNanoseconds();
         per.stats.idle_ns += @intCast(@max(now - began, 0));
+        self.publishCore(cpu, true);
     }
 
     /// Marks core `index` as not running guest code across a host wait (the

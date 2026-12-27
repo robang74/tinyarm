@@ -181,6 +181,15 @@ typedef struct {
   uint32_t format; /* DRM fourcc, e.g. XR24: 0xXXRRGGBB, little-endian */
 } tinyarm_display;
 
+/* What a core has done since the machine started, some milliseconds old at most. */
+typedef struct {
+  uint64_t idle_ns; /* asleep in WFI */
+  uint64_t insns;   /* guest instructions */
+  uint64_t sleeps;
+  uint32_t active;     /* 0 while it sleeps or is off */
+  uint32_t jit_blocks; /* web build only, else 0 */
+} tinyarm_core;
+
 typedef struct {
   uint32_t magic;   /* "TARM", little-endian */
   uint32_t version; /* 1 */
@@ -192,9 +201,12 @@ typedef struct {
   uint64_t wake_host; /* web build only (docs/VIRT.md), else 0 */
   uint64_t stop_host; /* likewise */
   tinyarm_display displays[2];
+  uint32_t cores_magic; /* "TCPU" while `cores` is kept up to date */
+  uint32_t core_count;
+  uint64_t host_devices; /* address of the first one's tinyarm_host_device; the others follow */
   uint32_t host_device_count; /* `hostN` in the config, see below */
   uint32_t reserved;
-  uint64_t host_devices; /* address of the first one's tinyarm_host_device; the others follow */
+  tinyarm_core cores[16];
 } tinyarm_machine;
 
 const tinyarm_machine *tinyarm_machine_info(void);

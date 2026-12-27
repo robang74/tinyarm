@@ -122,8 +122,11 @@ the worker. A page's own worker calls the export of the same name on the core 0 
 | 40 | `wake_host` u64 | offset of a word to wake the machine with |
 | 48 | `stop_host` u64 | offset of a byte: 1 asks the machine to stop |
 | 56 | `displays` | 2, 32 bytes each: `addr` u64, `frame_addr` u64, `width`, `height`, `stride`, `format` u32 |
-| 120 | `host_device_count` u32 | |
+| 120 | `cores_magic` u32 | `TCPU` while `cores` is kept up to date |
+| 124 | `core_count` u32 | 16 at most |
 | 128 | `host_devices` u64 | offset of the first record, below |
+| 136 | `host_device_count` u32 | |
+| 144 | `cores` | 16, 32 bytes each: `idle_ns`, `insns`, `sleeps` u64, `active`, `jit_blocks` u32 |
 
 ```js
 const view = new DataView(memory.buffer);
@@ -136,6 +139,9 @@ const [width, height, stride] = [72, 76, 80].map(at => view.getUint32(info + at,
 copy.set(new Uint8Array(memory.buffer, pixels, stride * height));
 device.queue.writeTexture({ texture }, copy, { bytesPerRow: stride }, [width, height]);
 ```
+
+For a meter of the cores, read `cores` twice: a core was busy for the time in between
+less the difference of its `idle_ns`. One that is off has `active` 0 and no new `insns`.
 
 An idle machine looks at its input every 5 ms. To have it look at once, add 1 to
 the word at `wake_host` with `Atomics.add` and call `Atomics.notify` on it. To
