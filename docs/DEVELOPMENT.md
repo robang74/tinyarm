@@ -84,6 +84,12 @@ code, and says which are new.
 **`guest-view.txt`** is written by a unit test from the running code. When it differs, `make test`
 fails, shows the first line, and puts the new text into `.zig-cache/guest-view.txt`. If the change
 is meant, raise `machine_format`, run the tests again and copy that file over the old one.
+`scripts/check-guest-view.sh` compares it with the commit where the branch began, and is red when it
+has changed and the number has not. CI runs it. When master took the same number in the meantime,
+merge and take the next one.
+
+**`acceptance/resume/resume-from.txt`** says of every release whether its machines load here. Its line
+belongs in the commit that gets the tag: the resume test below is red when the newest release has none.
 
 ## Acceptance Gates
 
@@ -123,6 +129,20 @@ to code invalidation or to anything between cores needs it:
 
 ```sh
 make acceptance-virt
+```
+
+Saved machines after an update. Earlier releases are built from their tags, once, and save a
+machine in the middle of its work; this tree's engine resumes it: with the JIT, without it and, where
+node is installed, the web build. CI does this for each pull request and, with `--release`, for a tag.
+`--chain` is for a Mac, before a tag: there a resumed machine is saved as on an iPhone, as a clone of
+its file with only the changed pages written, and Linux never does that. The script says at its top
+what else it takes, and how to add the small Linux guest, which `acceptance/resume/linux/build-pack.sh`
+makes:
+
+```sh
+acceptance/resume.sh
+acceptance/resume.sh --release
+acceptance/resume.sh --chain
 ```
 
 A workspace share owned by uid 1000 (`mapped`), used as that user after root

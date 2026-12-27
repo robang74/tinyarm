@@ -1,10 +1,12 @@
 name: CI
 
 # A commit of a pull request is tested once, by that. For a branch without one:
-# workflow_dispatch.
+# workflow_dispatch. A release's tag is on a commit of master, which is tested there;
+# only the machines of all earlier releases are left for the tag.
 on:
   push:
     branches: [master]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -17,6 +19,7 @@ jobs:
   # that the emulator matches it on an x86_64 host too.
   test:
     name: test (${{ matrix.label }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +87,7 @@ jobs:
 
   init:
     name: init (ubuntu-latest)
+    if: ${{ !startsWith(github.ref, 'refs/tags/') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -121,3 +125,77 @@ jobs:
             mkdir /rootfs
             tar -C / --exclude=./proc --exclude=./sys --exclude=./dev --exclude=./rootfs --exclude=./init.test -cf - . | tar -C /rootfs -xf -
             TINYARM_DIRECT_ROOTFS=/rootfs /init.test -test.run InARootfs -test.v'
+
+  # The Linux that the next job saves and resumes, built from its sources. That takes some
+  # ten minutes, once: then the cache has it.
+  resume-guest:
+    name: Linux guest for resume (ubuntu-latest-arm)
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get the guest from the cache
+        id: guest
+        uses: actions/cache@v4
+        with:
+          path: ~/resume-guest
+          key: resume-guest-${{ hashFiles('acceptance/resume/linux/**', 'acceptance/resume/work.S', 'layers-converter/assets/patches/linux/**', 'layers-converter/assets/config/tinyarm/linux_arm64_config') }}
+      - name: Build the guest
+        if: steps.guest.outputs.cache-hit != 'true'
+        run: CPUS=$(nproc) acceptance/resume/linux/build-pack.sh ~/resume-guest/pack.tar.xz
+
+  # Machines that people have saved go on after an update. For a pull request the newest
+  # release saves some, for a tag every release in acceptance/resume/resume-from.txt.
+  resume:
+    name: resume (ubuntu-latest-arm)
+    needs: resume-guest
+    runs-on: ubuntu-latest-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # The earlier releases are built from their tags, and this CI's checkout leaves tags
+      # out at any depth.
+      - run: git fetch --tags origin
+      - name: What a guest sees changes only with a higher machine_format
+        run: scripts/check-guest-view.sh
+      - name: Get Zig from the cache
+        id: zig
+        uses: actions/cache@v4
+        with:
+          path: ~/zig
+          key: zig-${{ env.ZIG_VERSION }}-aarch64-linux
+      - name: Download Zig
+        if: steps.zig.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/zig
+          curl -fsSL --retry 3 "https://ziglang.org/download/${ZIG_VERSION}/zig-aarch64-linux-${ZIG_VERSION}.tar.xz" | tar -xJ --strip-components=1 -C ~/zig
+      - run: echo "$HOME/zig" >> "$GITHUB_PATH"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      # When a release is added to the list, the others' engines come from the older cache.
+      - name: Get the engines of earlier releases from the cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/tinyarm-resume
+          key: resume-engines-${{ env.ZIG_VERSION }}-${{ hashFiles('acceptance/resume/engine.sh', 'acceptance/resume/target.sh') }}-${{ hashFiles('acceptance/resume/resume-from.txt') }}
+          restore-keys: |
+            resume-engines-${{ env.ZIG_VERSION }}-${{ hashFiles('acceptance/resume/engine.sh', 'acceptance/resume/target.sh') }}-
+      - name: Get the Linux guest from the cache
+        uses: actions/cache@v4
+        with:
+          path: ~/resume-guest
+          key: resume-guest-${{ hashFiles('acceptance/resume/linux/**', 'acceptance/resume/work.S', 'layers-converter/assets/patches/linux/**', 'layers-converter/assets/config/tinyarm/linux_arm64_config') }}
+      - name: Machines of earlier releases go on
+        env:
+          TINYARM_RESUME_BUILDS: jit nojit web
+        run: |
+          export TINYARM_RESUME_PACK=~/resume-guest/pack.tar.xz
+          TINYARM_RESUME_PACK_SHA256=$(sha256sum "$TINYARM_RESUME_PACK" | cut -d' ' -f1)
+          export TINYARM_RESUME_PACK_SHA256
+          case $GITHUB_REF in
+            refs/tags/*) acceptance/resume.sh --release ;;
+            *) acceptance/resume.sh ;;
+          esac
