@@ -185,8 +185,8 @@ class Runner:
             run.look('after the resume', saved, ended=True)
             if case.guest == LINUX:
                 run.look_at_open_file(case.stale)
-        for name in os.listdir(folder):
-            if name.endswith('.snap'):
+        for name in os.listdir(folder):  # of a case that is right only the logs stay
+            if name.endswith(('.snap', '.img', '.saved')):
                 os.unlink(f'{folder}/{name}')
         return ', '.join(facts)
 
