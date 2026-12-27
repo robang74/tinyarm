@@ -2407,6 +2407,31 @@ test "an exception of a core that another one waits for ends its chunk" {
     }
 }
 
+test "the steps of a guest with many exceptions are not counted far too high" {
+    if (comptime !enabled) return error.SkipZigTest;
+    for (ChangingCode.engines) |engine| {
+        errdefer std.debug.print("{t}\n", .{engine});
+        var cores: RestoredCores = undefined;
+        try cores.init();
+        defer cores.deinit();
+        const cpu = &cores.boot_cpu;
+        ChangingCode.use(cpu, engine);
+        cpu.pc = Lost.base;
+        cpu.vbar_el1 = Lost.base + 0x1000;
+        for ([_]u32{
+            0xd400_0001, // l: svc #0
+            0x9100_0400, //    add x0, x0, #1
+            emitTestB(-2),
+        }, 0..) |insn, i| try cores.mem.writeInt(u32, Lost.base + i * 4, insn);
+        try cores.mem.writeInt(u32, Lost.base + 0x1200, Lost.eret);
+        // Enough steps that the fast engine only estimates them.
+        try cpu.runForWithHooks(&cores.mem, 20_000_000, null);
+        const steps = cpu.regs[0] * 4;
+        errdefer std.debug.print("{d} steps, counted as {d}\n", .{ steps, cpu.insn_counter });
+        try std.testing.expect(cpu.insn_counter < steps * 10 and steps < cpu.insn_counter * 10);
+    }
+}
+
 test "a change of all code comes through while other cores change code all the time" {
     if (comptime !enabled) return error.SkipZigTest;
     // Core 1's guest does, and these as more cores would.

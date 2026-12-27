@@ -3519,6 +3519,8 @@ pub const FastEngine = struct {
     poll_count: u32 = 0,
     max_polls: u32 = 0,
     burst_budget: i32 = 16384,
+    // Since the last poll: each took state.exception_cost from the budget
+    exceptions: i32 = 0,
 
     // Optional profiling (enabled with -Dfast-stats=true; zero cost when false)
     stat_resolves: u64 = 0,
@@ -3748,6 +3750,7 @@ pub const FastEngine = struct {
         self.active_err = null;
         self.active_hooks = hooks;
         self.poll_count = 0;
+        self.exceptions = 0;
         self.burst_budget = 16384;
         self.state.exception_cost = 16;
         // Normal mode: poll every ~2048 backedges/cross-page jumps.
@@ -3785,6 +3788,7 @@ pub const FastEngine = struct {
         self.active_err = null;
         self.active_hooks = null;
         self.poll_count = 0;
+        self.exceptions = 0;
         self.max_polls = 1;
 
         tinyarm_fast_run(&self.state);
@@ -4182,6 +4186,7 @@ fn fastResolve(state: *FastState) callconv(.c) ?[*]FastInsn {
             // for ever, as one does whose vectors cannot be fetched. So they count, as
             // the branches do.
             state.budget -= state.exception_cost;
+            engine.exceptions += 1;
             // Quick async/budget check on resolve
             if (state.budget <= 0 or engine.pool.reclaim_requested.load(.acquire) != 0) {
                 if (fastPoll(state) == 0) return null;
@@ -4438,8 +4443,11 @@ fn fastPoll(state: *FastState) callconv(.c) u64 {
     const mem = state.mem_ptr.?;
 
     const was_wfe = state.budget <= -512;
-    // Approximate retired instruction count for normal mode (~8 insns per backedge/cross-page)
-    state.retired +%= if (was_wfe) 1024 else @as(u64, @intCast(@max(engine.burst_budget, 1))) * 8;
+    // Approximate retired instruction count for normal mode (~8 insns per backedge/cross-page,
+    // and per exception, whatever that takes from the budget)
+    const extra = engine.exceptions * (state.exception_cost - 1);
+    engine.exceptions = 0;
+    state.retired +%= if (was_wfe) 1024 else @as(u64, @intCast(@max(engine.burst_budget - extra, 1))) * 8;
     cpu.insn_counter = engine.run_start_insn +% state.retired;
     state.budget = engine.burst_budget;
 
