@@ -1,0 +1,25 @@
+# What this version does with a machine that an earlier release saved. acceptance/resume.sh
+# tries it: `loads` has to go on as if nothing had happened, `refused` has to be refused
+# before the guest runs, and the embedder boots.
+#
+#   RELEASE  loads|refused  [open-for-writing=ESTALE]  [not-run]
+#
+# open-for-writing=ESTALE: in a Linux guest, a file of a shared folder that a program had
+# open for writing answers ESTALE until it is opened again; without it such a file goes on.
+# This is about the library: the web build has only the path to go by, and goes on with that.
+# not-run: true, but not tried each time.
+#
+# Every release gets a line, the newest first; the one that comes next may have it before its
+# tag is there. When machine_format goes up and an older format no longer loads, its releases
+# become `refused`.
+
+v1.7.14  loads  open-for-writing=ESTALE
+
+# The same format, but a machine's clock can step back by up to 20 ms when it goes on
+# from these: a strict check would fail now and then. Tried by hand for v1.7.14.
+v1.7.13  loads  open-for-writing=ESTALE  not-run
+v1.7.12  loads  open-for-writing=ESTALE  not-run
+v1.7.11  loads  open-for-writing=ESTALE  not-run
+v1.7.10  loads  open-for-writing=ESTALE  not-run
+
+v1.7.9   refused

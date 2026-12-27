@@ -9,6 +9,7 @@ const std = @import("std");
 const cli = @import("main.zig");
 const embed = @import("embed.zig");
 const machine_info = @import("machine_info.zig");
+const snapshot = @import("snapshot.zig");
 
 /// std resolves relative paths through this root hook (see main.zig).
 pub const std_options_cwd = cli.std_options_cwd;
@@ -44,6 +45,19 @@ export fn tinyarm_snapshot_save(config_path: [*:0]const u8, snapshot_path: [*:0]
     }
     const argv = [_][*:0]const u8{ "tinyarm", "-config", config_path, "-no-stdin", "-snapshot-save", snapshot_path };
     return tinyarm_main(argv.len, &argv, envp);
+}
+
+/// int tinyarm_snapshot_loads(const char *path);
+///
+/// Thread-safe, also while a VM runs. Whether the snapshot at `path` is of a
+/// format that this build loads: 1 yes, 0 no, -1 when it is no snapshot or
+/// cannot be read. Only the file's first bytes are read.
+export fn tinyarm_snapshot_loads(path: ?[*:0]const u8) c_int {
+    const name = std.mem.sliceTo(path orelse return -1, 0);
+    // Not `init`, which takes over signal handlers.
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    const loads = snapshot.loads(threaded.io(), name) catch return -1;
+    return @intFromBool(loads);
 }
 
 /// The VM's allocator: blocks of a megabyte or more from the page allocator,

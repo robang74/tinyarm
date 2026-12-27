@@ -1,0 +1,617 @@
+What a guest sees of the machine, and what a saved machine consists of.
+
+A unit test writes this text from the running code (guest_view.zig). A guest that was
+saved by an earlier version goes on with what it saw there. So when a line below is
+another one, raise machine_format in snapshot.zig, and decide there which older formats
+this version still loads: docs/DEVELOPMENT.md, "Saved Machines".
+
+Numbers are hexadecimal, except for sizes, counts and offsets, which are decimal.
+
+machine_format 6
+loads 6 4
+
+
+== System registers of a machine with one core ==
+
+"ones" is what the register reads after all ones were written to it ("-": as before).
+"EL0" is what a program may do, read (first letter) and write (second one): y yes, t it
+traps to the kernel, - it is undefined. First with everything that SCTLR_EL1, CPACR_EL1
+and CNTKCTL_EL1 can allow, then with nothing of it.
+
+register         encoding                   fresh             ones  EL0
+MIDR_EL1         S3_0_C0_C0_0            410fd034                -  -- --
+MPIDR_EL1        S3_0_C0_C0_5                   0                -  -- --
+ID_AA64PFR0_EL1  S3_0_C0_C4_0       1000000000011                -  -- --
+ID_AA64PFR1_EL1  S3_0_C0_C4_1                   0                -  -- --
+ID_AA64DFR0_EL1  S3_0_C0_C5_0                   6                -  -- --
+ID_AA64ISAR0_EL1 S3_0_C0_C6_0      20100110212120                -  -- --
+ID_AA64ISAR1_EL1 S3_0_C0_C6_1          1100211002                -  -- --
+ID_AA64ISAR2_EL1 S3_0_C0_C6_2                   0                -  -- --
+ID_AA64MMFR0_EL1 S3_0_C0_C7_0                   5                -  -- --
+ID_AA64MMFR1_EL1 S3_0_C0_C7_1                   0                -  -- --
+ID_AA64MMFR2_EL1 S3_0_C0_C7_2           100000000                -  -- --
+SCTLR_EL1        S3_0_C1_C0_0                   0 ffffffffffffffff  -- --
+CPACR_EL1        S3_0_C1_C0_2                   0 ffffffffffffffff  -- --
+TTBR0_EL1        S3_0_C2_C0_0                   0 ffffffffffffffff  -- --
+TTBR1_EL1        S3_0_C2_C0_1                   0 ffffffffffffffff  -- --
+TCR_EL1          S3_0_C2_C0_2                   0 ffffffffffffffff  -- --
+SPSR_EL1         S3_0_C4_C0_0                   0 ffffffffffffffff  -- --
+ELR_EL1          S3_0_C4_C0_1                   0 ffffffffffffffff  -- --
+SP_EL0           S3_0_C4_C1_0                   0 ffffffffffffffff  -- --
+CurrentEL        S3_0_C4_C2_2                   4                -  -- --
+ICC_PMR_EL1      S3_0_C4_C6_0                  ff                -  -- --
+AFSR0_EL1        S3_0_C5_C1_0                   0 ffffffffffffffff  -- --
+AFSR1_EL1        S3_0_C5_C1_1                   0                -  -- --
+ESR_EL1          S3_0_C5_C2_0                   0 ffffffffffffffff  -- --
+FAR_EL1          S3_0_C6_C0_0                   0 ffffffffffffffff  -- --
+PAR_EL1          S3_0_C7_C4_0                   0 ffffffffffffffff  -- --
+MAIR_EL1         S3_0_C10_C2_0                  0                -  -- --
+AMAIR_EL1        S3_0_C10_C3_0                  0                -  -- --
+VBAR_EL1         S3_0_C12_C0_0                  0 ffffffffffffffff  -- --
+ICC_DIR_EL1      S3_0_C12_C11_1                 0                -  -- --
+ICC_RPR_EL1      S3_0_C12_C11_3                 0                -  -- --
+ICC_SGI1R_EL1    S3_0_C12_C11_5                 0                -  -- --
+ICC_IAR1_EL1     S3_0_C12_C12_0                 0                -  -- --
+ICC_EOIR1_EL1    S3_0_C12_C12_1                 0                -  -- --
+ICC_HPPIR1_EL1   S3_0_C12_C12_2                 0                -  -- --
+ICC_BPR1_EL1     S3_0_C12_C12_3                 0                -  -- --
+ICC_CTLR_EL1     S3_0_C12_C12_4                 0                -  -- --
+ICC_SRE_EL1      S3_0_C12_C12_5                 0                -  -- --
+ICC_IGRPEN1_EL1  S3_0_C12_C12_7                 0                -  -- --
+CONTEXTIDR_EL1   S3_0_C13_C0_1                  0 ffffffffffffffff  -- --
+TPIDR_EL1        S3_0_C13_C0_4                  0 ffffffffffffffff  -- --
+CNTKCTL_EL1      S3_0_C14_C1_0                  0              3ff  -- --
+CCSIDR_EL1       S3_1_C0_C0_0                   0                -  -- --
+CLIDR_EL1        S3_1_C0_C0_1                   0                -  -- --
+CSSELR_EL1       S3_2_C0_C0_0                   0 ffffffffffffffff  -- --
+CTR_EL0          S3_3_C0_C0_1            9444c004                -  y- t-
+DCZID_EL0        S3_3_C0_C0_7                   4                -  y- y-  EL0 reads 14 when not allowed
+NZCV             S3_3_C4_C2_0                   0         f0000000  yy yy
+DAIF             S3_3_C4_C2_1                 3c0                -  yy tt
+DIT              S3_3_C4_C2_5                   0          1000000  yy yy
+FPCR             S3_3_C4_C4_0                   0          7c00000  yy tt
+FPSR             S3_3_C4_C4_1                   0          800009f  yy tt
+TPIDR_EL0        S3_3_C13_C0_2                  0 ffffffffffffffff  yy yy
+TPIDRRO_EL0      S3_3_C13_C0_3                  0 ffffffffffffffff  y- y-
+CNTFRQ_EL0       S3_3_C14_C0_0            3b9aca0                -  y- y-
+CNTPCT_EL0       S3_3_C14_C0_1                  0                -  y- t-
+CNTVCT_EL0       S3_3_C14_C0_2                  0                -  y- y-
+CNTP_TVAL_EL0    S3_3_C14_C2_0                  0         ffffffff  yy tt
+CNTP_CTL_EL0     S3_3_C14_C2_1                  0                3  yy tt
+CNTP_CVAL_EL0    S3_3_C14_C2_2                  0 ffffffffffffffff  yy tt
+CNTV_TVAL_EL0    S3_3_C14_C3_0                  0         ffffffff  yy tt
+CNTV_CTL_EL0     S3_3_C14_C3_1                  0                3  yy tt
+CNTV_CVAL_EL0    S3_3_C14_C3_2                  0 ffffffffffffffff  yy tt
+Every other register reads 0, ignores writes, and is undefined at EL0.
+
+
+== System registers that are different with two cores ==
+
+register         encoding                   fresh             ones  EL0
+core 0
+MPIDR_EL1        S3_0_C0_C0_5            80000000                -  -- --
+ID_AA64PFR0_EL1  S3_0_C0_C4_0       1000001000011                -  -- --
+ICC_RPR_EL1      S3_0_C12_C11_3                ff                -  -- --
+ICC_IAR1_EL1     S3_0_C12_C12_0               3ff                -  -- --
+ICC_HPPIR1_EL1   S3_0_C12_C12_2               3ff                -  -- --
+ICC_BPR1_EL1     S3_0_C12_C12_3                 0                7  -- --
+ICC_CTLR_EL1     S3_0_C12_C12_4               700              702  -- --
+ICC_SRE_EL1      S3_0_C12_C12_5                 7                -  -- --
+ICC_IGRPEN1_EL1  S3_0_C12_C12_7                 0                1  -- --
+core 1
+MPIDR_EL1        S3_0_C0_C0_5            80000001                -  -- --
+ID_AA64PFR0_EL1  S3_0_C0_C4_0       1000001000011                -  -- --
+ICC_RPR_EL1      S3_0_C12_C11_3                ff                -  -- --
+ICC_IAR1_EL1     S3_0_C12_C12_0               3ff                -  -- --
+ICC_HPPIR1_EL1   S3_0_C12_C12_2               3ff                -  -- --
+ICC_BPR1_EL1     S3_0_C12_C12_3                 0                7  -- --
+ICC_CTLR_EL1     S3_0_C12_C12_4               700              702  -- --
+ICC_SRE_EL1      S3_0_C12_C12_5                 7                -  -- --
+ICC_IGRPEN1_EL1  S3_0_C12_C12_7                 0                1  -- --
+
+
+== Firmware calls, hvc #0 and smc #0 ==
+
+x0 after a call with x1, x2 and x3 = 0, and what PSCI_FEATURES says of the function, in
+decimal. PSCI_VERSION is the major version * 65536 + the minor one.
+
+                                   the call                  PSCI_FEATURES
+                                   one core    two cores     one core    two cores
+80000000 SMCCC_VERSION                  -1           -1            0           -1
+84000000 PSCI_VERSION                65536        65536            0            0
+84000001 CPU_SUSPEND                    -1           -1            0           -1
+84000002 CPU_OFF               machine off     core off            0            0
+84000003 CPU_ON                         -1           -4            0            0
+84000004 AFFINITY_INFO                  -1            0            0            0
+84000005 MIGRATE                        -1           -1            0           -1
+84000006 MIGRATE_INFO_TYPE              -1            2            0            0
+84000008 SYSTEM_OFF            machine off  machine off            0            0
+84000009 SYSTEM_RESET          machine off  machine off            0            0
+8400000a PSCI_FEATURES                   0           -1            0            0
+8400000e SYSTEM_SUSPEND                 -1           -1            0           -1
+c4000001 CPU_SUSPEND (64)               -1           -1            0           -1
+c4000003 CPU_ON (64)                    -1           -4            0            0
+c4000004 AFFINITY_INFO (64)             -1            0            0            0
+c4000005 MIGRATE (64)                   -1           -1            0           -1
+c400000e SYSTEM_SUSPEND (64)            -1           -1            0           -1
+any other                               -1           -1            0           -1
+
+
+== Addresses that answer ==
+
+With every device; by pages of 4 KiB. The rest below the RAM is an external abort.
+
+00000000-0000ffff  low RAM
+one core
+08000000-0800ffff  GIC distributor
+08010000-0801ffff  GIC CPU interface
+0a000000-0a018fff  virtio devices, a page each
+0f000000-0f000fff  HTIF
+0f100000-0f10ffff  CLINT
+0f200000-0f20ffff  PLIC
+two cores
+08000000-0800ffff  GIC distributor
+08010000-0801ffff  GIC CPU interface
+080a0000-080dffff  GIC redistributors
+0a000000-0a018fff  virtio devices, a page each
+0f000000-0f000fff  HTIF
+0f100000-0f10ffff  CLINT
+0f200000-0f20ffff  PLIC
+40000000-          RAM
+
+
+== Registers of the interrupt controllers, fresh ==
+
+Those that do not read 0.
+
+one core: GICv2
+GICD+0004              3
+GICD+0008        102043b
+GICD+0400-07fc  a0a0a0a0
+GICD+0800-0bfc   1010101
+GICD+0fe8             20
+GICC+0004             ff
+GICC+000c            3ff
+GICC+0018            3ff
+GICC+00fc        202143b
+two cores: GICv3
+GICD +0000             50
+GICD +0004         480023
+GICD +0008        300043b
+GICD +0c00       aaaaaaaa
+GICD +ffe8             3b
+GICR0+0004        300043b
+GICR0+0014              6
+GICR0+ffe8             3b
+GICR0+10c00       aaaaaaaa
+GICR1+0004        300043b
+GICR1+0008            110
+GICR1+000c              1
+GICR1+0014              6
+GICR1+ffe8             3b
+GICR1+10c00       aaaaaaaa
+
+
+== Virtio devices ==
+
+As the driver reads them after it has reset them. The drives have 1 GiB; the first one is
+read-only. "INTID" is the interrupt, "queues" their number * the largest size, "config" the
+bytes of the config space up to the last one that is not 0.
+
+address   INTID  device  vendor  version  features   queues  kind, config
+0a000000     48       3    ffff        2  100000001    8*16  console 500019
+0a001000     49       3    ffff        2  100000001    8*16  console 500019
+0a002000     50       3    ffff        2  100000001    8*16  console 500019
+0a003000     51       3    ffff        2  100000001    8*16  console 500019
+0a004000     52       3    ffff        2  100000001    8*16  console 500019
+0a005000     53       3    ffff        2  100000001    8*16  console 500019
+0a006000     54       3    ffff        2  100000001    8*16  console 500019
+0a007000     55       3    ffff        2  100000001    8*16  console 500019
+0a008000     56       3    ffff        2  100000001    8*16  console 500019
+0a009000     57       3    ffff        2  100000001    8*16  console 500019
+0a00a000     58       3    ffff        2  100000001    8*16  console 500019
+0a00b000     59       3    ffff        2  100000001    8*16  console 500019
+0a00c000     60       3    ffff        2  100000001    8*16  console 500019
+0a00d000     61       3    ffff        2  100000001    8*16  console 500019
+0a00e000     62       3    ffff        2  100000001    8*16  console 500019
+0a00f000     63       3    ffff        2  100000001    8*16  console 500019
+0a010000     64       3    ffff        2  100000002  130*16  ports 00000000 40
+0a011000     65       1    ffff        2  100000020    8*256 net 02000000 0001
+0a012000     66       2    ffff        2  100000000    8*16  block 000020
+0a013000     67       2    ffff        2  100006000    8*16  block 00002000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00004000 20000000 08000000 00004000 20000000 01
+0a014000     68       2    ffff        2  100006000    8*16  block 00002000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00004000 20000000 08000000 00004000 20000000 01
+0a015000     69       2    ffff        2  100006000    8*16  block 00002000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00004000 20000000 08000000 00004000 20000000 01
+0a016000     70       9    ffff        2  100000001    8*256 9p 05007761 736930
+0a017000     71       9    ffff        2  100000001    8*256 9p 05007761 736931
+0a018000     72       9    ffff        2  100000001    8*256 9p 05007761 736932
+
+
+== Device tree: one core, 128 MiB ==
+
+The tree is at 47fe0000.
+
+/ {
+    #address-cells = <0x2>;
+    #size-cells = <0x2>;
+    compatible = "tinyarm,virt", "tinyarm,tinyarm64-v8a";
+    model = "TinyARM tinyarm64-v8a";
+    cpus {
+        #address-cells = <0x2>;
+        #size-cells = <0x0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "tinyarm,tinyarm64-v8a", "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x0>;
+            phandle = <0x100>;
+        };
+    };
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x0 0x40000000 0x0 0x8000000>;
+    };
+    psci {
+        compatible = "arm,psci-0.2";
+        method = "hvc";
+        cpu_suspend = <0x84000001>;
+        cpu_off = <0x84000002>;
+        cpu_on = <0x84000003>;
+        system_off = <0x84000008>;
+        system_reset = <0x84000009>;
+    };
+    intc@8000000 {
+        #interrupt-cells = <0x3>;
+        interrupt-controller;
+        compatible = "arm,cortex-a15-gic", "arm,cortex-a9-gic";
+        reg = <0x0 0x8000000 0x0 0x10000 0x0 0x8010000 0x0 0x10000>;
+        phandle = <0x1>;
+    };
+    timer {
+        compatible = "arm,armv8-timer";
+        clock-frequency = <0x3b9aca0>;
+        interrupt-parent = <0x1>;
+        interrupts = <0x1 0xd 0x104 0x1 0xe 0x104 0x1 0xb 0x104 0x1 0xa 0x104>;
+    };
+    soc {
+        #address-cells = <0x2>;
+        #size-cells = <0x2>;
+        compatible = "simple-bus";
+        ranges;
+        virtio@a000000 { compatible = "virtio,mmio"; reg = <0x0 0xa000000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x10 0x4>; };
+        virtio@a001000 { compatible = "virtio,mmio"; reg = <0x0 0xa001000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x11 0x4>; };
+        virtio@a002000 { compatible = "virtio,mmio"; reg = <0x0 0xa002000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x12 0x4>; };
+        virtio@a003000 { compatible = "virtio,mmio"; reg = <0x0 0xa003000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x13 0x4>; };
+        virtio@a004000 { compatible = "virtio,mmio"; reg = <0x0 0xa004000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x14 0x4>; };
+        virtio@a005000 { compatible = "virtio,mmio"; reg = <0x0 0xa005000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x15 0x4>; };
+        virtio@a006000 { compatible = "virtio,mmio"; reg = <0x0 0xa006000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x16 0x4>; };
+        virtio@a007000 { compatible = "virtio,mmio"; reg = <0x0 0xa007000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x17 0x4>; };
+        virtio@a008000 { compatible = "virtio,mmio"; reg = <0x0 0xa008000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x18 0x4>; };
+        virtio@a009000 { compatible = "virtio,mmio"; reg = <0x0 0xa009000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x19 0x4>; };
+        virtio@a00a000 { compatible = "virtio,mmio"; reg = <0x0 0xa00a000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1a 0x4>; };
+    };
+    chosen {
+        bootargs = "the config's";
+        linux,kernel-start = <0x0 0x40080000>;
+        linux,kernel-end = <0x0 0x41080000>;
+    };
+};
+
+
+== Device tree: two cores, 1 GiB, with an initrd ==
+
+The tree is at 48000000.
+
+/ {
+    #address-cells = <0x2>;
+    #size-cells = <0x2>;
+    compatible = "tinyarm,virt", "tinyarm,tinyarm64-v8a";
+    model = "TinyARM tinyarm64-v8a";
+    cpus {
+        #address-cells = <0x2>;
+        #size-cells = <0x0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "tinyarm,tinyarm64-v8a", "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x0>;
+            phandle = <0x100>;
+        };
+        cpu@1 {
+            device_type = "cpu";
+            compatible = "tinyarm,tinyarm64-v8a", "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x1>;
+            phandle = <0x101>;
+        };
+        cpu-map {
+            socket0 {
+                cluster0 {
+                    core0 {
+                        cpu = <0x100>;
+                    };
+                    core1 {
+                        cpu = <0x101>;
+                    };
+                };
+            };
+        };
+    };
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x0 0x40000000 0x0 0x40000000>;
+    };
+    psci {
+        compatible = "arm,psci-0.2";
+        method = "hvc";
+        cpu_suspend = <0x84000001>;
+        cpu_off = <0x84000002>;
+        cpu_on = <0x84000003>;
+        system_off = <0x84000008>;
+        system_reset = <0x84000009>;
+    };
+    intc@8000000 {
+        #interrupt-cells = <0x3>;
+        interrupt-controller;
+        compatible = "arm,gic-v3";
+        #redistributor-regions = <0x1>;
+        reg = <0x0 0x8000000 0x0 0x10000 0x0 0x80a0000 0x0 0x40000>;
+        phandle = <0x1>;
+    };
+    timer {
+        compatible = "arm,armv8-timer";
+        clock-frequency = <0x3b9aca0>;
+        interrupt-parent = <0x1>;
+        interrupts = <0x1 0xd 0x104 0x1 0xe 0x104 0x1 0xb 0x104 0x1 0xa 0x104>;
+    };
+    soc {
+        #address-cells = <0x2>;
+        #size-cells = <0x2>;
+        compatible = "simple-bus";
+        ranges;
+        virtio@a000000 { compatible = "virtio,mmio"; reg = <0x0 0xa000000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x10 0x4>; };
+        virtio@a001000 { compatible = "virtio,mmio"; reg = <0x0 0xa001000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x11 0x4>; };
+        virtio@a002000 { compatible = "virtio,mmio"; reg = <0x0 0xa002000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x12 0x4>; };
+        virtio@a003000 { compatible = "virtio,mmio"; reg = <0x0 0xa003000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x13 0x4>; };
+        virtio@a004000 { compatible = "virtio,mmio"; reg = <0x0 0xa004000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x14 0x4>; };
+        virtio@a005000 { compatible = "virtio,mmio"; reg = <0x0 0xa005000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x15 0x4>; };
+        virtio@a006000 { compatible = "virtio,mmio"; reg = <0x0 0xa006000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x16 0x4>; };
+        virtio@a007000 { compatible = "virtio,mmio"; reg = <0x0 0xa007000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x17 0x4>; };
+        virtio@a008000 { compatible = "virtio,mmio"; reg = <0x0 0xa008000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x18 0x4>; };
+        virtio@a009000 { compatible = "virtio,mmio"; reg = <0x0 0xa009000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x19 0x4>; };
+        virtio@a00a000 { compatible = "virtio,mmio"; reg = <0x0 0xa00a000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1a 0x4>; };
+        virtio@a00b000 { compatible = "virtio,mmio"; reg = <0x0 0xa00b000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1b 0x4>; };
+        virtio@a00c000 { compatible = "virtio,mmio"; reg = <0x0 0xa00c000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1c 0x4>; };
+    };
+    chosen {
+        bootargs = "the config's";
+        linux,initrd-start = <0x0 0x41200000>;
+        linux,initrd-end = <0x0 0x41600001>;
+        linux,kernel-start = <0x0 0x40080000>;
+        linux,kernel-end = <0x0 0x41080001>;
+    };
+};
+
+
+== Device tree: every device, two cores, 8 GiB ==
+
+The tree is at 48000000.
+
+/ {
+    #address-cells = <0x2>;
+    #size-cells = <0x2>;
+    compatible = "tinyarm,virt", "tinyarm,tinyarm64-v8a";
+    model = "TinyARM tinyarm64-v8a";
+    cpus {
+        #address-cells = <0x2>;
+        #size-cells = <0x0>;
+        cpu@0 {
+            device_type = "cpu";
+            compatible = "tinyarm,tinyarm64-v8a", "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x0>;
+            phandle = <0x100>;
+        };
+        cpu@1 {
+            device_type = "cpu";
+            compatible = "tinyarm,tinyarm64-v8a", "arm,armv8";
+            enable-method = "psci";
+            reg = <0x0 0x1>;
+            phandle = <0x101>;
+        };
+        cpu-map {
+            socket0 {
+                cluster0 {
+                    core0 {
+                        cpu = <0x100>;
+                    };
+                    core1 {
+                        cpu = <0x101>;
+                    };
+                };
+            };
+        };
+    };
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0x0 0x40000000 0x2 0x0>;
+    };
+    psci {
+        compatible = "arm,psci-0.2";
+        method = "hvc";
+        cpu_suspend = <0x84000001>;
+        cpu_off = <0x84000002>;
+        cpu_on = <0x84000003>;
+        system_off = <0x84000008>;
+        system_reset = <0x84000009>;
+    };
+    intc@8000000 {
+        #interrupt-cells = <0x3>;
+        interrupt-controller;
+        compatible = "arm,gic-v3";
+        #redistributor-regions = <0x1>;
+        reg = <0x0 0x8000000 0x0 0x10000 0x0 0x80a0000 0x0 0x40000>;
+        phandle = <0x1>;
+    };
+    timer {
+        compatible = "arm,armv8-timer";
+        clock-frequency = <0x3b9aca0>;
+        interrupt-parent = <0x1>;
+        interrupts = <0x1 0xd 0x104 0x1 0xe 0x104 0x1 0xb 0x104 0x1 0xa 0x104>;
+    };
+    soc {
+        #address-cells = <0x2>;
+        #size-cells = <0x2>;
+        compatible = "simple-bus";
+        ranges;
+        virtio@a000000 { compatible = "virtio,mmio"; reg = <0x0 0xa000000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x10 0x4>; };
+        virtio@a001000 { compatible = "virtio,mmio"; reg = <0x0 0xa001000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x11 0x4>; };
+        virtio@a002000 { compatible = "virtio,mmio"; reg = <0x0 0xa002000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x12 0x4>; };
+        virtio@a003000 { compatible = "virtio,mmio"; reg = <0x0 0xa003000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x13 0x4>; };
+        virtio@a004000 { compatible = "virtio,mmio"; reg = <0x0 0xa004000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x14 0x4>; };
+        virtio@a005000 { compatible = "virtio,mmio"; reg = <0x0 0xa005000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x15 0x4>; };
+        virtio@a006000 { compatible = "virtio,mmio"; reg = <0x0 0xa006000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x16 0x4>; };
+        virtio@a007000 { compatible = "virtio,mmio"; reg = <0x0 0xa007000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x17 0x4>; };
+        virtio@a008000 { compatible = "virtio,mmio"; reg = <0x0 0xa008000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x18 0x4>; };
+        virtio@a009000 { compatible = "virtio,mmio"; reg = <0x0 0xa009000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x19 0x4>; };
+        virtio@a00a000 { compatible = "virtio,mmio"; reg = <0x0 0xa00a000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1a 0x4>; };
+        virtio@a00b000 { compatible = "virtio,mmio"; reg = <0x0 0xa00b000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1b 0x4>; };
+        virtio@a00c000 { compatible = "virtio,mmio"; reg = <0x0 0xa00c000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1c 0x4>; };
+        virtio@a00d000 { compatible = "virtio,mmio"; reg = <0x0 0xa00d000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1d 0x4>; };
+        virtio@a00e000 { compatible = "virtio,mmio"; reg = <0x0 0xa00e000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1e 0x4>; };
+        virtio@a00f000 { compatible = "virtio,mmio"; reg = <0x0 0xa00f000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x1f 0x4>; };
+        virtio@a010000 { compatible = "virtio,mmio"; reg = <0x0 0xa010000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x20 0x4>; };
+        virtio@a011000 { compatible = "virtio,mmio"; reg = <0x0 0xa011000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x21 0x4>; };
+        virtio@a012000 { compatible = "virtio,mmio"; reg = <0x0 0xa012000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x22 0x4>; };
+        virtio@a013000 { compatible = "virtio,mmio"; reg = <0x0 0xa013000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x23 0x4>; };
+        virtio@a014000 { compatible = "virtio,mmio"; reg = <0x0 0xa014000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x24 0x4>; };
+        virtio@a015000 { compatible = "virtio,mmio"; reg = <0x0 0xa015000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x25 0x4>; };
+        virtio@a016000 { compatible = "virtio,mmio"; reg = <0x0 0xa016000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x26 0x4>; };
+        virtio@a017000 { compatible = "virtio,mmio"; reg = <0x0 0xa017000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x27 0x4>; };
+        virtio@a018000 { compatible = "virtio,mmio"; reg = <0x0 0xa018000 0x0 0x1000>; interrupt-parent = <0x1>; interrupts = <0x0 0x28 0x4>; };
+    };
+    chosen {
+        bootargs = "the config's";
+        linux,kernel-start = <0x0 0x40080000>;
+        linux,kernel-end = <0x0 0x41080000>;
+    };
+};
+
+
+== 9p ==
+
+The answer to Tversion with this msize.
+
+         0 -> 8192 9P2000.L
+      4096 -> 8192 9P2000.L
+      8192 -> 8192 9P2000.L
+      8193 -> 8193 9P2000.L
+     65536 -> 65536 9P2000.L
+   1048576 -> 1048576 9P2000.L
+4294967295 -> 4294967295 9P2000.L
+
+
+== Names that a saved machine has as numbers ==
+
+The id of a file (layoutHash) does not notice when these change.
+
+smp.PowerState (u32)
+    0 off
+    1 on_pending
+    2 on
+memory.Access (u2)
+    0 read
+    1 write
+    2 execute
+devices.VirtioKind (u3)
+    0 console
+    1 ports
+    2 net
+    3 block
+    4 9p
+    5 rng
+
+
+== The file of a saved machine ==
+
+Its first page (integers are little-endian):
+
+offset  size
+     0     8  magic
+     8     8  layout_hash
+    16     8  pack_identity
+    24     8  ram_size
+    32     8  ram_offset
+    40     8  blob_offset
+    48     8  blob_len
+magic is "TASNAP01", or "TASNAP02" in the web build. The state is at 4096, the RAM at a multiple of 65536.
+
+
+== The state of a saved machine ==
+
+Of two cores, the second one off, with a share that has one file open. Counted without the
+Cpus, whose size is different from build to build: the boot core's is at 4, the other's
+follows it. The id of a file says how the Cpus and the structs are laid out; the order here
+is up to the code.
+
+offset  size
+     0     4  cores = 2
+     4     4  cores[1].power
+     8     4  (none of the fields here)
+    12     8  cores[1].entry
+    20     8  cores[1].context
+    28     4  gic3.ctlr
+    32    12  gic3.spi_enabled
+    44    12  gic3.spi_latch
+    56    12  gic3.spi_level
+    68    12  gic3.spi_active
+    80    12  gic3.spi_edge
+    92    12  gic3.spi_group
+   104    96  gic3.spi_prio
+   200   768  gic3.spi_route
+   968   112  gic3.cpus[0]
+  1080   112  gic3.cpus[1]
+  1192    96  image.layout
+  1288  1056  devices.htif
+  2344     8  devices.plic
+  2352    60  devices.gic
+  2412     4  devices.virtio.len = 11
+  2416 60544  devices.virtio
+ 62960  1024  devices.pending_notifies
+ 63984     8  devices.pending_notify_head
+ 63992     8  devices.pending_notify_len
+ 64000     8  low_ram.len = 16
+ 64008    16  low_ram
+ 64024     1  runtime.console.init_start, bit 0
+ 64025     1  runtime.console.init_done, bit 0
+ 64026     1  runtime.console.init_str_pos
+ 64027     1  runtime.console.init_done_pos
+ 64028    10  runtime.console.pending_equals
+ 64038     1  runtime.acceptance_seen_boot, bit 0
+ 64038     1  runtime.acceptance_seen_arch, bit 1
+ 64038     1  runtime.acceptance_seen_alpine, bit 2
+ 64039     4  9p share: root_path.len = 0
+ 64043     4  9p share: msize
+ 64047     4  9p share: fids.len = 0
+ 64051     4  9p share: root_path.len = 4
+ 64055     4  9p share: root_path = pack
+ 64059     4  9p share: msize
+ 64063     4  9p share: fids.len = 0
+ 64067     4  9p share: root_path.len = 15
+ 64071    15  9p share: root_path
+ 64086     4  9p share: msize
+ 64090     4  9p share: fids.len = 1
+ 64094     8  9p share: inode of root_path = 0
+ 64102     4  9p fid: fid
+ 64106     4  9p fid: uid
+ 64110     1  9p fid: opened, bit 0
+ 64110     1  9p fid: is_dir, bit 1
+ 64110     1  9p fid: readable, bit 2
+ 64110     1  9p fid: writable, bit 3
+ 64110     1  9p fid: append, bit 4
+ 64110     1  9p fid: gone, bit 5
+ 64111     8  9p fid: inode
+ 64119     8  9p fid: size of the open file = 5
+ 64127    12  9p fid: its time of the last change, in ns = 1600000000000000000
+ 64139     4  9p fid: path.len = 20
+ 64143    20  9p fid: path
+ 64163  6472  runtime.ports

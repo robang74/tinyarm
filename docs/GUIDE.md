@@ -20,9 +20,9 @@ make microterm-pack-aarch64
 ```
 
 The default source image is `docker.direct/aarch64/alpine/microterm`.
-The default kernel is stock Linux 7.4, built from the kernel.org release
-tarball with `layers-converter/assets/config/tinyarm/linux_arm64_config`
-(patches, if any, in `layers-converter/assets/patches/linux/`).
+The default kernel is Linux 7.4, built from the kernel.org release tarball with
+`layers-converter/assets/config/tinyarm/linux_arm64_config` and the patches in
+`layers-converter/assets/patches/linux/`, which are for the shared folders.
 
 The pack includes a TinyARM config at `pack/config`:
 
@@ -65,6 +65,42 @@ The guest mounts three 9p shares from the VM's working directory: `wasi0`
 ```text
 fs2: { uid: 1000, gid: 1000, security_model: "mapped" }
 ```
+
+`./workspace` may be a symlink to a directory elsewhere on the host. Symlinks
+inside the share are the guest's: the host follows none of them, neither at the
+end of a path nor on the way to it.
+
+The host may change the workspace while the guest runs. The guest caches
+nothing of it, so `stat`, `open`, `read` and `readdir` show each change at once
+and a file replaced under an open descriptor is the old one, as on a local
+disk. What differs:
+
+- inotify in the guest only reports what the guest did (with a stock kernel not
+  even that, below the share's root);
+- a memory mapping keeps the pages it has read;
+- a process that stands in a folder which the host replaced goes on in the new
+  one: only open files are held, a folder is found by its path;
+- a name whose folder became a file on the host keeps the old kind until no
+  process stands in the folder;
+- with a stock kernel, a name that the host deleted cannot be made again while a
+  process has the file open or stands in the folder, and while a process has a
+  file open that the host replaced, `stat` mixes the old one and the new one
+  (`tail -F` does not notice the new one).
+
+On a host that takes several spellings for one name (Apple's file systems:
+composed and decomposed letters; a Mac also upper and lower case) the guest has a
+file by each of them, as programs on the host do.
+
+A saved machine resumes when files it had open were changed, moved or deleted
+meanwhile. A descriptor goes on with its own file (the same inode number at the
+path it had); if that was deleted, moved or replaced by another, reading and
+writing fail with `ESTALE`. If the whole folder is another one, as when the
+snapshot and its folder were copied together, a file of the same size and time of
+the last change counts as the same: copy the times too (`clonefile`, `cp -Rp`).
+Snapshots of v1.7.14 and before do not have these numbers: a file that was open
+for reading only is opened by its path, and a descriptor that was open for
+writing fails with `ESTALE`, as it could damage another file that has the name by
+now. The program has to open its file again.
 
 - `attach` (the default): every file shows as owned by whichever guest user
   asks. The guest kernel caches one owner per file, so after root has looked
@@ -131,10 +167,27 @@ tinyarm -config pack/config -snapshot vm.snap -entrypoint /bin/uname -- -a
 ```
 
 Guest RAM is stored sparsely and mapped copy-on-write, so one file can be
-resumed any number of times. It loads only into the same TinyARM build and the
-same pack, and a multi-core snapshot resumes with the core count it was saved
-with. The `virt` machine has no snapshots. `include/tinyarm.h` documents live
-snapshots of a running VM.
+resumed any number of times. It loads only with the same pack. A multi-core
+snapshot resumes with the core count it was saved with. The `virt` machine has
+no snapshots. `include/tinyarm.h` documents live snapshots of a running VM.
+
+After an update of TinyARM saved machines go on: a version loads the snapshots of
+earlier ones, here back to v1.7.10. The other way round it refuses those of a format
+it does not know. Builds for arm64 with JIT, x86-64 with JIT, both without JIT (iOS),
+and the web each have their own files. When a snapshot is refused, boot the machine.
+
+To know beforehand, compare the file with what the build loads:
+
+- `tinyarm_snapshot_loads(path)` in the library: 1 yes, 0 no, -1 not a snapshot.
+- On the web, the custom section `tinyarm.snapshots` of `tinyarm.wasm`. It has a line for
+  each format, the id that a file has at offset 8 and the format's number:
+
+```js
+const [section] = WebAssembly.Module.customSections(module, "tinyarm.snapshots");
+const ids = new TextDecoder().decode(section).trim().split("\n").map((line) => line.split(" ")[0]);
+const id = new DataView(fileStart).getBigUint64(8, true).toString(16).padStart(16, "0");
+const goesOn = ids.includes(id);
+```
 
 ## Embedding
 
@@ -155,6 +208,7 @@ a time; run `tinyarm_main` on a background thread.
 | `tinyarm_set_console_output`, `tinyarm_console_input` | Guest consoles as raw bytes |
 | `tinyarm_port_open`, `tinyarm_port_close` | Add and remove terminals while the guest runs |
 | `tinyarm_snapshot_save`, `tinyarm_snapshot_request` | Save a booted or a running machine |
+| `tinyarm_snapshot_loads` | Ask whether this build can resume a saved machine |
 | `tinyarm_machine_info` | Read guest RAM and framebuffers in place |
 
 On iOS the JIT is left out by default, so the library links no `MAP_JIT`

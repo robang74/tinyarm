@@ -2116,9 +2116,16 @@ pub const Cpu = struct {
         if (comptime x86_jit.enabled) {
             if (self.x86_jit) |xj| xj.resetAll();
         }
+        // What the engine leaves for itself between two instructions: addresses in the
+        // process that saved, and errors by the numbers of the build that saved.
         self.threaded_error = error.Unexpected;
+        self.threaded_error_code = 0;
+        self.threaded_error_name = "";
         self.threaded_block = undefined;
         self.threaded_links = undefined;
+        self.cold_fault_err = error.UnsupportedInstruction;
+        self.cold_fault_flag = 0;
+        self.aot_exit_links = &no_decoded_block.links;
         // Page caches hold host pointers into the old guest RAM.
         @memset(&self.code_cache, .{});
         @memset(&self.page_caches, .{});
@@ -18168,6 +18175,15 @@ pub const Cpu = struct {
             .block_generation = self.block_generation,
             .cache_epoch = self.cache_epoch,
             .user_epoch_last = self.user_epoch_last,
+            // One clock for the machine: the boot core's, which may be this one.
+            .timer_started = boot_cpu.timer_started,
+            .timer_start_ns = boot_cpu.timer_start_ns,
+            .timer_start_insn = boot_cpu.timer_start_insn,
+            .timer_last_ns = boot_cpu.timer_last_ns,
+            .timer_quantum_ticks = boot_cpu.timer_quantum_ticks,
+            .timer_base_ticks = boot_cpu.timer_base_ticks,
+            .timer_local_max_ticks = boot_cpu.timer_local_max_ticks,
+            .timer_io = boot_cpu.timer_io orelse shared.io,
         };
         self.* = .{};
         inline for (@typeInfo(@TypeOf(saved)).@"struct".field_names) |name| @field(self, name) = @field(saved, name);
@@ -18186,17 +18202,6 @@ pub const Cpu = struct {
             if (self.x86_jit) |xj| xj.resetAll();
         }
         self.bumpPageCacheEpoch();
-        // One clock for the machine: the boot core's.
-        self.timer_started = boot_cpu.timer_started;
-        self.timer_start_ns = boot_cpu.timer_start_ns;
-        self.timer_start_insn = boot_cpu.timer_start_insn;
-        self.timer_last_ns = boot_cpu.timer_last_ns;
-        self.timer_quantum_ticks = boot_cpu.timer_quantum_ticks;
-        self.timer_base_ticks = boot_cpu.timer_base_ticks;
-        self.timer_base_insns = 0;
-        self.timer_sub_reads = 0;
-        self.timer_local_max_ticks = boot_cpu.timer_local_max_ticks;
-        self.timer_io = boot_cpu.timer_io orelse shared.io;
         const per = &shared.per_cpu[self.cpu_index];
         self.smp_tlb_done = per.tlb_request.load(.seq_cst);
         self.smp_tlb_seq_done = per.tlb_seq.load(.seq_cst);
@@ -25013,6 +25018,56 @@ test "aarch64 cpu restored from snapshot bytes continues like the original" {
     try std.testing.expectError(error.SnapshotLayoutMismatch, restored.restoreSnapshotBytes(saved[1..]));
 }
 
+/// Whether a `T` may hold something of this process or this build: an address or the
+/// number of an error.
+fn holdsHostState(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer, .error_set, .@"fn" => true,
+        .@"struct" => |info| for (info.field_types) |field_type| {
+            if (holdsHostState(field_type)) break true;
+        } else false,
+        .array => |info| holdsHostState(info.child),
+        .optional => |info| holdsHostState(info.child),
+        else => false,
+    };
+}
+
+test "a restored cpu takes no address and no error number from the file" {
+    @setEvalBranchQuota(100_000);
+    var restored = Cpu.init(0, 0);
+    defer restored.deinit();
+    const Bytes = [@sizeOf(Cpu)]u8;
+    const before = try std.testing.allocator.create(Bytes);
+    defer std.testing.allocator.destroy(before);
+    before.* = std.mem.asBytes(&restored).*;
+    const saved = try std.testing.allocator.create(Bytes);
+    defer std.testing.allocator.destroy(saved);
+    saved.* = before.*;
+    const info = @typeInfo(Cpu).@"struct";
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (comptime holdsHostState(T)) @memset(saved[@offsetOf(Cpu, name)..][0..@sizeOf(T)], 0x5a);
+    }
+    saved[@offsetOf(Cpu, "threaded_error_code")] = 0x5a;
+    saved[@offsetOf(Cpu, "cold_fault_flag")] = 0x5a;
+    try restored.restoreSnapshotBytes(saved);
+
+    try std.testing.expectEqual(@as(u8, 0), restored.threaded_error_code);
+    try std.testing.expectEqual(@as(u8, 0), restored.cold_fault_flag);
+    inline for (info.field_names, info.field_types) |name, T| {
+        if (comptime !holdsHostState(T)) continue;
+        // These are undefined until the engine has written them, in a new Cpu too.
+        const unset = comptime for ([_][]const u8{ "threaded_block", "threaded_links", "code_cache_page_ptr" }) |undefined_name| {
+            if (std.mem.eql(u8, name, undefined_name)) break true;
+        } else false;
+        if (unset) continue;
+        const at = @offsetOf(Cpu, name);
+        std.testing.expectEqualSlices(u8, before[at..][0..@sizeOf(T)], std.mem.asBytes(&restored)[at..][0..@sizeOf(T)]) catch |err| {
+            std.debug.print("Cpu.{s} comes from the file\n", .{name});
+            return err;
+        };
+    }
+}
+
 /// Tests whose code is listed in aot_blocks_difftest.zig also check that the
 /// AOT region was used (when the build has threaded dispatch and AOT).
 fn expectAotUsed(cpu: *const Cpu) !void {
@@ -25349,33 +25404,90 @@ test "aarch64 el1 code at user addresses is followed after a tlb flush" {
     defer std.testing.allocator.free(fixture.low);
     defer std.testing.allocator.free(fixture.ram);
     try TwoSpaces.map(&fixture.mem, .first);
-    var cpu = Cpu.init(TwoSpaces.entry, 0);
-    defer cpu.deinit();
-    cpu.aot_enabled = false;
-    cpu.tcr_el1 = 25;
-    cpu.sctlr_el1 = sctlr_m;
-    cpu.ttbr0_el1 = TwoSpaces.l1[0];
-    try cpu.runFor(&fixture.mem, TwoSpaces.steps);
-    try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
-    try std.testing.expect(cpu.el1_user_code_decoded);
+    for ([_]enum { blocks, fast, jit }{ .blocks, .fast, .jit }) |engine| {
+        if (engine == .fast and !fast_engine.enabled) continue;
+        if (engine == .jit and !(wasm_jit.enabled or arm64_jit.enabled or x86_jit.enabled)) continue;
+        var cpu = Cpu.init(TwoSpaces.entry, 0);
+        defer cpu.deinit();
+        cpu.aot_enabled = false;
+        cpu.fast_enabled = engine != .blocks;
+        cpu.jit_enabled = engine == .jit;
+        // The fast engine has no blocks to drop. It finds the page of its code anew
+        // after every TTBR0 write (dropUserEntries) and says nothing here.
+        const marks = engine != .fast;
+        cpu.tcr_el1 = 25;
+        cpu.sctlr_el1 = sctlr_m;
+        cpu.ttbr0_el1 = TwoSpaces.l1[0];
+        try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+        try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
+        try std.testing.expectEqual(marks, cpu.el1_user_code_decoded);
 
-    cpu.flushTlb();
-    try std.testing.expect(!cpu.el1_user_code_decoded);
-    // With nothing decoded there, a switch leaves the kernel's blocks alone.
-    const kernel_epoch = cpu.cache_epoch;
-    cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
-    try std.testing.expectEqual(kernel_epoch, cpu.cache_epoch);
+        cpu.flushTlb();
+        try std.testing.expect(!cpu.el1_user_code_decoded);
+        // With nothing decoded there, a switch leaves the kernel's blocks alone.
+        const kernel_epoch = cpu.cache_epoch;
+        cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
+        try std.testing.expectEqual(kernel_epoch, cpu.cache_epoch);
 
-    cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[0]);
-    cpu.pc = TwoSpaces.entry;
-    try cpu.runFor(&fixture.mem, TwoSpaces.steps);
-    try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
-    try std.testing.expect(cpu.el1_user_code_decoded);
+        cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[0]);
+        cpu.pc = TwoSpaces.entry;
+        try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+        try std.testing.expectEqual(TwoSpaces.result(0), cpu.regs[0]);
+        try std.testing.expectEqual(marks, cpu.el1_user_code_decoded);
 
-    cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
-    cpu.pc = TwoSpaces.entry;
-    try cpu.runFor(&fixture.mem, TwoSpaces.steps);
-    try std.testing.expectEqual(TwoSpaces.result(1), cpu.regs[0]);
+        cpu.writeSysReg(sys_ttbr0_el1, TwoSpaces.l1[1]);
+        cpu.pc = TwoSpaces.entry;
+        try cpu.runFor(&fixture.mem, TwoSpaces.steps);
+        try std.testing.expectEqual(TwoSpaces.result(1), cpu.regs[0]);
+    }
+}
+
+test "aarch64 el1 code that writes ttbr0 goes on in the new space's code" {
+    // Both spaces have other code at the address after the ISB. With a TLBI in the
+    // loop the caches are emptied while they hold code of the space that is left.
+    var fixture = try testMemory();
+    defer std.testing.allocator.free(fixture.low);
+    defer std.testing.allocator.free(fixture.ram);
+    try TwoSpaces.map(&fixture.mem, .first);
+    const loops = 400;
+    const nop: u32 = 0xd503_201f;
+    for ([_]u32{ nop, 0xd508_871f }) |tlbi| { // tlbi vmalle1
+        for (0..2) |space| {
+            const program = [_]u32{
+                0xd518_2001, // loop: msr ttbr0_el1, x1
+                0xd503_3fdf, // isb
+                0x9100_0000 | @as(u32, @intCast(space + 1)) << 10, // add x0, x0, #space + 1
+                0xca02_0021, // eor x1, x1, x2
+                tlbi,
+                0xf100_0463, // subs x3, x3, #1
+                0x54ff_ff41, // b.ne loop
+                0x1400_0000, // b .
+            };
+            for (program, 0..) |word, index| try fixture.mem.writeInt(u32, TwoSpaces.own_code[space] + index * 4, word);
+        }
+        for ([_]enum { blocks, fast, jit }{ .blocks, .fast, .jit }) |engine| {
+            // From a million steps on, the engines need not stop at an exact one.
+            for ([_]u64{ loops * 7 + 50, 1_100_000 }) |steps| {
+                var cpu = Cpu.init(0, 0);
+                defer cpu.deinit();
+                cpu.aot_enabled = false;
+                cpu.fast_enabled = engine != .blocks and fast_engine.enabled;
+                cpu.jit_enabled = engine == .jit;
+                cpu.tcr_el1 = 25;
+                cpu.sctlr_el1 = sctlr_m;
+                const tables = [2]u64{ TwoSpaces.l1[0] | 1 << 48, TwoSpaces.l1[1] | 2 << 48 };
+                cpu.ttbr0_el1 = tables[0];
+                cpu.regs[1] = tables[1];
+                cpu.regs[2] = tables[0] ^ tables[1];
+                cpu.regs[3] = loops;
+                try cpu.runFor(&fixture.mem, steps);
+                if (cpu.regs[0] != loops / 2 * 3) {
+                    std.debug.print("{t}, {d} steps, tlbi {}: x0 = {d}, expected {d}\n", .{ engine, steps, tlbi != nop, cpu.regs[0], loops / 2 * 3 });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
 }
 
 test "aarch64 stage1 unaligned access crossing pages translates both pages" {

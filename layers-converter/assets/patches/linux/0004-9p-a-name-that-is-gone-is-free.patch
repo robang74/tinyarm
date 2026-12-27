@@ -1,0 +1,89 @@
+9p: without a cache, a name that is gone on the server is free
+
+With cache=none a dentry stays while something uses it, and nothing asked the
+server whether its file was still there. After a file or directory that a
+process had open or stood in was removed on the server, `ls` did not show it,
+but mkdir() of that name said EEXIST and open(O_CREAT) ENOENT, until its last
+user was gone.
+
+A lookup for a name that is to be made (LOOKUP_CREATE) and finds such a dentry
+now asks for the name, one walk, and drops the dentry if the server has nothing
+there, or a file of another type. All other lookups stay as they are.
+
+--- a/fs/9p/vfs_dentry.c
++++ b/fs/9p/vfs_dentry.c
+@@ -197,6 +197,66 @@
+ 	return __v9fs_lookup_revalidate(dentry, flags);
+ }
+ 
++/**
++ * v9fs_uncached_lookup_revalidate - is this name still taken on the server?
++ * @dir: directory that the name is looked up in
++ * @name: the name
++ * @dentry: dentry in question
++ * @flags: lookup flags
++ *
++ * Without a cache a dentry stays only while something uses it: a process that
++ * stands in the directory, or has the file open. The server may have removed
++ * the file meanwhile, or have one of another type there. Where the name is to
++ * be made, such a dentry must not answer for it: mkdir() would say EEXIST and
++ * open(O_CREAT) ENOENT. Other lookups go on without asking: a process keeps the
++ * dentries of all directories above it, and what is done with a file that is
++ * gone fails on the server.
++ */
++static int v9fs_uncached_lookup_revalidate(struct inode *dir,
++					   const struct qstr *name,
++					   struct dentry *dentry,
++					   unsigned int flags)
++{
++	struct v9fs_session_info *v9ses;
++	struct p9_fid *dfid, *fid;
++	struct dentry *parent;
++	struct inode *inode;
++	int valid = 1;
++
++	if (!(flags & LOOKUP_CREATE))
++		return 1;
++
++	if (flags & LOOKUP_RCU)
++		return -ECHILD;
++
++	inode = d_inode(dentry);
++	if (!inode)
++		return 1;
++
++	v9ses = v9fs_dentry2v9ses(dentry);
++	parent = dget_parent(dentry);
++	dfid = v9fs_fid_lookup(parent);
++	if (IS_ERR(dfid))
++		goto out;
++
++	/* If it was renamed since it was found, this is not about its name. */
++	down_read(&v9ses->rename_sem);
++	if (dentry->d_parent == parent && !d_unhashed(dentry)) {
++		fid = p9_client_walk(dfid, 1, &dentry->d_name.name, 1);
++		if (!IS_ERR(fid)) {
++			valid = fid->qid.type == V9FS_I(inode)->qid.type;
++			p9_fid_put(fid);
++		} else if (fid == ERR_PTR(-ENOENT)) {
++			valid = 0;
++		}
++	}
++	up_read(&v9ses->rename_sem);
++	p9_fid_put(dfid);
++out:
++	dput(parent);
++	return valid;
++}
++
+ static bool v9fs_dentry_unalias_trylock(const struct dentry *dentry)
+ {
+ 	struct v9fs_session_info *v9ses = v9fs_dentry2v9ses(dentry);
+@@ -220,6 +280,7 @@
+ };
+ 
+ const struct dentry_operations v9fs_dentry_operations = {
++	.d_revalidate = v9fs_uncached_lookup_revalidate,
+ 	.d_init = v9fs_dentry_init,
+ 	.d_release = v9fs_dentry_release,
+ 	.d_unalias_trylock = v9fs_dentry_unalias_trylock,

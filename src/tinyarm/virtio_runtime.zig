@@ -327,11 +327,12 @@ pub const Runtime = struct {
         try w.writeByte(@as(u8, @intFromBool(self.acceptance_seen_boot)) |
             @as(u8, @intFromBool(self.acceptance_seen_arch)) << 1 |
             @as(u8, @intFromBool(self.acceptance_seen_alpine)) << 2);
-        for (&self.ninep_backends) |*backend| try backend.writeSnapshot(w);
+        for (&self.ninep_backends) |*backend| try backend.writeSnapshot(self.io, w);
         try w.writeAll(std.mem.asBytes(&self.ports));
     }
 
-    pub fn readSnapshot(self: *Runtime, r: *std.Io.Reader) !void {
+    /// `has_inodes`: see ninep.Backend.readSnapshot.
+    pub fn readSnapshot(self: *Runtime, r: *std.Io.Reader, has_inodes: bool) !void {
         self.console.init_start = try r.takeByte() != 0;
         self.console.init_done = try r.takeByte() != 0;
         self.console.init_str_pos = try r.takeByte();
@@ -341,7 +342,7 @@ pub const Runtime = struct {
         self.acceptance_seen_boot = seen & 1 != 0;
         self.acceptance_seen_arch = seen & 2 != 0;
         self.acceptance_seen_alpine = seen & 4 != 0;
-        for (&self.ninep_backends) |*backend| try backend.readSnapshot(self.allocator, self.io, r);
+        for (&self.ninep_backends) |*backend| try backend.readSnapshot(self.allocator, self.io, r, has_inodes);
         @memcpy(std.mem.asBytes(&self.ports), try r.take(@sizeOf(PortsState)));
     }
 
@@ -1773,14 +1774,15 @@ fn defaultNinePBackends(io: std.Io, info_text: []const u8) [3]ninep.Backend {
         // The host root only for -mount (shareHostRoot).
         ninep.Backend.initEmpty(),
         ninep.Backend.init("pack", "pack/info", info_text),
-        // The `workspace` directory next to the config, if there is one;
-        // otherwise no share (an empty root path would serve the cwd).
+        // The `workspace` directory next to the config, or the one a symlink
+        // of that name leads to, if there is one; otherwise no share (an empty
+        // root path would serve the cwd).
         if (hasWorkspaceDir(io)) ninep.Backend.initWorkspace("workspace") else ninep.Backend.initAbsent(),
     };
 }
 
 fn hasWorkspaceDir(io: std.Io) bool {
-    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = false }) catch return false;
+    const stat = std.Io.Dir.cwd().statFile(io, hostPath("workspace"), .{ .follow_symlinks = true }) catch return false;
     return stat.kind == .directory;
 }
 
@@ -2619,7 +2621,7 @@ test "multiport console: a port is added, named, opened, carries bytes both ways
     };
     defer restored.deinit();
     var reader: std.Io.Reader = .fixed(saved.written());
-    try restored.readSnapshot(&reader);
+    try restored.readSnapshot(&reader, true);
     try std.testing.expect(restored.ports.driver_ready);
     try std.testing.expect(restored.ports.ports[1].guest_open);
     try std.testing.expectEqualStrings("term-1", restored.ports.ports[1].name[0..restored.ports.ports[1].name_len]);

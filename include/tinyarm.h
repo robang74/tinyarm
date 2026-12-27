@@ -53,12 +53,17 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  *
  * Guest RAM is stored sparsely (only pages the guest used) and mapped
  * copy-on-write on resume, so one snapshot can be resumed any number of
- * times, also by concurrent processes. A snapshot only loads into the same
- * tinyarm build and the same pack (config text and file sizes and mtimes);
- * otherwise resuming fails with an error. Paths the guest has open over 9p
- * are reopened relative to the working directory, so take and resume a
- * snapshot from the same directory layout, with or without ./workspace
- * alike.
+ * times, also by concurrent processes. A snapshot only loads with the same
+ * pack (config text and file sizes and mtimes), and into a tinyarm that knows
+ * its format (tinyarm_snapshot_loads); otherwise resuming fails with an error.
+ * A later version goes on with the snapshots of earlier ones, back to v1.7.10
+ * so far; an earlier one refuses those of a format it does not know. Builds
+ * with and without JIT, for arm64, x86-64 and the web each have their own
+ * formats. Paths the guest has open over 9p are reopened relative
+ * to the working directory, so take and resume a snapshot from the same
+ * directory layout, with or without ./workspace alike. In a copy of that
+ * directory the files must have kept their times (clonefile, cp -Rp), or reading
+ * and writing what was open fails with ESTALE.
  *
  * Networking: the NIC is part of the machine, so a snapshot saved with
  * `-net <mode>` resumes only with `-net` (and one saved without, only
@@ -74,6 +79,19 @@ int tinyarm_main(int argc, const char *const *argv, const char *const *envp);
  */
 int tinyarm_snapshot_save(const char *config_path, const char *snapshot_path, const char *warmup,
                           const char *const *envp);
+
+/*
+ * Whether the snapshot at `path` is of a format that this build loads: 1 yes,
+ * 0 no (another version or another kind of build saved it), -1 when it is no
+ * snapshot or cannot be read. So a host can tell before it starts a VM whether
+ * a saved machine goes on after an update or has to boot. It reads only the
+ * file's first bytes and is thread-safe, also while a VM runs. Resuming can
+ * still fail with an error after a 1: for a file cut short or another pack.
+ *
+ * The web build says the same in the custom section `tinyarm.snapshots` of
+ * tinyarm.wasm (docs/GUIDE.md, "Snapshots").
+ */
+int tinyarm_snapshot_loads(const char *path);
 
 /*
  * Channels. The guest's byte streams are numbered channels:

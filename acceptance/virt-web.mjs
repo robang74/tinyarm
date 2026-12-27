@@ -7,56 +7,16 @@
 // DIR holds the guests (*.bin), hello.bin, the disks (*.img) and the configs.
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
-import {Worker} from 'node:worker_threads';
+import {infoAt, startWorker, wake} from './web-worker.mjs';
 
 const [dir, web, ...flags] = process.argv.slice(2);
 const timeout = 240_000; // The slowest takes 50 s on two busy cores.
-
-// What a web worker has and node's lacks. It also hands out the machine's
-// memory, which TinyARM's own worker keeps to itself, and takes the place of
-// Math.random, which nothing may use for the guest's entropy.
-const worker = `
-const {parentPort, workerData, Worker: Thread} = require('node:worker_threads');
-const {readFileSync} = require('node:fs');
-const {join} = require('node:path');
-const {runInThisContext} = require('node:vm');
-const read = name => readFileSync(join(workerData.web, String(name)));
-delete globalThis.module;
-delete globalThis.exports;
-globalThis.self = globalThis;
-globalThis.importScripts = (...names) => names.forEach(name => runInThisContext(read(name), {filename: String(name)}));
-globalThis.fetch = async name => new Response(read(name));
-globalThis.Worker = class {
-  constructor(name) {
-    this.thread = new Thread(workerData.worker, {eval: true, workerData: {...workerData, name}});
-    this.thread.on('message', data => this.onmessage?.({data}));
-    this.thread.on('error', error => this.onerror?.(error));
-  }
-  postMessage(message, transfer) { this.thread.postMessage(message, transfer); }
-  terminate() { this.thread.terminate(); }
-};
-Math.random = () => { throw new Error('Math.random() is not random enough'); };
-let machine;
-const instantiate = WebAssembly.instantiate;
-WebAssembly.instantiate = async (module, imports) => {
-  const instance = await instantiate(module, imports);
-  machine = {memory: imports.env.memory, info: instance.exports.tinyarm_machine_info?.()};
-  return instance;
-};
-globalThis.postMessage = (message, transfer) => {
-  if (machine) parentPort.postMessage({type: 'machine', ...machine});
-  machine = undefined;
-  parentPort.postMessage(message, transfer);
-};
-importScripts(workerData.name);
-parentPort.on('message', data => globalThis.onmessage({data}));
-`;
 
 /** Boots `config`; `prompted(machine)` is called when the guest prints "? ".
  *  Resolves with what it printed and its exit status. */
 function run(config, files, prompted) {
   return new Promise((resolve, reject) => {
-    const thread = new Worker(worker, {eval: true, workerData: {web, worker, name: 'tinyarm-worker.js'}});
+    const thread = startWorker(web);
     const text = ['', ''];
     let machine;
     let asked = false;
@@ -95,18 +55,6 @@ function run(config, files, prompted) {
     }));
     thread.postMessage({type: 'boot', args: [...flags, '-config', `pack/${config}`], packFiles: pack, stdinBuffer: input, maxMemoryPages: 16384});
   });
-}
-
-const infoAt = ({memory, info}) => {
-  const view = new DataView(memory.buffer);
-  return {word: at => view.getUint32(info + at, true), long: at => Number(view.getBigUint64(info + at, true))};
-};
-
-function wake(machine) {
-  const at = infoAt(machine).long(40) / 4;
-  const words = new Int32Array(machine.memory.buffer);
-  Atomics.add(words, at, 1);
-  Atomics.notify(words, at);
 }
 
 function type(machine, text) {

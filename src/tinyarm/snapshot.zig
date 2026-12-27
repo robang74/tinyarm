@@ -20,8 +20,10 @@
 //! private mapping is copied out of the file. The rest is already there.
 //!
 //! The Cpu and device state are stored as raw bytes, so a snapshot only loads
-//! into the same tinyarm build layout (`layout_hash`) and the same guest pack
-//! (`pack_identity`, computed by the embedder). Host resources (block device
+//! into a build of tinyarm that lays them out alike and knows the format of the
+//! rest: one that has the file's id in its list (`loaded_formats`). Released ids
+//! stay the same from version to version (`released_ids`). And it only loads with
+//! the same guest pack (`pack_identity`, computed by the embedder). Host resources (block device
 //! files, open 9p files) are reopened by path on restore. A NIC's backend
 //! (the proxy connection) is not captured: it connects afresh on resume.
 const std = @import("std");
@@ -34,14 +36,18 @@ const virtio_runtime = @import("virtio_runtime.zig");
 const gicv3 = @import("gicv3.zig");
 const memory = @import("memory.zig");
 const smp = @import("smp.zig");
+const cpu_profile_options = @import("cpu_profile_options");
+const wasm_jit = @import("wasm_jit/runtime.zig");
+const arm64_jit = @import("arm64_jit/runtime.zig");
+const x86_jit = @import("x86_jit/runtime.zig");
 
-const magic = "TASNAP01".*;
+pub const magic = "TASNAP01".*;
 /// Packed sparse RAM snapshot format used on WebAssembly (OPFS files are not
 /// guaranteed sparse on all browser filesystems and Wasm cannot mmap files).
-const sparse_magic = "TASNAP02".*;
-const header_size = 4096;
+pub const sparse_magic = "TASNAP02".*;
+pub const header_size = 4096;
 /// RAM offset alignment: a multiple of every host page size, so it can be mapped.
-const ram_alignment = 64 * 1024;
+pub const ram_alignment = 64 * 1024;
 /// Page granularity for packed sparse RAM runs (matches Linux guest 4 KiB pages).
 const sparse_page_size = 4096;
 
@@ -55,7 +61,7 @@ fn hostPath(path: []const u8) []const u8 {
     return if (relative.len == 0) "." else relative;
 }
 
-const Header = extern struct {
+pub const Header = extern struct {
     magic: [8]u8,
     layout_hash: u64,
     pack_identity: u64,
@@ -65,38 +71,153 @@ const Header = extern struct {
     blob_len: u64,
 };
 
+/// The format that `save` writes. Any change that a running guest or the file can
+/// notice takes the next number: docs/DEVELOPMENT.md, "Saved Machines".
+///
 /// 2: 16 console channels and a 128-line GIC (was 8 consoles, 64 lines).
 /// 3: multi-core machines (core count, every core, GICv3).
 /// 4: consoles and the multiport console from the config, its port state.
-const machine_format = 4;
+/// 5: which file a 9p fid had open (its inode number), and whether the guest
+/// deleted it. No version was released with it.
+/// 6: what a copy of that file looks like (its size and time), and which folder
+/// the share was. And the boot core of a multi-core machine may be off.
+pub const machine_format = 6;
 
-/// Changes whenever the raw-saved types change shape, so a snapshot from
-/// another build is rejected instead of misread.
-pub const layout_hash: u64 = blk: {
+/// The builds whose saved types are laid out differently. The mode, the CPU model and
+/// the C library do not matter, nor does the system: `arm64_jit` is macOS and Linux.
+const BuildKind = enum {
+    /// `zig build web`: 32 bit, threads, the browser JIT.
+    web,
+    /// 64 bit without JIT, arm64 and x86-64: iOS, and -Djit=false.
+    no_jit,
+    arm64_jit,
+    x86_64_jit,
+};
+
+const ReleasedIds = struct { format: u32, web: u64, no_jit: u64, arm64_jit: u64, x86_64_jit: u64 };
+
+/// The formats that this version loads, the one that `save` writes first, with the id
+/// that a file of each has (`layoutHash`). A build that gives other ids does not
+/// compile (`checkReleasedIds`): sessions that people have saved would be lost.
+///
+/// A row goes only when its machines must not go on here (docs/DEVELOPMENT.md), and
+/// with it all the older ones: a machine of format 4 that was resumed and saved again
+/// is a file of format 6.
+const released_ids = [_]ReleasedIds{
+    .{
+        .format = machine_format,
+        .web = 0x2f42b1a221520cdf,
+        .no_jit = 0x95c903839569499f,
+        .arm64_jit = 0x21c5b4a3da87ccd8,
+        .x86_64_jit = 0xde4cc12a8fa13f28,
+    },
+    .{ // v1.7.10 to v1.7.14
+        .format = 4,
+        .web = 0x9c59b3cda5b1f4e4,
+        .no_jit = 0x764bfde29617053f,
+        .arm64_jit = 0x7b6cacb301449bc3,
+        .x86_64_jit = 0xd7ba298fca68c18d,
+    },
+};
+
+/// Null: a build that is not in the table, for another system or with options that
+/// change the saved types. Its files have ids too, but nobody watches over them.
+const build_kind: ?BuildKind = kind: {
+    if (!cpu_profile_options.decode_cache_enabled or cpu_profile_options.page_fast_slots_enabled) break :kind null;
+    break :kind switch (builtin.target.os.tag) {
+        .wasi => if (smp.is_wasm_smp and wasm_jit.enabled) .web else null,
+        .linux, .macos, .ios => switch (builtin.target.cpu.arch) {
+            .aarch64 => if (arm64_jit.enabled) .arm64_jit else .no_jit,
+            .x86_64 => if (x86_jit.enabled) .x86_64_jit else .no_jit,
+            else => null,
+        },
+        else => null,
+    };
+};
+
+pub const LoadedFormat = struct { format: u32, id: u64 };
+
+/// What `Snapshot.open` takes; `save` writes the first. A file with another id is
+/// refused (SnapshotFromOtherBuild).
+pub const loaded_formats = blk: {
+    var formats: [released_ids.len]LoadedFormat = undefined;
+    for (released_ids, &formats) |released, *loaded| loaded.* = .{ .format = released.format, .id = layoutHash(released.format) };
+    break :blk formats;
+};
+
+comptime {
+    checkReleasedIds();
+    if (is_wasm) asm (formatsSection());
+}
+
+fn checkReleasedIds() void {
+    const kind = @tagName(build_kind orelse return);
+    var changed: []const u8 = "";
+    var is_new = true;
+    for (released_ids, loaded_formats) |released, loaded| {
+        const id = @field(released, kind);
+        if (id == loaded.id) continue;
+        if (id != 0) is_new = false;
+        changed = changed ++ std.fmt.comptimePrint("\n    format {d}: .{s} = 0x{x:0>16}, and the table has 0x{x:0>16}", .{ loaded.format, kind, loaded.id, id });
+    }
+    if (changed.len == 0) return;
+    if (is_new) @compileError("the id of a new format is missing in released_ids (src/tinyarm/snapshot.zig):" ++ changed ++
+        "\nEach of these builds says one: zig build web, zig build lib -Djit=false, zig build lib -Dtarget=aarch64-linux, zig build lib -Dtarget=x86_64-linux");
+    @compileError("machines that people have saved would not load any more, because the saved types have changed:" ++ changed ++
+        \\
+        \\Leave the table as it is, and
+        \\  - for a counter, a cache or a setting of the engine, which the guest does not see: put the new field into
+        \\    DecodedCacheStorage instead of Cpu. Each core reaches it as cpu.decoded_cache, and it is not saved.
+        \\  - for a new register or other state of the guest: put it there too, raise machine_format, write it at the
+        \\    end of the state (writeState) from that format on, and give it a value in files of the older ones.
+        \\  - for another order, type or alignment of what is there: keep the old struct as a type that only the file
+        \\    uses (SavedCpu), and copy it field by field when a machine is saved and restored.
+        \\  - where a type of Zig's library has got another name: hash the old name (hashLayout).
+        \\Only the ids of a format that no other machine than yours has seen may be replaced.
+        \\More about it: docs/DEVELOPMENT.md, "Saved Machines".
+    );
+}
+
+/// The section `tinyarm.snapshots` of the wasm: a line per format with its id and its
+/// number, "9c59b3cda5b1f4e4 4". A page compares the 8 bytes at offset 8 of a file with
+/// them (a little-endian number) and knows without a start whether this build takes it.
+fn formatsSection() []const u8 {
+    var section: []const u8 = ".section .custom_section.tinyarm.snapshots,\"\",@\n";
+    for (loaded_formats) |loaded| section = section ++ std.fmt.comptimePrint(".ascii \"{x:0>16} {d}\\n\"\n", .{ loaded.id, loaded.format });
+    return section ++ ".text\n";
+}
+
+/// Everything besides the RAM that is saved as raw bytes.
+pub const saved_types = .{
+    aarch64_cpu.Cpu,
+    boot.Layout,
+    devmod.Htif,
+    devmod.Plic,
+    devmod.Gic,
+    devmod.VirtioDevice,
+    devmod.VirtioNotify,
+    gicv3.CpuState,
+    smp.Shared.SavedCore,
+    virtio_runtime.PortsState,
+};
+
+/// The id of a file: its format and the shape of the saved types, so that one of a
+/// build with other types is refused instead of misread.
+fn layoutHash(comptime format: u32) u64 {
     @setEvalBranchQuota(1_000_000);
     var hasher = std.hash.Wyhash.init(0);
     // Machine topology that is not visible in the saved types: the limits on
     // consoles and ports (how many there are is in the config, part of the
-    // pack identity) and GIC lines. Bumping
-    // `machine_format` rejects every older snapshot (SnapshotFromOtherBuild).
+    // pack identity) and GIC lines.
     hasher.update(std.fmt.comptimePrint("machine_format={d};max_consoles={d};max_ports={d};gic_irqs={d}", .{
-        machine_format,
+        format,
         @import("config.zig").max_console_devices,
         @import("config.zig").max_ports,
         devmod.gic_max_irqs,
     }));
-    hashLayout(&hasher, aarch64_cpu.Cpu);
-    hashLayout(&hasher, boot.Layout);
-    hashLayout(&hasher, devmod.Htif);
-    hashLayout(&hasher, devmod.Plic);
-    hashLayout(&hasher, devmod.Gic);
-    hashLayout(&hasher, devmod.VirtioDevice);
-    hashLayout(&hasher, devmod.VirtioNotify);
-    hashLayout(&hasher, gicv3.CpuState);
-    hashLayout(&hasher, smp.Shared.SavedCore);
-    hashLayout(&hasher, virtio_runtime.PortsState);
-    break :blk hasher.final();
-};
+    for (saved_types) |T| hashLayout(&hasher, T);
+    return hasher.final();
+}
 
 fn hashLayout(hasher: *std.hash.Wyhash, comptime T: type) void {
     hasher.update(@typeName(T));
@@ -164,17 +285,9 @@ pub const SaveStats = struct {
     ram_ns: u64 = 0,
 };
 
-/// Writes the machine to `path`. The header goes in last, so a file cut short
-/// by a crash is rejected on open.
-pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64) !SaveStats {
-    var stats: SaveStats = .{};
-    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
-    if (!supported) return error.SnapshotUnsupported;
-    // The `virt` machine's UARTs, clock and transports are not in the file.
-    if (machine.devices.virt_devices != null) return error.SnapshotMachineUnsupported;
-    var blob: std.Io.Writer.Allocating = .init(allocator);
-    defer blob.deinit();
-    const w = &blob.writer;
+/// Everything but the RAM. `Snapshot.parse` and `restore` read it, and guest-view.txt
+/// says where everything is.
+pub fn writeState(io: std.Io, w: *std.Io.Writer, machine: Machine) !void {
     const cores: u32 = if (smpOf(machine)) |shared| shared.cpu_count else 1;
     try w.writeInt(u32, cores, .little);
     {
@@ -187,7 +300,12 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     if (smpOf(machine)) |shared| {
         for (1..cores) |index| {
             try w.writeAll(std.mem.asBytes(shared.cpus[index]));
-            try w.writeAll(std.mem.asBytes(&shared.savedCore(@intCast(index))));
+            // SavedCore field by field: between them there is what the host's stack had.
+            const core = shared.savedCore(@intCast(index));
+            comptime std.debug.assert(@offsetOf(smp.Shared.SavedCore, "entry") == 8 and @offsetOf(smp.Shared.SavedCore, "context") == 16);
+            try w.writeInt(u64, core.power, .little);
+            try w.writeInt(u64, core.entry, .little);
+            try w.writeInt(u64, core.context, .little);
         }
         try shared.gic.writeState(w);
     }
@@ -204,6 +322,19 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
     try w.writeInt(u64, machine.image.low_ram.len, .little);
     try w.writeAll(machine.image.low_ram);
     try machine.runtime.writeSnapshot(w);
+}
+
+/// Writes the machine to `path`. The header goes in last, so a file cut short
+/// by a crash is rejected on open.
+pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine: Machine, pack_identity: u64) !SaveStats {
+    var stats: SaveStats = .{};
+    const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+    if (!supported) return error.SnapshotUnsupported;
+    // The `virt` machine's UARTs, clock and transports are not in the file.
+    if (machine.devices.virt_devices != null) return error.SnapshotMachineUnsupported;
+    var blob: std.Io.Writer.Allocating = .init(allocator);
+    defer blob.deinit();
+    try writeState(io, &blob.writer, machine);
     const state = blob.written();
     const t1 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
     stats.state_ns = @intCast(t1 - t0);
@@ -240,7 +371,7 @@ pub fn save(allocator: std.mem.Allocator, io: std.Io, path: []const u8, machine:
 fn writeHeader(io: std.Io, file: std.Io.File, file_magic: [8]u8, pack_identity: u64, ram_size: u64, ram_offset: u64, blob_len: u64) !void {
     const header: Header = .{
         .magic = file_magic,
-        .layout_hash = layout_hash,
+        .layout_hash = loaded_formats[0].id,
         .pack_identity = pack_identity,
         .ram_size = ram_size,
         .ram_offset = ram_offset,
@@ -415,11 +546,34 @@ fn isZero(bytes: []align(8) const u8) bool {
     return acc == 0;
 }
 
+fn formatOf(id: u64) ?u32 {
+    return for (loaded_formats) |loaded| {
+        if (loaded.id == id) break loaded.format;
+    } else null;
+}
+
+fn isMagic(bytes: [8]u8) bool {
+    return std.mem.eql(u8, &bytes, &magic) or std.mem.eql(u8, &bytes, &sparse_magic);
+}
+
+/// Whether the file at `path` is of a format that this build loads. `Snapshot.open` may
+/// still refuse it, for its pack or because it is damaged.
+pub fn loads(io: std.Io, path: []const u8) !bool {
+    const file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
+    defer file.close(io);
+    var header: Header = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
+    if (!isMagic(header.magic)) return error.NotASnapshot;
+    return formatOf(header.layout_hash) != null;
+}
+
 /// An opened snapshot: the header and state are read; RAM is mapped by
 /// `loadImage`, and `restore` loads the rest into a freshly built machine.
 pub const Snapshot = struct {
     file: std.Io.File,
     header: Header,
+    /// One of loaded_formats.
+    format: u32,
     is_sparse: bool,
     blob: []u8,
     parts: Parts,
@@ -449,15 +603,14 @@ pub const Snapshot = struct {
         errdefer file.close(io);
         var header: Header = undefined;
         if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
-        const is_sparse = std.mem.eql(u8, &header.magic, &sparse_magic);
-        if (!is_sparse and !std.mem.eql(u8, &header.magic, &magic)) return error.NotASnapshot;
-        if (header.layout_hash != layout_hash) return error.SnapshotFromOtherBuild;
+        if (!isMagic(header.magic)) return error.NotASnapshot;
+        const format = formatOf(header.layout_hash) orelse return error.SnapshotFromOtherBuild;
         if (header.pack_identity != pack_identity) return error.SnapshotFromOtherPack;
         if (header.ram_offset % ram_alignment != 0) return error.SnapshotCorrupt;
         const blob = try allocator.alloc(u8, std.math.cast(usize, header.blob_len) orelse return error.SnapshotCorrupt);
         errdefer allocator.free(blob);
         if (try file.readPositionalAll(io, blob, header.blob_offset) != blob.len) return error.SnapshotTruncated;
-        return .{ .file = file, .header = header, .is_sparse = is_sparse, .blob = blob, .parts = try parse(blob) };
+        return .{ .file = file, .header = header, .format = format, .is_sparse = std.mem.eql(u8, &header.magic, &sparse_magic), .blob = blob, .parts = try parse(blob) };
     }
 
     pub fn close(self: *Snapshot, allocator: std.mem.Allocator, io: std.Io) void {
@@ -568,7 +721,7 @@ pub const Snapshot = struct {
         devices.pending_notify_head = @intCast(parts.pending_notify_head);
         devices.pending_notify_len = @intCast(parts.pending_notify_len);
         var r: std.Io.Reader = .fixed(parts.runtime);
-        try machine.runtime.readSnapshot(&r);
+        try machine.runtime.readSnapshot(&r, self.format > 4);
     }
 };
 
@@ -602,15 +755,15 @@ test "packed sparse RAM roundtrip preserves non-zero runs and holes" {
     try std.testing.expectEqualSlices(u8, src, dst);
 }
 
-/// A machine without a guest, for save and restore.
-const TestMachine = struct {
+/// A machine without a guest, for tests.
+pub const TestMachine = struct {
     cpu: aarch64_cpu.Cpu,
     bus: devmod.DeviceBus,
     mem: memory.MachineMemory,
     runtime: virtio_runtime.Runtime,
     machine: Machine,
 
-    fn init(self: *TestMachine, cores: u32, image: boot.LoadedImage) !void {
+    pub fn init(self: *TestMachine, cores: u32, image: boot.LoadedImage) !void {
         const allocator = std.testing.allocator;
         const io = std.testing.io;
         self.bus = try .init(allocator, &.{}, &.{});
@@ -629,11 +782,25 @@ const TestMachine = struct {
         };
     }
 
-    fn deinit(self: *TestMachine) void {
+    pub fn deinit(self: *TestMachine) void {
         if (self.machine.smp) |shared| shared.destroy();
         self.cpu.deinit();
         self.runtime.deinit();
         self.bus.deinit(std.testing.allocator);
+    }
+
+    pub fn imageOf(ram: []align(std.heap.page_size_min) u8) boot.LoadedImage {
+        return .{ .ram = ram, .low_ram = &.{}, .layout = .{
+            .ram_size = ram.len,
+            .kernel_offset = 0,
+            .kernel_addr = 0,
+            .kernel_size = 0,
+            .initrd_offset = 0,
+            .initrd_addr = 0,
+            .initrd_size = 0,
+            .fdt_addr = 0,
+            .virtio_count = 0,
+        } };
     }
 
     /// The counter when the boot core last looked at the clock.
@@ -641,6 +808,69 @@ const TestMachine = struct {
         return cpu.timer_start_insn + @as(u64, @intCast((cpu.timer_last_ns - cpu.timer_start_ns) >> 4));
     }
 };
+
+test "a snapshot of another machine format is loaded if it is a known one, and refused otherwise" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "session.snap" });
+    defer allocator.free(path);
+    const ram = try allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 1 << 20);
+    defer allocator.free(ram);
+    @memset(ram, 0);
+    const image = TestMachine.imageOf(ram);
+
+    var saved: TestMachine = undefined;
+    try saved.init(1, image);
+    defer saved.deinit();
+    saved.runtime.console.init_str_pos = 7;
+    _ = try save(allocator, io, path, saved.machine, 7);
+
+    // Without 9p fids the state of formats 4 and 6 is the same.
+    const Case = struct { hash: u64, format: ?u32 };
+    for ([_]Case{
+        .{ .hash = comptime layoutHash(6), .format = 6 },
+        .{ .hash = comptime layoutHash(4), .format = 4 },
+        .{ .hash = comptime layoutHash(3), .format = null },
+        .{ .hash = comptime layoutHash(5), .format = null },
+        .{ .hash = comptime layoutHash(7), .format = null },
+        .{ .hash = comptime layoutHash(6) +% 1, .format = null },
+        .{ .hash = 0, .format = null },
+    }) |case| {
+        const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, std.mem.asBytes(&case.hash), @offsetOf(Header, "layout_hash"));
+        try std.testing.expectEqual(case.format != null, try loads(io, path));
+        try std.testing.expectError(if (case.format == null) error.SnapshotFromOtherBuild else error.SnapshotFromOtherPack, Snapshot.open(allocator, io, path, 8));
+        const format = case.format orelse {
+            try std.testing.expectError(error.SnapshotFromOtherBuild, Snapshot.open(allocator, io, path, 7));
+            continue;
+        };
+        var snapshot = try Snapshot.open(allocator, io, path, 7);
+        defer snapshot.close(allocator, io);
+        try std.testing.expectEqual(format, snapshot.format);
+        var restored: TestMachine = undefined;
+        try restored.init(1, image);
+        defer restored.deinit();
+        try snapshot.restore(io, restored.machine);
+        try std.testing.expectEqual(@as(u8, 7), restored.runtime.console.init_str_pos);
+    }
+
+    const other = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "other" });
+    defer allocator.free(other);
+    try std.testing.expectError(error.FileNotFound, loads(io, other));
+    for ([_]struct { []const u8, anyerror }{
+        .{ "", error.SnapshotTruncated },
+        .{ "TASNAP01", error.SnapshotTruncated },
+        .{ "This is a text, and it is longer than the header of a snapshot.\n", error.NotASnapshot },
+        // A save that was cut short.
+        .{ &@as([header_size]u8, @splat(0)), error.NotASnapshot },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = case[0] });
+        try std.testing.expectError(case[1], loads(io, other));
+    }
+}
 
 test "the counter of a restored machine is not behind any that the saved one gave its guest" {
     if (comptime !smp.enabled) return error.SkipZigTest;
@@ -653,17 +883,7 @@ test "the counter of a restored machine is not behind any that the saved one gav
     const ram = try allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), 1 << 20);
     defer allocator.free(ram);
     @memset(ram, 0);
-    const image: boot.LoadedImage = .{ .ram = ram, .low_ram = &.{}, .layout = .{
-        .ram_size = ram.len,
-        .kernel_offset = 0,
-        .kernel_addr = 0,
-        .kernel_size = 0,
-        .initrd_offset = 0,
-        .initrd_addr = 0,
-        .initrd_size = 0,
-        .fdt_addr = 0,
-        .virtio_count = 0,
-    } };
+    const image = TestMachine.imageOf(ram);
 
     for ([_]u64{ 0, 500_000 }) |ahead| {
         var saved: TestMachine = undefined;
