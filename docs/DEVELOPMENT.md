@@ -39,7 +39,8 @@ happen is that it takes one and misreads it.
 
 A file has an id at offset 8: a hash of `machine_format` and of how the saved structs are laid
 out. `released_ids` in `src/tinyarm/snapshot.zig` has the ids of every format that a version
-loads, for each kind of build.
+loads, for each kind of build. The web build tells them to the page (section
+`tinyarm.snapshots`), the library through `tinyarm_snapshot_loads`.
 
 **Raise `machine_format`** when a guest that goes on, or the file, can notice the change:
 

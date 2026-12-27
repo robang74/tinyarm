@@ -147,6 +147,7 @@ pub const loaded_formats = blk: {
 
 comptime {
     checkReleasedIds();
+    if (is_wasm) asm (formatsSection());
 }
 
 fn checkReleasedIds() void {
@@ -175,6 +176,15 @@ fn checkReleasedIds() void {
         \\Only the ids of a format that no other machine than yours has seen may be replaced.
         \\More about it: docs/DEVELOPMENT.md, "Saved Machines".
     );
+}
+
+/// The section `tinyarm.snapshots` of the wasm: a line per format with its id and its
+/// number, "9c59b3cda5b1f4e4 4". A page compares the 8 bytes at offset 8 of a file with
+/// them (a little-endian number) and knows without a start whether this build takes it.
+fn formatsSection() []const u8 {
+    var section: []const u8 = ".section .custom_section.tinyarm.snapshots,\"\",@\n";
+    for (loaded_formats) |loaded| section = section ++ std.fmt.comptimePrint(".ascii \"{x:0>16} {d}\\n\"\n", .{ loaded.id, loaded.format });
+    return section ++ ".text\n";
 }
 
 /// Everything besides the RAM that is saved as raw bytes.
@@ -541,6 +551,17 @@ fn isMagic(bytes: [8]u8) bool {
     return std.mem.eql(u8, &bytes, &magic) or std.mem.eql(u8, &bytes, &sparse_magic);
 }
 
+/// Whether the file at `path` is of a format that this build loads. `Snapshot.open` may
+/// still refuse it, for its pack or because it is damaged.
+pub fn loads(io: std.Io, path: []const u8) !bool {
+    const file = try std.Io.Dir.cwd().openFile(io, hostPath(path), .{ .mode = .read_only });
+    defer file.close(io);
+    var header: Header = undefined;
+    if (try file.readPositionalAll(io, std.mem.asBytes(&header), 0) != @sizeOf(Header)) return error.SnapshotTruncated;
+    if (!isMagic(header.magic)) return error.NotASnapshot;
+    return formatOf(header.layout_hash) != null;
+}
+
 /// An opened snapshot: the header and state are read; RAM is mapped by
 /// `loadImage`, and `restore` loads the rest into a freshly built machine.
 pub const Snapshot = struct {
@@ -815,6 +836,7 @@ test "a snapshot of another machine format is loaded if it is a known one, and r
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
         defer file.close(io);
         try file.writePositionalAll(io, std.mem.asBytes(&case.hash), @offsetOf(Header, "layout_hash"));
+        try std.testing.expectEqual(case.format != null, try loads(io, path));
         try std.testing.expectError(if (case.format == null) error.SnapshotFromOtherBuild else error.SnapshotFromOtherPack, Snapshot.open(allocator, io, path, 8));
         const format = case.format orelse {
             try std.testing.expectError(error.SnapshotFromOtherBuild, Snapshot.open(allocator, io, path, 7));
@@ -828,6 +850,20 @@ test "a snapshot of another machine format is loaded if it is a known one, and r
         defer restored.deinit();
         try snapshot.restore(io, restored.machine);
         try std.testing.expectEqual(@as(u8, 7), restored.runtime.console.init_str_pos);
+    }
+
+    const other = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "other" });
+    defer allocator.free(other);
+    try std.testing.expectError(error.FileNotFound, loads(io, other));
+    for ([_]struct { []const u8, anyerror }{
+        .{ "", error.SnapshotTruncated },
+        .{ "TASNAP01", error.SnapshotTruncated },
+        .{ "This is a text, and it is longer than the header of a snapshot.\n", error.NotASnapshot },
+        // A save that was cut short.
+        .{ &@as([header_size]u8, @splat(0)), error.NotASnapshot },
+    }) |case| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = case[0] });
+        try std.testing.expectError(case[1], loads(io, other));
     }
 }
 

@@ -167,12 +167,27 @@ tinyarm -config pack/config -snapshot vm.snap -entrypoint /bin/uname -- -a
 ```
 
 Guest RAM is stored sparsely and mapped copy-on-write, so one file can be
-resumed any number of times. It loads only with the same pack, and into a
-TinyARM that keeps the machine's state alike: the version that saved it, or a
-later one that did not change this (here v1.7.10 is the oldest that loads). Any
-other is refused, also that of a later version. A multi-core snapshot resumes
-with the core count it was saved with. The `virt` machine has no snapshots.
-`include/tinyarm.h` documents live snapshots of a running VM.
+resumed any number of times. It loads only with the same pack. A multi-core
+snapshot resumes with the core count it was saved with. The `virt` machine has
+no snapshots. `include/tinyarm.h` documents live snapshots of a running VM.
+
+After an update of TinyARM saved machines go on: a version loads the snapshots of
+earlier ones, here back to v1.7.10. The other way round it refuses those of a format
+it does not know. Builds for arm64 with JIT, x86-64 with JIT, both without JIT (iOS),
+and the web each have their own files. When a snapshot is refused, boot the machine.
+
+To know beforehand, compare the file with what the build loads:
+
+- `tinyarm_snapshot_loads(path)` in the library: 1 yes, 0 no, -1 not a snapshot.
+- On the web, the custom section `tinyarm.snapshots` of `tinyarm.wasm`. It has a line for
+  each format, the id that a file has at offset 8 and the format's number:
+
+```js
+const [section] = WebAssembly.Module.customSections(module, "tinyarm.snapshots");
+const ids = new TextDecoder().decode(section).trim().split("\n").map((line) => line.split(" ")[0]);
+const id = new DataView(fileStart).getBigUint64(8, true).toString(16).padStart(16, "0");
+const goesOn = ids.includes(id);
+```
 
 ## Embedding
 
@@ -193,6 +208,7 @@ a time; run `tinyarm_main` on a background thread.
 | `tinyarm_set_console_output`, `tinyarm_console_input` | Guest consoles as raw bytes |
 | `tinyarm_port_open`, `tinyarm_port_close` | Add and remove terminals while the guest runs |
 | `tinyarm_snapshot_save`, `tinyarm_snapshot_request` | Save a booted or a running machine |
+| `tinyarm_snapshot_loads` | Ask whether this build can resume a saved machine |
 | `tinyarm_machine_info` | Read guest RAM and framebuffers in place |
 
 On iOS the JIT is left out by default, so the library links no `MAP_JIT`
