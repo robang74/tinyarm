@@ -357,6 +357,10 @@ the page for 5 to 89 ms.
 | PDF Renderer, multi core | 60 s | 335 s | 33 s |
 | Single / multi core | 252 / 527 | stopped by hand here | 412 / 1,044 |
 
+Geekbench 7 there, with 4 cores and 4,028 MiB: v1.8.0 had not finished after two hours (Video Encoder
+387 s, Text Processing with 4 cores 728 s). Now it ends after 48 minutes with 282 / 702, and these
+two take 33 and 49 s.
+
 To measure it, `JSC_logGC=1` shows the collections of each heap. A synchronous `XMLHttpRequest`
 in a worker lets the timers run and hides the effect.
 
@@ -376,11 +380,13 @@ four cores could use 96.
 - One Clang on each of four cores of a phone (Chromium, 34 chunks): the slowest core took 26 s
   and the others 13 to 14, now all take 13 to 14. The whole test ends after 170 s in place of 207,
   with 125,000 regions compiled in place of 186,000.
+- With 8 cores and a guest of 3,960 MiB four of the phone's cores had one chunk each and ran at half
+  speed. Geekbench 6 there gives 145 / 634, before 147 / 549 (one run each, both slowed by heat).
 
 | Geekbench 7, 4 cores, 4,028 MiB, Chromium on a Core i9 | Single / multi core | Time |
 |---|---|---|
 | v1.8.0, three runs | 198 / 590, 225 / 621, 231 / 604 | 3,643, 3,269, 3,195 s |
-| Now, three runs | 238 / 676, 239 / 680, 240 / 675 | 2,865, 2,869, 2,870 s |
+| Now, four runs | 238 / 676, 239 / 680, 240 / 675, 242 / 668 | 2,865 to 2,870 s |
 
 ### What the rules cost when they are wrong
 
