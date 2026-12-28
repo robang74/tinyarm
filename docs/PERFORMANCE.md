@@ -351,14 +351,14 @@ needs more, for the first of the reasons above: 32 times for each GiB, which tak
 than that only costs time, as each move starts a collection: 128 with a guest of 256 MiB stopped
 the page for 5 to 89 ms.
 
-| Geekbench 6, 8 cores, 3,800 MiB, Safari 27.3 on an iPad M4 | v1.7.9 | v1.8.0 | Now |
+| Geekbench 6, 8 cores, 3,800 MiB, Safari 27.3 on an iPad M4 | v1.7.9 | v1.8.0 | v1.8.1 |
 |---|---|---|---|
 | File Compression, Navigation, HTML5 Browser, multi core | 37, 17, 30 s | 138, 69, 88 s | 20, 13, 21 s |
 | PDF Renderer, multi core | 60 s | 335 s | 33 s |
 | Single / multi core | 252 / 527 | stopped by hand here | 412 / 1,044 |
 
 Geekbench 7 there, with 4 cores and 4,028 MiB: v1.8.0 had not finished after two hours (Video Encoder
-387 s, Text Processing with 4 cores 728 s). Now it ends after 48 minutes with 282 / 702, and these
+387 s, Text Processing with 4 cores 728 s). v1.8.1 ends after 48 minutes with 282 / 702, and these
 two take 33 and 49 s.
 
 To measure it, `JSC_logGC=1` shows the collections of each heap. A synchronous `XMLHttpRequest`
@@ -386,7 +386,7 @@ four cores could use 96.
 | Geekbench 7, 4 cores, 4,028 MiB, Chromium on a Core i9 | Single / multi core | Time |
 |---|---|---|
 | v1.8.0, three runs | 198 / 590, 225 / 621, 231 / 604 | 3,643, 3,269, 3,195 s |
-| Now, four runs | 238 / 676, 239 / 680, 240 / 675, 242 / 668 | 2,865 to 2,870 s |
+| v1.8.1, four runs | 238 / 676, 239 / 680, 240 / 675, 242 / 668 | 2,865 to 2,870 s |
 
 ### What the rules cost when they are wrong
 
