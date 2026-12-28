@@ -929,6 +929,9 @@ fn bootCore() noreturn {
         waitOn(core);
     }
 
+    // The next round of each core compares all its pages, which takes seconds on a slow
+    // computer. The others are through with it (`waitOn`); core 0 is only after this.
+    round();
     const before = cores;
     const from = now();
     workFor(run_seconds * 1000);

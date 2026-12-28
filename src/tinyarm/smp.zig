@@ -570,6 +570,7 @@ pub const Shared = struct {
         // CPU_ON (.on_pending) that arrived before a newly spawned core entered park().
         _ = per.power.cmpxchgStrong(.on, .off, .seq_cst, .seq_cst);
         self.publishCore(cpu, false);
+        var promotions_at_gc: u32 = 0;
         while (!self.stop.load(.seq_cst)) {
             per.running.store(0, .seq_cst);
             const seq = per.wake.load(.seq_cst);
@@ -581,7 +582,7 @@ pub const Shared = struct {
                 continue;
             }
             if (comptime is_wasm_smp and wasm_jit.enabled) {
-                if (cpu.wasm_jit) |wj| wj.whileIdle(cpu, true);
+                if (cpu.wasm_jit) |wj| wj.whileIdle(cpu, true) else wasm_jit.collectWhileOff(&promotions_at_gc);
             }
             const timeout_ns: u64 = if (hooks != null) std.time.ns_per_ms else 100 * std.time.ns_per_ms;
             self.io.futexWaitTimeout(u32, &per.wake.raw, seq, .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }) catch {};

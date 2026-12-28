@@ -271,21 +271,24 @@ The engines differ so much that most of what follows holds for one of them only.
 ### What worked on WebKit
 
 - JavaScriptCore's memory for machine code is fixed: 372 MiB for WebAssembly, on a Mac and
-  on an M4 iPad alike. When that is full, new code runs 4 to 20 times slower. Its best
+  on an M4 iPad alike. A region that is due for its first compiler (BBQ) when that is full
+  stays in the interpreter for good, 4 to 20 times slower, and nobody is told. Its best
   compiler (OMG) works on helper threads, and what waits for it keeps its memory: 1,600 new
   modules a second from four workers filled it on the iPad, 200 a second did not. So regions
   are padded beyond the size that JavaScriptCore optimizes, and only hot ones are compiled
   again without padding. Without any padding Luma's boot took 110 s in place of 92.
-- Dead OMG code goes with the next collection like any other. So a promotion ends with its
-  region, and regions are promoted after 1 M instructions (without a loop 256 K) in place of
+- Dead OMG code goes like any other, once it is collected and swept. So a promotion ends with
+  its region, and regions are promoted after 1 M instructions (without a loop 256 K) in place of
   16 M and 4 M: Luma's boot on the iPad takes 59 s in place of 65.
 - One pool of slots and one of promotions for all cores help here too, but the sums must
   stay as they are: with 15,360 slots and 7,680 promotions Safari on an iPad fell off that
   cliff in the ninth test of Geekbench 6, and without padding in the fifteenth.
-- What makes JavaScriptCore collect must not touch fresh memory (`_nudgeGc`): 32 new buffers
-  of 256 MiB each time took 6 ms in a new page, and up to 350 ms in one that had run a
-  machine before. Luma's boot there took 153 s, 212 s, and once more than 330 s.
-
+  Since the host frees all dead code (below), 24,576 slots in place of 8,192 run through, and
+  Clang on 8 cores takes 349 s in place of 369. But on a Mac live and dead code then took up to
+  310 of the 372 MiB, so the limit stayed.
+- What makes JavaScriptCore collect must not touch fresh memory: 32 new buffers of 256 MiB
+  each time took 6 ms in a new page, and up to 350 ms in one that had run a machine before.
+  Luma's boot there took 153 s, 212 s, and once more than 330 s.
 - Guest state in `Cpu` between blocks, as on V8: the game's frame took 56 ms instead of 67 ms
   (drawn by four cores), Clang 138 s instead of 140 s. It was long left out because the first
   compiler keeps locals in memory anyway, but nine tenths of a game run in optimized code.
@@ -297,6 +300,107 @@ The engines differ so much that most of what follows holds for one of them only.
 - That code is long: 380 `FMADD` in a row do not fit into the buffer for one module. A region
   that does not fit is compiled again with half the instructions (`too_long` in the
   statistics). Before, it was refused again and again, and the loop stayed in the interpreter.
+
+### Dead code on WebKit
+
+JavaScriptCore frees the code of a dropped region late or never, and the more memory the guest
+has, the later. Geekbench 6 on 8 cores with 3,800 MiB filled the 372 MiB in its multi-core part.
+There are three reasons:
+
+- Only a full collection finds a module that has survived one before. To JavaScriptCore each
+  handle of the guest's shared memory is as large as that memory, and it collects when the
+  heap has grown in proportion. So with 4 GiB full collections are rare. In a test with a small
+  guest all looks well.
+- A collection only marks. The code goes when the module's place in the heap is swept: when a
+  new module needs the place, or on a timer of the event loop, to which a core never returns.
+- When a region gets OMG code, its BBQ code goes to every thread of the page, and is freed when
+  all of them have collected since. A core that rests does not.
+
+So the host makes JavaScriptCore collect after 256 dropped regions of a core, and after 256
+promotions of all (`_collectStep`, `gc_promotions`). Handles of the guest's memory, first held and
+then not, start a minor and a full collection, whatever the size of the guest. Then copies of a tiny
+module take all free places at the same time, which has them swept, and a second collection
+frees these places. It has to be all: the search starts at the first place each time, so with
+too few copies the same dead modules stay for ever. The five steps take about 5 ms
+together on an M1 Max: one per compile after dropped regions, all at once after promotions.
+
+Before Safari 27 a clone of shared memory was a copy. Where `clonesShare` is false, a buffer of
+256 MiB that nobody touches changes hands instead, as often as the size of the guest's memory asks
+for. Never clone the guest's memory without that check.
+
+| Regions that are replaced, 2,000 live, a guest of 4 GiB | Machine code |
+|---|---|
+| Live regions | 17.0 MiB |
+| 3,000 replaced, no collections asked for | 42.1 MiB, and rising |
+| 3,000 replaced, v1.8.0's way (buffers of 256 MiB) | 21 to 22 MiB |
+| 3,000 replaced, `_collectStep` | 17.1 to 18.5 MiB |
+
+The promotions weigh more. With 100 live regions, 2,400 promotions beside a core that rests left
+21.7 MiB, and 3.7 MiB if that core collects too.
+
+The threads of the page that run no core need collections too. One that makes 200 small objects
+30 times a second has them by itself. A quiet one never does: on violetos.dev the worker for the
+network had its last one 11 s after the start. So core 0 sends a message on the channel
+`tinyarm-collect` each time, and each such thread, the page's own included, has to collect then.
+GUIDE.md ("Browser demo") has the lines for it. Beside a quiet page and a quiet worker 3,000
+promotions left 26.5 MiB, and 2.9 with the lines in both. One of the two is not enough.
+
+What a thread needs depends on what is in its heap. A buffer that nobody touches counts again each
+time it changes hands: 8 times 32 MiB are enough for most threads. One that holds the guest's memory
+needs more, for the first of the reasons above: 256 times for each GiB. More than that only costs
+time, as each move starts a collection: 32 GiB of moves with a guest of 256 MiB stopped the page for
+5 to 89 ms.
+
+The buffer is kept, as a new one of 256 MiB can take 11 ms, and it is small, as to JavaScriptCore it
+is in use: it waits for about as much garbage before it collects by itself. A thread that then made
+40 MiB of arrays per second for 4 s, Safari 27.3 on an iPad M4:
+
+| Moved at each message | Garbage at most | Stops the thread for | For, after 1 GiB was used and freed |
+|---|---|---|---|
+| Nothing | 7 to 8 MiB | | |
+| A kept buffer of 256 MiB, 4 times | all 160 MiB | 0.5 to 2.0 ms | 0.5 to 8.6 ms |
+| A new buffer of 256 MiB, 4 times | 69 MiB | 1.9 to 2.6 ms | 5.5 to 11 ms |
+| A kept buffer of 32 MiB, 8 times | 34 to 38 MiB | 1.4 to 3.1 ms | 1.4 to 2.2 ms |
+
+All three collected each time, and the last one also in an audio worklet (2 ms), in a page with
+960,000 objects, and in a thread that held 3.8 GiB of guest memory with 969 moves (2 ms).
+
+| Geekbench 6, 8 cores, 3,800 MiB, Safari 27.3 on an iPad M4 | v1.7.9 | v1.8.0 | v1.8.1 |
+|---|---|---|---|
+| File Compression, Navigation, HTML5 Browser, multi core | 37, 17, 30 s | 138, 69, 88 s | 20, 13, 21 s |
+| PDF Renderer, multi core | 60 s | 335 s | 33 s |
+| Single / multi core | 252 / 527 | stopped by hand here | 412 / 1,044 |
+
+Geekbench 7 there, with 4 cores and 4,028 MiB: v1.8.0 had not finished after two hours (Video Encoder
+387 s, Text Processing with 4 cores 728 s). v1.8.1 ends after 48 minutes with 282 / 702, and these
+two take 33 and 49 s.
+
+To measure it, `JSC_logGC=1` shows the collections of each heap. A synchronous `XMLHttpRequest`
+in a worker lets the timers run and hides the effect.
+
+### Guests of nearly 4 GiB
+
+WebAssembly has 4 GiB for the guest and the emulator together. The slots of a core get their
+memory in chunks of 512 (364 KiB), and beside a guest of 4,028 MiB there is room for 34, where
+four cores could use 96.
+
+- Until v1.8.0 who came first had them, for ever. A core that began late kept 512 slots,
+  compiled the same regions again and again, and took twice as long.
+- Now a core that needs a chunk asks for one (`askForChunk`): a core that rests (has compiled
+  nothing for 1 s), or the one with the most if that has at least two more. It gives its last
+  chunk between two regions (`giveChunk`), straight to the one that asked, not to the allocator.
+- A core that only sleeps between its turns looks the same. If it wants a chunk back soon after it
+  gave one, that time doubles, up to 4 s, or 32 s if it wants it back at once.
+- One Clang on each of four cores of a phone (Chromium, 34 chunks): the slowest core took 26 s
+  and the others 13 to 14, now all take 13 to 14. The whole test ends after 170 s in place of 207,
+  with 125,000 regions compiled in place of 186,000.
+- With 8 cores and a guest of 3,960 MiB four of the phone's cores had one chunk each and ran at half
+  speed. Geekbench 6 there gives 145 / 634, before 147 / 549 (one run each, both slowed by heat).
+
+| Geekbench 7, 4 cores, 4,028 MiB, Chromium on a Core i9 | Single / multi core | Time |
+|---|---|---|
+| v1.8.0, three runs | 198 / 590, 225 / 621, 231 / 604 | 3,643, 3,269, 3,195 s |
+| v1.8.1, four runs | 238 / 676, 239 / 680, 240 / 675, 242 / 668 | 2,865 to 2,870 s |
 
 ### What the rules cost when they are wrong
 
@@ -324,6 +428,7 @@ The engines differ so much that most of what follows holds for one of them only.
 | One large buffer, or one that cannot be had, to make V8 collect | No collection, or an exception | V8 starts marking only at a new maximum, and ends it at a later allocation. |
 | Ending V8's collection at once, with small arrays | Eight Clangs 83 s instead of 79 s, 0.5 GiB more memory | V8 marks 64 KiB per array of 64 KiB, and its heap grows by the arrays. |
 | Buffers of 512 MiB that V8 frees itself | Pages with 8 GB of memory at most ended | Each core held 1 to 5 GiB, some of it until its next collection. |
+| `new WebAssembly.Memory` when all fast ones are taken, to have WebKit collect at once | Works, 2 ms | It uses up the page's fast memories (3 on iOS), and a machine that starts after a reload could get a slow one. |
 | Half the slots on Android | Eight Clangs 136 s instead of 79 s | The cores compile nearly three times as often. |
 | Hot loops as one region on WebKit | The game's frame 62 ms instead of 57 ms | One of the passes gained a quarter, the largest one lost more. |
 | Raising WebKit's threshold by one step at most | One Clang 81 s instead of 83 s, eight Clangs 336 s instead of 259 s | With many busy cores, compiling costs more than interpreting. |

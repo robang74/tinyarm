@@ -30,16 +30,6 @@
   // callbacks cannot run while `instance.start()` executes synchronously, so
   // engines whose external-memory accounting does not sweep Wasm machine code
   // during synchronous loops nudge once every N frees:
-  // - WebKit/JSC reclaims Wasm BBQ/OMG machine code in TWO synchronous GC
-  //   cycles (`~CalleeGroup` queues `Heap::reportWasmCalleePendingDestruction`
-  //   in GC #1, and `finalizeWasmCalleeCleanup` frees `ExecutableAllocator` in
-  //   GC #2), with extra-memory GC thresholds scaled proportional to live Wasm
-  //   linear memory (~3.8 GiB). One untouched 256 MiB buffer that changes hands four
-  //   times every 16 frees forces both cycles, so `FixedVMPoolExecutableAllocator` never
-  //   overflows into `IPInt`. It takes 0.4 ms on an M4 iPad. New buffers do the same,
-  //   but JSC zeroes each with `madvise`, which costs the more the more memory the page
-  //   has used before: 32 of 256 MiB took 6 ms there in a new page, 70 to 150 ms on average
-  //   and up to 350 ms in one that had run machines before, one to two cores in all.
   // - SpiderMonkey/Firefox rounds every Wasm CodeSegment up to 64 KiB
   //   (~192-320 KiB per module across Baseline + entry stub + Tier-2 Ion)
   //   inside a hard 2,044 MiB per-process ProcessExecutableMemory pool shared
@@ -61,12 +51,30 @@
   const V8_GC_PAUSE_MS = 0.7;
   const V8_GC_ARRAYS_MS = 2;
   const V8_GC_TRIES = 3;
-  const FREED_PER_NUDGE_WEBKIT = 16;
   const FREED_PER_NUDGE_SPIDERMONKEY = 16;
-  const NUDGE_BYTES_WEBKIT = 256 << 20;
-  const NUDGE_BURST_WEBKIT = 32;
-  const NUDGE_MOVES_WEBKIT = 4;
   const NUDGE_BYTES_SPIDERMONKEY = 64 << 20;
+
+  // JSC has 372 MiB for the machine code of all cores. When they are full, a function that is
+  // due for its first compiler stays in the interpreter for good. And JSC frees the code of
+  // dead modules late here, or never:
+  // - Only a full collection finds a dead module that has survived one before. To JSC the
+  //   guest's memory belongs to the heap of every core, and with 4 GiB of it full collections
+  //   are rare.
+  // - The code goes when the module's place in the heap is swept: when a new module needs the
+  //   place, or on a timer of the event loop, to which a core never returns. A core that lost
+  //   its regions to others and compiled few new ones kept the code of all.
+  // So the host does it after so many dropped modules, in steps (`_collectStep`). All steps
+  // together take about 5 ms on an M1 Max.
+  const FREED_PER_COLLECTION_WEBKIT = 256;
+  // A compile is the best time for a step: no other core waits for this one then. A core that
+  // only drops regions takes the steps after so many.
+  const FREED_IN_A_ROW_WEBKIT = 64;
+  const MEMORY_HANDLES_WEBKIT = 8;
+  // Safari before 27 copies shared memory that is cloned. There a buffer that nobody writes to
+  // changes hands: it counts again each time.
+  const MOVED_BYTES_WEBKIT = 256 << 20;
+  const COPIES_PER_STEP_WEBKIT = 1024;
+  const SPARE_COPIES_WEBKIT = 64;
 
   // JSC compiles a Wasm function again in its best tier (OMG) after about 3,000 entries,
   // on helper threads. For every region of a guest that boots this is too much work beside
@@ -75,7 +83,7 @@
   // compilation when a Wasm function body exceeds `Options::maximumOMGCandidateCost`
   // (100,000 B), while `FunctionParser<BBQJIT>` skips unreachable ops after `return` (0x0f)
   // in polymorphic stack state without emitting a single byte of machine code. The memory
-  // of both tiers comes back with `_nudgeGc()`.
+  // of both tiers comes back with `_collectStep()`.
   const WEBKIT_OMG_COST_LIMIT = 100000;
   const WEBKIT_PAD_PAIR_BYTES = 10; // `f64.const 0.0` (9 B) + `drop` (1 B), stack-neutral Wasm 1.0
   // `WasmJit` sets `tableSlot | 0x80000000` (`compile_flag_allow_omg`) ONLY when a
@@ -267,14 +275,6 @@
     return typeof navigator !== 'undefined' && /^Linux armv/i.test(navigator.platform || '');
   }
 
-  function detachNudges() {
-    // Only detach on WebKit/JSC (JSArrayBuffer::create reports extra memory
-    // synchronously before ab.transfer(0) detaches). In V8, ab.transfer(0)
-    // immediately unaccounted external_memory before Mark-Compact GC could run,
-    // pinning freed NativeModules in WasmCodeManager.
-    return isWebKit();
-  }
-
   // Minimal valid Wasm probe modules for browser feature detection.
   const PROBE_SIMD = [
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
@@ -345,6 +345,7 @@
 
   let cachedWasmFeatureBits = null;
   let cachedStubFn = null;
+  let cachedStubModule = null;
 
   function detectWasmFeatureBits() {
     if (cachedWasmFeatureBits !== null) return cachedWasmFeatureBits;
@@ -374,8 +375,8 @@
 
   function getStubFn() {
     if (cachedStubFn === null) {
-      const mod = new WebAssembly.Module(STUB_WASM);
-      const inst = new WebAssembly.Instance(mod);
+      cachedStubModule = new WebAssembly.Module(STUB_WASM);
+      const inst = new WebAssembly.Instance(cachedStubModule);
       cachedStubFn = inst.exports.f;
     }
     return cachedStubFn;
@@ -412,19 +413,19 @@
       this.mobileWebKit = isMobileWebKit(this.maxTouchPoints);
       this.spiderMonkey = isSpiderMonkey();
       // On V8 the engine asks for a collection when it is due (`collect`).
-      this.freedPerNudge = this.webkit
-        ? FREED_PER_NUDGE_WEBKIT
-        : this.spiderMonkey
-          ? FREED_PER_NUDGE_SPIDERMONKEY
-          : 0;
-      this.detachNudges = detachNudges();
-      this.nudgeBytes = this.webkit
-        ? NUDGE_BYTES_WEBKIT
-        : this.spiderMonkey
-          ? NUDGE_BYTES_SPIDERMONKEY
-          : 0;
-      this.nudgeBuffer = null;
+      this.freedPerNudge = this.spiderMonkey ? FREED_PER_NUDGE_SPIDERMONKEY : 0;
+      this.nudgeBytes = this.spiderMonkey ? NUDGE_BYTES_SPIDERMONKEY : 0;
       this.freedSinceNudge = 0;
+      // On JSC (`_collectStep`): the last step taken, what it keeps alive, and how many
+      // places for modules the heap may have.
+      this.step = 0;
+      this.held = null;
+      this.clonesShare = null;
+      this.moved = null;
+      this.places = 0;
+      this.freedSinceCollection = 0;
+      this.freedInARow = 0;
+      this.others = null;
       this.slowCompiles = false;
       this.costLevel = 1;
       this.winCompiles = 0;
@@ -474,29 +475,92 @@
     }
 
     _nudgeGc() {
+      if (!this.spiderMonkey) {
+        this._fullGc();
+        return;
+      }
       try {
-        if (!this.webkit && !this.spiderMonkey) {
-          this._fullGc();
-          return;
-        }
-        if (this.webkit && this.detachNudges) {
-          // Nobody ever writes to this buffer, so it takes addresses and no memory. A page
-          // that has few addresses left gets a smaller one (see below).
-          this.nudgeBuffer ??= new ArrayBuffer(this.nudgeBytes);
-          for (let i = 0; i < NUDGE_MOVES_WEBKIT; i += 1) this.nudgeBuffer = this.nudgeBuffer.transfer();
-          this.gcNudges += 1;
-          return;
-        }
-        const bursts = this.webkit ? NUDGE_BURST_WEBKIT : 1;
-        for (let i = 0; i < bursts; i += 1) {
-          const ab = new ArrayBuffer(this.nudgeBytes);
-          if (this.detachNudges && typeof ab.transfer === 'function') {
-            ab.transfer(0);
-          }
-        }
+        new ArrayBuffer(this.nudgeBytes);
         this.gcNudges += 1;
       } catch (_) {
         if (this.nudgeBytes > (4 << 20)) this.nudgeBytes >>= 1;
+      }
+    }
+
+    // One step of a collection on JSC, mostly about 1 ms:
+    // 1, 2: a full collection finds the dead modules.
+    // 3: a copy of a tiny module takes every free place. JSC sweeps the place for it, at
+    //    1.5 us each, and that frees the machine code. All live at the same time, or they
+    //    would take the same few places again.
+    // 4, 5: a second collection finds the copies dead, so that the next ones have places.
+    _collectStep() {
+      const start = performance.now();
+      if (this.step === 0) {
+        // Every module since the last collection took a place, and the dead ones still have it.
+        this.places = Math.max(this.places, this.liveModules + this.freedSinceCollection);
+        this.freedSinceCollection = 0;
+      }
+      this.step += 1;
+      try {
+        if (this.step !== 3) {
+          this._countMemory(this.step === 1 || this.step === 4);
+        } else {
+          this.held ??= [];
+          const copies = this.places + SPARE_COPIES_WEBKIT - this.liveModules;
+          const now = Math.min(copies, this.held.length + COPIES_PER_STEP_WEBKIT);
+          getStubFn();
+          while (this.held.length < now) this.held.push(structuredClone(cachedStubModule));
+          if (now < copies) this.step = 2;
+        }
+      } catch (_) {}
+      if (this.step === 5) {
+        this.step = 0;
+        this.gcNudges += 1;
+      }
+      const dt = performance.now() - start;
+      this.gcMs += dt;
+      if (dt > this.maxGcMs) this.maxGcMs = dt;
+    }
+
+    // JSC collects when enough was allocated since the last time, and fully if much was alive
+    // then. To it every handle of the guest's shared memory is as large as that memory. So
+    // some are held, and then as many again are not.
+    _countMemory(hold) {
+      this.held = null;
+      const memory = this.memory.buffer;
+      this.clonesShare ??= !(memory instanceof ArrayBuffer)
+        && structuredClone(new SharedArrayBuffer(8)) instanceof SharedArrayBuffer;
+      if (!this.clonesShare) {
+        this.moved ??= new ArrayBuffer(MOVED_BYTES_WEBKIT);
+        const moves = Math.max(16, MEMORY_HANDLES_WEBKIT * memory.byteLength / MOVED_BYTES_WEBKIT);
+        for (let i = 0; i < moves; i += 1) this.moved = this.moved.transfer();
+        return;
+      }
+      const held = [];
+      for (let i = 0; i < MEMORY_HANDLES_WEBKIT; i += 1) {
+        const handle = structuredClone(memory);
+        if (hold) held.push(handle);
+      }
+      if (hold) this.held = held;
+    }
+
+    _afterFree() {
+      this.freedCount += 1;
+      this.freedSinceNudge += 1;
+      this.freedSinceCollection += 1;
+      this.liveModules = this.occupiedSlots.size;
+      if (this.registry) {
+        this.retained = Math.max(0, this.freedCount - this.collectedCount);
+        if (this.retained > this.maxRetained) this.maxRetained = this.retained;
+      }
+    }
+
+    _collectIfDue() {
+      if (this.webkit) {
+        if (this.step > 0 || this.freedSinceCollection >= FREED_PER_COLLECTION_WEBKIT) this._collectStep();
+      } else if (this.freedPerNudge > 0 && this.freedSinceNudge >= this.freedPerNudge) {
+        this.freedSinceNudge = 0;
+        this._nudgeGc();
       }
     }
 
@@ -566,12 +630,30 @@
       if (dt > this.maxGcMs) this.maxGcMs = dt;
     }
 
+    // The engine asks for it: on V8 when enough modules died, on JSC when enough regions were
+    // optimized. JSC keeps their first code until every thread of the page has collected, also
+    // those that run no core. A quiet one never does by itself: what it needs is in
+    // docs/GUIDE.md, "Browser demo".
     collect() {
-      if (!this.webkit && !this.spiderMonkey) this._nudgeGc();
+      if (this.webkit) {
+        do this._collectStep(); while (this.step > 0);
+        if (this.cpuIndex === 0 && typeof BroadcastChannel === 'function') {
+          this.others ??= new BroadcastChannel('tinyarm-collect');
+          this.others.postMessage(0);
+        }
+      } else if (!this.spiderMonkey) {
+        this._nudgeGc();
+      }
     }
 
-    // Two cycles: the second one frees what the first one found.
+    // JSC seldom says when its memory for machine code is full: new code just stays in the
+    // interpreter. Only collections in time help.
     _emergencyGc() {
+      if (this.webkit) {
+        if (this.freedSinceCollection >= FREED_PER_COLLECTION_WEBKIT / 16) this.collect();
+        return;
+      }
+      // The second one frees what the first one found.
       this._nudgeGc();
       this._nudgeGc();
     }
@@ -630,18 +712,10 @@
           replaced = this.table.get(slot);
           this.occupiedSlots.delete(slot);
           this.table.set(slot, getStubFn());
-          this.freedCount += 1;
-          this.freedSinceNudge += 1;
-          this.liveModules = this.occupiedSlots.size;
-          if (this.registry) {
-            this.retained = Math.max(0, this.freedCount - this.collectedCount);
-            if (this.retained > this.maxRetained) this.maxRetained = this.retained;
-          }
+          this._afterFree();
         }
-        if (this.freedPerNudge > 0 && this.freedSinceNudge >= this.freedPerNudge) {
-          this.freedSinceNudge = 0;
-          this._nudgeGc();
-        }
+        this.freedInARow = 0;
+        this._collectIfDue();
         const t0 = performance.now();
         // WebAssembly.Module rejects a view over SharedArrayBuffer, so copy out.
         const view = new Uint8Array(this.memory.buffer, ptr, len);
@@ -707,7 +781,7 @@
           this.liveModules = this.occupiedSlots.size;
         }
         const msg = err && err.message ? err.message : String(err);
-        if (/out of memory/i.test(msg)) {
+        if (/out of (executable )?memory/i.test(msg)) {
           // Transient executable-memory / GC backpressure: force immediate GC
           // nudges so the engine sweeps freed code, and return -2 so WasmJit
           // retries later without blacklisting the hot PC.
@@ -732,17 +806,9 @@
         const slot = tableSlot >>> 0;
         this.table.set(slot, getStubFn());
         if (this.occupiedSlots.delete(slot)) {
-          this.freedCount += 1;
-          this.freedSinceNudge += 1;
-          this.liveModules = this.occupiedSlots.size;
-          if (this.registry) {
-            this.retained = Math.max(0, this.freedCount - this.collectedCount);
-            if (this.retained > this.maxRetained) this.maxRetained = this.retained;
-          }
-          if (this.freedPerNudge > 0 && this.freedSinceNudge >= this.freedPerNudge) {
-            this.freedSinceNudge = 0;
-            this._nudgeGc();
-          }
+          this._afterFree();
+          this.freedInARow += 1;
+          if (!this.webkit || this.freedInARow > FREED_IN_A_ROW_WEBKIT) this._collectIfDue();
         }
       } catch (_) {}
     }

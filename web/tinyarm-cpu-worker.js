@@ -232,7 +232,8 @@ self.onmessage = async (event) => {
       const flag = Atomics.load(mailbox, slot);
       if (flag === 1) break;
       if (flag === 2) return; // shutdown before spawn
-      Atomics.wait(mailbox, slot, 0, 5000);
+      // Safari keeps code that the other cores replaced until this thread collects too.
+      if (Atomics.wait(mailbox, slot, 0, 5000) === 'timed-out' && jitHost && jitHost.webkit) jitHost.collect();
     }
 
     arg = Atomics.load(mailbox, slot + 1) >>> 0;
