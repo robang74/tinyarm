@@ -3004,7 +3004,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         const opcode: u5 = @truncate((insn >> 11) & 0x1f);
         const rn: u5 = @truncate((insn >> 5) & 0x1f);
         const rd: u5 = @truncate(insn & 0x1f);
-        const immhb: u7 = (@as(u7, immh) << 3) | immb;
+        const immhb: u8 = (@as(u8, immh) << 3) | immb;
         const size: u2 = if ((immh & 8) != 0) 3 else if ((immh & 4) != 0) 2 else if ((immh & 2) != 0) 1 else 0;
 
         // Fixed-point SCVTF/UCVTF (op=28) & FCVTZS/FCVTZU (op=31) with `#fbits` (Vector .2S/.4S/.2D + Scalar S/D)
@@ -3107,12 +3107,12 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         }
 
         if (is_scalar and size != 3) return false;
-        const esize: u7 = @as(u7, 8) << size;
+        const esize: u8 = @as(u8, 8) << size;
 
         // SHL (u=0, op=10)
         if (!u and opcode == 0b01010) {
             if (!is_scalar and size == 3 and !q) return false;
-            const sh: u7 = immhb - esize;
+            const sh: u8 = immhb - esize;
             ctx.getV(rn);
             if (sh != 0) {
                 b.i32Const(@intCast(sh));
@@ -3131,11 +3131,11 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         // SSHR (u=0, op=0) / USHR (u=1, op=0)
         if (opcode == 0b00000) {
             if (!is_scalar and size == 3 and !q) return false;
-            const sh: u7 = esize * 2 - immhb;
+            const sh: u8 = esize * 2 - immhb;
             if (u and sh == esize) {
                 b.v128Const(0, 0);
             } else {
-                const eff_sh: u7 = if (sh == esize) esize - 1 else sh; // SSHR by esize -> replicate sign bit!
+                const eff_sh: u8 = if (sh == esize) esize - 1 else sh; // SSHR by esize -> replicate sign bit!
                 ctx.getV(rn);
                 b.i32Const(@intCast(eff_sh));
                 b.simdOp(switch (size) {
@@ -3153,12 +3153,12 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         // SSRA (u=0, op=2) / USRA (u=1, op=2): Vd = Vd + (Vn >> sh)
         if (opcode == 0b00010) {
             if (!is_scalar and size == 3 and !q) return false;
-            const sh: u7 = esize * 2 - immhb;
+            const sh: u8 = esize * 2 - immhb;
             ctx.getV(rd);
             if (u and sh == esize) {
                 b.v128Const(0, 0);
             } else {
-                const eff_sh: u7 = if (sh == esize) esize - 1 else sh;
+                const eff_sh: u8 = if (sh == esize) esize - 1 else sh;
                 ctx.getV(rn);
                 b.i32Const(@intCast(eff_sh));
                 b.simdOp(switch (size) {
@@ -3183,7 +3183,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (u and (opcode == 0b01000 or opcode == 0b01010)) {
             if (!is_scalar and size == 3 and !q) return false;
             const is_sri = (opcode == 0b01000);
-            const sh: u7 = if (is_sri) (esize * 2 - immhb) else (immhb - esize);
+            const sh: u8 = if (is_sri) (esize * 2 - immhb) else (immhb - esize);
             if (is_sri and sh == esize) {
                 // Keep all bits of Vd (zero upper 64 bits if !q)
                 ctx.getV(rd);
@@ -3230,7 +3230,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
 
         // SSHLL/SSHLL2 (u=0, op=20) & USHLL/USHLL2 (u=1, op=20), size <= 2
         if (opcode == 0b10100 and size <= 2) {
-            const sh: u7 = immhb - esize;
+            const sh: u8 = immhb - esize;
             ctx.getV(rn);
             const ext_op: u32 = switch (size) {
                 0 => if (u) (if (q) 0x8a else 0x89) else (if (q) 0x88 else 0x87),
@@ -3256,7 +3256,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         if (opcode == 0b00100 or opcode == 0b00110) {
             if (!is_scalar and size == 3 and !q) return false;
             const is_acc = (opcode == 0b00110);
-            const sh: u7 = esize * 2 - immhb;
+            const sh: u8 = esize * 2 - immhb;
             const add_op: u32 = switch (size) {
                 0 => 0x6e,
                 1 => 0x8e,
@@ -3315,7 +3315,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
         // SHRN / RSHRN (u=0, op=16/17, size <= 2)
         if (!u and (opcode == 0b10000 or opcode == 0b10001) and size <= 2) {
             const is_round = (opcode == 0b10001);
-            const sh: u7 = esize * 2 - immhb;
+            const sh: u8 = esize * 2 - immhb;
             ctx.getV(rn);
             if (is_round) {
                 const r_val: u64 = @as(u64, 1) << @intCast(sh - 1);
@@ -3369,7 +3369,7 @@ pub fn tryEmit(ctx: *EmitCtx, pc: u64, insn: u32) bool {
             const is_round = (opcode & 1) != 0;
             const is_unsigned_src = u and (opcode >= 0b10010); // UQSHRN / UQRSHRN
             const is_unsigned_dst = u; // UQ* or SQ*UN
-            const sh: u7 = esize * 2 - immhb;
+            const sh: u8 = esize * 2 - immhb;
             const shru_w: u32 = if (size == 0) 0x8d else 0xad;
             const shr_w: u32 = if (size == 0) (if (is_unsigned_src) 0x8d else 0x8c) else (if (is_unsigned_src) 0xad else 0xac);
             const add_w: u32 = if (size == 0) 0x8e else 0xae;
