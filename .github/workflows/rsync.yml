@@ -10,8 +10,14 @@ on:
     inputs:
       force:
         description: >
-          Destructively replace destination branches and tags
-          with upstream history, discarding destination-only commits
+          Destructively mirror upstream branches and tags, including deleting
+          destination-only refs and replacing divergent history
+        type: boolean
+        required: false
+        default: false
+
+      sync_lfs:
+        description: Download upstream Git LFS objects and upload them to destination
         type: boolean
         required: false
         default: false
@@ -28,9 +34,9 @@ on:
 
 permissions: {}
 
-# Prevent two synchronisations from racing each other.
+# Avoid concurrent runs updating the same destination at the same time.
 concurrency:
-  group: repo-sync-${{ github.repository_id }}
+  group: external-sync-${{ inputs.target_repo || vars.TARGET_REPO || 'robang74/tinyarm' }}
   cancel-in-progress: false
 
 jobs:
@@ -38,60 +44,71 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # Identify the source/destination pair for its own cache.
-      - name: Identify cache
+      - name: Identify source and destination
         id: cache-id
         env:
           SOURCE_URL: ${{ inputs.source_url || vars.UPSTREAM_URL || 'https://trylle.com/xlab/tinyarm.git' }}
           TARGET_REPO: ${{ inputs.target_repo || vars.TARGET_REPO || 'robang74/tinyarm' }}
         run: |
-          id="$(printf '%s\n%s' "$SOURCE_URL" "$TARGET_REPO" |
-                sha256sum | cut -c1-16)"
-          echo "id=$id" >> "$GITHUB_OUTPUT"
+          set -Eeuo pipefail
 
-      # Restore Git objects from the previous successful run.
-      - name: Restore and save Git cache
+          cache_id="$(printf '%s\n%s' "$SOURCE_URL" "$TARGET_REPO" | sha256sum | cut -c1-16)"
+          echo "id=$cache_id" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare Git cache directory
+        run: mkdir -p "$HOME/.cache/repo-sync"
+
+      - name: Restore Git and Git LFS cache
         uses: actions/cache@v4
         with:
-          path: ~/.cache/repo-sync/tinyarm.git
-          key: repo-sync-v1-${{ steps.cache-id.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ~/.cache/repo-sync/mirror.git
+          key: repo-sync-v2-${{ steps.cache-id.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            repo-sync-v1-${{ steps.cache-id.outputs.id }}-
+            repo-sync-v2-${{ steps.cache-id.outputs.id }}-
 
       - name: Fetch, rebase and push
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
-
           SOURCE_URL: ${{ inputs.source_url || vars.UPSTREAM_URL || 'https://trylle.com/xlab/tinyarm.git' }}
-
           TARGET_REPO: ${{ inputs.target_repo || vars.TARGET_REPO || 'robang74/tinyarm' }}
-
+          UPSTREAM_LFS_URL: ${{ vars.UPSTREAM_LFS_URL }}
           FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
-
+          SYNC_LFS: ${{ github.event_name == 'workflow_dispatch' && inputs.sync_lfs || false }}
         run: |
           set -Eeuo pipefail
 
-          : "${SYNC_TOKEN:?Missing SYNC_TOKEN}"
-          : "${SOURCE_URL:?Missing source URL}"
-          : "${TARGET_REPO:?Missing target repository}"
+          : "${SYNC_TOKEN:?Missing SYNC_TOKEN secret}"
+          : "${SOURCE_URL:?Missing upstream URL}"
+          : "${TARGET_REPO:?Missing destination repository}"
 
           if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo "::error::Invalid destination: $TARGET_REPO"
+            echo "::error::Invalid destination repository: $TARGET_REPO"
             exit 2
           fi
 
           if [[ "$SOURCE_URL" != https://* ]]; then
-            echo "::error::Source URL must use HTTPS"
+            echo "::error::The upstream URL must use HTTPS"
             exit 2
           fi
 
-          MIRROR="$HOME/.cache/repo-sync/tinyarm.git"
-          mkdir -p "$(dirname "$MIRROR")"
-          mkdir -p "$RUNNER_TEMP"
+          if [[ -n "${UPSTREAM_LFS_URL:-}" && "$UPSTREAM_LFS_URL" != https://* ]]; then
+            echo "::error::UPSTREAM_LFS_URL must use HTTPS"
+            exit 2
+          fi
 
-          # Reuse the cached bare Git repository.
+          # LFS smudge is disabled for every checkout/rebase. LFS payloads
+          # are transferred only by the explicit sync_lfs option below.
+          export GIT_LFS_SKIP_SMUDGE=1
+
+          MIRROR="$HOME/.cache/repo-sync/mirror.git"
+          LFS_LOG_MARKER="$RUNNER_TEMP/lfs-log-marker"
+          ACTIVE_WT=""
+          touch "$LFS_LOG_MARKER"
+
           if ! git --git-dir="$MIRROR" rev-parse --is-bare-repository >/dev/null 2>&1; then
-            rm -rf "$MIRROR"
+            if [[ -e "$MIRROR" ]]; then
+              rm -rf "$MIRROR"
+            fi
             git init --bare "$MIRROR"
           fi
 
@@ -101,122 +118,202 @@ jobs:
 
           git --git-dir="$MIRROR" worktree prune
 
-          # Configure remotes.
-          git --git-dir="$MIRROR" remote remove upstream 2>/dev/null || true
-          git --git-dir="$MIRROR" remote remove destination 2>/dev/null || true
+          # Recreate remotes so changed input/variable values are respected.
+          git --git-dir="$MIRROR" remote remove upstream >/dev/null 2>&1 || true
+          git --git-dir="$MIRROR" remote remove destination >/dev/null 2>&1 || true
 
           git --git-dir="$MIRROR" remote add upstream "$SOURCE_URL"
-
           git --git-dir="$MIRROR" remote add destination \
             "https://github.com/${TARGET_REPO}.git"
 
-          # Authentication without storing the token in Git configuration.
-          auth="$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
+          # Optional explicit source LFS endpoint. When unset, Git LFS tries
+          # to derive the endpoint from the upstream Git URL.
+          if [[ -n "${UPSTREAM_LFS_URL:-}" ]]; then
+            git --git-dir="$MIRROR" config remote.upstream.lfsurl "$UPSTREAM_LFS_URL"
+          fi
 
+          # Use a temporary Git HTTP header for GitHub authentication.
+          # The token is not written into the repository's Git config.
+          auth="$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
 
-          # Fetch every upstream branch and tag.
+          cleanup() {
+            set +e
+            if [[ -n "$ACTIVE_WT" && -d "$ACTIVE_WT" ]]; then
+              git -C "$ACTIVE_WT" rebase --abort >/dev/null 2>&1
+              git --git-dir="$MIRROR" worktree remove --force \
+                "$ACTIVE_WT" >/dev/null 2>&1
+            fi
+          }
+
+          report_failure() {
+            local rc="$1"
+            local failed_command="$2"
+            local latest_lfs_log=""
+
+            set +e
+            trap - ERR
+
+            echo
+            echo "::group::Failure diagnostics"
+            echo "Exit status: $rc"
+            echo "Failed command: $failed_command"
+            echo "Source: $SOURCE_URL"
+            echo "Destination: $TARGET_REPO"
+
+            if [[ -n "$ACTIVE_WT" && -d "$ACTIVE_WT" ]]; then
+              echo
+              echo "===== Worktree status ====="
+              git -C "$ACTIVE_WT" status --short --branch
+
+              echo
+              echo "===== Rebase status ====="
+              git -C "$ACTIVE_WT" status
+            fi
+
+            if command -v git-lfs >/dev/null 2>&1 && \
+               git --git-dir="$MIRROR" rev-parse --is-bare-repository >/dev/null 2>&1; then
+              echo
+              echo "===== Git LFS environment (credentials omitted) ====="
+              GIT_CONFIG_COUNT=0 GIT_CONFIG_KEY_0= GIT_CONFIG_VALUE_0= \
+                git --git-dir="$MIRROR" lfs env
+
+              echo
+              echo "===== Latest Git LFS log ====="
+              git --git-dir="$MIRROR" lfs logs last
+
+              if [[ -d "$MIRROR/lfs/logs" ]]; then
+                latest_lfs_log="$(
+                  find "$MIRROR/lfs/logs" -type f -name '*.log' \
+                    -newer "$LFS_LOG_MARKER" -printf '%T@ %p\n' 2>/dev/null |
+                    sort -nr | head -n1 | cut -d' ' -f2-
+                )"
+
+                if [[ -n "$latest_lfs_log" ]]; then
+                  echo
+                  echo "===== Full retained LFS log: $latest_lfs_log ====="
+                  cat "$latest_lfs_log"
+                fi
+              fi
+            else
+              echo
+              echo "Git LFS executable not found; no LFS diagnostics available."
+            fi
+
+            if git --git-dir="$MIRROR" rev-parse --is-bare-repository >/dev/null 2>&1; then
+              echo
+              echo "===== Relevant Git refs ====="
+              git --git-dir="$MIRROR" for-each-ref \
+                --format='%(objectname:short) %(refname)' \
+                refs/remotes/upstream/ refs/remotes/destination/ refs/heads/ refs/tags/
+            fi
+
+            echo "::endgroup::"
+            return 0
+          }
+
+          trap cleanup EXIT
+          trap 'rc=$?; failed_command="$BASH_COMMAND"; report_failure "$rc" "$failed_command"; exit "$rc"' ERR
+
+          # Fetch every upstream branch and tag. Explicit tag refspec plus
+          # --prune removes stale cached upstream tags, not destination tags.
           git --git-dir="$MIRROR" fetch --prune upstream \
             '+refs/heads/*:refs/remotes/upstream/*' \
             '+refs/tags/*:refs/tags/*'
 
-          # Fetch the current destination branches independently.
+          # Fetch destination branches for rebase bases. Destination tags
+          # are deliberately not fetched into refs/tags/.
           git --git-dir="$MIRROR" fetch --prune --no-tags destination \
             '+refs/heads/*:refs/remotes/destination/*'
-
-          # Clear staged refs from the preceding synchronisation.
-          git --git-dir="$MIRROR" for-each-ref \
-            --format='delete %(refname)' refs/sync/heads/ |
-            git --git-dir="$MIRROR" update-ref --stdin
 
           mapfile -t branches < <(
             git --git-dir="$MIRROR" for-each-ref \
               --format='%(refname)' refs/remotes/upstream/
           )
 
-          if (( ${#branches[@]} == 0 )); then
+          if ((${#branches[@]} == 0)); then
             echo "::error::No upstream branches found"
             exit 1
           fi
 
-          ACTIVE_WT=""
+          # refs/heads/ is a temporary staging namespace in this bare repo.
+          # Clear it before writing the fully prepared branch set.
+          mapfile -t old_local_heads < <(
+            git --git-dir="$MIRROR" for-each-ref \
+              --format='%(refname)' refs/heads/
+          )
+          for ref in "${old_local_heads[@]}"; do
+            git --git-dir="$MIRROR" update-ref -d "$ref"
+          done
 
-          cleanup() {
-            if [[ -n "$ACTIVE_WT" ]]; then
-              git -C "$ACTIVE_WT" rebase --abort >/dev/null 2>&1 || true
-              git --git-dir="$MIRROR" worktree remove --force \
-                "$ACTIVE_WT" >/dev/null 2>&1 || true
-            fi
-          }
-
-          trap cleanup EXIT
-
-          # Prepare every branch before pushing anything.
-          i=0
+          # Prepare every branch before pushing anything. In normal mode,
+          # upstream commits are rebased onto the current destination branch.
+          # In force mode, upstream branch tips replace destination tips.
+          index=0
 
           for upstream_ref in "${branches[@]}"; do
-
             branch="${upstream_ref#refs/remotes/upstream/}"
             destination_ref="refs/remotes/destination/$branch"
 
             echo "::group::Synchronising branch: $branch"
 
             if [[ "$FORCE" == "true" ]]; then
-
-              # Explicit destructive mirror mode.
               new_sha="$(git --git-dir="$MIRROR" rev-parse "$upstream_ref")"
-
             else
-
-              # Create an isolated working tree from upstream.
-              ACTIVE_WT="$RUNNER_TEMP/sync-worktree-$i"
-
+              ACTIVE_WT="$RUNNER_TEMP/sync-worktree-$index"
               git --git-dir="$MIRROR" worktree add \
                 --detach "$ACTIVE_WT" "$upstream_ref"
 
-              # Rebase upstream commits onto destination history.
-              if git --git-dir="$MIRROR" show-ref \
-                   --verify --quiet "$destination_ref"; then
-
-                if ! git -C "$ACTIVE_WT" rebase \
-                     --rebase-merges "$destination_ref"; then
-
-                  echo "::error::Rebase conflict on branch $branch"
-                  echo "No branches or tags have been pushed."
-                  exit 1
-                fi
-
+              if git --git-dir="$MIRROR" show-ref --verify --quiet "$destination_ref"; then
+                # This is the safe equivalent of pull --rebase: retain
+                # destination-only commits and replay upstream commits on top.
+                git -C "$ACTIVE_WT" rebase --rebase-merges "$destination_ref"
               fi
 
               new_sha="$(git -C "$ACTIVE_WT" rev-parse HEAD)"
-
               git --git-dir="$MIRROR" worktree remove --force "$ACTIVE_WT"
               ACTIVE_WT=""
-
             fi
 
-            # Stage the resulting commit for the final push.
-            git --git-dir="$MIRROR" update-ref \
-              "refs/sync/heads/$branch" "$new_sha"
-
-            echo "Prepared: $branch -> $new_sha"
+            git --git-dir="$MIRROR" update-ref "refs/heads/$branch" "$new_sha"
+            echo "Prepared $branch at $new_sha"
             echo "::endgroup::"
 
-            i=$((i + 1))
-
+            index=$((index + 1))
           done
 
-          # Push all branches and tags as one atomic operation.
-          push_opts=(--atomic --prune)
+          # Optional LFS transfer. Skip-smudge remains enabled so temporary
+          # worktrees never download LFS data during checkout or rebase.
+          if [[ "$SYNC_LFS" == "true" ]]; then
+            if ! command -v git-lfs >/dev/null 2>&1; then
+              echo "::error::sync_lfs was requested, but git-lfs is not installed"
+              exit 1
+            fi
 
-          if [[ "$FORCE" == "true" ]]; then
-            push_opts+=(--force)
+            echo "::group::Synchronising Git LFS objects"
+            git --git-dir="$MIRROR" lfs version
+            git --git-dir="$MIRROR" lfs fetch --all upstream
+            git --git-dir="$MIRROR" lfs push --all destination
+            echo "::endgroup::"
+          else
+            echo "Git LFS payload transfer skipped; Git LFS pointer files remain in Git history."
           fi
 
-          git --git-dir="$MIRROR" push "${push_opts[@]}" destination \
-            'refs/sync/heads/*:refs/heads/*' \
+          # Normal mode is non-destructive: no force and no pruning, so
+          # destination-only branches/tags are retained. Conflicting moved
+          # tags are rejected rather than silently overwritten.
+          push_options=(--atomic)
+
+          if [[ "$FORCE" == "true" ]]; then
+            # Explicit destructive mirror: overwrite history and delete
+            # destination-only branches and tags.
+            push_options+=(--force --prune)
+          fi
+
+          git --git-dir="$MIRROR" push "${push_options[@]}" destination \
+            'refs/heads/*:refs/heads/*' \
             'refs/tags/*:refs/tags/*'
 
           echo "Repository synchronisation completed successfully."
