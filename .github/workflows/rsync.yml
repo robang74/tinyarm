@@ -1,3 +1,4 @@
+# (c) Roberto A. Foglietta <roberto.foglietta@gmail.com>, MIT license
 
 name: Sync External Repository
 
@@ -8,7 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: Allow non-fast-forward updates
+        description: >
+          Destructively replace destination branches and tags
+          with upstream history, discarding destination-only commits
         type: boolean
         required: false
         default: false
@@ -23,16 +26,39 @@ on:
         type: string
         required: false
 
-# The controller uses its own destination token.
-# No GITHUB_TOKEN permissions are required.
 permissions: {}
+
+# Prevent two synchronisations from racing each other.
+concurrency:
+  group: repo-sync-${{ github.repository_id }}
+  cancel-in-progress: false
 
 jobs:
   sync:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Fetch and push upstream refs
+      # Identify the source/destination pair for its own cache.
+      - name: Identify cache
+        id: cache-id
+        env:
+          SOURCE_URL: ${{ inputs.source_url || vars.UPSTREAM_URL || 'https://trylle.com/xlab/tinyarm.git' }}
+          TARGET_REPO: ${{ inputs.target_repo || vars.TARGET_REPO || 'robang74/tinyarm' }}
+        run: |
+          id="$(printf '%s\n%s' "$SOURCE_URL" "$TARGET_REPO" |
+                sha256sum | cut -c1-16)"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
+      # Restore Git objects from the previous successful run.
+      - name: Restore and save Git cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/repo-sync/tinyarm.git
+          key: repo-sync-v1-${{ steps.cache-id.outputs.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            repo-sync-v1-${{ steps.cache-id.outputs.id }}-
+
+      - name: Fetch, rebase and push
         env:
           SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
 
@@ -40,54 +66,157 @@ jobs:
 
           TARGET_REPO: ${{ inputs.target_repo || vars.TARGET_REPO || 'robang74/tinyarm' }}
 
-          FORCE: ${{ inputs.force || false }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && inputs.force || false }}
 
         run: |
           set -Eeuo pipefail
 
-          : "${SYNC_TOKEN:?Missing SYNC_TOKEN secret}"
+          : "${SYNC_TOKEN:?Missing SYNC_TOKEN}"
           : "${SOURCE_URL:?Missing source URL}"
           : "${TARGET_REPO:?Missing target repository}"
 
           if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
-            echo "::error::Invalid destination repository: $TARGET_REPO"
+            echo "::error::Invalid destination: $TARGET_REPO"
             exit 2
           fi
 
-          workdir="$(mktemp -d)"
-          trap 'rm -rf "$workdir"' EXIT
+          if [[ "$SOURCE_URL" != https://* ]]; then
+            echo "::error::Source URL must use HTTPS"
+            exit 2
+          fi
 
-          mirror="$workdir/mirror.git"
+          MIRROR="$HOME/.cache/repo-sync/tinyarm.git"
+          mkdir -p "$(dirname "$MIRROR")"
+          mkdir -p "$RUNNER_TEMP"
 
-          # Create an isolated bare repository.
-          git init --bare "$mirror"
+          # Reuse the cached bare Git repository.
+          if ! git --git-dir="$MIRROR" rev-parse --is-bare-repository >/dev/null 2>&1; then
+            rm -rf "$MIRROR"
+            git init --bare "$MIRROR"
+          fi
 
-          git -C "$mirror" remote add upstream "$SOURCE_URL"
+          git --git-dir="$MIRROR" config user.name "github-actions[bot]"
+          git --git-dir="$MIRROR" config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
 
-          # Fetch every upstream branch and tag.
-          git -C "$mirror" fetch --prune upstream \
-            '+refs/heads/*:refs/heads/*' \
-            '+refs/tags/*:refs/tags/*'
+          git --git-dir="$MIRROR" worktree prune
 
-          # Configure authentication only for github.com.
+          # Configure remotes.
+          git --git-dir="$MIRROR" remote remove upstream 2>/dev/null || true
+          git --git-dir="$MIRROR" remote remove destination 2>/dev/null || true
+
+          git --git-dir="$MIRROR" remote add upstream "$SOURCE_URL"
+
+          git --git-dir="$MIRROR" remote add destination \
+            "https://github.com/${TARGET_REPO}.git"
+
+          # Authentication without storing the token in Git configuration.
           auth="$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
 
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
           export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
 
-          git -C "$mirror" remote add destination \
-            "https://github.com/${TARGET_REPO}.git"
+          # Fetch every upstream branch and tag.
+          git --git-dir="$MIRROR" fetch --prune upstream \
+            '+refs/heads/*:refs/remotes/upstream/*' \
+            '+refs/tags/*:refs/tags/*'
 
-          push_opts=(--prune)
+          # Fetch the current destination branches independently.
+          git --git-dir="$MIRROR" fetch --prune --no-tags destination \
+            '+refs/heads/*:refs/remotes/destination/*'
+
+          # Clear staged refs from the preceding synchronisation.
+          git --git-dir="$MIRROR" for-each-ref \
+            --format='delete %(refname)' refs/sync/heads/ |
+            git --git-dir="$MIRROR" update-ref --stdin
+
+          mapfile -t branches < <(
+            git --git-dir="$MIRROR" for-each-ref \
+              --format='%(refname)' refs/remotes/upstream/
+          )
+
+          if (( ${#branches[@]} == 0 )); then
+            echo "::error::No upstream branches found"
+            exit 1
+          fi
+
+          ACTIVE_WT=""
+
+          cleanup() {
+            if [[ -n "$ACTIVE_WT" ]]; then
+              git -C "$ACTIVE_WT" rebase --abort >/dev/null 2>&1 || true
+              git --git-dir="$MIRROR" worktree remove --force \
+                "$ACTIVE_WT" >/dev/null 2>&1 || true
+            fi
+          }
+
+          trap cleanup EXIT
+
+          # Prepare every branch before pushing anything.
+          i=0
+
+          for upstream_ref in "${branches[@]}"; do
+
+            branch="${upstream_ref#refs/remotes/upstream/}"
+            destination_ref="refs/remotes/destination/$branch"
+
+            echo "::group::Synchronising branch: $branch"
+
+            if [[ "$FORCE" == "true" ]]; then
+
+              # Explicit destructive mirror mode.
+              new_sha="$(git --git-dir="$MIRROR" rev-parse "$upstream_ref")"
+
+            else
+
+              # Create an isolated working tree from upstream.
+              ACTIVE_WT="$RUNNER_TEMP/sync-worktree-$i"
+
+              git --git-dir="$MIRROR" worktree add \
+                --detach "$ACTIVE_WT" "$upstream_ref"
+
+              # Rebase upstream commits onto destination history.
+              if git --git-dir="$MIRROR" show-ref \
+                   --verify --quiet "$destination_ref"; then
+
+                if ! git -C "$ACTIVE_WT" rebase \
+                     --rebase-merges "$destination_ref"; then
+
+                  echo "::error::Rebase conflict on branch $branch"
+                  echo "No branches or tags have been pushed."
+                  exit 1
+                fi
+
+              fi
+
+              new_sha="$(git -C "$ACTIVE_WT" rev-parse HEAD)"
+
+              git --git-dir="$MIRROR" worktree remove --force "$ACTIVE_WT"
+              ACTIVE_WT=""
+
+            fi
+
+            # Stage the resulting commit for the final push.
+            git --git-dir="$MIRROR" update-ref \
+              "refs/sync/heads/$branch" "$new_sha"
+
+            echo "Prepared: $branch -> $new_sha"
+            echo "::endgroup::"
+
+            i=$((i + 1))
+
+          done
+
+          # Push all branches and tags as one atomic operation.
+          push_opts=(--atomic --prune)
 
           if [[ "$FORCE" == "true" ]]; then
             push_opts+=(--force)
           fi
 
-          # Mirror all branches and tags.
-          git -C "$mirror" push "${push_opts[@]}" destination \
-            'refs/heads/*:refs/heads/*' \
+          git --git-dir="$MIRROR" push "${push_opts[@]}" destination \
+            'refs/sync/heads/*:refs/heads/*' \
             'refs/tags/*:refs/tags/*'
 
-          echo "Repository synchronisation completed."
+          echo "Repository synchronisation completed successfully."
