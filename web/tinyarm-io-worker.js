@@ -8,6 +8,15 @@ const CHUNK_SIZE = 262144; // 256 KiB
 const SPAN_CHUNKS = 4; // 1 MiB per HTTP Range request
 const MAX_PREFETCH_CHUNKS = 32; // 8 MiB prefetch buffer (evicted immediately on handoff)
 
+// Safari frees code that the cores replaced when this thread has collected too.
+let moved = null;
+new BroadcastChannel('tinyarm-collect').onmessage = () => {
+  try {
+    moved ??= new ArrayBuffer(1 << 28);
+    for (let i = 0; i < 4; i += 1) moved = moved.transfer();
+  } catch (_) {}
+};
+
 let ctrl = null;
 let payload = null;
 let files = [];
