@@ -529,6 +529,8 @@ pub const Stats = extern struct {
     cold_sides: u64 = 0,
     compiles_shared: u64 = 0,
     trimmed: u64 = 0,
+    chunks_given: u64 = 0,
+    chunks_taken: u64 = 0,
     /// Garbage collections that this core asked for (V8).
     collections: u64 = 0,
     t_jit_ns: u64 = 0,
@@ -679,13 +681,23 @@ pub inline fn collectionDue(frees: u32, dead: u32, idle: bool) bool {
 
 const SharedCore = extern struct {
     /// Valid slots of the core.
-    used: u32 = 0,
+    used: u32 align(64) = 0,
     /// When it last compiled, in ms.
     last_ms: u32 = 0,
-    /// Slots that other cores ask it to give up.
+    /// Slots that other cores ask it to give up, and `want_chunk`.
     trim: u32 = 0,
-    _pad: u32 = 0,
+    /// Its chunks of slots.
+    chunks: u32 = 0,
+    /// The core that wants one of them.
+    asker: u32 = 0,
+    /// The address of a chunk that another core gave this one, `gift_coming`, or 0.
+    gift: usize = 0,
 };
+/// In `SharedCore.trim`: `asker` has no memory for more slots and wants a chunk.
+const want_chunk: u32 = 1 << 31;
+const gift_coming: usize = 1;
+/// A core rests when it has compiled nothing for so long.
+const rest_ms: u32 = 1000;
 var shared_cores: [64]SharedCore = @splat(.{});
 
 /// The choices behind a region's shape that depend on what a core has run and compiled
@@ -891,6 +903,8 @@ pub const WasmJit = extern struct {
     slot_count: u32 = 0,
     /// The slots that have memory: chunks are added in order, as they are needed.
     slot_limit: u32 = 0,
+    /// The last chunk that it needed was not to be had.
+    memory_short: bool = false,
     next_slot_cursor: u32 = 0,
     next_slot_gen: u32 = 1,
     block_gen: u32 = 1,
@@ -1082,6 +1096,10 @@ pub const WasmJit = extern struct {
         }
         const alloc = std.mem.Allocator{ .ptr = self.allocator_ptr, .vtable = self.allocator_vtable };
         for (self.slot_chunks) |chunk| if (chunk) |c| alloc.destroy(c);
+        const me = &shared_cores[self.cpu_index % shared_cores.len];
+        if (self.takeGift()) |c| alloc.destroy(c);
+        @atomicStore(u32, &me.chunks, 0, .monotonic);
+        @atomicStore(u32, &me.trim, 0, .monotonic);
         alloc.destroy(self);
     }
 
@@ -1146,6 +1164,10 @@ pub const WasmJit = extern struct {
         const shift: u5 = @intCast(@min(self.host_cost_shift + self.evict_backoff, max_total_shift));
         const val: u64 = @as(u64, self.base_threshold) << shift;
         self.cur_threshold = @intCast(@min(val, jit_st_trigger - 1));
+    }
+
+    inline fn nowMs() u32 {
+        return @truncate(nowNs() / 1_000_000);
     }
 
     inline fn nowNs() u64 {
@@ -1605,7 +1627,8 @@ pub const WasmJit = extern struct {
         self.valid_count += 1;
         const me = &shared_cores[self.cpu_index % shared_cores.len];
         @atomicStore(u32, &me.used, self.valid_count -| self.omg_count, .monotonic);
-        @atomicStore(u32, &me.last_ms, @truncate(nowNs() / 1_000_000), .monotonic);
+        @atomicStore(u32, &me.last_ms, nowMs(), .monotonic);
+        @atomicStore(u32, &me.chunks, self.slot_limit / slot_chunk_len, .monotonic);
         if (self.is_v8) {
             const bucket: u16 = @truncate(std.hash.Wyhash.hash(0, self.emit_buf[0..len]));
             self.slot_module[slot_off] = bucket;
@@ -1651,27 +1674,50 @@ pub const WasmJit = extern struct {
     /// Memory for the next `slot_chunk_len` slots; false without any.
     fn addSlots(self: *WasmJit) bool {
         const alloc = std.mem.Allocator{ .ptr = self.allocator_ptr, .vtable = self.allocator_vtable };
-        const chunk = alloc.create(SlotChunk) catch return false;
+        const chunk = alloc.create(SlotChunk) catch blk: {
+            // The first chunk comes before the core has its number.
+            const gift = if (self.slot_limit != 0) self.takeGift() else null;
+            self.memory_short = gift == null;
+            if (gift != null) self.stats.chunks_taken += 1;
+            break :blk gift orelse return false;
+        };
         for (chunk) |*slot| slot.* = .{};
         self.slot_chunks[self.slot_limit / slot_chunk_len] = chunk;
         self.slot_limit += slot_chunk_len;
         return true;
     }
 
+    /// The chunk that another core gave this one, if there is one.
+    fn takeGift(self: *WasmJit) ?*SlotChunk {
+        const gift = &shared_cores[self.cpu_index % shared_cores.len].gift;
+        const address = @atomicLoad(usize, gift, .acquire);
+        if (address <= gift_coming) return null;
+        @atomicStore(usize, gift, 0, .monotonic);
+        return @ptrFromInt(address);
+    }
+
     /// Whether one more module fits: while all cores together stay below `pool_total`, and
     /// the first `slot_min` of a core in any case.
     fn canGrow(self: *WasmJit) bool {
         if (self.free_top == 0) return false;
-        if (self.free_slots[self.free_top - 1] >= self.slot_limit and !self.addSlots()) return false;
-        if (self.pool_total == 0 or @atomicLoad(u32, &shared_live, .monotonic) < self.pool_total) return true;
-        self.askOthers();
+        const full = self.pool_total != 0 and @atomicLoad(u32, &shared_live, .monotonic) >= self.pool_total;
+        if (self.free_slots[self.free_top - 1] >= self.slot_limit and !self.addSlots()) {
+            // With the pool full too, a core that has its even share makes do with it.
+            if (self.pool_total != 0 and (!full or self.valid_count -| self.omg_count < self.slot_share)) self.askForChunk();
+            return false;
+        }
+        if (!full) return true;
+        // A core without memory for more slots has no use for room in the pool.
+        if (!self.memory_short or self.slot_limit - self.valid_count >= trim_step) self.askOthers();
         return self.valid_count -| self.omg_count < self.slot_min;
     }
+
+    const trim_step = 64;
 
     /// The pool is full. The regions of a core that has not compiled for a while are worth
     /// less than this one's: ask the core with the most to give up some.
     fn askOthers(self: *WasmJit) void {
-        const now: u32 = @truncate(nowNs() / 1_000_000);
+        const now = nowMs();
         var best: ?*SharedCore = null;
         var best_used: u32 = self.slot_min;
         for (&shared_cores, 0..) |*core, i| {
@@ -1684,16 +1730,53 @@ pub const WasmJit = extern struct {
             best = core;
             best_used = used;
         }
-        if (best) |core| @atomicStore(u32, &core.trim, 64, .monotonic);
+        if (best) |core| _ = @atomicRmw(u32, &core.trim, .Or, trim_step, .monotonic);
     }
 
-    /// Gives up the slots that other cores asked for (between regions, or idle).
-    pub fn trimForOthers(self: *WasmJit, cpu: *aarch64_cpu.Cpu) void {
+    /// Linear memory is full: a guest of nearly 4 GiB leaves room for some 35 chunks. Asks a
+    /// core that rests for one of its chunks, else the core with the most. This core goes on
+    /// with the slots it has and finds the chunk when it next needs one (`addSlots`).
+    fn askForChunk(self: *WasmJit) void {
+        const index = self.cpu_index % shared_cores.len;
+        if (@atomicLoad(usize, &shared_cores[index].gift, .monotonic) != 0) return;
+        const mine = self.slot_limit / slot_chunk_len;
+        const now = nowMs();
+        var best: ?*SharedCore = null;
+        var best_chunks: u32 = 0;
+        var best_rests = false;
+        for (&shared_cores, 0..) |*core, i| {
+            if (i == index) continue;
+            const chunks = @atomicLoad(u32, &core.chunks, .monotonic);
+            const rests = now -% @atomicLoad(u32, &core.last_ms, .monotonic) >= rest_ms;
+            if (chunks <= self.chunksKept(rests, mine)) continue;
+            if (best != null and (if (rests == best_rests) chunks <= best_chunks else best_rests)) continue;
+            best = core;
+            best_chunks = chunks;
+            best_rests = rests;
+        }
+        const core = best orelse return;
+        if (@atomicLoad(u32, &core.trim, .monotonic) & want_chunk != 0) return;
+        @atomicStore(u32, &core.asker, @intCast(index), .monotonic);
+        _ = @atomicRmw(u32, &core.trim, .Or, want_chunk, .release);
+    }
+
+    /// The chunks that a core keeps when one with `theirs` asks. A difference of one would go
+    /// back and forth between two busy cores. One that rests keeps half an even share.
+    fn chunksKept(self: *const WasmJit, rests: bool, theirs: u32) u32 {
+        if (!rests) return theirs + 1;
+        return @min(theirs + 1, @max(1, std.math.divCeil(u32, self.slot_share, 2 * slot_chunk_len) catch unreachable));
+    }
+
+    /// Gives up the slots that other cores asked for. Only between regions, or while the core
+    /// has no work: nothing else may hold a slot then.
+    pub fn trimForOthers(self: *WasmJit, cpu: *aarch64_cpu.Cpu, running: bool) void {
         if (self.pool_total == 0) return;
         self.cpu_index = cpu.cpu_index;
         const me = &shared_cores[self.cpu_index % shared_cores.len];
         if (@atomicLoad(u32, &me.trim, .monotonic) == 0) return;
-        const n = @atomicRmw(u32, &me.trim, .Xchg, 0, .monotonic);
+        const asked = @atomicRmw(u32, &me.trim, .Xchg, 0, .acquire);
+        var n = asked & ~want_chunk;
+        if (asked & want_chunk != 0) n -|= self.giveChunk(cpu, running);
         for (0..n) |_| {
             if (self.valid_count -| self.omg_count <= self.slot_min) return;
             if (!self.evictOne(cpu)) return;
@@ -1701,10 +1784,62 @@ pub const WasmJit = extern struct {
         }
     }
 
+    /// Hands the last chunk to the core that asked for one, not to the allocator: there this
+    /// core's own next compile or any small allocation could take it. Returns how many regions
+    /// went with it. For `trimForOthers` only.
+    fn giveChunk(self: *WasmJit, cpu: *aarch64_cpu.Cpu, running: bool) u32 {
+        const me = &shared_cores[self.cpu_index % shared_cores.len];
+        const to = &shared_cores[@atomicLoad(u32, &me.asker, .monotonic) % shared_cores.len];
+        const mine = self.slot_limit / slot_chunk_len;
+        const now = nowMs();
+        const rests = !running and now -% @atomicLoad(u32, &me.last_ms, .monotonic) >= rest_ms;
+        if (to == me or mine <= self.chunksKept(rests, @atomicLoad(u32, &to.chunks, .monotonic))) {
+            // It runs what it compiled before, and is not one to ask before others.
+            if (running) @atomicStore(u32, &me.last_ms, now, .monotonic);
+            return 0;
+        }
+        if (@cmpxchgStrong(usize, &to.gift, 0, gift_coming, .monotonic, .monotonic) != null) return 0;
+        // Before the work, so that nobody asks for a second one on account of this one.
+        @atomicStore(u32, &me.chunks, mine - 1, .monotonic);
+
+        // On WebKit this takes 13 ms, for the garbage collections of `tinyarm_jit_free`.
+        const shared = if (running) cpu.smpShared() else null;
+        if (shared) |sh| sh.beginHostWait(cpu.cpu_index);
+        const had = self.valid_count;
+        const limit = self.slot_limit - slot_chunk_len;
+        // Afterwards neither a table of this core nor code that can still run knows the slots.
+        for (limit..self.slot_limit) |i| self.freeSlot(cpu, @intCast(i));
+        // Slots without memory are at the bottom of the free ones, the lowest on top.
+        var at = self.free_top;
+        var from = self.free_top;
+        while (from > 0) {
+            from -= 1;
+            const slot_off = self.free_slots[from];
+            if (slot_off >= limit) continue;
+            at -= 1;
+            self.free_slots[at] = slot_off;
+        }
+        std.debug.assert(at == self.slot_count - limit);
+        for (0..at) |i| self.free_slots[i] = @intCast(self.slot_count - 1 - i);
+        if (self.next_slot_cursor >= limit) self.next_slot_cursor = 0;
+        if (self.omg_cursor >= limit) self.omg_cursor = 0;
+        const chunk = self.slot_chunks[limit / slot_chunk_len].?;
+        self.slot_chunks[limit / slot_chunk_len] = null;
+        self.slot_limit = limit;
+        self.stats.chunks_given += 1;
+        @atomicStore(usize, &to.gift, @intFromPtr(chunk), .release);
+        if (shared) |sh| {
+            sh.endHostWait(cpu.cpu_index);
+            cpu.smpServiceTlb();
+            cpu.smpSyncDecodedEpoch();
+        }
+        return had - self.valid_count;
+    }
+
     /// For a core without work, while no other waits for it. `quiet`: nothing has come for
     /// it meanwhile that a collection would delay.
     pub fn whileIdle(self: *WasmJit, cpu: *aarch64_cpu.Cpu, quiet: bool) void {
-        self.trimForOthers(cpu);
+        self.trimForOthers(cpu, false);
         if (quiet) self.collectIfDue(true);
     }
 
@@ -1817,7 +1952,7 @@ pub const WasmJit = extern struct {
     /// avoiding a 4-way probe into the 2 MiB `WasmJit.blocks` table on every cold->JIT return!
     inline fn directCompiledTarget(self: *WasmJit, cpu: *aarch64_cpu.Cpu, mem: *memory.MachineMemory, pc: u64, hint: CompiledHint) ?CompiledTarget {
         const mode_bits = currentModeBits(cpu);
-        if (hint.mode_bits == mode_bits and hint.slot_offset < self.slot_count) {
+        if (hint.mode_bits == mode_bits and hint.slot_offset < self.slot_limit) {
             const slot = self.slotAt(hint.slot_offset);
             if (slot.valid and slot.slot_gen == hint.slot_gen and slot.mode_bits == mode_bits) {
                 const cur_cache_epoch = if ((mode_bits & 3) == 0) cpu.user_cache_epoch else cpu.cache_epoch;
@@ -2649,8 +2784,8 @@ pub const WasmJit = extern struct {
         const max_chunk: u64 = if (cpu.smpShared() != null) 131072 else 262144;
         const limit: u64 = @min(budget, max_chunk);
 
+        self.trimForOthers(cpu, true);
         self.syncSmpPointers(cpu);
-        self.trimForOthers(cpu);
         var prev_was_br = false;
         var pending_target: ?CompiledTarget = null;
         var last_tlb_retry_pc: u64 = tlb_invalid_tag;
@@ -2709,7 +2844,7 @@ pub const WasmJit = extern struct {
                 if (self.is_webkit and self.omg_promote_slot != 0) {
                     const promo_off_u32 = self.omg_promote_slot - 1;
                     self.omg_promote_slot = 0;
-                    if (promo_off_u32 < self.slot_count) {
+                    if (promo_off_u32 < self.slot_limit) {
                         const promo_off: u16 = @intCast(promo_off_u32);
                         const ps = self.slotAt(promo_off);
                         const shape = ps.prof_meta & 0x3;
@@ -3240,9 +3375,9 @@ pub const WasmJit = extern struct {
                 self.stats.code_flushes,
             },
         );
-        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} hot={d} twice={d} too_long={d} trimmed={d} collections={d} slots={d} live={d}/{d}\n", .{
-            self.stats.compile_insns, self.stats.compile_blocks, self.stats.recipes, self.stats.left_out,                        self.stats.cold_sides, self.stats.compiles_shared, self.stats.hot_builds, self.stats.no_scalars, self.stats.too_long,
-            self.stats.trimmed,       self.stats.collections,    self.valid_count,   @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
+        try writer.print("  regions: insns={d} blocks={d} recipes={d} left_out={d} cold_sides={d} shared={d} hot={d} twice={d} too_long={d} trimmed={d} chunks={d} given={d} taken={d} collections={d} slots={d} live={d}/{d}\n", .{
+            self.stats.compile_insns, self.stats.compile_blocks,        self.stats.recipes,      self.stats.left_out,     self.stats.cold_sides,  self.stats.compiles_shared, self.stats.hot_builds,                      self.stats.no_scalars, self.stats.too_long,
+            self.stats.trimmed,       self.slot_limit / slot_chunk_len, self.stats.chunks_given, self.stats.chunks_taken, self.stats.collections, self.valid_count,           @atomicLoad(u32, &shared_live, .monotonic), self.pool_total,
         });
         try writer.print(
             "  xray: el0(jit={d}M interp={d}M) el1(jit={d}M interp={d}M) omg={d}/{d} xfer_bumps(tlb={d} tlbp={d} code={d} codep={d}) reval(ok={d} fail={d}) recomp(c={d} s={d} nh={d}) lk_miss={d} dec(fills={d} conf={d} reval={d} code_wr={d} tlbi_pg={d}) time_ms(jit={d:.0} interp={d:.0} lk={d:.0} tf={d:.0} zig_c={d:.0} js_c={d:.0})\n",
@@ -3836,7 +3971,7 @@ test "slots get memory as they are needed, and a full pool evicts" {
     // Another core asks for some of them.
     const before = jit.valid_count;
     @atomicStore(u32, &shared_cores[jit.cpu_index].trim, 64, .monotonic);
-    jit.trimForOthers(&cpu);
+    jit.trimForOthers(&cpu, true);
     try testing.expectEqual(before - 64, jit.valid_count);
 }
 
@@ -3895,12 +4030,210 @@ test "cores that held the same modules stay in the pool with different ones" {
     try testing.expect(!jits[1].canGrow());
     try testing.expectEqual(@as(u32, 64), shared_cores[0].trim);
     jits[2].cpu_index = 0;
-    jits[2].trimForOthers(&cpus[2]);
+    jits[2].trimForOthers(&cpus[2], true);
     try testing.expectEqual(@as(u32, 64), shared_cores[0].trim);
     const had = jits[0].valid_count;
-    jits[0].trimForOthers(&cpus[0]);
+    jits[0].trimForOthers(&cpus[0], true);
     try testing.expectEqual(had - 64, jits[0].valid_count);
     try testing.expect(jits[1].canGrow());
+}
+
+/// Cores of a machine whose memory ends when `chunks[i]` chunks are with core i.
+const ShortOfMemory = struct {
+    const testing = std.testing;
+    limited: testing.FailingAllocator,
+    jits: [8]*WasmJit,
+    cpus: [8]aarch64_cpu.Cpu,
+    cores: usize,
+
+    fn init(self: *ShortOfMemory, chunks: []const u32, is_v8: bool) !void {
+        resetSharedModules();
+        self.cores = 0;
+        errdefer self.deinit();
+        var total: usize = 0;
+        for (chunks) |n| total += n;
+        // Each core takes two allocations at first, one of them its first chunk.
+        self.limited = .init(testing.allocator, .{ .fail_index = chunks.len + total });
+        for (chunks, 0..) |_, i| {
+            const jit = try WasmJit.create(self.limited.allocator(), 0, false, 1);
+            self.jits[i] = jit;
+            self.cpus[i] = aarch64_cpu.Cpu.init(0, 0);
+            self.cpus[i].cpu_index = @intCast(i);
+            self.cores += 1;
+            jit.cpu_index = @intCast(i);
+            jit.is_v8 = is_v8;
+            jit.is_webkit = !is_v8;
+            jit.pool_total = jit_slot_pool_v8_smp_total;
+            jit.slot_count = jit.pool_total;
+            jit.free_top = jit.slot_count;
+            for (0..jit.slot_count) |k| jit.free_slots[k] = @intCast(jit.slot_count - 1 - k);
+            jit.slot_share = jit.pool_total / @as(u32, @intCast(chunks.len));
+            jit.slot_min = jit.slot_share / 8;
+        }
+        // The same modules on all, so that the pool has room.
+        for (chunks, 0..) |n, i| for (0..n * slot_chunk_len) |k| {
+            try testing.expect(!self.take(i, @intCast(k)));
+        };
+        for (chunks, 0..) |n, i| try testing.expectEqual(n * slot_chunk_len, self.jits[i].slot_limit);
+    }
+
+    fn deinit(self: *ShortOfMemory) void {
+        for (self.jits[0..self.cores], self.cpus[0..self.cores]) |jit, *cpu| {
+            cpu.deinit();
+            jit.destroy();
+        }
+        resetSharedModules();
+    }
+
+    /// Whether the core had to evict for it.
+    fn take(self: *ShortOfMemory, core: usize, bytes: u32) bool {
+        return takeTestSlot(self.jits[core], &self.cpus[core], bytes).evicted;
+    }
+
+    fn answer(self: *ShortOfMemory, core: usize, running: bool) void {
+        self.jits[core].trimForOthers(&self.cpus[core], running);
+    }
+
+    fn rest(core: usize) void {
+        shared_cores[core].last_ms -%= rest_ms;
+    }
+
+    fn chunksOf(self: *ShortOfMemory, core: usize) u32 {
+        return self.jits[core].slot_limit / slot_chunk_len;
+    }
+
+    fn check(self: *ShortOfMemory) !void {
+        for (self.jits[0..self.cores]) |jit| {
+            // Free slots without memory are at the bottom, the lowest of them on top.
+            const without = jit.slot_count - jit.slot_limit;
+            for (jit.free_slots[0..without], 0..) |slot_off, i| try testing.expectEqual(jit.slot_count - 1 - i, slot_off);
+            for (jit.free_slots[without..jit.free_top]) |slot_off| {
+                try testing.expect(slot_off < jit.slot_limit and !jit.slotAt(slot_off).valid);
+            }
+            var valid: u32 = 0;
+            for (0..jit.slot_limit) |i| valid += @intFromBool(jit.slotAt(i).valid);
+            try testing.expectEqual(valid, jit.valid_count);
+            try testing.expectEqual(jit.slot_limit, valid + jit.free_top - without);
+            for (jit.slot_chunks, 0..) |chunk, i| try testing.expectEqual(i < jit.slot_limit / slot_chunk_len, chunk != null);
+            try testing.expect(jit.next_slot_cursor < jit.slot_limit and jit.omg_cursor < jit.slot_limit);
+        }
+    }
+};
+
+test "cores without memory for more slots get chunks of those that have more" {
+    const testing = std.testing;
+    // What cores had after a benchmark in a guest of 4,028 MiB, first come, first served.
+    for ([_][]const u32{ &.{ 2, 14, 1, 17 }, &.{ 6, 24, 1, 3 }, &.{ 24, 4, 2, 8, 1, 16, 1, 1 } }) |chunks| {
+        var m: ShortOfMemory = undefined;
+        try m.init(chunks, true);
+        defer m.deinit();
+        var total: u32 = 0;
+        for (chunks) |n| total += n;
+        var given: u64 = 0;
+        var next: u32 = 1_000_000;
+        for (0..24) |round| {
+            // All are busy, each with code of its own.
+            for (0..slot_chunk_len) |_| for (0..m.cores) |core| {
+                m.answer(core, true);
+                _ = m.take(core, next);
+                next += 1;
+            };
+            try m.check();
+            var now: u64 = 0;
+            for (m.jits[0..m.cores]) |jit| now += jit.stats.chunks_given;
+            // Once they are level nothing moves any more.
+            if (round > 12) try testing.expectEqual(given, now);
+            given = now;
+        }
+        // The pool is full by now, and a core with its even share does not ask then.
+        var sum: u32 = 0;
+        for (0..m.cores) |core| {
+            try testing.expect(m.chunksOf(core) >= m.jits[core].slot_share / slot_chunk_len);
+            sum += m.chunksOf(core);
+        }
+        try testing.expectEqual(total, sum);
+        try testing.expect(given >= 4 and given < total);
+    }
+}
+
+test "a busy core gets the chunks of cores that rest, down to half an even share" {
+    const testing = std.testing;
+    var m: ShortOfMemory = undefined;
+    try m.init(&.{ 14, 2, 17, 1 }, true);
+    defer m.deinit();
+    for (0..40 * slot_chunk_len) |i| {
+        _ = m.take(3, @intCast(1_000_000 + i));
+        for (0..3) |core| {
+            shared_cores[core].last_ms = @as(u32, 0) -% rest_ms;
+            m.answer(core, false);
+        }
+    }
+    try m.check();
+    // It has all that it can use; the one with 2 was below its half and gave nothing.
+    try testing.expectEqual(jit_slot_pool_v8_smp_total / slot_chunk_len, m.chunksOf(3));
+    try testing.expectEqual(2, m.chunksOf(1));
+    try testing.expect(m.chunksOf(0) >= 3 and m.chunksOf(2) >= 3);
+    try testing.expectEqual(34, m.chunksOf(0) + m.chunksOf(1) + m.chunksOf(2) + m.chunksOf(3));
+}
+
+test "a chunk is given once, and to the core that asked" {
+    const testing = std.testing;
+    var m: ShortOfMemory = undefined;
+    try m.init(&.{ 5, 1, 1, 2 }, false);
+    defer m.deinit();
+    const donor = m.jits[0];
+    // Nobody asked.
+    m.answer(0, true);
+    try testing.expectEqual(5, m.chunksOf(0));
+    // Both cursors are in the chunk that goes, and a promoted region is.
+    donor.next_slot_cursor = donor.slot_limit - 1;
+    donor.omg_cursor = donor.slot_limit - 2;
+    donor.promote(@intCast(donor.slot_limit - 3));
+    try testing.expect(m.take(1, 1_000_000));
+    try testing.expect(shared_cores[0].trim & want_chunk != 0);
+    // A second core asks before the first one is served: it asks again later.
+    try testing.expect(m.take(2, 1_000_001));
+    m.answer(0, true);
+    try m.check();
+    try testing.expectEqual(4, m.chunksOf(0));
+    try testing.expectEqual(0, donor.omg_count);
+    try testing.expectEqual(4 * slot_chunk_len, donor.valid_count);
+    try testing.expect(shared_cores[1].gift > gift_coming and shared_cores[2].gift == 0);
+    // The giving core cannot take it back, and gives no second one for the same request.
+    try testing.expect(m.take(0, 1_000_002));
+    m.answer(0, true);
+    try testing.expectEqual(4, m.chunksOf(0));
+    try testing.expect(!m.take(1, 1_000_003));
+    try testing.expectEqual(2, m.chunksOf(1));
+    try testing.expectEqual(0, shared_cores[1].gift);
+    try testing.expectEqual(1, donor.stats.chunks_given);
+    try testing.expectEqual(1, m.jits[1].stats.chunks_taken);
+
+    // 4 and 2: another one. 3 and 3, or 3 and 2: none, whoever asks.
+    for (0..2 * slot_chunk_len) |i| {
+        _ = m.take(1, @intCast(2_000_000 + i));
+        m.answer(0, true);
+    }
+    try testing.expectEqual(3, m.chunksOf(0));
+    try testing.expectEqual(3, m.chunksOf(1));
+    for (0..slot_chunk_len) |i| {
+        _ = m.take(3, @intCast(3_000_000 + i));
+        for (0..2) |core| m.answer(core, true);
+    }
+    try testing.expectEqual(2, m.chunksOf(3));
+    // A core that runs old code refuses, and is asked no sooner than others from then on.
+    ShortOfMemory.rest(0);
+    shared_cores[0].last_ms -%= 7;
+    shared_cores[0].asker = 3;
+    shared_cores[0].trim = want_chunk;
+    m.answer(0, true);
+    try testing.expectEqual(3, m.chunksOf(0));
+    try testing.expectEqual(0, shared_cores[0].last_ms);
+    // One that is on its way at the end is not lost (`testing.allocator`).
+    try testing.expect(m.take(2, 4_000_000));
+    for (0..2) |core| m.answer(core, true);
+    try testing.expect(shared_cores[2].gift > gift_coming);
+    try m.check();
 }
 
 test "cores collect often enough that few dead modules wait" {
