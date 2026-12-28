@@ -1,0 +1,93 @@
+
+name: Sync External Repository
+
+on:
+  schedule:
+    - cron: '23 3 * * *'
+
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Allow non-fast-forward updates
+        type: boolean
+        required: false
+        default: false
+
+      source_url:
+        description: Override upstream Git URL (optional)
+        type: string
+        required: false
+
+      target_repo:
+        description: Override GitHub destination owner/repo (optional)
+        type: string
+        required: false
+
+# The controller uses its own destination token.
+# No GITHUB_TOKEN permissions are required.
+permissions: {}
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Fetch and push upstream refs
+        env:
+          SYNC_TOKEN: ${{ secrets.SYNC_TOKEN }}
+
+          SOURCE_URL: ${{ inputs.source_url || vars.UPSTREAM_URL || 'https://trylle.com/xlab/tinyarm.git' }}
+
+          TARGET_REPO: ${{ inputs.target_repo || vars.TARGET_REPO || 'robang74/tinyarm' }}
+
+          FORCE: ${{ inputs.force || false }}
+
+        run: |
+          set -Eeuo pipefail
+
+          : "${SYNC_TOKEN:?Missing SYNC_TOKEN secret}"
+          : "${SOURCE_URL:?Missing source URL}"
+          : "${TARGET_REPO:?Missing target repository}"
+
+          if [[ ! "$TARGET_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+            echo "::error::Invalid destination repository: $TARGET_REPO"
+            exit 2
+          fi
+
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+
+          mirror="$workdir/mirror.git"
+
+          # Create an isolated bare repository.
+          git init --bare "$mirror"
+
+          git -C "$mirror" remote add upstream "$SOURCE_URL"
+
+          # Fetch every upstream branch and tag.
+          git -C "$mirror" fetch --prune upstream \
+            '+refs/heads/*:refs/heads/*' \
+            '+refs/tags/*:refs/tags/*'
+
+          # Configure authentication only for github.com.
+          auth="$(printf 'x-access-token:%s' "$SYNC_TOKEN" | base64 -w0)"
+
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+
+          git -C "$mirror" remote add destination \
+            "https://github.com/${TARGET_REPO}.git"
+
+          push_opts=(--prune)
+
+          if [[ "$FORCE" == "true" ]]; then
+            push_opts+=(--force)
+          fi
+
+          # Mirror all branches and tags.
+          git -C "$mirror" push "${push_opts[@]}" destination \
+            'refs/heads/*:refs/heads/*' \
+            'refs/tags/*:refs/tags/*'
+
+          echo "Repository synchronisation completed."
