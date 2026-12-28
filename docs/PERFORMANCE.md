@@ -345,11 +345,25 @@ network had its last one 11 s after the start. So core 0 sends a message on the 
 GUIDE.md ("Browser demo") has the lines for it. Beside a quiet page and a quiet worker 3,000
 promotions left 26.5 MiB, and 2.9 with the lines in both. One of the two is not enough.
 
-What a thread needs depends on what is in its heap. A buffer of 256 MiB that changes hands counts
-again each time, and four times are enough for most threads. One that holds the guest's memory
-needs more, for the first of the reasons above: 32 times for each GiB, which takes up to 5 ms. More
-than that only costs time, as each move starts a collection: 128 with a guest of 256 MiB stopped
-the page for 5 to 89 ms.
+What a thread needs depends on what is in its heap. A buffer that nobody touches counts again each
+time it changes hands: 8 times 32 MiB are enough for most threads. One that holds the guest's memory
+needs more, for the first of the reasons above: 256 times for each GiB. More than that only costs
+time, as each move starts a collection: 32 GiB of moves with a guest of 256 MiB stopped the page for
+5 to 89 ms.
+
+The buffer is kept, as a new one of 256 MiB can take 11 ms, and it is small, as to JavaScriptCore it
+is in use: it waits for about as much garbage before it collects by itself. A thread that then made
+40 MiB of arrays per second for 4 s, Safari 27.3 on an iPad M4:
+
+| Moved at each message | Garbage at most | Stops the thread for | For, after 1 GiB was used and freed |
+|---|---|---|---|
+| Nothing | 7 to 8 MiB | | |
+| A kept buffer of 256 MiB, 4 times | all 160 MiB | 0.5 to 2.0 ms | 0.5 to 8.6 ms |
+| A new buffer of 256 MiB, 4 times | 69 MiB | 1.9 to 2.6 ms | 5.5 to 11 ms |
+| A kept buffer of 32 MiB, 8 times | 34 to 38 MiB | 1.4 to 3.1 ms | 1.4 to 2.2 ms |
+
+All three collected each time, and the last one also in an audio worklet (2 ms), in a page with
+960,000 objects, and in a thread that held 3.8 GiB of guest memory with 969 moves (2 ms).
 
 | Geekbench 6, 8 cores, 3,800 MiB, Safari 27.3 on an iPad M4 | v1.7.9 | v1.8.0 | v1.8.1 |
 |---|---|---|---|

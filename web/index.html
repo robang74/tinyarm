@@ -447,13 +447,15 @@
           const transfer = packFiles.map(file => file.buffer);
           state.worker = new Worker('tinyarm-worker.js');
           // Safari frees code that the cores replaced when this thread has collected too.
-          state.collect ??= new BroadcastChannel('tinyarm-collect');
-          state.collect.onmessage = () => {
-            try {
-              state.moved ??= new ArrayBuffer(1 << 28);
-              for (let i = 0; i < 4; i += 1) state.moved = state.moved.transfer();
-            } catch (_) {}
-          };
+          try {
+            state.collect ??= new BroadcastChannel('tinyarm-collect');
+            state.collect.onmessage = () => {
+              try {
+                state.moved ??= new ArrayBuffer(1 << 25);
+                for (let i = 0; i < 8; i += 1) state.moved = state.moved.transfer();
+              } catch (_) {}
+            };
+          } catch (_) {}
           state.worker.onmessage = handleWorkerMessage;
           state.worker.onerror = error => {
             appendLog(`${error.message}\n`, 'bad');

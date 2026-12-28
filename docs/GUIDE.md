@@ -237,24 +237,26 @@ that passes its own `wasmUrl` versions that too. A new `tinyarm.wasm` with older
 not start; an older one with new scripts runs, but on V8 never collects its dead modules.
 
 Every page gives these lines to its main thread and to each worker of its own, such as one for the
-network. Without them Safari keeps machine code that the cores replaced, and a long session gets
-slow:
+network or a service worker. Without them Safari keeps machine code that the cores replaced, and a
+long session gets slow. One thread without them is enough for that:
 
 ```js
-const rounds = 4;
+const rounds = 8;
 let moved; // nobody writes to it, so it takes no memory
-new BroadcastChannel('tinyarm-collect').onmessage = () => {
-  try {
-    moved ??= new ArrayBuffer(1 << 28);
-    for (let i = 0; i < rounds; i++) moved = moved.transfer();
-  } catch {}
-};
+try {
+  new BroadcastChannel('tinyarm-collect').onmessage = () => {
+    try {
+      moved ??= new ArrayBuffer(1 << 25);
+      for (let i = 0; i < rounds; i++) moved = moved.transfer();
+    } catch {}
+  };
+} catch {} // a browser that gives the page no storage may refuse the channel
 ```
 
 A thread that has the guest's memory, for example to read its pictures in place, needs more rounds,
-32 for each GiB: `Math.max(4, memory.buffer.byteLength / 2 ** 25)`. An audio worklet has no
+256 for each GiB: `Math.max(8, memory.buffer.byteLength / 2 ** 22)`. An audio worklet has no
 `BroadcastChannel`: the page passes the message on through the node's `port`, and the processor
-makes the 4 rounds.
+makes the 8 rounds.
 
 Start the localhost server with COOP/COEP headers for live terminal input:
 
